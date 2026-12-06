@@ -1,46 +1,112 @@
 ---
 import { getCollection, getEntry, render } from 'astro:content';
 import Base from '../../layouts/Base.astro';
+import { canonicalOrder, seriesOf } from '../../data/series';
 
 export async function getStaticPaths() {
-  const all = (await getCollection('notes')).sort((a, b) => a.data.date.localeCompare(b.data.date) || a.id.localeCompare(b.id));
-  const pub = all.filter((n) => n.data.status !== 'todo');
+  const all = await getCollection('notes');
+  const order = canonicalOrder();
+  const rank = (id: string) => {
+    const idx = order.indexOf(id);
+    return idx >= 0 ? idx : 999;
+  };
+  const pub = all
+    .filter((n) => n.data.status !== 'todo')
+    .sort((a, b) => rank(a.id) - rank(b.id) || a.data.date.localeCompare(b.data.date) || a.id.localeCompare(b.id));
+  const byId = new Map(all.map((n) => [n.id, n]));
+
   return all.map((note) => {
     const i = pub.findIndex((n) => n.id === note.id);
-    return { params: { id: note.id }, props: { note, prev: i > 0 ? pub[i - 1] : null, next: i >= 0 && i < pub.length - 1 ? pub[i + 1] : null } };
+    const series = seriesOf(note.id);
+    const siblings = series.order
+      .map((id) => byId.get(id))
+      .filter((n): n is NonNullable<typeof n> => Boolean(n && n.data.status !== 'todo'));
+    return {
+      params: { id: note.id },
+      props: {
+        note,
+        prev: i > 0 ? pub[i - 1] : null,
+        next: i >= 0 && i < pub.length - 1 ? pub[i + 1] : null,
+        series,
+        siblings,
+      },
+    };
   });
 }
-const { note, prev, next } = Astro.props;
+
+const { note, prev, next, series, siblings } = Astro.props;
 const noteEn = await getEntry('notesEn', note.id);
 const prevEn = prev ? await getEntry('notesEn', prev.id) : null;
 const nextEn = next ? await getEntry('notesEn', next.id) : null;
+const siblingEntries = await Promise.all(
+  siblings.map(async (s) => ({
+    id: s.id,
+    zh: s.data.title,
+    en: (await getEntry('notesEn', s.id))?.data.title ?? s.data.titleEn ?? s.data.title,
+    current: s.id === note.id,
+  }))
+);
+const posInSeries = siblingEntries.findIndex((s) => s.current) + 1;
 
 // 字数：去掉代码块、import 和组件标签。中文按字计、每分钟约 450 字；英文按词计、每分钟约 230 词。
-function stats(body, lang) {
+function stats(body: string | undefined, lang: 'zh' | 'en') {
   const text = (body ?? '').replace(/```[\s\S]*?```/g, '').replace(/^import .*$/gm, '').replace(/<[^>]+>/g, '');
   if (lang === 'zh') {
-    const n = text.match(/[一-鿿]|[A-Za-z0-9_]+/g)?.length ?? 0;
+    const n = text.match(/[\u4e00-\u9fff]|[A-Za-z0-9_]+/g)?.length ?? 0;
     return { n, min: Math.max(1, Math.round(n / 450)) };
   }
   const n = text.match(/[A-Za-z0-9_'’-]+/g)?.length ?? 0;
   return { n, min: Math.max(1, Math.round(n / 230)) };
 }
-function tocOf(headings) {
+function tocOf(headings: Array<{ depth: number; slug: string; text: string }>) {
   let sec = -1;
   return headings.filter((h) => h.depth === 2 || h.depth === 3).map((h) => {
     if (h.depth === 2) sec += 1;
     return { cls: h.depth === 2 ? 'd2' : 'd3', href: `#${h.slug}`, text: h.text, sec };
   });
 }
+
 const zh = await render(note);
 const en = noteEn ? await render(noteEn) : null;
 const versions = [
-  { l: 'zh', lang: 'zh-CN', entry: note, Content: zh.Content, toc: tocOf(zh.headings), st: stats(note.body, 'zh'),
-    back: '所有笔记', words: '字', read: (m) => `约 ${m} 分钟`, tocTitle: '目录', topic: note.data.topic,
-    prev: prev && { id: prev.id, title: prev.data.title }, next: next && { id: next.id, title: next.data.title } },
-  ...(noteEn && en ? [{ l: 'en', lang: 'en', entry: noteEn, Content: en.Content, toc: tocOf(en.headings), st: stats(noteEn.body, 'en'),
-    back: 'All notes', words: 'words', read: (m) => `${m} min read`, tocTitle: 'Contents', topic: noteEn.data.topic,
-    prev: prev && { id: prev.id, title: prevEn?.data.title ?? prev.data.title }, next: next && { id: next.id, title: nextEn?.data.title ?? next.data.title } }] : []),
+  {
+    l: 'zh',
+    lang: 'zh-CN',
+    entry: note,
+    Content: zh.Content,
+    toc: tocOf(zh.headings),
+    st: stats(note.body, 'zh'),
+    back: '所有笔记',
+    words: '字',
+    read: (m: number) => `约 ${m} 分钟`,
+    tocTitle: '目录',
+    seriesLabel: series.zh,
+    seriesNavTitle: `同系列阅读 · ${series.zh}（${posInSeries} / ${siblingEntries.length}）`,
+    prevLabel: '上一篇',
+    nextLabel: '下一篇',
+    prev: prev && { id: prev.id, title: prev.data.title },
+    next: next && { id: next.id, title: next.data.title },
+    siblings: siblingEntries.map((s) => ({ id: s.id, title: s.zh, current: s.current })),
+  },
+  ...(noteEn && en ? [{
+    l: 'en',
+    lang: 'en',
+    entry: noteEn,
+    Content: en.Content,
+    toc: tocOf(en.headings),
+    st: stats(noteEn.body, 'en'),
+    back: 'All notes',
+    words: 'words',
+    read: (m: number) => `${m} min read`,
+    tocTitle: 'Contents',
+    seriesLabel: series.en,
+    seriesNavTitle: `Series roadmap · ${series.en} (${posInSeries} / ${siblingEntries.length})`,
+    prevLabel: 'Previous',
+    nextLabel: 'Next',
+    prev: prev && { id: prev.id, title: prevEn?.data.title ?? prev.data.title },
+    next: next && { id: next.id, title: nextEn?.data.title ?? next.data.title },
+    siblings: siblingEntries.map((s) => ({ id: s.id, title: s.en, current: s.current })),
+  }] : []),
 ];
 ---
 <Base title={`${note.data.title} · pixel notes`} titleEn={`${noteEn?.data.title ?? note.data.titleEn ?? note.data.title} · pixel notes`}
@@ -51,10 +117,16 @@ const versions = [
       <article lang={v.lang}>
         <header>
           <a class="back" href="/#notes">← {v.back}</a>
-          <div class="eyebrow" style="margin-top:22px">{v.topic}{v.entry.data.pinned ? ` · ${v.entry.data.pinned}` : ''}</div>
+          <div class="eyebrow" style="margin-top:22px">
+            {v.seriesLabel}{posInSeries > 0 && siblingEntries.length > 1 ? ` · ${posInSeries}/${siblingEntries.length}` : ''}{v.entry.data.pinned ? ` · ${v.entry.data.pinned}` : ''}
+          </div>
           <h1>{v.entry.data.title}</h1>
           {v.entry.data.dek && <p class="dek">{v.entry.data.dek}</p>}
-          <div class="meta"><time datetime={v.entry.data.date}>{v.entry.data.date}</time><span>{v.st.n.toLocaleString('en-US')} {v.words}</span><span>{v.read(v.st.min)}</span></div>
+          <div class="meta">
+            <time datetime={v.entry.data.date}>{v.entry.data.date}</time>
+            <span>{v.st.n.toLocaleString('en-US')} {v.words}</span>
+            <span>{v.read(v.st.min)}</span>
+          </div>
           {v.toc.length > 0 && (
             <details class="toc-inline">
               <summary>{v.tocTitle}</summary>
@@ -63,9 +135,36 @@ const versions = [
           )}
         </header>
         <div class="prose"><v.Content /></div>
+        {v.siblings.length > 1 && (
+          <details class="series-nav">
+            <summary>{v.seriesNavTitle}</summary>
+            <ol>
+              {v.siblings.map((s, idx) => (
+                <li class={s.current ? 'cur' : ''}>
+                  <span class="sn-idx">{String(idx + 1).padStart(2, '0')}</span>
+                  {s.current ? (
+                    <span class="sn-cur" aria-current="page">{s.title}</span>
+                  ) : (
+                    <a href={`/notes/${s.id}/`}>{s.title}</a>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </details>
+        )}
         <nav class="pager" aria-label="pagination">
-          {v.prev ? <a href={`/notes/${v.prev.id}/`}>← {v.prev.title}</a> : <span />}
-          {v.next ? <a class="next" href={`/notes/${v.next.id}/`}>{v.next.title} →</a> : <span />}
+          {v.prev ? (
+            <a class="prev" href={`/notes/${v.prev.id}/`}>
+              <span class="pager-kicker">← {v.prevLabel}</span>
+              <span class="pager-title">{v.prev.title}</span>
+            </a>
+          ) : <span />}
+          {v.next ? (
+            <a class="next" href={`/notes/${v.next.id}/`}>
+              <span class="pager-kicker">{v.nextLabel} →</span>
+              <span class="pager-title">{v.next.title}</span>
+            </a>
+          ) : <span />}
         </nav>
       </article>
       {v.toc.length > 0 && (
@@ -100,7 +199,19 @@ const versions = [
     }
     addEventListener('scroll',function(){if(!ticking){ticking=true;requestAnimationFrame(tick)}},{passive:true});
     addEventListener('resize',function(){last=-2;tick()});
-    document.addEventListener('ui-change',function(e){if(!(e.detail&&e.detail.initial))scrollTo(0,0);bind()});
+    document.addEventListener('ui-change',function(e){
+      var ratio = 0;
+      if (!(e.detail && e.detail.initial) && cur.art) {
+        var r = cur.art.getBoundingClientRect(), total = r.height - innerHeight;
+        if (total > 0) ratio = Math.min(1, Math.max(0, -r.top / total));
+      }
+      bind();
+      if (!(e.detail && e.detail.initial) && ratio > 0 && cur.art) {
+        var nr = cur.art.getBoundingClientRect(), ntotal = nr.height - innerHeight;
+        if (ntotal > 0) scrollTo({ top: Math.round(ratio * ntotal), behavior: 'instant' });
+        last = -2; tick();
+      }
+    });
     document.querySelectorAll('.toc-inline a').forEach(function(a){a.addEventListener('click',function(){a.closest('details').open=false})});
     bind();
   })();
