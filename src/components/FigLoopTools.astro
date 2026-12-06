@@ -1,0 +1,222 @@
+---
+// 图 1：主流 Agentic Harness 的执行循环与工具调度四段拆解——流式派发、并发闸门、中断清理与输出截断。
+const { lang = 'zh' } = Astro.props;
+const en = lang === 'en';
+const T = {
+  zh: {
+    aria: '执行循环与工具调度四阶段：流式派发、并发与隔离、中断与崩溃修复、输出截断',
+    tAuto: '总览',
+    tStream: '流式派发',
+    tLock: '并发与锁',
+    tAbort: '中断与修复',
+    s1h: '1. 模型流式输出',
+    s1a: '流中即派发：Codex · OpenCode',
+    s1b: '流完批调度：DSH · Hermes · Pi',
+    s1c: 'length 截断拒执行：Pi',
+    s2h: '2. 并发闸门与隔离',
+    s2a: 'Codex：单 RwLock 读并发 / 写独占',
+    s2b: 'DSH：有界池 + 独占屏障 + 动态重分类',
+    s2c: 'Hermes：路径重叠检查 + 守护线程池',
+    s2d: 'Pi：整批降串行 + 按 realpath 串行写',
+    s3h: '3. 顺序提交与截断',
+    s3a: '按模型顺序提交：Codex / DSH',
+    s3b: '双限 2,000 行 / 50 KB：Pi / OpenCode',
+    s3c: '保留首尾裁中间：Codex',
+    s4h: '4. 中断与崩溃闭合',
+    s4a: '补合成错误结果：DSH / Hermes / Pi',
+    s4b: '3 秒宽限后分离线程：Hermes',
+    s4c: '未闭合工具标记 UNKNOWN：DSH',
+    notes: {
+      auto: '同一个 while 循环底下藏着四处分水岭：工具在流中还是流后启动、并发怎么防写冲突、输出超限怎么留信息、中断或崩溃后怎么保证日志不缺结果。',
+      stream: '流式派发：Codex（FuturesOrdered）和 OpenCode（Effect.forkScoped）在模型还没说完时就已拉起工具；DSH、Hermes、Pi 等整条助手消息收齐后再排批，Pi 更在 stopReason=length 时直接拒跑整批工具以防半截参数。',
+      lock: '并发与锁：Codex 用一把 RwLock 分读并发与写独占；DSH 在独占屏障前后重新分类未启动工具；Hermes 检查文件读写路径是否重叠；Pi 遇到串行工具整批降级，同文件写操作按 realpath 排队。',
+      abort: '中断与修复：不管哪家，已入日志的 tool_call 绝不能悬空。DSH 崩溃恢复按 TOOL_NOT_STARTED / TOOL_OUTCOME_UNKNOWN 补合成结果，Hermes 给阻塞线程 3 秒宽限后分离，避免卡死进程退出。',
+    },
+    cap: '图 1\u3000五家开源 Harness 在执行循环、工具并发控制、输出截断与异常闭合上的分工对比。',
+  },
+  en: {
+    aria: 'Four stages of agent loop and tool scheduling: streaming dispatch, concurrency gates, ordered truncation, and abort recovery',
+    tAuto: 'Overview',
+    tStream: 'Streaming dispatch',
+    tLock: 'Locks & barriers',
+    tAbort: 'Abort & repair',
+    s1h: '1. Model Stream',
+    s1a: 'Mid-stream fork: Codex · OpenCode',
+    s1b: 'Post-stream batch: DSH · Hermes · Pi',
+    s1c: 'Reject length-cut args: Pi',
+    s2h: '2. Concurrency Gate',
+    s2a: 'Codex: turn RwLock (read / write)',
+    s2b: 'DSH: bounded pool + reclassify',
+    s2c: 'Hermes: path-overlap + daemon pool',
+    s2d: 'Pi: batch fallback + realpath queue',
+    s3h: '3. Commit & Truncate',
+    s3a: 'Model-ordered commit: Codex / DSH',
+    s3b: '2,000 lines / 50 KB: Pi / OpenCode',
+    s3c: 'Middle-cut (keep ends): Codex',
+    s4h: '4. Abort & Repair',
+    s4a: 'Synthetic error results: DSH / Hermes / Pi',
+    s4b: '3s grace then detach: Hermes',
+    s4c: 'TOOL_OUTCOME_UNKNOWN: DSH',
+    notes: {
+      auto: 'Behind a plain while loop sit four real architectural splits: when tools start, how concurrent writes avoid races, how huge outputs shrink, and how interrupted calls close cleanly.',
+      stream: 'Streaming dispatch: Codex (FuturesOrdered) and OpenCode (Effect.forkScoped) launch tools before the stream finishes; DSH, Hermes, and Pi schedule after message end, and Pi fails every tool call when stopReason is length.',
+      lock: 'Locks & barriers: Codex uses one turn RwLock; DSH reclassifies remaining calls after every barrier; Hermes checks filesystem path overlap; Pi falls back to sequential per batch and serializes same-file writes by realpath.',
+      abort: 'Abort & repair: recorded tool calls cannot stay dangling. DSH closes interrupted tails with TOOL_NOT_STARTED / TOOL_OUTCOME_UNKNOWN; Hermes waits 3.0s for blocked workers before detaching daemon threads.',
+    },
+    cap: 'Figure 1. How five open-source harnesses diverge across streaming dispatch, concurrency locks, output truncation, and crash recovery.',
+  },
+}[en ? 'en' : 'zh'];
+---
+<figure class="fig loop-fig" data-mode="auto" data-visible="1" lang={en ? 'en' : 'zh-CN'}>
+  <div class="tab-bar" role="tablist" aria-label={en ? 'Highlight execution stage' : '切换执行阶段'}>
+    <button type="button" role="tab" aria-selected="true" class="tab-btn on" data-set="auto">{T.tAuto}</button>
+    <button type="button" role="tab" aria-selected="false" class="tab-btn" data-set="stream">{T.tStream}</button>
+    <button type="button" role="tab" aria-selected="false" class="tab-btn" data-set="lock">{T.tLock}</button>
+    <button type="button" role="tab" aria-selected="false" class="tab-btn" data-set="abort">{T.tAbort}</button>
+  </div>
+
+  <div class="fig-scroll">
+    <svg viewBox="0 0 840 278" role="img" aria-label={T.aria}>
+      <defs>
+        <marker id={`lt-ah-${lang}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0 0L10 5L0 10z" fill="var(--mute)" />
+        </marker>
+        <marker id={`lt-ag-${lang}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0 0L10 5L0 10z" fill="var(--plat)" />
+        </marker>
+      </defs>
+
+      <g class="zone z-stream" data-focus="stream">
+        <rect x="10" y="14" width="194" height="248" rx="11" class="box st-1" />
+        <text x="22" y="38" class="h">{T.s1h}</text>
+        <rect x="20" y="54" width="174" height="54" rx="7" class="inner" />
+        <text x="28" y="84" class="m">{T.s1a}</text>
+        <rect x="20" y="120" width="174" height="54" rx="7" class="inner" />
+        <text x="28" y="150" class="m">{T.s1b}</text>
+        <rect x="20" y="186" width="174" height="58" rx="7" class="inner" />
+        <text x="28" y="218" class="m">{T.s1c}</text>
+      </g>
+
+      <g class="zone z-lock" data-focus="lock">
+        <rect x="222" y="14" width="210" height="248" rx="11" class="box st-2" />
+        <text x="234" y="38" class="h">{T.s2h}</text>
+        <rect x="232" y="54" width="190" height="42" rx="7" class="inner" />
+        <text x="240" y="79" class="m">{T.s2a}</text>
+        <rect x="232" y="104" width="190" height="42" rx="7" class="inner" />
+        <text x="240" y="129" class="m">{T.s2b}</text>
+        <rect x="232" y="154" width="190" height="42" rx="7" class="inner" />
+        <text x="240" y="179" class="m">{T.s2c}</text>
+        <rect x="232" y="204" width="190" height="42" rx="7" class="inner" />
+        <text x="240" y="229" class="m">{T.s2d}</text>
+      </g>
+
+      <g class="zone z-commit" data-focus="lock">
+        <rect x="450" y="14" width="184" height="248" rx="11" class="box st-3" />
+        <text x="462" y="38" class="h">{T.s3h}</text>
+        <rect x="460" y="54" width="164" height="54" rx="7" class="inner" />
+        <text x="468" y="84" class="m">{T.s3a}</text>
+        <rect x="460" y="120" width="164" height="54" rx="7" class="inner" />
+        <text x="468" y="150" class="m">{T.s3b}</text>
+        <rect x="460" y="186" width="164" height="58" rx="7" class="inner" />
+        <text x="468" y="218" class="m">{T.s3c}</text>
+      </g>
+
+      <g class="zone z-abort" data-focus="abort">
+        <rect x="652" y="14" width="178" height="248" rx="11" class="box req st-4" />
+        <text x="664" y="38" class="h">{T.s4h}</text>
+        <rect x="662" y="54" width="158" height="54" rx="7" class="inner" />
+        <text x="670" y="84" class="m">{T.s4a}</text>
+        <rect x="662" y="120" width="158" height="54" rx="7" class="inner" />
+        <text x="670" y="150" class="m">{T.s4b}</text>
+        <rect x="662" y="186" width="158" height="58" rx="7" class="inner" />
+        <text x="670" y="218" class="m">{T.s4c}</text>
+      </g>
+
+      <g class="ln">
+        <path d="M204 138 H222" marker-end={`url(#lt-ah-${lang})`} class="ln-1" />
+        <path d="M432 138 H450" marker-end={`url(#lt-ah-${lang})`} class="ln-2" />
+        <path d="M634 138 H652" marker-end={`url(#lt-ag-${lang})`} class="gd ln-3" />
+      </g>
+    </svg>
+  </div>
+
+  <div class="live-note" aria-live="polite">
+    <p data-note="auto">{T.notes.auto}</p>
+    <p data-note="stream">{T.notes.stream}</p>
+    <p data-note="lock">{T.notes.lock}</p>
+    <p data-note="abort">{T.notes.abort}</p>
+  </div>
+  <figcaption>{T.cap}</figcaption>
+</figure>
+
+<script is:inline>
+  if (!window.__loopFigBound) {
+    window.__loopFigBound = true;
+    const init = () => {
+      document.querySelectorAll('.loop-fig').forEach((fig) => {
+        if (fig.dataset.inited) return;
+        fig.dataset.inited = '1';
+        let locked = 'auto';
+        const setActive = (mode) => {
+          fig.dataset.mode = mode;
+          fig.querySelectorAll('.tab-btn').forEach((b) => {
+            const on = b.dataset.set === mode;
+            b.classList.toggle('on', on);
+            b.setAttribute('aria-selected', on ? 'true' : 'false');
+          });
+        };
+        fig.querySelectorAll('.tab-btn').forEach((btn) => {
+          btn.addEventListener('click', () => { locked = btn.dataset.set; setActive(locked); });
+        });
+        fig.querySelectorAll('[data-focus]').forEach((zone) => {
+          const target = zone.getAttribute('data-focus');
+          zone.addEventListener('pointerenter', () => setActive(target));
+          zone.addEventListener('pointerleave', () => setActive(locked));
+          zone.addEventListener('click', () => { locked = locked === target ? 'auto' : target; setActive(locked); });
+        });
+        if ('IntersectionObserver' in window) {
+          const io = new IntersectionObserver((es) => {
+            es.forEach((e) => { fig.dataset.visible = e.isIntersecting ? '1' : '0'; });
+          }, { threshold: 0.2 });
+          io.observe(fig);
+        }
+      });
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+    else init();
+  }
+</script>
+
+<style>
+  .loop-fig { margin: 1.8em 0; }
+  .tab-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 0 22px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+  .tab-btn { position: relative; cursor: pointer; padding: 8px 2px 9px; border: 0; background: transparent; color: var(--mute); font: 400 13.5px/1.4 var(--sans); transition: color .18s ease; }
+  .tab-btn::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--plat); transform: scaleX(0); transform-origin: center; transition: transform .22s cubic-bezier(.2,.8,.2,1); }
+  .tab-btn:hover { color: var(--fg-2); }
+  .tab-btn.on { color: var(--fg); font-weight: 500; }
+  .tab-btn.on::after { transform: scaleX(1); }
+  .loop-fig svg { width: 100%; height: auto; display: block; }
+  .loop-fig .zone { cursor: pointer; transition: opacity .22s ease; }
+  .loop-fig .box { fill: var(--card); stroke: var(--line); stroke-width: 1; transition: stroke .22s, filter .22s; }
+  .loop-fig .box.req { stroke: var(--plat); stroke-width: 1.3; }
+  .loop-fig .inner { fill: var(--code); stroke: var(--line); stroke-width: 1; }
+  .loop-fig .zone:hover .box { stroke: var(--plat); }
+  .loop-fig text { fill: var(--fg); font-family: var(--sans); pointer-events: none; }
+  .loop-fig .h { font-weight: 600; font-size: 13.5px; }
+  .loop-fig .m { fill: var(--fg-2); font-size: 11px; }
+  .loop-fig .ln path { fill: none; stroke: var(--mute); stroke-width: 1.2; transition: opacity .22s; }
+  .loop-fig .ln .gd { stroke: var(--plat); stroke-width: 1.5; }
+  .live-note { margin-top: 8px; padding: 8px 12px; border: 1px solid var(--line); border-left: 2.5px solid var(--plat); border-radius: 6px; background: var(--card); font-size: 13.5px; line-height: 1.65; color: var(--fg-2); }
+  .live-note p { margin: 0 !important; display: none; }
+  .loop-fig[data-mode="auto"] .live-note [data-note="auto"],
+  .loop-fig[data-mode="stream"] .live-note [data-note="stream"],
+  .loop-fig[data-mode="lock"] .live-note [data-note="lock"],
+  .loop-fig[data-mode="abort"] .live-note [data-note="abort"] { display: block; }
+  .loop-fig[data-mode="stream"] .z-lock, .loop-fig[data-mode="stream"] .z-commit, .loop-fig[data-mode="stream"] .z-abort { opacity: .34; }
+  .loop-fig[data-mode="stream"] .st-1 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 5px 14px var(--plat-soft)); }
+  .loop-fig[data-mode="lock"] .z-stream, .loop-fig[data-mode="lock"] .z-abort { opacity: .34; }
+  .loop-fig[data-mode="lock"] .st-2, .loop-fig[data-mode="lock"] .st-3 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 5px 14px var(--plat-soft)); }
+  .loop-fig[data-mode="abort"] .z-stream, .loop-fig[data-mode="abort"] .z-lock, .loop-fig[data-mode="abort"] .z-commit { opacity: .34; }
+  .loop-fig[data-mode="abort"] .st-4 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 5px 14px var(--plat-soft)); }
+  @media (prefers-reduced-motion: reduce) { .loop-fig * { transition: none !important; } }
+</style>
