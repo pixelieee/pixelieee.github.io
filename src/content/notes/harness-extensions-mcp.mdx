@@ -1,146 +1,188 @@
 ---
-title: "五家 Harness 的 Skills、Plugins 与 MCP 扩展体系：以及怎样治理「工具 Schema 爆炸」"
-titleEn: "Skills, Plugins & MCP Across Five Harnesses: And How Code Mode Tames Tool Schema Bloat"
-dek: "把流程写进 Skill、把钩子写进进程内 Plugin、把外部系统挂进 MCP，三层各有归位；而当 MCP 工具长到上百个，Code Mode 与按需发现成了新的共识。"
-summary: "对照 Codex、DeepSeek Harness、Hermes Agent、OpenCode 与 Pi 源码，拆解 Skill 依赖声明、进程内插件加载与依赖准入、MCP 连接池与安全预检，以及 Code Mode 和 tool_search 如何解决工具 Schema 膨胀。"
-summaryEn: "Compare Codex, DeepSeek Harness, Hermes Agent, OpenCode, and Pi on skill dependencies, in-process plugin admission, MCP connection pooling and malware preflight, and Code Mode / tool_search against schema bloat."
+title: "MCP 服务器接多了，Agent 会出什么问题？"
+titleEn: "What Goes Wrong When an Agent Connects Too Many MCP Servers?"
+dek: "MCP 接得越多，每次请求要带的工具说明越长，后台要管的进程也越多；这篇看五个开源 Agent 各自怎么应对。"
+summary: "对照 Codex、DeepSeek Harness、Hermes、opencode 和 pi 的源码，讲 MCP 接多以后的两类问题：工具定义挤占上下文，以及本地服务进程带来的安全、内存和连接问题。开头先讲哪些能力根本不必做成 MCP。"
+summaryEn: "Two things break as you add MCP servers: tool definitions crowd the context, and local server processes bring security, memory and connection problems. How Codex, DeepSeek Harness, Hermes, opencode and pi handle each, from their source, plus when a Skill or plugin is the better choice."
 date: "2026-12-07"
-updated: "2026-12-07"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "codex @ 6271f35 · dsh @ 2e39e70 · hermes @ 0d5fdd6 · opencode @ d33b578 · pi @ 653f332"
 tags:
-  - Skill
-  - Plugin
   - MCP
-  - Code Mode
+  - 插件
+  - Skill
 ---
 import Src from '../../components/Src.astro';
 import Infer from '../../components/Infer.astro';
-import FigExtensionsMcp from '../../components/FigExtensionsMcp.astro';
+import Flow from '../../components/fig/Flow.astro';
 
-export const codex = { repo: 'openai/codex', rev: '6271f35f527bf7709b9af5e4e752e9f122706a17' };
-export const dsh = { repo: 'deepseek-ai/deepseek-harness', rev: '2e39e70496aa02986ca6a820c5d497e816b69d7e' };
-export const hermes = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
-export const opencode = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
-export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
+export const CODEX = { repo: 'openai/codex', rev: '6271f35f527bf7709b9af5e4e752e9f122706a17' };
+export const DSH = { repo: 'deepseek-ai/deepseek-harness', rev: '2e39e70496aa02986ca6a820c5d497e816b69d7e' };
+export const HER = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
+export const OC = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
+export const PI = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
 
-**一句话结论：** 五家开源 Harness 已经把扩展清晰拆成「Skill 文本规程、进程内 Plugin、进程外 MCP」三层，并用 Schema 上限、按需检索与 Code Mode（代码模式）共同治理 MCP 工具爆炸。
+**先说结论：** 问题分两类。第一类在上下文里：每个 MCP 工具的定义每轮都要发给模型，工具一多，光说明书就占掉一大块。各家的办法是设上限、按需加载，或者让模型写一段脚本去调工具。第二类在进程上：本地 MCP 服务器是一个个子进程，要防恶意包、防白占内存、防同一个服务器开好几份、防退出时被定时器拖住。
 
-读完这篇，你应该能回答四个问题：
+这篇按这个顺序讲：
 
-1. 同一个新能力，什么时候该做成 **Skill**，什么时候必须写 **Plugin**，什么时候才应该起一个 **MCP Server**？
-2. 进程内插件最怕「一装就把主环境依赖搞崩」，DSH、Pi、Hermes、OpenCode 分别怎么装卸和隔离插件？
-3. 挂十几个 stdio / HTTP MCP 服务时，**恶意包检查、npx 内存浪费、多目录连接复用、启动超时卡死**在源码里是怎么解的？
-4. 当 MCP 提供 150 个工具、光 `tools[]` 定义就吃掉几万 token 时，**Schema 限额、按需搜索（`tool_search`）与 Code Mode** 分别怎样把上下文省回来？
+- 先分清楚：一个新能力什么时候才该做成 MCP；
+- 插件和 Agent 跑在同一个进程里，装坏了怎么办；
+- 工具定义太多，怎么不让它挤满上下文；
+- 本地 MCP 进程会出哪些事；
+- 最后是 Pure Agent 的选择。
 
-## 一张图看懂：三层扩展 + 第四步瘦身
+**MCP**（Model Context Protocol）是一种协议：外部程序按统一格式把自己的"工具"提供给 Agent，Agent 不用为每个系统单独写接入代码。
 
-<FigExtensionsMcp />
+## 一个新能力，非得做成 MCP 吗？
 
-先用一个小例子建立边界感：你想让 Agent 会操作公司内部的工单系统。如果只需要教它「怎么用已有 `curl`/CLI 填单、哪些字段不能漏」，一份 80 行的 `SKILL.md` 就够了；如果要拦截每次工具调用记录审计日志或改终端状态栏，必须写进程内 Plugin；如果要维护长连接、OAuth 刷新令牌并给多个客户端共享工单工具，才该起一个独立进程或远端 MCP Server。
+不一定。给 Agent 加能力有三个位置，成本一个比一个高：
 
-把五家开源 Harness 在这三层加 Code Mode 上的真实做法排成一张全景表：
+- **Skill**：一份 `SKILL.md`，用文字教模型怎么做一件事。不跑任何代码。
+- **插件**：和 Agent 跑在同一个进程里的代码，能拦截工具调用、改界面、换掉内部组件。
+- **MCP 服务器**：一个独立的进程或远程服务，通过 MCP 把工具交给 Agent。
 
-| Harness | Skill 文本层 | 进程内 Plugin 机制 | 进程外 MCP 治理亮点 | 治「工具 Schema 爆炸」方案 |
-|---|---|---|---|---|
-| **Codex** | 支持 `SkillToolDependency` 声明 MCP 依赖并引导安装 | 原生插件 + Hook 信任指纹 | 单工具 Schema **8 KB**、总计 **64 KB** 预算 + 弱引用缓存去重 | 内置 `code_mode` 工具 + Schema 字节限额 |
-| **DeepSeek Harness** | 插件化 `ctx.skills` + `tool-skill` 现读正文 | Cordis 依赖注入服务树（连 agent loop 均可换） | `McpClientHost` 绑定 Fiber 生命周期 + `timer.unref()` 超时 | 独立 PTC（Programmatic Tool Calling）执行器 |
-| **Hermes Agent** | 4 层发现 + 受信任项目门 + curator 归档 | 独立包管理器先跑 `uv lock` 预检冲突再准入 | **OSV 恶意包预检（12 秒）** + 绕过常驻 `npx` 父进程（省约 **48 MB/服务**） | 辅助代码执行与按需加载工具集 |
-| **OpenCode** | 启动期内存缓存正文 + 权限门 | Effect 作用域 `PluginHost` 统一管理回调与配置变换 | `McpPool` 按配置与密钥指纹跨目录共享连接，遇旧协议自动退回独连 | 内置 Code Mode + `mcp-codemode-defaults` 防远端双层嵌套 |
-| **Pi** | 仅存名称与简介，正文现读，无专用 `skill` 工具 | `jiti` 零构建热加载 TS 扩展 + 虚拟模块注入 | 通过内置扩展挂载 MCP 工具 | **`codemode`**（JS 调嵌套工具仍走权限与钩子）+ **`tool_search`** 延迟激活 |
+举个例子：你想让 Agent 会操作公司的工单系统。
 
-## 第一层：Skill 不只是 Markdown，已经开始连向 MCP 依赖
+- 如果只需要告诉它"用现有的 `curl` 或命令行工具填单，哪些字段不能漏"，写一份 Skill 就够了。
+- 如果要在每次工具调用前记一条审计日志，或者在状态栏显示当前工单号，就得写插件，因为只有插件能碰到 Agent 内部。
+- 只有当你需要长连接、OAuth 登录、或者让好几个客户端共用同一套工单工具时，才值得起一个 MCP 服务器。
 
-六家 Harness 的单篇记忆/Skill 笔记里已经拆透了 `SKILL.md` 的发现、缓存与重发边界；这里补上一处跨层演进：Skill 正在从「纯说明文档」变成「带外部工具依赖声明的轻量配方」。
+这三层也开始互相连接了。Codex 允许 Skill 声明"我需要某个 MCP 服务器"：当用户提到这个 Skill、而相应的功能开关打开时，Codex 会在这一轮开始前问用户要不要安装，选项是"安装"和"先不装，继续"（<Src {...CODEX} p="codex-rs/core/src/mcp_skill_dependencies.rs" l="33-60" />）。Skill 本身仍然只是文字，需要登录和长连接的部分交给 MCP。
 
-在 Codex 的 `codex-rs/core/src/mcp_skill_dependencies.rs` 中，当用户或模型提及某个声明了 `SkillToolDependency` 的 Skill，且开启了 `Feature::SkillMcpDependencyInstall` 时，Codex 会在回合开始前自动弹出安装提示（`skill_mcp_dependency_install`），引导写入 MCP 配置并走完 OAuth 登录流程。<Src {...codex} p="codex-rs/core/src/mcp_skill_dependencies.rs" l="33-60" />
+## 插件和 Agent 在同一个进程里，装坏了怎么办？
 
-这意味着 Skill 层继续保持「零执行代码、零常驻开销」，但能通过声明式依赖把需要鉴权和长连接的能力安全转交给 MCP 层。
+插件能力最强，风险也最大：它和 Agent 共用一个进程、一套依赖。一个插件出问题，整个 Agent 都可能起不来。几家的应对方式不一样。
 
-## 第二层：进程内 Plugin——热加载便利性与环境稳定性的博弈
+**Hermes：装之前先算一遍依赖能不能共存。** Python 插件最常见的事故，是新插件要求的某个库版本和 Hermes 自己锁定的版本冲突，一装就把主程序搞坏。Hermes 把插件的启用和停用交给一个独立的包管理器：它先用 `uv lock`（Python 包管理器 uv 的命令，只解析版本，不真正安装）检查"新的插件组合"能不能和已锁定的依赖一起装上。装不上就抛出 `DependencyConflict`，报错里写明是哪个插件冲突，配置文件和虚拟环境都不动（<Src {...HER} p="hermes_cli/plugins_admission.py" l="8-65" />）。
 
-Skill 改不了执行循环、加不了 UI 组件、也拦不了工具权限；这些能力必须交给与主运行时同进程的 Plugin / Extension。四家开源实现体现了四种截然不同的工程权衡：
+**pi：写一个 `.ts` 文件就能用。** pi 用 jiti 在运行时直接加载 TypeScript 扩展，不需要先编译打包（<Src {...PI} p="packages/coding-agent/src/core/extensions/loader.ts" l="1-75" />）。门槛最低。<Infer /> 代价是扩展和主程序之间没有隔离，一个写错的扩展同样能让 Agent 起不来。
 
-1. **Pi：`jiti` 零构建加载 + 虚拟模块（极致的开发者手感）**
-   - Pi 的 `packages/coding-agent/src/core/extensions/loader.ts` 用 `jiti` 直接在运行时加载 `.ts` 扩展文件，并通过虚拟模块把主进程包解析映射到当前运行实例，用户随手写一个 30 行的 TypeScript 文件放到扩展目录就能立刻注册工具、拦截 `tool_call`、改状态栏，完全不需要先配 `tsconfig` 和打包。<Src {...pi} p="packages/coding-agent/src/core/extensions/loader.ts" l="1-75" />
-2. **Hermes Agent：先过 `uv lock` 依赖冲突准入，再改配置（极致的 Python 环境防崩）**
-   - Python 插件最常见的灾难，是装一个插件把主进程的 `pydantic` 或 `httpx` 版本顶翻。Hermes 在 `hermes_cli/plugins_admission.py` 里把插件安装交给独立包管理发布器：任何启用/禁用变更都先在安装锁下跑 `uv lock` 验证候选插件集合能否与核心锁定依赖共存；一旦冲突直接抛带具体插件名的 `DependencyConflict` 拒绝准入，**配置文件和虚拟环境原封不动**。<Src {...hermes} p="hermes_cli/plugins_admission.py" l="8-65" />
-3. **DeepSeek Harness：Cordis 服务树与 Fiber 级回收**
-   - DSH 把包括 MCP、压缩、工具注册表、乃至执行循环本身都做成 Cordis 插件；任何插件在其上下文挂载的子服务（例如 `McpClientHost` 创建的服务器实例、探针与 OAuth 持有者）都归属于该插件的 `ownerContext` Fiber，插件卸载时自动清理，杜绝悬空连接泄漏。<Src {...dsh} p="packages/mcp/mcp-client/src/host.ts" l="1-58" />
-4. **OpenCode：Effect 作用域插件管理器 + 配置变换管道**
-   - OpenCode 在 `packages/core/src/plugin/host.ts` 中用 Effect 管理插件生命周期，连内建优化（比如后面要讲的 `mcp-codemode-defaults`）都作为标准插件通过 `ctx.mcp.transform` 修改服务配置，保证内建与第三方走同一套装配路径。<Src {...opencode} p="packages/core/src/plugin/mcp-codemode-defaults.ts" l="18-41" />
+**DeepSeek Harness：插件卸载时，它带起来的东西一起结束。** 管理 MCP 的插件会创建一个 `McpClientHost`，由它挂载的服务器实例、探测和 OAuth 授权，都运行在这个插件的作用域（Fiber）之下（<Src {...DSH} p="packages/mcp/mcp-client/src/host.ts" l="1-58" />）。Fiber 可以理解为一个能整体取消的任务范围：插件一停，下面的连接跟着关，不会留下没人管的进程。
 
-一句话总结：**TypeScript 运行时（Pi、DSH、OpenCode）靠作用域与热加载把写插件门槛降到最低；Python 运行时（Hermes）必须把「依赖冲突预检」做成硬闸门，否则一个插件就能拖垮整个环境。**
+**opencode：内置功能也按插件来写。** 后面会讲到的"Code Mode 默认设置"就是一个普通插件，通过 `ctx.mcp.transform` 修改 MCP 服务器的配置，和第三方插件走同一条路（<Src {...OC} p="packages/core/src/plugin/mcp-codemode-defaults.ts" l="18-41" />）。
 
-## 第三层：MCP 生产级运维的四颗暗雷与源码解法
+## 工具太多，为什么会挤占上下文？
 
-很多人在原型期把 MCP 想成「起一个子进程发 JSON-RPC」，但真正在生产环境挂上十几个社区 MCP 服务后，立刻会撞上四颗暗雷——五家开源源码恰好给出了四份教科书级解法：
+模型每次请求都要带上完整的工具列表：每个工具的名字、说明和参数格式（JSON Schema）。一个 MCP 服务器常常带来几十个工具，接上几个服务器，这份说明书可能比对话本身还长。它每轮都要发，模型每轮都要读。
 
-1. **暗雷一：拉起恶意的 `npx`/`uvx` 社区包（Hermes OSV 预检）**
-   - Hermes 的 `tools/mcp_tool.py` 在拉起 stdio MCP 子进程前，先把**未经改写的原始命令和参数**送到后台线程跑 `check_package_for_malware`（查 OSV 恶意包库，硬限 **12.0 秒**，超时按网络慢 fail-open 放行但告警，命中恶意包直接 `ValueError` 拒启）。源码注释特别警告：预检必须放在改写 argv 之前，否则包装器路径会让生态识别逻辑静默失效。<Src {...hermes} p="tools/mcp_tool.py" l="33-54" />
-2. **暗雷二：每个 `npx` MCP 服务白占 48 MB 内存（Hermes 缓存直启）**
-   - `npx` 解析完包后会 `fork` 真正服务，然后自己作为 `npm exec` 父进程一直常驻内存。Hermes 实测每个服务白白多占约 **48 MB**；于是预检通过后，若本地已有缓存包（`_npx_cached_bin`），Hermes 直接启动真实二进制文件跳过常驻 `npx` 父进程，进程看护统一由 Hermes 自己的死亡监督器接管。<Src {...hermes} p="tools/mcp_tool.py" l="55-70" />
-3. **暗雷三：多窗口/多目录重复拉起同一份 MCP 服务（OpenCode `McpPool`）**
-   - OpenCode 的 `packages/core/src/mcp/pool.ts` 为所有远端和本机 MCP 连接计算确定性共享键（包含 URL/工作目录、请求头与 `client_secret` 的哈希指纹、OAuth 凭据 ID、Code Mode 开关等，刻意排除各目录自取的服务别名）。多个目录命中同一键时复用同一条连接，最后一个释放时才关闭；遇到旧协议或握手拒绝共享的服务则自动记为不入池，退回独立连接。<Src {...opencode} p="packages/core/src/mcp/pool.ts" l="30-68" />
-4. **暗雷四：死掉的启动超时定时器拖住进程退出（DSH `withDeadline`）**
-   - DSH 在 `packages/mcp/mcp-client/src/deadline.ts` 中为所有 MCP 启动和探针设统一截止预算（超时抛 `MCP_TIMEOUT`），并且显式调用 **`timer.unref()`**，确保哪怕外层进程提前退出，残留的 MCP 定时器也不会把 Node 事件循环死死拉住。<Src {...dsh} p="packages/mcp/mcp-client/src/deadline.ts" l="14-31" />
+各家有三种办法，可以叠加使用。
 
-## 第四步：治「工具 Schema 爆炸」——限额、`tool_search` 与 Code Mode
+### 办法一：设上限，超出的不给模型看
 
-接上 GitHub、Linear、Sentry、PostHog、浏览器五个 MCP 后，工具数轻松冲过 120 个——光每轮塞进请求的 JSON Schema 就吃掉 25,000+ token，不仅费钱，还严重稀释模型选工具的准确率。
+Codex 对插件带进来的 MCP 工具设了两道上限：单个工具的定义不超过 8,000 字节，所有这类工具加起来不超过 64,000 字节（<Src {...CODEX} p="codex-rs/core/src/mcp_tool_exposure.rs" l="20-21" />）。超出的工具仍然注册，但被设为隐藏，模型看不到（<Src {...CODEX} p="codex-rs/core/src/mcp_tool_exposure.rs" l="212-231" />）。另外，打开工具搜索时，MCP 工具一律改为"延后"暴露，不直接放进工具列表（<Src {...CODEX} p="codex-rs/core/src/mcp_tool_exposure.rs" l="155-158" />）。
 
-2026 年下半年，主流开源 Harness 在源码里交出了三套互补解法：
+### 办法二：先不给，模型要用时再搜
 
-1. **硬预算 + 跨会话弱引用去重（Codex）**：`codex-rs/core/src/mcp_tool_exposure.rs` 对插件 MCP 工具定下双上限——单个工具 Schema 最多 **8,000 字节**（`MAX_AGENT_PLUGIN_MCP_SPEC_BYTES`），总计最多 **64,000 字节**（`MAX_AGENT_PLUGIN_MCP_TOTAL_BYTES`），并用 `Weak<McpHandlerDefinition>` 在多会话间共享已准备好的定义而不阻止旧会话回收。<Src {...codex} p="codex-rs/core/src/mcp_tool_exposure.rs" l="20-21" /> <Src {...codex} p="codex-rs/core/src/mcp_tool_exposure.rs" l="33-74" />
-2. **按需延迟激活（Pi `tool_search`）**：把不常用工具标为 `deferred`，默认不塞进 `tools[]`，模型需要时再调 `tool_search` 检索并激活。<Src {...pi} p="packages/coding-agent/src/extensions/tool-search/index.ts" l="1-18" />
-3. **Code Mode：让模型写一小段 JS 组合调用嵌套工具（Pi & OpenCode & Codex & DSH PTC）**：
-   - Pi 的 `packages/coding-agent/src/extensions/codemode/tool.ts` 把细节做到了极干净：模型在 `codemode` 里写 JavaScript 调用 `tools.*`、`searchTools()`、`describeTool()`，**每一次嵌套工具调用都原路走回 `ctx.executeTool`**——所以参数校验、`tool_call`/`tool_result` 钩子和权限审批一条不落，但中间抓取的 50 条原始数据留在脚本内存里过滤完再 `return`，**只有最终汇总结果进入模型上下文**。<Src {...pi} p="packages/coding-agent/src/extensions/codemode/tool.ts" l="1-22" />
-   - Pi 还让脚本通过 `store(key, value)` / `load(key)` 跨调用保存 JSON 状态，并把写入追加为会话树里的 `codemode-store` 自定义节点，因此切到不同会话分支时，每条分支只看到自己路径上的脚本状态。<Src {...pi} p="packages/coding-agent/src/extensions/codemode/tool.ts" l="19-21" /> <Src {...pi} p="packages/coding-agent/src/extensions/codemode/tool.ts" l="46-52" />
-   - OpenCode 甚至已经踩到了下一个真实的生态坑：**「Code Mode 套娃」**。有些远端 MCP 服务（如 `executor.sh` 或 PostHog MCP）自己就在服务端包了一层 Code Mode；如果客户端再套一层 Code Mode，模型就得在 JS 里拼装另一段 JS。OpenCode 的 `mcp-codemode-defaults.ts` 专门识别这类端点：对 `executor.sh` 关闭客户端 Code Mode（`codemode: false`），对 PostHog 则注入请求头 `x-posthog-mcp-mode: tools`（刻意改 Header 而不改 URL，避免把按 URL 存的 OAuth 凭据键弄失效），让两端只保留一层 Code Mode。<Src {...opencode} p="packages/core/src/plugin/mcp-codemode-defaults.ts" l="6-41" />
+pi 的工具可以标成 `deferred`，不出现在每轮的工具列表里。模型需要时调用 `tool_search`：它按工具名、说明和参数名做关键词排序，把匹配的工具加载进来，下一次请求就能用了。这次加载会记进会话记录，恢复或分叉会话后依然有效（<Src {...PI} p="packages/coding-agent/src/extensions/tool-search/tool.ts" l="1-9" />）。`tool_search` 本身默认也是关的，要用 `--tools` 或设置打开（<Src {...PI} p="packages/coding-agent/src/extensions/tool-search/index.ts" l="1-18" />）。
 
-## 选型决策表：一个新能力该放哪一层
+代价是模型要多走一步：先搜，再用。
 
-下面这张表直接按你的需求对应到三层扩展和 Code Mode 策略：
+### 办法三：让模型写一段脚本去调工具（Code Mode）
 
-| 你的需求 | 优先落点 | 为什么放这里 | 放错层的后果 |
-|---|---|---|---|
-| 沉淀团队工作流、命令规范、踩坑排查步骤 | **Skill（`SKILL.md`）** | 零代码、跨 Harness 通用、只占极小索引预算 | 写成 Plugin 维护成本高且难随仓库共享 |
-| 拦截工具审批、改写参数、加 UI 状态栏或换循环组件 | **进程内 Plugin / Extension** | 能直接访问运行时钩子与会话树 | 做成 MCP 拿不到内部循环与 UI 钩子 |
-| 接入外部 SaaS / 数据库 / 浏览器并需 OAuth 或跨客户端共享 | **进程外 MCP Server** | 协议标准、进程故障隔离、可配独立凭据与连接池 | 塞进进程内插件会把依赖冲突和内存泄漏带进主进程 |
-| 挂载 50+ 个 MCP 工具导致上下文与选工具准确率双崩 | **Code Mode + `tool_search` + Schema 字节帽** | 中间数据在脚本内过滤、权限钩子不绕过、大幅省 token | 全量直出 `tools[]` 会每轮白烧数万 token 并引发选错工具 |
+前两种办法省的是工具定义。Code Mode 还能省下工具的返回结果。
 
-## 回看开篇的四个问题
+pi 的 `codemode` 工具让模型写一段 JavaScript，在脚本里通过 `tools.*` 调用其他工具。关键在两点（<Src {...PI} p="packages/coding-agent/src/extensions/codemode/tool.ts" l="1-22" />）：
 
-**1. 同一个新能力，什么时候该做成 Skill，什么时候必须写 Plugin，什么时候才应该起一个 MCP Server？**
-**按「改提示 → 改运行时 → 接外部服务」三层分流。** 纯知识、步骤和已有 CLI 配方放 Skill；需要拦截 `tool_call`、改写执行循环或扩展 UI 的放进程内 Plugin；需要长连接、OAuth 鉴权、进程隔离或跨多客户端复用的外部系统能力才起 MCP Server。
+1. 脚本里的每一次工具调用，都走和直接调用同一条路（`ctx.executeTool`）：参数校验、钩子、权限审批一样不少。
+2. 只有脚本最后返回的内容进入模型上下文，中间每次调用的结果不会。
 
-**2. 进程内插件最怕「一装就把主环境依赖搞崩」，DSH、Pi、Hermes、OpenCode 分别怎么装卸和隔离插件？**
-**Python 靠锁文件预检，TypeScript 靠作用域生命周期。** Hermes 在修改配置前先跑独立 `uv lock` 校验依赖冲突，冲突直接 `DependencyConflict` 拒绝；DSH 用 Cordis Fiber 归属管理服务启停与回收；OpenCode 用 Effect 作用域管理插件生命周期；Pi 则用 `jiti` + 虚拟模块换取零构建热加载体验。
+比如要从 50 条 issue 里找出 3 条和登录有关的。直接调用时，50 条全进上下文，模型自己读一遍再挑；用 Code Mode，脚本拿到 50 条、在脚本里筛完，只把 3 条交给模型。
 
-**3. 挂十几个 stdio / HTTP MCP 服务时，恶意包检查、npx 内存浪费、多目录连接复用、启动超时卡死在源码里是怎么解的？**
-**四颗暗雷在源码里都有精准解法。** Hermes 在改写命令前先跑 12 秒上限的 OSV 恶意包检查，并对本地已缓存的 `npx` 包直启二进制（实测省约 48 MB/服务）；OpenCode 用 `McpPool` 按配置与密钥指纹跨目录共享连接；DSH 用 `withDeadline` 配合 `timer.unref()` 防止超时定时器卡住进程退出。
+<Flow
+  label="直接调用和 Code Mode 的区别"
+  groups={[{ id: 'd', label: '直接调用' }, { id: 'c', label: 'Code Mode' }]}
+  nodes={[
+    { id: 'd1', group: 'd', label: '模型调用工具' },
+    { id: 'd2', group: 'd', label: '50 条结果进上下文', kind: 'bad' },
+    { id: 'd3', group: 'd', label: '模型自己挑出 3 条', kind: 'end' },
+    { id: 'c1', group: 'c', label: '模型写一段脚本' },
+    { id: 'c2', group: 'c', label: '脚本调用工具', sub: '照样过权限和钩子' },
+    { id: 'c3', group: 'c', label: '在脚本里筛选', kind: 'key' },
+    { id: 'c4', group: 'c', label: '只把 3 条交给模型', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'd1', to: 'd2' }, { from: 'd2', to: 'd3' },
+    { from: 'c1', to: 'c2' }, { from: 'c2', to: 'c3' }, { from: 'c3', to: 'c4' },
+  ]}
+  caption="工具调用次数一样，进入上下文的内容少得多；权限检查一步也没少。"
+/>
 
-**4. 当 MCP 提供 150 个工具、光 `tools[]` 定义就吃掉几万 token 时，Schema 限额、按需搜索与 Code Mode 分别怎样把上下文省回来？**
-**先控总量，再按需展开，最后用脚本在上下文外过滤中间数据。** Codex 给插件 MCP 定下单工具 8 KB / 总计 64 KB 硬上限；Pi 用 `tool_search` 延迟激活工具，并用 `codemode` 让模型写 JS 经 `ctx.executeTool` 组合调用（权限与钩子完全保留，仅最终输出进上下文）；OpenCode 还专门通过 `mcp-codemode-defaults` 避免客户端与远端 MCP 双层 Code Mode 嵌套。
+pi 还让脚本能用 `store(key, value)` 和 `load(key)` 在多次调用之间保存数据。写入会作为一条记录追加进会话树，所以会话分叉后，每条分支只看到自己这条路上存的值（<Src {...PI} p="packages/coding-agent/src/extensions/codemode/tool.ts" l="19-21" />）。
 
-## 附录
+### 两层 Code Mode 叠在一起怎么办？
 
-<details>
-<summary>展开看：五家固定提交与源码核对命令</summary>
-<div class="d-body">
+有些远程 MCP 服务器自己就是 Code Mode：它不提供一个个工具，只提供一个"执行脚本"的工具。客户端如果再套一层，模型就得写一段 JavaScript，去调用一个执行 JavaScript 的工具。
 
-| Harness | 仓库 | 固定提交 SHA | 核心扩展与 MCP 源码 |
-|---|---|---|---|
-| Codex | `openai/codex` | `6271f35f527b` | `codex-rs/core/src/mcp_tool_exposure.rs`, `mcp_skill_dependencies.rs` |
-| DeepSeek Harness | `deepseek-ai/deepseek-harness` | `2e39e70496aa` | `packages/mcp/mcp-client/src/host.ts`, `deadline.ts` |
-| Hermes Agent | `NousResearch/hermes-agent` | `0d5fdd60da58` | `tools/mcp_tool.py`, `hermes_cli/plugins_admission.py` |
-| OpenCode | `anomalyco/opencode` | `d33b5783338b` | `packages/core/src/mcp/pool.ts`, `packages/core/src/plugin/mcp-codemode-defaults.ts` |
-| Pi | `earendil-works/pi` | `653f332b6fe2` | `packages/coding-agent/src/extensions/codemode/tool.ts`, `tool-search/index.ts`, `core/extensions/loader.ts` |
+opencode 用一个内置插件处理这种情况（<Src {...OC} p="packages/core/src/plugin/mcp-codemode-defaults.ts" l="6-41" />）：
 
-```bash title="核对 OpenCode 防双层 Code Mode 嵌套插件"
-git show d33b5783338b8b350aafc09f7dc2701eeba52a9a:packages/core/src/plugin/mcp-codemode-defaults.ts
-```
+- 对 `executor.sh` 这类本身就是 Code Mode 的服务器，关掉 opencode 自己的 Code Mode。
+- PostHog 默认把所有工具包成一个服务端 Code Mode 工具，除非客户端要求"工具模式"。opencode 就加上请求头 `x-posthog-mcp-mode: tools`，关掉 PostHog 那一层，保留自己的。它没有改 URL 里的 `?mode=` 参数，因为存好的登录凭据是按 URL 索引的，改了 URL 凭据就对不上了。
+- 用户在配置里明确写了 `codemode` 的服务器，原样不动。
 
-</div>
-</details>
+## 本地 MCP 服务器是一个个子进程，会出什么事？
+
+本地 MCP 服务器通常这样启动：Agent 执行配置里的一条命令（常见的是 `npx 某个包`），拉起一个子进程，通过标准输入输出和它对话。服务器接得越多，子进程越多，下面四个问题越明显。
+
+### 包里有恶意代码怎么办？
+
+`npx` 和 `uvx` 会从网上下载社区包直接运行。Hermes 在拉起子进程之前，先把命令和参数拿去查 OSV（一个开源漏洞数据库，也收录已知的恶意包）（<Src {...HER} p="tools/mcp_tool.py" l="33-54" />）：
+
+- 查到是恶意包，拒绝启动；
+- 网络太慢，12 秒内没查完，就记一条警告、照常启动，不让一次网络故障卡住所有 MCP；
+- 这一步必须用**原始命令**来查。它靠命令名是不是 `npx`、`uvx`、`pipx` 来判断包来自哪个生态。如果先把命令改写成别的形式再查，检查就会悄悄失效。
+
+### 为什么每个 npx 服务器多占一份内存？
+
+`npx` 找到包以后，会再起一个子进程运行真正的服务器，自己作为父进程一直留在内存里，什么也不做。Hermes 实测每个服务器因此多占约 48 MB。它的做法是：如果这个包已经在本地缓存里，就跳过 `npx`，直接启动缓存里的程序；子进程的看护由 Hermes 自己负责（<Src {...HER} p="tools/mcp_tool.py" l="55-70" />）。
+
+<Flow
+  label="Hermes 启动一个本地 MCP 服务器的步骤"
+  maxWidth={560}
+  nodes={[
+    { id: 'a', label: '配置里的原始命令' },
+    { id: 'b', label: '查 OSV 恶意包库', sub: '最多等 12 秒' },
+    { id: 'z', label: '拒绝启动', kind: 'bad' },
+    { id: 'c', label: '是 npx 且包已缓存？' },
+    { id: 'd', label: '直接启动缓存里的程序', sub: '省掉常驻的 npx', kind: 'key' },
+    { id: 'e', label: '照常通过 npx 启动' },
+    { id: 'f', label: '服务器运行', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b' },
+    { from: 'b', to: 'z', label: '命中', kind: 'bad' },
+    { from: 'b', to: 'c', label: '通过或超时' },
+    { from: 'c', to: 'd', label: '是' },
+    { from: 'c', to: 'e', label: '否' },
+    { from: 'd', to: 'f' },
+    { from: 'e', to: 'f' },
+  ]}
+  caption="先查再改写命令，顺序不能反：改写之后，检查就认不出包来自哪里了。"
+/>
+
+### 同一个服务器被开了好几份？
+
+如果你同时在两个项目目录里用 Agent，两边都配了同一个 GitHub MCP，最直接的实现会连两次。opencode 的 `McpPool` 给每个连接算一个"共享键"，把所有可能让两条连接表现不同的东西都放进去：URL、请求头、OAuth 设置、当前登录凭据的 ID、是否开 Code Mode、协议版本等等，密钥只放指纹（<Src {...OC} p="packages/core/src/mcp/pool.ts" l="30-68" />）。服务器在配置里叫什么名字不算在内，一边叫 `gh`、一边叫 `github` 也能共用。
+
+键相同就共用一条连接，最后一个用它的目录退出时才关闭。如果服务器只支持旧版协议，或者在共享握手时出错，就不共享，各连各的。
+
+### 启动超时的定时器，会不会让 Agent 退不出去？
+
+会。在 Node 里，只要还有一个没到期的定时器，进程就不会退出。给 MCP 启动设一个 30 秒超时，用户想退出时，Agent 可能要白等到这 30 秒走完。
+
+DeepSeek Harness 把 MCP 启动和探测的超时统一交给 `withDeadline`：时间到了就报 `MCP_TIMEOUT`；同时对定时器调用 `unref()`，意思是"不用为了这个定时器让进程活着"（<Src {...DSH} p="packages/mcp/mcp-client/src/deadline.ts" l="14-31" />）。
+
+## 取舍：Pure Agent 选了什么
+
+| 问题 | 各家做法的代价 | Pure Agent 的选择 |
+|---|---|---|
+| 新能力放哪一层 | MCP 最通用，但每接一个就多一批工具定义，本地的还多一个进程 | Skill 优先：提示里只放名字和简介，正文按需读 |
+| 插件怎么加载 | pi 不用编译，但扩展和主程序之间没有隔离；Hermes 每次装插件都要先跑一遍依赖解析 | 扩展是 TS 文件，用 Node 自带的 `import()` 加载，只用可擦除的类型语法 |
+| 插件能做什么 | 能力越大，越容易把主程序搞坏 | 只开放几个有类型的钩子：模型调用前、工具调用前（放行、拒绝或改参数）、工具调用后、事件 |
+| MCP 客户端 | 官方 SDK 依赖多 | 自己写，支持 stdio 和 Streamable HTTP；官方客户端作为可选适配器，用于完整的 OAuth |
+| 工具定义太多 | Codex 的上限会让超出的工具直接消失；按需加载要模型多搜一步 | MCP 工具按需加载，名字带 `mcp__服务器__工具` 前缀；工具列表每个会话固定，新工具以占位的方式追加，不破坏提示缓存 |
+| 组合调用 | Code Mode 多一个脚本执行环境要维护 | 不做批量工具；Code Mode 以后作为外围实验 |
+
+完整讨论见 [DESIGN.md](https://github.com/pixelieee/pure-agent/blob/main/DESIGN.md) 第 11、14–15、16、17、24 节。

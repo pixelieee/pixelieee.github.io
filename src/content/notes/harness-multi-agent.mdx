@@ -1,146 +1,171 @@
 ---
-title: "五家 Harness 的 Multi-Agent 编排机制：子代理派发、通信拓扑与 Worktree 隔离真相"
-titleEn: "Multi-Agent Orchestration Across Five Harnesses: Spawning, Messaging Topologies, and Worktree Isolation"
-dek: "各家嘴上都说支持多 Agent，源码里却藏着截然不同的现实：谁能复用前缀 fork、谁有离线邮箱、谁默认拒批防终端死锁，以及为什么五家里只有一家原生做子代理 git worktree。"
-summary: "对照 Codex、DeepSeek Harness、Hermes Agent、OpenCode 与 Pi 源码，系统拆解多 Agent 派发与前缀 fork、父子星型与树内邮箱拓扑、递归深度与防死锁护栏，以及多写手 Worktree 隔离的真实边界。"
-summaryEn: "Compare Codex, DeepSeek Harness, Hermes Agent, OpenCode, and Pi on subagent spawning and log forking, star vs. mailbox topologies, recursion and deadlock guards, and native git worktree isolation."
+title: "几个子 Agent 一起干活，最容易在哪儿出事？"
+titleEn: "Where Do Things Go Wrong When Several Subagents Work at Once?"
+dek: "派出子 Agent 不难，难的是交代背景、收回结果、管住它们的权限，以及别让它们改同一批文件；这篇看五个开源 Agent 在源码里怎么做。"
+summary: "对照 Codex、DeepSeek Harness、Hermes、opencode 和 pi 的源码，讲子 Agent 开工时带多少背景、结果怎么交回、哪些边角情况会让整件事卡死，以及几个子 Agent 能不能同时改同一个仓库。"
+summaryEn: "Spawning a subagent is easy. Giving it the right context, getting results back, keeping resumed or blocked children under control, and stopping them from editing the same files are not. How Codex, DeepSeek Harness, Hermes, opencode and pi handle each, from their source."
 date: "2026-12-07"
-updated: "2026-12-07"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "codex @ 6271f35 · dsh @ 2e39e70 · hermes @ 0d5fdd6 · opencode @ d33b578 · pi @ 653f332"
 tags:
   - 多 Agent
-  - Subagent
-  - 编排
-  - Worktree
+  - 子 Agent
+  - 并行
 ---
 import Src from '../../components/Src.astro';
 import Infer from '../../components/Infer.astro';
-import FigMultiAgentTopology from '../../components/FigMultiAgentTopology.astro';
+import Flow from '../../components/fig/Flow.astro';
 
-export const codex = { repo: 'openai/codex', rev: '6271f35f527bf7709b9af5e4e752e9f122706a17' };
-export const dsh = { repo: 'deepseek-ai/deepseek-harness', rev: '2e39e70496aa02986ca6a820c5d497e816b69d7e' };
-export const hermes = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
-export const opencode = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
-export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
+export const CODEX = { repo: 'openai/codex', rev: '6271f35f527bf7709b9af5e4e752e9f122706a17' };
+export const DSH = { repo: 'deepseek-ai/deepseek-harness', rev: '2e39e70496aa02986ca6a820c5d497e816b69d7e' };
+export const HER = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
+export const OC = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
+export const PI = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
 
-**一句话结论：** 五家开源 Harness 的多 Agent 能力差距不在「能不能拉子代理」，而在上下文 fork、离线邮箱唤醒、递归与审批防死锁，以及并行写代码时有没有原生 git worktree 隔离。
+**先说结论：** 各家都能派子 Agent，出事的地方在派出去之后。最容易出问题的有四处：子 Agent 开工时不知道该知道的事；父 Agent 为了等结果反复空转；恢复会话、弹出审批这类边角情况让子 Agent 越权或把终端卡死；几个子 Agent 同时改同一个目录，互相覆盖。
 
-读完这篇，你应该能回答四个问题：
+这篇按一个子 Agent 的一生往下讲：
 
-1. 拉起一个子代理时，**全新空白上下文、截断式日志 Fork、还是冷启子进程**，分别适合什么任务，又在前缀缓存上差多少？
-2. 子代理跑起来之后，父子与同级之间怎么通信——为什么 OpenCode 明令禁止轮询，Codex 却要给已卸载会话建离线邮箱？
-3. 工程实战中最容易炸的三颗雷——**子会话续跑绕过递归深度、子线程审批卡死父终端、模型狂调 `wait` 空转**——五家源码是怎么堵死的？
-4. 想让 3 个子代理同时修改同一个仓库的不同模块，**哪家自带 git worktree 隔离**，其余四家为什么必须交给外层编排器？
+- 开工时，它知道父 Agent 多少事；
+- 干完了，父 Agent 怎么知道；
+- 哪些边角情况会让整件事卡死或失控；
+- 几个子 Agent 能不能同时改同一个仓库；
+- 最后是 Pure Agent 的选择。
 
-## 一张图看懂：多 Agent 编排的四道真问题
+**子 Agent** 是父 Agent 派出去单独完成一件事的另一个 Agent。它有自己的对话记录，干完把结果交回来。
 
-<FigMultiAgentTopology />
+## 子 Agent 开工时，知道父 Agent 多少事？
 
-先摆一个最容易翻车的并行场景：你让主 Agent 同时派三个子代理重构 `auth/`、`billing/`、`tests/` 三个目录，并顺手跑一次 `git status`。如果三个子代理共享同一个工作目录，A 刚改完公共类型、B 正在 `git diff`、C 跑测试触发格式化，立刻就会互相覆盖脏写。
+有三种做法，差别在于子 Agent 的第一轮能看到什么。
 
-下面这张全景表先对齐五家开源 Harness（外加 Claude Code 公开文档机制）在多 Agent 编排上的源码实况：
+**从空白开始。** opencode 的 `subagent` 工具说明里写明：新的子会话从零开始，父 Agent 必须把相关背景都写进任务说明里。如果想追加指令，就带上之前返回的 `sessionID` 再调一次；子 Agent 正在运行时，追加的内容会并入它当前这一轮（<Src {...OC} p="packages/core/src/tool/plugin/subagent.ts" l="51-57" />）。
 
-| Harness | 原生多 Agent 能力 | 通信拓扑与唤醒 | 并发 / 深度默认上限 | 子代理自动 Worktree 隔离 |
-|---|---|---|---|---|
-| **Codex** | **V1**（`spawn`/`send_input`/`wait`/`close_agent`）+ **V2**（`followup_task`/`send_message`/`list_agents`/`interrupt_agent`） | V1 父子星型；V2 树内 `AgentPath` 邮箱（支持会话卸载期间暂存邮件） | 共享 Rollout Token 预算；`wait` 默认 30 秒且有最小超时下限 | **无**（子代理继承父 `cwd`） |
-| **DeepSeek Harness** | 插件化全家桶：`spawn`、`fork`（前缀种子）、`workflow`（JS 扇出）、`ralph` 接力 + 外部桥接（Codex / Claude Code / ACP） | 树内 `send_message`（运行中插步 / 空闲起新轮）+ `wait_agent` + `interrupt_agent` | 持久化会话头 `delegationDepth` 单调递增，续跑不归零；`workflow` 输出上限 50,000 字符 | **无**（共享父目录） |
-| **Hermes Agent** | **`delegate_task`** 异步委派 + **15 个 `kanban_*` SQLite 看板工具** + 定时巡检 | Hub 委派 + 共享 SQLite 任务看板（审查/退回/心跳） | 默认最多 **10 并发**、深度 **1**（可配）、**无默认墙钟超时**（改用心跳检测） | **原生支持（opt-in）** `delegation.worktree_isolation`（默认关） |
-| **OpenCode** | 内置 `subagent` 工具（可指定 `agent` / `model` 与 `sessionID` 续跑） | **永远后台运行**：立刻返 `sessionID`，子空闲时自动回推 `<subagent>` 消息 | 沿 `parentID` 链检查，默认 `subagent_depth = 1` | **无**（共享项目目录） |
-| **Pi** | 核心**刻意无内置**；官方提供 `examples/extensions/subagent` 样例扩展 | 冷启独立 `pi` 子进程，支持单任务、并发与 `{previous}` Chain 接力 | 样例硬编码最多 **8 任务 / 4 并发**，单任务输出截断 **50 KB** | **无** |
-| **Claude Code** | 文档公开内置 subagent + 实验性 Agent Teams（lead + 队友 + 共享任务） | 子代理为工具返回；Agent Teams 支持用户直连队友 | 文档注明进程内队友不随 `/resume` 恢复 | 视外层/工作树参数配置 |
+**另起一个进程。** pi 的核心没有内置子 Agent，官方给了一个示例扩展：每派一次，就启动一个独立的 `pi` 进程，用 JSON 模式读回它的输出。它支持三种用法：单个任务；并行，最多 8 个任务、同时跑 4 个，每个任务的输出最多留 50 KB；链式，用 `{previous}` 把上一步的输出交给下一步（<Src {...PI} p="packages/coding-agent/examples/extensions/subagent/index.ts" l="1-42" />）。
 
-## 派发与上下文：空白起步、日志 Fork，还是脚本扇出
+**带上父 Agent 的对话记录。** 有些任务需要父 Agent 前半小时读过的所有东西，重新写一遍既慢又容易漏。DeepSeek Harness 的 `fork` 把父 Agent 的会话记录复制一份给子 Agent 作为起点，但只复制到**最后一个已结束的回合**为止（<Src {...DSH} p="packages/subagent/subagent-fork-in-process/src/index.ts" l="1-45" />）。
 
-同样是把活派给子代理，五家在「子代理第一轮看到什么」上分出三条路线：
+为什么不复制全部？因为父 Agent 正在进行的这一轮还没结束：它发出了工具调用，工具还没返回结果。一次工具调用必须"调用"和"结果"成对出现，只有前半截的记录不是一段合法的对话，没法交给子 Agent 接着跑。如果父 Agent 一轮都还没结束，子 Agent 就从空白开始。
 
-1. **全新空白上下文（OpenCode、Hermes `delegate_task`、DSH `spawn`、Pi 样例）**：
-   - OpenCode 的 `subagent` 工具提示词写得很直白：新子会话从零开始，父代理必须在 `prompt` 里带齐背景；传入返回的 `sessionID` 则可以向同一子会话追加指令，哪怕子代理正在运行也会直接并入它当前的执行。<Src {...opencode} p="packages/core/src/tool/plugin/subagent.ts" l="51-57" />
-   - Pi 的官方样例扩展直接用 `child_process.spawn` 冷启独立 `pi` 进程并切到 JSON 模式捕获结构化事件，彻底隔离上下文窗口，支持 Single、Parallel（最多 **8 个任务、4 并发**，单任务输出上限 **50 KB**）和 Chain（用 `{previous}` 把上一步输出传给下一步），代价是每次冷启无法复用父会话的 KV 前缀缓存。<Src {...pi} p="packages/coding-agent/examples/extensions/subagent/index.ts" l="1-42" />
-2. **截断到最近闭合回合的日志 Fork（DSH `subagent-fork-in-process`）**：
-   - 当子任务需要父会话前半小时已经读过的全部背景，重新口述既慢又易漏。DSH 的 `packages/subagent/subagent-fork-in-process/src/index.ts` 把父会话日志**精确切到最后一个 `turn/end`** 作为子代理种子——刻意排除正在进行中的工具调用回合（因为未闭合的 `tool_call` 不能作为合法子会话重放），让子代理既继承完整上下文又能吃上前缀缓存。<Src {...dsh} p="packages/subagent/subagent-fork-in-process/src/index.ts" l="1-45" />
-3. **脚本化扇出编排 + 异构外部桥接（DSH `tool-workflow` & `subagent-codex`/`claude-code`/`acp`）**：
-   - DSH 还把「批量调度子代理」抽象成了 `workflow` 工具：模型写一小段 JavaScript 脚本在沙箱引擎里并发扇出多个子代理、聚合结果再返回（输出上限 `maxResultChars = 50_000` 字符，支持 `run_in_background: true` 挂成后台任务流式回报进度）；同时通过插件直接桥接 Codex、Claude Code 和 ACP 协议外部代理。<Src {...dsh} p="packages/workflow/tool-workflow/src/index.ts" l="1-55" />
+<Flow
+  label="DeepSeek Harness 的 fork 复制到哪里为止"
+  maxWidth={520}
+  nodes={[
+    { id: 'r1', label: '第 1 轮', sub: '已结束' },
+    { id: 'r2', label: '第 2 轮', sub: '已结束' },
+    { id: 'r3', label: '第 3 轮', sub: '工具还在跑，没有结果', kind: 'bad' },
+    { id: 's', label: '子 Agent 的起点', sub: '第 1、2 轮的完整记录', kind: 'key' },
+  ]}
+  edges={[
+    { from: 'r1', to: 'r2' },
+    { from: 'r2', to: 'r3', kind: 'quiet' },
+    { from: 'r2', to: 's', label: '复制到这' },
+  ]}
+  caption="只复制完整的回合；进行到一半的那轮不算。"
+/>
 
-## 通信拓扑：推消息、拉结果、离线邮箱与共享看板
+<Infer /> 三种做法的成本不同。从空白开始，第一轮最省，但父 Agent 要把背景写全。复制记录，子 Agent 一开始就带着很长的上下文；好处是，如果用同一个模型，这段一模一样的开头有机会命中提示缓存。另起进程隔离得最干净，但每个进程都从冷启动开始。
 
-子代理不是「扔出去就不管」的一次性函数——只要允许后台并发，就立刻面临「怎么把结果、改口指令和审查退回传给对端」的问题：
+## 子 Agent 干完了，父 Agent 怎么知道？
 
-1. **禁止轮询的被动回推（OpenCode）**：
-   - OpenCode 在 `packages/core/src/tool/plugin/subagent.ts` 的工具返回值和描述里连说两遍：**`subagent` 永远后台运行，立刻返回 `sessionID`，严禁父代理 sleep、轮询或主动查进度**；每次子代理转为空闲时，运行时自动向父会话推送一条 `<subagent>` 消息唤醒父代理。<Src {...opencode} p="packages/core/src/tool/plugin/subagent.ts" l="19-28" /> <Src {...opencode} p="packages/core/src/tool/plugin/subagent.ts" l="52-56" />
-2. **运行中插步 / 空闲起新轮（DSH `tool-subagent-control`）**：
-   - DSH 通过 `list_agents`、`wait_agent`、`send_message`、`interrupt_agent` 四个工具控制子代理树。`send_message` 语义非常清晰：如果目标代理正在运行，消息在其下一步注入；如果目标代理已经空闲，则直接用这条消息开启一个新回合。<Src {...dsh} p="packages/subagent/tool-subagent-control/src/index.ts" l="40-60" />
-3. **带离线暂存的树内邮箱（Codex V2）**：
-   - Codex V2（`multi_agents_v2.rs`）用 `AgentPath` 在整个代理树内寻址（`spawn`、`followup_task`、`send_message`、`interrupt_agent`、`list_agents`、`wait`），并区分明文与加密消息来源。<Src {...codex} p="codex-rs/core/src/tools/handlers/multi_agents_v2.rs" l="28-67" />
-   - 更老道的是 `codex-rs/core/src/agent/control/mailbox.rs`：当内存压力导致某个本地子会话被临时卸载（evicted）时，发给它的消息不会丢，而是暂存在 `Mailboxes` 里；而且被驱逐回退的旧邮件会被 `splice(..0, mail)` 插回队列最前面，确保下次加载时投递顺序绝不颠倒。<Src {...codex} p="codex-rs/core/src/agent/control/mailbox.rs" l="1-60" />
-4. **结构化 SQLite 任务看板（Hermes `kanban_*`）**：
-   - 除了 `delegate_task` 异步委派，Hermes 在 `tools/kanban_tools.py` 中直接提供了 **15 个进程内看板工具**（`create`、`list`、`show`、`comment`、`request_review`、`request_changes`、`complete`、`block`、`unblock`、`heartbeat`、`schedule` 等，列表默认返回 50 条、上限 200 条）。源码注释特意解释了为什么不做成 shell 调 `hermes kanban`：进程内工具能跨 Docker/SSH 终端后端直连本机 `kanban.db`，既免去 shell 引号转义地狱，又能返回结构化 JSON 错误。<Src {...hermes} p="tools/kanban_tools.py" l="1-34" />
+最省事的做法是让父 Agent 停下来等。但子 Agent 可能要跑十几分钟，父 Agent 一直等着，就没法回应用户。所以各家都在往"派出去就不管，干完了通知你"的方向走。
 
-## 实战中最容易炸的三颗雷，源码怎么堵死
+**opencode：不许轮询，等通知。** `subagent` 永远在后台运行，调用后立刻返回 `sessionID`。工具返回的文字里直接告诉模型：不要 sleep、不要轮询、不要主动查进度、不要自己把同样的活再干一遍；去做不重叠的事，或者告诉用户派了什么然后结束这一轮。子 Agent 每次停下来，系统会给父 Agent 推一条 `<subagent>` 消息（<Src {...OC} p="packages/core/src/tool/plugin/subagent.ts" l="19-28" />）。
 
-多 Agent 跑进真实工程后，最常见的故障不是模型不够聪明，而是三类系统级事故：
+<Flow
+  label="opencode 的子 Agent 怎么把结果交回来"
+  nodes={[
+    { id: 'a', label: '父 Agent 派出子 Agent' },
+    { id: 'b', label: '立刻拿到 sessionID' },
+    { id: 'c', label: '父 Agent 做别的事' },
+    { id: 'x', label: '反复查进度', kind: 'bad' },
+    { id: 'd', label: '子 Agent 干完停下' },
+    { id: 'e', label: '推一条 <subagent> 消息', kind: 'key' },
+    { id: 'f', label: '父 Agent 读到结果', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b' },
+    { from: 'b', to: 'c' },
+    { from: 'c', to: 'x', label: '不许', kind: 'bad' },
+    { from: 'a', to: 'd', kind: 'quiet' },
+    { from: 'd', to: 'e' },
+    { from: 'e', to: 'f' },
+  ]}
+  caption="父 Agent 不用盯着子 Agent；结果会自己找上门。"
+/>
 
-1. **雷一：子代理恢复会话后，深度计数归零引发无限嵌套（DSH & OpenCode）**
-   - 如果只在内存参数里传 `depth + 1`，一个子代理崩溃恢复后以默认参数重启，`depth` 就会悄悄变回 0，立刻获得顶层派发权。DSH 在 `packages/subagent/subagent/src/depth.ts` 中把 `delegationDepth` 写进持久化会话头，读取时永远取 `Math.max(agent.session.header.delegationDepth ?? 0, runtime ?? 0)`——只增不减，彻底堵死恢复重置漏洞。<Src {...dsh} p="packages/subagent/subagent/src/depth.ts" l="19-37" />
-   - OpenCode 则在 `packages/core/src/session/subagent-depth.ts` 里直接沿着持久化会话的 `parentID` 链表向上数祖先代数，默认上限为 `1`（只允许一层父→子）。<Src {...opencode} p="packages/core/src/session/subagent-depth.ts" l="8-21" />
-2. **雷二：子代理触发危险命令审批，直接把父终端 TUI 锁死（Hermes）**
-   - 在 Python 线程池里跑子代理时，工作线程不继承 CLI 主线程的 `threading.local` 审批回调；如果不拦住，子代理调用 `prompt_dangerous_approval()` 会退回到裸 `input()` 抢占标准输入，当场把父会话的 `prompt_toolkit` TUI 彻底死锁。Hermes 在 `tools/delegate_tool_config.py` 里通过 `ThreadPoolExecutor(initializer=...)` 给每个子线程强制注入非交互回调：**默认 `_subagent_auto_deny`（安全拒绝并记审计日志，让子代理收到可恢复报错）**，只有显式开启 `delegation.subagent_auto_approve: true` 才放行。<Src {...hermes} p="tools/delegate_tool_config.py" l="31-55" />
-   - 同时，Hermes 在同一文件里刻意把 `DEFAULT_CHILD_TIMEOUT` 设为 `None`（取消默认墙钟硬杀），注释说明深度代码审查和慢推理模型经常被固定超时误杀，改由心跳停滞检测（heartbeat staleness monitor）识别真正卡死的子代理。<Src {...hermes} p="tools/delegate_tool_config.py" l="26-29" /> <Src {...hermes} p="tools/delegate_tool_config.py" l="187-194" />
-3. **雷三：父代理狂调短超时 `wait` 空转，或子代理树烧穿总预算（Codex）**
-   - Codex 在 `multi_agents_common.rs` 里不仅给了 `DEFAULT_WAIT_TIMEOUT_MS = 30_000`（30 秒），还强制钳制 `MIN_WAIT_TIMEOUT_MS` 下限防止模型陷入 tight-polling 空转循环；并在 `agent/control/budget.rs` 里用共享的 `rollout_budget` 统一记账整棵代理树的 token 与 Hook 消耗，到线发提醒并拦停新工作。<Src {...codex} p="codex-rs/core/src/tools/handlers/multi_agents_common.rs" l="21-24" /> <Src {...codex} p="codex-rs/core/src/agent/control/budget.rs" l="1-40" />
+**DeepSeek Harness：一条消息，两种送法。** 它用四个工具管理子 Agent：`list_agents`、`wait_agent`、`send_message`、`interrupt_agent`。`send_message` 的规则很简单：对方正在干活，消息在它的下一步送到；对方已经停下，就用这条消息开始新的一轮（<Src {...DSH} p="packages/subagent/tool-subagent-control/src/index.ts" l="40-60" />）。它还有一个 `workflow` 工具，让模型写一段 JavaScript 同时派出多个子 Agent、汇总结果再返回，结果最长 50,000 字符；也可以放到后台运行，先拿到一个任务 ID，结果随完成通知送回来（<Src {...DSH} p="packages/workflow/tool-workflow/src/index.ts" l="1-55" />）。
 
-## 写代码并行的硬分水岭：谁有原生 Git Worktree 隔离
+**Codex：给暂时不在内存里的子 Agent 留着邮件。** Codex 的新一版多 Agent 工具有 `spawn`、`followup_task`、`send_message`、`wait`、`list_agents`、`interrupt_agent`（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/multi_agents_v2.rs" l="28-33" />）。子会话可能被暂时卸载出内存，这期间发给它的消息先存进邮箱，等它回来再送。卸载时被退回的旧邮件会插到队列最前面，因为它们比卸载期间新到的消息更早（<Src {...CODEX} p="codex-rs/core/src/agent/control/mailbox.rs" l="1-60" />）。
 
-把前面所有维度收拢回一个最现实的工程判断：**只读调研可以随便 10 并发，但只要两个子代理要同时改代码，共享同一个工作目录就是定时炸弹。**
+**Hermes：用一张任务看板交接。** 除了直接委派，Hermes 还有一套 SQLite 看板，提供 15 个 `kanban_*` 工具。源码注释解释了为什么做成工具而不是让模型在 shell 里跑 `hermes kanban` 命令：工具跑在 Agent 自己的进程里，终端在容器或 SSH 远端时也能访问本机的看板数据库，不用在 shell 里给 JSON 加引号转义，出错时返回结构化的错误（<Src {...HER} p="tools/kanban_tools.py" l="1-34" />）。看板的细节见[另一篇](/notes/hermes-kanban/)。
 
-核对五家开源源码后的结果非常清晰：
-- **唯一内置子代理 Worktree 隔离的是 Hermes Agent**：`delegation.worktree_isolation`（布尔开关，默认 `False`）开启后，每个并行子代理都会从父分支 `HEAD` 自动建一个独立的 git worktree，彻底消除并发写文件与 `git index.lock` 冲突。<Src {...hermes} p="tools/delegate_tool_config.py" l="163-166" />
-- **Codex、DSH、OpenCode 与 Pi 样例扩展**的子代理默认都共享父工作目录（Codex 仅在顶层会话层面提供 worktree，子代理派生继承父 `cwd`）。
+## 哪些边角情况会让整件事卡死或失控？
 
-<Infer /> 这也给出了一个非常清晰的多 Agent 架构分层结论：如果要在多个仓库或并行写手之间安全协作，**由外层编排器统一负责 Git Worktree 隔离与分权，再在单个 Worktree 任务内部按需调用各 Harness 最趁手的轻量并行工具**（例如 DSH `subagent-fork` 复用前缀做并行调研、OpenCode 后台 `subagent` 异步探索、Hermes `delegate_task` + `worktree_isolation` 做大规模并行重构），往往比硬把跨模块重协作全塞进单个 Harness 内部稳得多。
+主流程跑通以后，出事多半出在边角上。源码里能看到四种。
 
-## 选型决策表：不同协作场景该用哪套机制
+### 子 Agent 恢复以后，忘了自己是第几层
 
-| 协作场景 | 最匹配的源码机制 | 为什么合适 | 必须避开的边界坑 |
-|---|---|---|---|
-| 并行只读调研 / 搜索（共享父会话长背景） | DSH `subagent-fork-in-process` | 切到上次 `turn/end` 继承背景与前缀缓存，免去重写长 Prompt | 仅适合同仓库只读或互不冲突的任务，无目录隔离 |
-| 轻量异步委派 + 主对话持续响应用户 | OpenCode `subagent`（永远后台 + `<subagent>` 回推） | 不阻塞主线程，支持按 `sessionID` 向运行中子代理追发指令 | 默认 `subagent_depth = 1`，共享项目目录不可并发乱写同文件 |
-| 深度编码树协作 + 长会话偶发卸载 | Codex V2 `AgentPath` + 离线 `Mailbox` + 共享 `rollout_budget` | 支持树内消息路由、离线暂存顺序不乱、全树 token 预算封顶 | 默认不自动切子代理 worktree，多写手需明确拆文件范围 |
-| 大规模并行重构 / 需独立分支隔离与看板交接 | Hermes `delegate_task`（开 `worktree_isolation`）+ `kanban_*` | 原生子代理 git worktree、默认 10 并发、无硬墙钟误杀、SQLite 审查流转 | `worktree_isolation` 默认关闭需显式开启；子代理默认禁写共享 `MEMORY.md` |
-| 极简无加料基线 / 自定义流水线 | Pi 扩展模式（冷启 `pi` JSON 子进程） | 彻底隔离进程与上下文，Single / Parallel / Chain 三形态一眼看清 | 每次冷启无缓存复用，单任务输出硬截断 50 KB |
+每家都限制子 Agent 再派子 Agent 的层数，不然一个任务可以无限往下派。问题是，层数如果只记在内存里，子 Agent 崩溃后被恢复，会带着默认参数重新启动，层数归零，它就以为自己是最顶层，又可以往下派了。
 
-## 回看开篇的四个问题
+DeepSeek Harness 把层数写进会话文件的头部。读取时取"文件里记的"和"运行时传入的"两者中较大的那个，只能变大、不能变小（<Src {...DSH} p="packages/subagent/subagent/src/depth.ts" l="19-37" />）。opencode 不单独记层数，而是沿着每个会话记录的父会话 ID 一级级往上数，默认只允许一层（<Src {...OC} p="packages/core/src/session/subagent-depth.ts" l="8-21" />）。两种做法的共同点是：层数来自存在磁盘上的东西，恢复会话也改不了。
 
-**1. 拉起一个子代理时，全新空白上下文、截断式日志 Fork、还是冷启子进程，分别适合什么任务，又在前缀缓存上差多少？**
-**空白上下文省初始 token 但需父代理写清 Spec，日志 Fork 复用父会话背景与前缀缓存，冷启子进程隔离最彻底但缓存全冷。** OpenCode、Hermes 和 DSH `spawn` 走空白上下文；DSH `subagent-fork-in-process` 把父日志精确截到上次 `turn/end`（跳过未闭合工具回合）做种子复用前缀；Pi 官方样例扩展冷启独立 `pi` 子进程（默认限 8 任务 / 4 并发 / 50 KB 截断），完全隔离但每次冷启。
+Hermes 默认同样只允许一层，最多 10 个子 Agent 同时跑（<Src {...HER} p="tools/delegate_tool_config.py" l="19-23" />）。后台委派满了以后，新的请求直接被拒绝、改成同步执行，而不是排队，免得模型越派越多（<Src {...HER} p="tools/delegate_tool_config.py" l="168-171" />）。
 
-**2. 子代理跑起来之后，父子与同级之间怎么通信——为什么 OpenCode 明令禁止轮询，Codex 却要给已卸载会话建离线邮箱？**
-**被动事件回推最省 token，离线邮箱是长运行树协作的必需品。** OpenCode 的 `subagent` 永远后台运行并在空闲时自动推送 `<subagent>` 消息，禁止父代理 sleep/轮询空烧回合；DSH 的 `send_message` 区分运行中插步与空闲起新轮；Codex V2 在代理树里维护 `Mailboxes`，会话被卸载期间暂存邮件并在重排时把驱逐邮件放回队首；Hermes 则额外提供 15 个进程内 SQLite `kanban_*` 工具承接审查和交接。
+### 子 Agent 要审批，把父 Agent 的终端卡死
 
-**3. 工程实战中最容易炸的三颗雷——深度归零、审批死锁、短轮询空转——五家源码是怎么堵死的？**
-**三颗雷分别靠「持久化单调深度、子线程默认拒批、wait 下限与总预算」堵死。** DSH 把 `delegationDepth` 写进会话头并取 `max` 防止恢复后归零；OpenCode 直接沿 `parentID` 链回溯校验深度；Hermes 给子线程池注入默认 `_subagent_auto_deny` 防止 `input()` 锁死父 TUI，并取消默认墙钟超时改用心跳检测；Codex 设 `MIN_WAIT_TIMEOUT_MS` 防空转并用 `rollout_budget` 统算全树消耗。
+Agent 执行危险命令前，会弹出审批让用户确认。Hermes 的子 Agent 跑在线程池的工作线程里，而审批回调是存在主线程上的，工作线程拿不到。拿不到回调时，审批会退回到最原始的 `input()`，去和父 Agent 的终端界面抢键盘输入，结果整个界面卡死。
 
-**4. 想让 3 个子代理同时修改同一个仓库的不同模块，哪家自带 git worktree 隔离，其余四家为什么必须交给外层编排器？**
-**五家开源源码里，只有 Hermes Agent 原生内置了子代理级 git worktree 隔离（`delegation.worktree_isolation`，默认关闭需手动开启）。** Codex、DSH、OpenCode 与 Pi 样例扩展的子代理全部共享父目录，并行修改代码时必须由外层编排器按工作树拆分目录，或严格划分互不重叠的文件边界。
+Hermes 的修法是：创建线程池时，给每个工作线程预先装好一个不需要人的回调。默认是**拒绝**，并记一条日志；子 Agent 收到的是一个能处理的报错，可以换个办法继续。只有在配置里显式打开 `delegation.subagent_auto_approve`，才改成自动批准（<Src {...HER} p="tools/delegate_tool_config.py" l="31-55" />）。
 
-## 附录
+<Flow
+  label="Hermes 子 Agent 请求审批时会发生什么"
+  groups={[{ id: 'n', label: '没有处理' }, { id: 'h', label: 'Hermes 的做法' }]}
+  nodes={[
+    { id: 'n1', group: 'n', label: '子 Agent 要跑危险命令' },
+    { id: 'n2', group: 'n', label: '线程里没有审批回调' },
+    { id: 'n3', group: 'n', label: 'input() 抢键盘，界面卡死', kind: 'bad' },
+    { id: 'h1', group: 'h', label: '子 Agent 要跑危险命令' },
+    { id: 'h2', group: 'h', label: '用预先装好的回调', kind: 'key' },
+    { id: 'h3', group: 'h', label: '默认拒绝，子 Agent 换办法', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'n1', to: 'n2' }, { from: 'n2', to: 'n3', kind: 'bad' },
+    { from: 'h1', to: 'h2' }, { from: 'h2', to: 'h3' },
+  ]}
+  caption="子 Agent 没法问人，就别让它去问；默认拒绝比卡死好。"
+/>
 
-<details>
-<summary>展开看：五家固定提交与源码核对命令</summary>
-<div class="d-body">
+### 子 Agent 干得慢，被超时误杀
 
-| Harness | 仓库 | 固定提交 SHA | 核心多 Agent 源码 |
-|---|---|---|---|
-| Codex | `openai/codex` | `6271f35f527b` | `codex-rs/core/src/tools/handlers/multi_agents_v2.rs`, `multi_agents_common.rs`, `agent/control/mailbox.rs`, `agent/control/budget.rs` |
-| DeepSeek Harness | `deepseek-ai/deepseek-harness` | `2e39e70496aa` | `packages/subagent/subagent/src/depth.ts`, `subagent-fork-in-process/src/index.ts`, `tool-subagent-control/src/index.ts`, `workflow/tool-workflow/src/index.ts` |
-| Hermes Agent | `NousResearch/hermes-agent` | `0d5fdd60da58` | `tools/delegate_tool_config.py`, `tools/kanban_tools.py` |
-| OpenCode | `anomalyco/opencode` | `d33b5783338b` | `packages/core/src/tool/plugin/subagent.ts`, `packages/core/src/session/subagent-depth.ts` |
-| Pi | `earendil-works/pi` | `653f332b6fe2` | `packages/coding-agent/examples/extensions/subagent/index.ts` |
+很多实现给子 Agent 设一个固定的最长运行时间。Hermes 把默认值改成了"不限时"，注释里写了原因：深入的代码审查、大范围的调研、慢的推理模型，常常在干到一半时被杀掉。判断子 Agent 是不是真卡住了，交给心跳检测：长时间没有任何进展才算卡住。需要的话，可以用 `delegation.child_timeout_seconds` 重新打开超时，而且这个超时也是按"多久没有进展"计算的，不是按总时长（<Src {...HER} p="tools/delegate_tool_config.py" l="26-29" />、<Src {...HER} p="tools/delegate_tool_config.py" l="185-194" />）。
 
-```bash title="核对 Hermes 子代理 worktree 开关与防 TUI 死锁默认拒批回调"
-git show 0d5fdd60da58153b07f6197d95664389a28e4cb5:tools/delegate_tool_config.py | sed -n '19,56p;160,170p'
-```
+### 父 Agent 反复短时间等待，或者一棵子 Agent 树把预算花光
 
-</div>
-</details>
+模型等结果时，可能每次只等一秒，然后马上再等，变成空转。Codex 的 `wait` 默认等 30 秒，并设了一个下限，注释说是为了防止紧密轮询白耗 CPU（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/multi_agents_common.rs" l="21-24" />）。它还让整棵子 Agent 树共用一份预算，统一记 token 和钩子的花费，到线会提醒，超了就停止新的工作（<Src {...CODEX} p="codex-rs/core/src/agent/control/budget.rs" l="1-40" />）。
+
+## 几个子 Agent 能同时改同一个仓库吗？
+
+能，前提是它们不在同一个目录里改。
+
+设想你让三个子 Agent 分别重构 `auth/`、`billing/` 和 `tests/`。如果它们共用一个工作目录：A 刚改了一个公共类型，B 正在跑 `git diff`，C 跑测试时顺手触发了格式化，三方的改动就混在一起，谁也说不清哪一行是谁改的。
+
+**git worktree** 是 Git 自带的功能：同一个仓库可以检出好几个工作目录，每个目录有自己的文件和分支，共用一份提交历史。每个子 Agent 一个 worktree，就不会互相覆盖。
+
+Hermes 有一个开关 `delegation.worktree_isolation`，默认关闭。打开后，每个子 Agent 从父 Agent 当前的提交拉出自己的 worktree。它只对 Git 仓库、只在本地终端下生效，其他情况会被忽略，不报错（<Src {...HER} p="tools/delegate_tool_config.py" l="162-166" />）。
+
+<Infer /> 在我们读的其他几家的派发代码里，没看到类似的开关，子 Agent 和父 Agent 在同一个目录里干活。所以并行改代码时，要么事先把文件范围分得互不重叠，要么由更外层的工具给每个 Agent 准备单独的 worktree。只读的调研和搜索不受影响，多派几个也不会互相干扰。
+
+## 取舍：Pure Agent 选了什么
+
+| 问题 | 各家做法的代价 | Pure Agent 的选择 |
+|---|---|---|
+| 子 Agent 跑在哪 | 另起进程隔离好，但启动慢、缓存冷 | 默认在同一个进程里，共享 HTTP 客户端、缓存和权限状态；需要隔离或接入别家 Agent 时，换成子进程，用 stdio 传 JSONL |
+| 开工时带多少背景 | 从空白开始要父 Agent 写全背景；复制记录则上下文一开始就很长 | 两种都给：`asTool()` 从空白开始，`fork()` 带上记录 |
+| 结果怎么回来 | 同步等待会挡住父 Agent；轮询白耗回合 | `background: true` 先返回句柄，完成后作为消息进入父 Agent 的输入队列；`wait` 是一个工具 |
+| 层数、并发和预算 | 层数只记在内存里，恢复后会归零 | 默认最多 3 层，限制并发和预算；子 Agent 的审批一律交给最顶层 |
+| 同时改代码 | 共享目录会互相覆盖；worktree 多占磁盘，最后还要合并 | 每个 Agent 可选 `workspace: inherit` 或 `worktree` |
+| 同级之间通信 | 邮箱和看板都要额外维护状态 | 可选的 `Mailbox`（先只放内存）和 `board` |
+
+完整讨论见 [DESIGN.md](https://github.com/pixelieee/pure-agent/blob/main/DESIGN.md) 第 10、13 节。

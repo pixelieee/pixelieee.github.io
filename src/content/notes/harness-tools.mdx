@@ -1,0 +1,215 @@
+---
+title: "为什么 Claude Code 在 macOS 上默认关掉了自己的 Grep？"
+titleEn: "Why Does Claude Code Turn Off Its Own Grep on macOS?"
+dek: "编程 Agent 的工具横评：给几个工具、参数叫什么、改文件怎么才不出错、命令输出太长留哪一段。"
+summary: "对照 Claude Code、Codex、pi、opencode、Gemini CLI、MiniMax Code、DeepSeek Harness 与 Hermes 的源码和文档，讲清楚工具设计里真正决定成败的几件事，以及各家已经踩过的坑。"
+summaryEn: "What actually decides whether an agent's tools work, compared across eight coding agents from their source and docs, with the bugs each has already hit."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "draft"
+pinned: "codex @ e8bc202 · pi @ b7a6be8 · opencode @ eba3570 · gemini-cli @ 47337ee · minimax-code @ 8928e54 · deepseek-harness @ da0d984 · hermes @ 2944df7 · moatless-tools @ e47eab2"
+tags:
+  - 工具
+  - 文件编辑
+  - shell
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+import Keep from '../../components/fig/Keep.astro';
+import Bars from '../../components/fig/Bars.astro';
+
+export const CODEX = { repo: 'openai/codex', rev: 'e8bc202b80b2866430bbbc45fae4bceafd507b9f' };
+export const PI = { repo: 'earendil-works/pi', rev: 'b7a6be86b39cc89e8b392f8327453f108f08a11b' };
+export const OC = { repo: 'anomalyco/opencode', rev: 'eba357077911af6abde7af47e9101bb76db36861' };
+export const GEM = { repo: 'google-gemini/gemini-cli', rev: '47337ee168e88a99efc7a3f88fefcb539156d9e6' };
+export const MM = { repo: 'MiniMax-AI/minimax-code', rev: '8928e540d8533886f13cb78687616591cc50fe4c' };
+export const DSH = { repo: 'deepseek-ai/deepseek-harness', rev: 'da0d9842537f4ce472691d53ad9467eaa5a0b0a8' };
+export const HER = { repo: 'NousResearch/hermes-agent', rev: '2944df72c96f488e57f2c8a95f94c4f5516d5111' };
+export const MOAT = { repo: 'aorwall/moatless-tools', rev: 'e47eab26fb867473f678c44f9a37c5fd55e8e608' };
+
+**先说结论：** 工具越做越少、越做越通用。各家真正下功夫的，是模型看不到的三件事：改文件时**一个字都不能错**，命令输出要**干净**，输出太长时**留对那一段**。
+
+这篇按一个工具调用的生命周期往下走：
+
+- 先回答标题：Claude Code 的 Grep 去哪了；
+- 再看工具本身：给几个、参数怎么起名；
+- 然后是最容易出事的两处：改文件、跑命令；
+- 最后是输出太长怎么办，以及 Pure Agent 的选择。
+
+## Grep 去哪了？
+
+在 macOS、Linux 和 WSL 上，Claude Code 默认不给模型 Grep 和 Glob 这两个工具；在 Windows 上照常提供。搜索并没有消失，而是并进了 Bash：模型照常写 `grep`、`find`，Claude Code 在背后换成自己内置的 `ugrep` 和 `bfs` 来跑（[官方工具文档](https://code.claude.com/docs/en/tools-reference)）。
+
+<Flow
+  label="Claude Code 在不同系统上的搜索路径"
+  groups={[{ id: 'u', label: 'macOS / Linux / WSL' }, { id: 'w', label: 'Windows' }]}
+  nodes={[
+    { id: 'u1', group: 'u', label: '模型写 grep -rn "foo"', sub: '通过 Bash 工具' },
+    { id: 'u2', group: 'u', label: '换成内置的 ugrep', kind: 'key' },
+    { id: 'u3', group: 'u', label: '结果回给模型', kind: 'end' },
+    { id: 'w1', group: 'w', label: '模型调用 Grep 工具', sub: '专用工具' },
+    { id: 'w2', group: 'w', label: '工具内部搜索' },
+    { id: 'w3', group: 'w', label: '结果回给模型', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'u1', to: 'u2' }, { from: 'u2', to: 'u3' },
+    { from: 'w1', to: 'w2' }, { from: 'w2', to: 'w3' },
+  ]}
+  caption="同一个「搜索」，在 Unix 上走 shell，在 Windows 上走专用工具。"
+/>
+
+为什么这样分？<Infer /> 两个原因：
+
+1. **少一个工具，就少一段说明书。** 每个工具的定义都要放进每次请求的开头，模型每轮都要读一遍。
+2. **模型更熟悉 `grep`。** 训练数据里 `grep` 出现了无数次，一个自定义搜索工具的用法，模型只能从说明书里现学。
+
+Windows 不一样：系统里没有靠得住的 `grep` 和 `find`，所以专用工具还得留着。
+
+Anthropic 在《Unhobbling agent harnesses》里给的建议正是这个方向：通用工具优先于专用工具（[claude.dev](https://claude.dev/blog/unhobbling-agent-harnesses/)）。
+
+## 一个 Agent 到底需要几个工具？
+
+四个就够了。pi 默认只给 `read`、`bash`、`edit`、`write`，读、跑命令、改、写（<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="281" />）。其他家多出来的工具，基本都是为了省 token、提速，或者照顾某个平台。
+
+| Agent | 默认的文件与命令工具 | 改文件用 |
+|---|---|---|
+| pi | read、bash、edit、write | 替换文字 |
+| Codex | exec_command、write_stdin、apply_patch | 补丁 |
+| MiniMax Code | read、write、edit、bash 等 | 替换文字 |
+| DeepSeek Harness | read、write、edit、apply_patch 等 | 两种都有 |
+| Hermes | read_file、write_file、patch、terminal 等 | 替换文字 |
+
+出处：Codex <Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="32-37" />、<Src {...CODEX} p="codex-rs/core/src/tools/handlers/apply_patch_spec.rs" l="18-26" />；MiniMax <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="76-91" />；DeepSeek <Src {...DSH} p="packages/fs/tool-fs/src/edit.ts" l="79" />；Hermes <Src {...HER} p="tools/file_tools.py" l="1273" />。
+
+## 参数名为什么大家都差不多？
+
+因为模型见得最多的就是那一套。Claude Code 的编辑工具参数是 `file_path`、`old_string`、`new_string`、`replace_all`（[hooks 文档](https://code.claude.com/docs/en/hooks)），MiniMax Code（<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="76-91" />）和 DeepSeek Harness（<Src {...DSH} p="packages/fs/tool-fs/src/edit.ts" l="87-94" />）一字不差地用了同一套。名字和模型的习惯对上，它就少犯错。
+
+**单位最好写进名字里。** 设想一个参数叫 `timeout`：模型写 `30`，心里想的是 30 秒；工具按毫秒理解，命令刚启动就被杀掉了。MiniMax Code 把参数直接叫 `timeout_ms`，注释里写明了原因：参数只叫 `timeout` 时，模型当成毫秒和当成秒的次数差不多（<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="107-110" />）。
+
+## 改文件：为什么"替换一段文字"这么容易出错？
+
+改文件主要有两种做法：
+
+- **替换文字**：模型给出"原来的一段"和"新的一段"，工具在文件里找到原文，换掉。大多数 Agent 用这种。
+- **补丁**：模型写一份类似 `git diff` 的补丁，工具去应用。Codex 只用这种，它的 `apply_patch` 让模型直接写补丁文本，用一份语法约束格式，不包在 JSON 里（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/apply_patch_spec.rs" l="5" />）。
+
+哪种更好？没有统一答案，看模型：
+
+| 来源 | 结论 | 条件 |
+|---|---|---|
+| Diff-XYZ（[论文](https://arxiv.org/abs/2510.12487)） | 大模型用替换文字最好 | 论文自建的测试集 |
+| Can Bölük（[博客](https://stencil.so/blog/the-harness-problem)） | 带行哈希的新格式比补丁平均高 15 分；和替换文字比，各模型有高有低 | 16 个模型 |
+| Aider（[文档](https://aider.chat/docs/unified-diffs.html)） | 关掉宽松匹配后，编辑出错变成 9 倍 | Exercism 题库 |
+
+比格式更要紧的是**替换这一步本身做得对不对**。一次安全的替换，要过下面这几关：
+
+<Flow
+  label="一次安全的文字替换要经过的检查"
+  maxWidth={560}
+  nodes={[
+    { id: 'a', label: '收到原文和新文字' },
+    { id: 'b', label: '在文件里找原文' },
+    { id: 'z', label: '报错：没找到', kind: 'bad' },
+    { id: 'm', label: '报错：不止一处', sub: '除非明确要全部替换', kind: 'bad' },
+    { id: 'c', label: '原样替换', sub: '不解析 $& 之类的符号', kind: 'key' },
+    { id: 'd', label: '保持文件格式', sub: '编码 · BOM · 换行符 · 末尾换行', kind: 'key' },
+    { id: 'e', label: '写回，并告诉模型改了哪里', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b' },
+    { from: 'b', to: 'z', label: '0 处', kind: 'bad' },
+    { from: 'b', to: 'c', label: '1 处' },
+    { from: 'b', to: 'm', label: '多处', kind: 'bad' },
+    { from: 'c', to: 'd' },
+    { from: 'd', to: 'e' },
+  ]}
+  caption="报错不是失败：错误原样返回给模型，它会重新读文件再试。"
+/>
+
+每一关都有人踩过坑。
+
+**`$&` 把文件改坏。** JavaScript 的字符串替换里，`$&` 代表"匹配到的原文"。如果模型要写进文件的新文字里恰好有 `$&`（比如一段 shell 脚本或正则），直接用 `replace` 就会被偷换掉，而且不报任何错。opencode 有人报过这个问题（[#45892](https://github.com/anomalyco/opencode/issues/45892)）；MiniMax Code 的修法是传一个函数进去，函数返回的文字不会被当成特殊符号（<Src {...MM} p="packages/agent-tools/src/shared/replace-all-edit.ts" l="126-131" />）。
+
+**匹配到了不该匹配的地方。** Claude Code 会把弯引号和直引号当成一样来匹配，结果一处原文对上了文件里的好几处，可能改错位置（[#68962](https://github.com/anthropics/claude-code/issues/68962)）。宽松匹配能少报错，代价就是这种风险。
+
+**一个文件里叠了四个坑。** moatless-tools（SWE-Search 基于它）的替换工具：
+
+1. **把数据当行号删掉。** 如果原文每一行都以数字开头，就认为那是 read 工具加的行号，把它删掉（<Src {...MOAT} p="moatless/actions/string_replace.py" l="57-77" />）。一份每行以年份开头的数据表，就会被改掉。
+2. **删掉末尾换行。** 原文和新文字都先去掉结尾的换行符（同上，76–77 行），于是模型没法增删文件末尾的空行。
+3. **整个文件的 Tab 都变成空格。** 替换前先把全文的 Tab 展开，结果写回了磁盘，没改的行也被改了（<Src {...MOAT} p="moatless/actions/string_replace.py" l="269-271" />）。
+4. **检查的和替换的不是同一份。** 检查"原文是否唯一"用的是展开 Tab 之后的文字，真正替换时用的却是原始参数，而且会替换所有匹配（<Src {...MOAT} p="moatless/actions/string_replace.py" l="437" />）。
+
+这些问题模型看不到，也绕不开，只能由工具本身保证。
+
+## 跑命令：要不要伪终端？
+
+**伪终端**（PTY）是让程序以为自己运行在一个真的终端窗口里。`npm init` 这种会提问的程序、`python` 这种交互式环境，没有它就不好好工作。代价是输出里会混进颜色代码和光标控制符，模型读到的是一堆乱码。
+
+Codex 让模型自己选：`exec_command` 有一个 `tty` 参数，要伪终端就设为真；另一个工具 `write_stdin` 用来给还在运行的程序输入内容（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="32-37" />）。Gemini CLI 的交互式 shell 用 `node-pty` 库（<Src {...GEM} p="packages/core/src/utils/getPty.ts" l="20-36" />）。
+
+不管用不用伪终端，都要尽量让输出干净。Codex 给每个子进程设了这些环境变量（<Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="92-103" />）：
+
+| 变量 | 作用 |
+|---|---|
+| `NO_COLOR=1` | 让程序别输出颜色代码 |
+| `TERM=dumb` | 告诉程序终端不支持光标控制 |
+| `PAGER=cat` 等 | `git log` 不再停在分页器里等人按 q |
+| `LANG=C.UTF-8` 等 | 统一用 UTF-8，中文不乱码 |
+
+其中分页器那一条最实用：少了它，Agent 跑一句 `git log` 就会卡住，直到超时。
+
+**Windows 上还有一个坑：命令太长会被截断。** Git Bash 这类环境会在大约 8KB 处截断命令行。模型一次写出一大段多行脚本并不少见，后半截就丢了。pi 的做法是不把命令放在命令行里，而是放进一个环境变量，再让 bash 去执行它（<Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="30-44" />）。
+
+## 搜索：自带 ripgrep，还是用系统的？
+
+自带。原因很朴素：用户机器上装了什么、什么版本，你控制不了。
+
+Codex 把 ripgrep 固定在 16.0.0，每个平台的下载都核对 sha256（<Src {...CODEX} p="scripts/codex_package/rg" l="1-62" />）。在这之前，它有一类安装失败，就是 ripgrep 的安装脚本临时下载失败（[#3842](https://github.com/openai/codex/issues/3842)）。Claude Code 则把 `ugrep` 直接内置。两种做法目的一样：搜索结果不取决于用户的电脑。
+
+## 输出太长，留哪一段？
+
+一条命令可能输出几万行，全塞给模型既贵又没用，各家都会截断。几乎都以 2000 行为上限（pi <Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="11-12" />、opencode <Src {...OC} p="packages/core/src/tool-output.ts" l="13-14" />、Gemini CLI <Src {...GEM} p="packages/core/src/utils/constants.ts" l="10-11" />），差别在留哪一段：
+
+<Keep
+  rows={[
+    { name: 'pi', head: 0, tail: 1, note: '只留结尾 2000 行 / 50KB，完整输出写进临时文件' },
+    { name: 'opencode', head: 0.5, tail: 0.5, note: '开头、结尾各留一半，完整输出写进文件并告诉模型路径' },
+    { name: 'Pure Agent', head: 0.2, tail: 0.8, note: '开头留 20%，结尾留 80%，完整输出写进文件' },
+  ]}
+  caption="条带长度只表示比例。三家都把完整输出存进文件，模型需要时可以自己去读。"
+/>
+
+出处：pi <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="295" />，opencode <Src {...OC} p="packages/core/src/shell.ts" l="1288-1303" />。
+
+<Infer /> 命令输出偏重结尾，是因为报错和汇总一般在最后；但开头往往写着命令到底在干什么，全扔掉也可惜，所以 opencode 和我们都留了一点开头。
+
+给多少才合适？有一组实验数据。SWE-agent 的论文换着法子给模型看代码（[arXiv 2405.15793](https://arxiv.org/abs/2405.15793) 表 3）：
+
+<Bars
+  unit="%"
+  panels={[
+    { title: '查看文件，一次显示多少行', bars: [{ label: '30 行', value: 14.3 }, { label: '100 行', value: 18.0, best: true }, { label: '整个文件', value: 12.7 }] },
+    { title: '搜索结果怎么给', bars: [{ label: '汇总', value: 18.0, best: true }, { label: '逐条翻页', value: 12.0 }, { label: '不给搜索', value: 15.7 }] },
+  ]}
+  caption="纵轴是解决的题目比例。给太少，模型要多翻几轮；给太多，它被淹没。"
+  source={{ text: 'SWE-agent 表 3，GPT-4 Turbo', href: 'https://arxiv.org/abs/2405.15793' }}
+/>
+
+两组结果说的是同一件事：中间有个最合适的量。不过这是 GPT-4 Turbo 的数据，换成今天的模型，最合适的量很可能不一样，需要重测。
+
+## 取舍：Pure Agent 选了什么
+
+| 问题 | 选择 | 理由 |
+|---|---|---|
+| 几个工具 | read、write、edit、bash | 和 pi 一样，搜索交给 shell 里的 `rg` |
+| 参数名 | `file_path`、`old_string`、`new_string`、`replace_all`、`timeout_ms` | 跟模型最熟悉的一套走，单位写进名字 |
+| 怎么替换 | 精确匹配，多处就报错；新文字原样写入 | 宁可多报一次错，也不改错地方 |
+| 文件格式 | 保留编码、BOM、换行符和末尾换行；没改动时明确告诉模型 | 不碰模型没让改的东西 |
+| 行号前缀 | 只在替换失败后重试时剥离，且只认我们自己 read 输出的格式 | 避开 moatless 的第一个坑 |
+| 被外部改过的文件 | 拒绝写入，要求重读 | 防止覆盖别人的改动 |
+| 命令输出 | 50KB，开头 20%、结尾 80%，完整输出写文件 | 比例还没人测过，列入我们的评测 |
+| Windows | 命令经环境变量传给 Git Bash | 借用 pi 的做法 |
+
+完整的设计讨论见 [DESIGN.md](https://github.com/pixelieee/pure-agent/blob/main/DESIGN.md) 第 23、25、26、30 节。

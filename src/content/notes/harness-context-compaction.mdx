@@ -1,140 +1,192 @@
 ---
-title: "五家 Harness 的上下文管理与 Compaction：从零成本裁剪到热缓存预摘要"
-titleEn: "Context Budgets & Compaction Across Five Harnesses: From Zero-LLM Pruning to Warm-Cache Precomputation"
-dek: "真正拉开长对话体验差距的，不是那句总结提示词，而是触发线怎么算、调模型前先砍多少废料、能否借着热缓存提前在后台算好摘要，以及摘要自己溢出时怎样降级。"
-summary: "对照 Codex、DeepSeek Harness、Hermes Agent、OpenCode 与 Pi 源码，拆解上下文触发阈值、零模型成本裁剪与图片卸载、后台热缓存预压缩、原生远端压缩与尾段保护机制。"
-summaryEn: "Compare Codex, DeepSeek Harness, Hermes Agent, OpenCode, and Pi source code on context budgets, zero-LLM pruning and image offloading, warm-cache background precomputation, native compaction, and tail protection."
+title: "上下文快满时，Agent 先扔掉什么，再总结什么？"
+titleEn: "When the Context Fills Up, What Does an Agent Drop First and What Does It Summarize?"
+dek: "对话越来越长，总有塞不下的一天。五个开源 Agent 怎么决定何时动手、先删哪些、怎么写摘要，以及摘要本身出错时怎么办。"
+summary: "对照 Codex、DeepSeek Harness、Hermes、opencode 和 pi 的源码，看它们在上下文快满时的处理顺序：先不调模型地裁掉旧的大块输出，再把旧对话写成摘要、保留最近的原文，并为摘要失败准备退路。"
+summaryEn: "How five open-source agents handle a context that is about to overflow: cut old bulky output without calling a model, then summarize older turns while keeping recent ones verbatim, with a fallback for when the summary itself fails. Read from the source of Codex, DeepSeek Harness, Hermes, opencode and pi."
 date: "2026-12-07"
-updated: "2026-12-07"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "codex @ 6271f35 · dsh @ 2e39e70 · hermes @ 0d5fdd6 · opencode @ d33b578 · pi @ 653f332"
 tags:
   - 上下文管理
-  - Compaction
+  - 压缩
   - 前缀缓存
 ---
 import Src from '../../components/Src.astro';
 import Infer from '../../components/Infer.astro';
-import FigCompactionFlow from '../../components/FigCompactionFlow.astro';
+import Flow from '../../components/fig/Flow.astro';
+import Window from '../../components/fig/harness-context-compaction-window.astro';
 
-export const codex = { repo: 'openai/codex', rev: '6271f35f527bf7709b9af5e4e752e9f122706a17' };
-export const dsh = { repo: 'deepseek-ai/deepseek-harness', rev: '2e39e70496aa02986ca6a820c5d497e816b69d7e' };
-export const hermes = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
-export const opencode = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
-export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
+export const CODEX = { repo: 'openai/codex', rev: '6271f35f527bf7709b9af5e4e752e9f122706a17' };
+export const DSH = { repo: 'deepseek-ai/deepseek-harness', rev: '2e39e70496aa02986ca6a820c5d497e816b69d7e' };
+export const HER = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
+export const OC = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
+export const PI = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
 
-**一句话结论：** 成熟 Harness 的上下文压缩早就分成四级阶梯：先用确定性规则裁掉旧工具输出与旧图片，临近上限时趁 KV 缓存未过期待机预算摘要，到线再原子切窗并严守尾段和文件账本。
+**先说结论：** 五家的顺序大体一样。先**不调模型**，把旧的大块工具输出和旧图片换成短标记；还不够，再请模型把旧对话**写成一段摘要**，最近的一段对话原样留下。各家真正的差别在两头：什么时候开始动手，以及摘要本身写坏了怎么办。
 
-读完这篇，你应该能回答四个问题：
+这篇按一次压缩的先后顺序讲：
 
-1. 五家分别在上下文用到**百分之多少**时触发 compaction（上下文压缩），如何避免「刚算完预算就真溢出」？
-2. 在花钱调摘要模型之前，哪些 Harness 会先做**零模型成本的裁剪、占位替换或图片卸载**？
-3. 一次压缩常常卡住用户 30 到 60 秒，OpenCode 和 Codex 是怎么把摘要搬到**后台提前算好**的？
-4. 当连**摘要请求自己都超过上下文窗口**、或者摘要被 `max_tokens` 腰斩时，各家怎样兜底不把会话写坏？
+- 压缩前后，上下文长什么样；
+- 什么时候开始压缩；
+- 调模型之前，先扔掉什么；
+- 为什么有人提前在后台写摘要；
+- 摘要请求太长、写到一半断掉时怎么办；
+- 压缩几次以后，Agent 怎么还记得改过哪些文件；
+- 最后是 Pure Agent 的选择。
 
-## 一张图看懂：四级上下文瘦身阶梯
+## 压缩前后，上下文长什么样？
 
-<FigCompactionFlow />
+**上下文窗口**是模型一次请求能读的全部内容，单位是 token。每一轮，Agent 都会把"系统提示 + 工具说明 + 到目前为止的全部对话"整个发一遍。所以对话越长，每轮读得越多，迟早超过窗口。
 
-先看一个真实长会话场景：你让 Agent 重构一个 30 文件的模块，40 轮对话后上下文堆满了 120,000 token，其中超过 75% 其实是 20 轮以前读过的整份代码和跑过的构建日志。
+设想你让 Agent 重构一个模块，聊了四十轮。前三十多轮里，它读过整份整份的源码，跑过几次构建，日志都还留在对话里。下图用 pi 的默认值画出接下来会发生什么：pi 在离窗口上限还剩 16,384 token 时触发压缩，压缩后保留最近约 20,000 token 的原文（<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="126-130" />、<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="267-270" />）。
 
-如果等到模型 API 抛 400 上下文溢出错误才慌忙总结，往往会同时踩中三颗雷：用户要干等 45 秒、前缀缓存瞬间归零、连负责写摘要的请求自己都可能因为塞不下历史而失败。下面这张总览表先把五家开源 Harness 的压缩参数摆到同一张坐标纸上：
+<Window
+  rows={[
+    { name: '压缩前', segs: [
+      { label: '开头', share: 0.05, kind: 'fixed' },
+      { label: '旧对话：读过的文件、构建日志', share: 0.77, kind: 'old' },
+      { label: '最近几轮', share: 0.10, kind: 'recent' },
+      { label: '', share: 0.08, kind: 'free' },
+    ] },
+    { name: '先裁输出', segs: [
+      { label: '开头', share: 0.05, kind: 'fixed' },
+      { label: '旧对话，大块输出换成标记', share: 0.40, kind: 'old' },
+      { label: '最近几轮', share: 0.10, kind: 'recent' },
+      { label: '空出来的', share: 0.45, kind: 'free' },
+    ] },
+    { name: '再写摘要', segs: [
+      { label: '开头', share: 0.05, kind: 'fixed' },
+      { label: '摘要', share: 0.03, kind: 'summary' },
+      { label: '最近几轮', share: 0.10, kind: 'recent' },
+      { label: '空出来的', share: 0.82, kind: 'free' },
+    ] },
+  ]}
+  caption="示意图，比例不是实测。旧对话先被裁短，再整段换成摘要；最近几轮始终原样保留。"
+/>
 
-| Harness | 默认触发阈值 / 预留量 | 零模型先瘦身 | 后台预压缩 | 保尾与状态留存 |
-|---|---|---|---|---|
-| **Hermes Agent** | 有效窗口 **50%**（`context_length - max_tokens` 的一半） | 先把旧终端/委派结果替换成短 stub | 无；用便宜辅助模型并支持确定性兜底 | 保护头 **3 条** + 尾预算（默认 20 条上限内按预算裁剪） |
-| **DeepSeek Harness** | 窗口 **80%**，默认预留 **65,536 token** headroom | 工具输出超 **8,192 字符**裁中段 + `image/offload` 卸载旧图 | 无 | 保留 **16%** 近期原文；写 `surfaceOp: replace` 不删原日志 |
-| **OpenCode** | 预留 **15%**（下限 **16,000 token**），未知窗口按 200K 计 | 支持按 5 级退化阶梯裁掉旧工具输出 | **有**：差 **60,000 token** 且 5 分钟缓存余 >=30 秒时启动 | 保留 `keepID` 起尾段；同时支持服务商原生加密压缩 |
-| **Pi** | 预留 **16,384 token**（基于上次真实 `usage` + 尾段估算） | 无独立前置 pruner | 无 | 保留 **20,000 token** 近期原文；跨压缩滚雪球保留 `readFiles`/`modifiedFiles` |
-| **Codex** | 按模型窗口与回合前预估；支持本地、远端 V2、纯重置三引擎 | 支持**纯 token 预算重置**（跳过摘要模型直开新窗） | **有**：远端 V2 支持 `run_background_compaction` | 本地留最多 **20,000 token** 用户消息；远端 V2 留 **64,000 token** |
+最近几轮为什么要原样留着？<Infer /> 因为模型接下来要做的事，多半和刚才的报错、刚改的那几行有关，这些细节写进摘要很容易丢。
 
-## 第一级：触发线怎么算，才不会等溢出再补救
+## 什么时候开始压缩？
 
-各家对「何时该压缩」的激进程度差距高达 30 个百分点，背后反映的是不同的延迟与记忆取舍：
+各家都留了一段余量，在真正塞满之前动手。区别是留多少：
 
-- **早压派（Hermes：50%）**：`ContextCompressor` 默认 `threshold_percent = 0.50`，基数是 `(context_length - max_tokens) * threshold_percent`。<Src {...hermes} p="agent/context_compressor.py" l="2630-2664" /> 源码里还专门加了一层保护：小上下文模型会自动抬高下限比例（`_SMALL_CTX_THRESHOLD_PERCENT`），防止小窗口下还没聊两轮就反复触发压缩。<Src {...hermes} p="agent/context_compressor.py" l="2615-2619" />
-- **高水位派（DSH：80% / OpenCode：85% / Pi：窗口减 16,384）**：
-  - DSH 默认 `DEFAULT_THRESHOLD_RATIO = 0.8`、`headroomTokens = 65_536`，同时允许通过 `modelPolicies` 为特定 `provider/model` 单独覆写比例和摘要模型。<Src {...dsh} p="packages/compaction/compaction-basic/src/config.ts" l="19-25" /> <Src {...dsh} p="packages/compaction/compaction-basic/src/config.ts" l="75-80" />
-  - OpenCode 默认按窗口留出 `RESERVE_SHARE = 0.15`（至少 `RESERVE_MIN = 16_000` token，摘要输出下限 `SUMMARY_OUTPUT_FLOOR = 32_000` token），遇到未知模型窗口大小时回退到 `UNKNOWN_WINDOW = 200_000` token。<Src {...opencode} p="packages/core/src/session/compaction.ts" l="126-136" />
-  - Pi 固定预留 `reserveTokens = 16_384` token，并用一种很务实的混合计法：先倒序找最后一条非报错、非中止且 `totalTokens > 0` 的助手消息，直接信服务端返回的真实 `usage.totalTokens`，只对它之后新增的消息做本地估算。<Src {...pi} p="packages/coding-agent/src/core/compaction/compaction.ts" l="126-130" /> <Src {...pi} p="packages/coding-agent/src/core/compaction/compaction.ts" l="148-210" />
+| Agent | 默认什么时候压缩 | 出处 |
+|---|---|---|
+| Hermes | 可用窗口的 50%；窗口小于 512K 的模型提到至少 75% | <Src {...HER} p="agent/context_compressor.py" l="2615-2619" /> |
+| DeepSeek Harness | 窗口的 80%，并留出 65,536 token 余量 | <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="19-25" />、<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="75-80" /> |
+| opencode | 留出窗口的 15%，至少 16,000 token | <Src {...OC} p="packages/core/src/session/compaction.ts" l="124-136" /> |
+| pi | 离上限还剩 16,384 token 时 | <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="267-270" /> |
 
-一句话总结：**把触发线压在 50% 能换来更干净的注意力，代价是更早打破 KV 前缀缓存；把触发线放宽到 80%–85% 能吃满长窗口和缓存复用，但必须配好前置瘦身或后台预计算。**
+Hermes 说的"可用窗口"，是窗口减去留给回复的那部分（`max_tokens`）。源码注释举过一个例子：如果某个服务商的 `max_tokens` 设成 65,536，按整个窗口算触发线，会话会在压缩之前先被服务商以"太长"拒掉（<Src {...HER} p="agent/context_compressor.py" l="2630-2664" />）。
 
-## 第二级：零模型成本先瘦身，把「不该进摘要的废料」先剥掉
+**怎么知道现在用了多少？** 本地估算 token 数总有误差。pi 的做法是：往回找最后一条正常结束的模型回复，直接用服务商在那条回复里报的真实用量；只有那之后新加的消息才自己估算（<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="148-210" />）。opencode 也把用量拆成"服务商报的"和"之后估的"两部分（<Src {...OC} p="packages/core/src/session/compaction.ts" l="55-56" />）。
 
-调用一次摘要模型既消耗 token，又会带来数十秒阻塞，更会直接打破前缀缓存。因此 DSH、Hermes 和 Codex 都在「调摘要模型」之前安排了零模型成本的减负手段：
+<Infer /> 早压和晚压各有代价。压得早，模型读的内容更短、更干净，但每压一次，下面要讲的提示缓存就失效一次；压得晚，能多吃几轮缓存，但离上限越近，越需要后台提前准备和失败退路。
 
-1. **DSH 的确定性工具裁剪器 + 图片卸载插件**：
-   - `compaction-tool-result-pruner` 对超过 **8,192 个 Unicode 码点** 的工具输出，保留前 **4,096 字符** 和后 **1,024 字符**，中段替换成固定标记 `[... tool result middle pruned ...]`；它刻意用 `Array.from(text).length` 按码点计数，防止把 emoji 或扩展汉字的代理对（surrogate pair）拦腰截断。<Src {...dsh} p="packages/compaction/compaction-tool-result-pruner/src/config.ts" l="6-29" />
-   - 多模态会话里几张高分辨率截图就能吃掉上万 token。DSH 的 `compaction-image-offload` 会在请求触限后按顺序扫描 `user/message` 与 `tool/result` 中尚未卸载的旧图片（跳过助手输出），向日志追加一条 `image/offload` 事件，以后从日志派生视图时自动跳过这些旧图片，原始日志一字节不删。<Src {...dsh} p="packages/compaction/compaction-image-offload/src/image-offload.ts" l="16-45" />
-2. **Hermes 的主动工具输出占位化**：
-   - 压缩前，Hermes 先走 `ProactivePruneMixin` 把早期的终端输出和子 Agent 委派输出替换成短占位符（`terminal_stub`、`delegate_stub`），并在尾段保护区内部也执行 `demote_stale_tail_tools`——源码注释明确解释，如果不把尾段里单个超大工具输出降级，就会掉进「尾段把整个窗口占满、导致没有可压缩区间」的死锁。<Src {...hermes} p="agent/context_compressor.py" l="35-43" /> <Src {...hermes} p="agent/context_compressor.py" l="1057-1064" />
-3. **Codex 的纯 token 预算切窗（零摘要模型）**：
-   - 除了本地摘要与远端加密压缩，Codex 还提供了 `compact_token_budget.rs` 路径：彻底跳过模型摘要，直接安装一个新的干净上下文窗口（`start_new_context_window`），同时照常触发 `PreCompact` / `PostCompact` 钩子并发出 `ContextCompaction` 事件，让上层 UI 和插件无感衔接。<Src {...codex} p="codex-rs/core/src/compact_token_budget.rs" l="13-76" />
+## 调模型写摘要之前，能先扔掉什么？
 
-## 第三级：后台预摘要——趁 KV 缓存还热着先算完
+写摘要要调一次模型，花钱，还要等。所以几家先做不花钱的清理，只动旧的、大块的东西。
 
-同步压缩最伤体感的瞬间，是用户发完一条指令后屏幕干等 45 秒「Compacting conversation...」。OpenCode 和 Codex 都把这步搬到了后台，而 OpenCode 在源码里写下了一个极精彩的缓存时间窗约束：
+**DeepSeek Harness：长输出只留头尾。** 一条工具输出超过 8,192 个字符，就只留开头 4,096 和结尾 1,024 个字符，中间换成一行 `[... tool result middle pruned ...]`。它按 Unicode 码点数字符，这样不会把一个 emoji 从中间切开（<Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/config.ts" l="6-29" />）。
 
-- OpenCode 在 `compaction.ts` 中设定 `PRECOMPUTE_LEAD = 60_000` token：只要当前上下文距离上限还剩不到 60,000 token，就悄悄在后台起一次摘要任务，不阻塞当前主回合。<Src {...opencode} p="packages/core/src/session/compaction.ts" l="47-48" /> <Src {...opencode} p="packages/core/src/session/compaction.ts" l="151-155" />
-- 但后台摘要不是随时都能起——OpenCode 同时检查 `CACHE_LIFETIME = 5 * 60_000`（5 分钟）和 `CACHE_MARGIN = 30_000`（30 秒）：**只有当最近一次主请求的 KV 缓存还剩至少 30 秒寿命时，才启动后台摘要**。<Src {...opencode} p="packages/core/src/session/compaction.ts" l="157-159" /> 这样一来，后台摘要能直接命中父会话已经热好的前缀缓存，几乎不付全量预填充费用；等主会话真的顶到上限时，直接把算好的摘要和 `keepID` 之后的近期原文原子换上去即可。
-- Codex 在 `compact_remote_v2.rs` 中同样提供了 `capture_background_input` 与 `run_background_compaction`，把远端 V2 压缩准备移出主回合关键路径，并把压缩后可保留的近期消息预算放大到 `RETAINED_MESSAGE_TOKEN_BUDGET = 64_000` token。<Src {...codex} p="codex-rs/core/src/compact_remote_v2.rs" l="78-98" />
+**DeepSeek Harness：旧图片不再发送。** 一次请求因为太大失败后，它从最早的用户消息和工具结果里挑出还没卸载的图片，往会话日志里追加一条 `image/offload` 记录。之后拼请求时跳过这些图片，日志里的原图一张不删（<Src {...DSH} p="packages/compaction/compaction-image-offload/src/image-offload.ts" l="16-45" />）。
 
-## 第四级：摘要自身溢出或被截断时的兜底防线
+**Hermes：旧输出换成一行说明。** 一段几百行的命令输出，会被换成类似下面这样的一行（<Src {...HER} p="agent/context_compressor_prune.py" l="28-45" />）：
 
-压缩最容易出事故的边缘情况有两个：**喂给摘要模型的历史本身就超窗了**，或者**摘要模型写到一半撞到 `max_tokens` 输出上限、甚至输出了一条安全拒答**。
-
-1. **OpenCode 的 5 级退化阶梯 + 4 步收缩**：
-   - 序列化旧对话准备送去写摘要时，OpenCode 定义了五个信息密度递减的档位：`0（原文）→ OUTPUTS_CLIPPED（工具输出截到 2,000 字符）→ OUTPUTS_REMOVED（移除工具输出）→ USER_ONLY（只留用户消息）→ OMITTED（省略旧转录）`，同时配了 `SHRINK_STEPS = [0.85, 0.7, 0.5, 0.35]` 四步比例收缩，并按 `IMAGE_TOKEN_ESTIMATE = 1_500`、`PDF_TOKEN_ESTIMATE = 2_000` 估算多模态开销，逐级退让直到摘要请求一定能成功发出。<Src {...opencode} p="packages/core/src/session/compaction.ts" l="124-149" />
-2. **Hermes 的「拒收半截摘要与拒答」+ 确定性兜底**：
-   - 如果摘要模型以 `finish_reason == "length"` 结束，或者开头命中 `_SUMMARY_REFUSAL_PREFIX_RE`（安全拒答模式），Hermes 明确拒绝把它当成检查点落盘，避免一份半截总结永久洗掉真实历史。<Src {...hermes} p="agent/context_compressor.py" l="180-195" />
-   - 一旦辅助摘要模型持续卡死超时，Hermes 通过 `ContextVar`（`_SUMMARY_ROUTE_PIN`）给下一次尝试钉入 `DETERMINISTIC_SUMMARY_ROUTE`，绕过摘要模型直接插入确定性兜底摘要，保证会话绝不卡死。<Src {...hermes} p="agent/context_compressor.py" l="93-131" />
-3. **Pi 的跨压缩文件账本**：
-   - 长任务连压三次后，模型最常忘记「我之前读过和改过哪些文件」。Pi 在每次压缩时把上一次 `CompactionEntry.details` 里的 `readFiles` / `modifiedFiles` 合并进来，再扫描本段消息里的工具调用追加进去，确保不管压缩多少轮，文件足迹始终跟着最新检查点走。<Src {...pi} p="packages/coding-agent/src/core/compaction/compaction.ts" l="51-88" />
-
-## 选型与自研决策表：压缩体系怎么配最稳
-
-下面这张表归纳了上面五套源码实践对应的适用边界，便于设计自己的上下文管理器：
-
-| 工程目标 | 推荐组合 | 能做到什么 | 不能做到什么（边界） |
-|---|---|---|---|
-| 尽量延后第一次全量压缩、保住前缀缓存 | DSH 8,192 字符中段裁剪 + `image/offload` + 高水位阈值（80%） | 零模型成本砍掉 50%+ 旧工具与旧截图体积，不触发完整摘要 | 无法压缩纯文本多轮推理本身 |
-| 消除同步压缩的 30–60 秒白屏等待 | OpenCode 提前 60K token + 热缓存余量 >=30 秒后台预摘要 | 主回合到线瞬间切换，同时吃满服务端 KV 前缀缓存折扣 | 对只支持冷启动的短会话或已过缓存期的恢复会话无加速 |
-| 长任务多轮压缩后不丢工作上下文 | Pi `CompactionEntry.details` 累积文件账本 + 保留 16%–20K 原文尾段 | 连续压缩多次仍记得已读/已改文件清单与最近几步精准报错 | 无法替代完整的结构化任务清单或磁盘持久化记忆 |
-| 防止异常摘要把整个会话写坏 | Hermes 拒收 `finish_reason=length` / 拒答 + OpenCode 5 级退化阶梯 | 哪怕对话塞进 50 万 token 垃圾日志，也能安全退化产出有效检查点 | 退化到 `USER_ONLY` 时，早期的工具执行细节不可避免丢失 |
-
-## 回看开篇的四个问题
-
-**1. 五家分别在上下文用到百分之多少时触发 compaction，如何避免「刚算完预算就真溢出」？**
-**从 50% 到 85% 分化明显，防溢出靠「预留输出余量 + 真实 usage 锚定」。** Hermes 默认在有效窗口的 **50%** 触发；DSH 在 **80%** 触发并预留 **65,536 token**；OpenCode 预留 **15%**（下限 **16,000 token**）；Pi 固定预留 **16,384 token**，并以上一条有效助手消息的服务端真实 `usage.totalTokens` 为锚点叠加尾段估算，避免纯字符估算漂移。
-
-**2. 在花钱调摘要模型之前，哪些 Harness 会先做零模型成本的裁剪、占位替换或图片卸载？**
-**DSH、Hermes 和 Codex 都有明确的零模型瘦身路径。** DSH 用 `compaction-tool-result-pruner` 对超 8,192 字符的工具结果裁中段，并用 `image/offload` 卸载最旧的输入图片；Hermes 先用 `ProactivePruneMixin` 把旧终端和委派输出压成短 stub 并降级尾段大输出；Codex 则提供 `compact_token_budget.rs` 跳过摘要直接开启新窗口。
-
-**3. 一次压缩常常卡住用户 30 到 60 秒，OpenCode 和 Codex 是怎么把摘要搬到后台提前算好的？**
-**核心是「提前量 + 热缓存窗口判断」。** OpenCode 在距上限还有 **60,000 token** 时触发后台摘要，且只在最新回复的 **5 分钟 KV 缓存还剩至少 30 秒** 内启动，借热缓存把预填充成本压到最低；Codex 远端 V2 同样通过 `run_background_compaction` 在后台预算替换窗口。
-
-**4. 当连摘要请求自己都超过上下文窗口、或者摘要被 `max_tokens` 腰斩时，各家怎样兜底不把会话写坏？**
-**退化阶梯保成功，质量门禁防脏写。** OpenCode 用 5 级转录退化（原文 → 截工具 2,000 字符 → 删工具 → 仅用户 → 省略）叠 4 步比例收缩，保证摘要请求总能发出去；Hermes 则拒绝落盘 `finish_reason=length` 的半截摘要与安全拒答文本，并在持续超时后切换 `DETERMINISTIC_SUMMARY_ROUTE` 生成确定性兜底摘要。
-
-## 附录
-
-<details>
-<summary>展开看：五家固定提交与源码核对命令</summary>
-<div class="d-body">
-
-| Harness | 仓库 | 固定提交 SHA | 核心压缩源码 |
-|---|---|---|---|
-| Codex | `openai/codex` | `6271f35f527b` | `codex-rs/core/src/compact.rs`, `compact_token_budget.rs`, `compact_remote_v2.rs` |
-| DeepSeek Harness | `deepseek-ai/deepseek-harness` | `2e39e70496aa` | `packages/compaction/compaction-basic/src/config.ts`, `compaction-tool-result-pruner/src/config.ts`, `compaction-image-offload/src/image-offload.ts` |
-| Hermes Agent | `NousResearch/hermes-agent` | `0d5fdd60da58` | `agent/context_compressor.py` |
-| OpenCode | `anomalyco/opencode` | `d33b5783338b` | `packages/core/src/session/compaction.ts` |
-| Pi | `earendil-works/pi` | `653f332b6fe2` | `packages/coding-agent/src/core/compaction/compaction.ts` |
-
-```bash title="核对 OpenCode 后台预压缩与 5 分钟缓存余量常量"
-git show d33b5783338b8b350aafc09f7dc2701eeba52a9a:packages/core/src/session/compaction.ts | sed -n '124,160p'
+```text
+[terminal] ran `npm test` -> exit 1, 812 lines output | last: 3 tests failed
 ```
 
-</div>
-</details>
+命令是什么、成没成功、最后一行说了什么，都还在；几百行过程没了。子 Agent 的长结果也会这样换成一行（<Src {...HER} p="agent/context_compressor.py" l="35-43" />）。
+
+Hermes 还处理了一个容易卡死的情况：最近的消息本来受保护、不压缩，但如果其中恰好有一条巨大的工具输出，受保护的部分自己就能把窗口占满，没有东西可压。所以压力大时，它连受保护区里的大输出也会换成短标记，只把最后 3 条消息原样留下（<Src {...HER} p="agent/context_compressor.py" l="1056-1064" />）。
+
+**Codex：干脆不写摘要。** Codex 有一种按 token 预算的压缩，跳过模型摘要，直接换一个干净的新上下文窗口。它照样走压缩前后的 hook，界面上也照样显示为一次压缩（<Src {...CODEX} p="codex-rs/core/src/compact_token_budget.rs" l="13-76" />）。
+
+## 为什么有人提前在后台写摘要？
+
+因为写一份摘要要 30 到 60 秒。opencode 的源码注释写明了这个时长；等到上下文真满了再写，用户就得干等（<Src {...OC} p="packages/core/src/session/compaction.ts" l="150-155" />）。
+
+要看懂它的做法，先要知道**提示缓存**：服务商会把最近处理过的请求开头缓存一段时间，下一个请求如果开头一字不差，这部分就算得更便宜、也更快。opencode 默认缓存在最后一次使用 5 分钟后过期（<Src {...OC} p="packages/core/src/session/compaction.ts" l="156-159" />）。
+
+opencode 的后台摘要这样运作（<Src {...OC} p="packages/core/src/session/compaction.ts" l="338-386" />）：
+
+<Flow
+  label="opencode 什么时候在后台写摘要"
+  maxWidth={560}
+  nodes={[
+    { id: 'a', label: '每轮回复结束' },
+    { id: 'b', label: '离上限不到 60K？' },
+    { id: 'c', label: '缓存还剩 30 秒以上？', sub: '刚换过模型也算「否」' },
+    { id: 'x', label: '这次不启动', kind: 'bad' },
+    { id: 'd', label: '后台写摘要，先存着', kind: 'key' },
+    { id: 'e', label: '到上限时直接换上', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b' },
+    { from: 'b', to: 'c', label: '是' },
+    { from: 'b', to: 'x', label: '否', kind: 'bad' },
+    { from: 'c', to: 'd', label: '是' },
+    { from: 'c', to: 'x', label: '否', kind: 'bad' },
+    { from: 'd', to: 'e' },
+  ]}
+  caption="趁缓存还热就把摘要写好，但先不用，等真到上限再换上。"
+/>
+
+几个细节：
+
+- **为什么要缓存还热？** 后台摘要读的正是刚刚那次请求的全部内容，缓存还在，这部分就几乎不用重新算。如果用户刚离开二十分钟回来，缓存已经过期，摘要请求会和下一条正常请求同时把整段内容重新写一遍，opencode 就不启动。
+- **为什么写好了先不用？** 现在就换上摘要，上下文的开头就变了，之后每一轮都吃不到缓存。所以摘要只是存着。
+- **存着的摘要过时了怎么办？** 到上限时，如果摘要之后又多出来的对话太长，就丢掉这份，照常重新写（<Src {...OC} p="packages/core/src/session/compaction.ts" l="404-428" />）。
+
+Codex 的远程压缩也有后台运行的入口，压缩后最多保留 64,000 token 的近期消息（<Src {...CODEX} p="codex-rs/core/src/compact_remote_v2.rs" l="78-98" />）。
+
+## 摘要请求自己太长，或写到一半断了，怎么办？
+
+摘要也是一次模型调用，也会失败。最常见的两种：
+
+**一、要总结的内容本身就超过窗口。** opencode 被服务商以"太长"拒绝后，会把目标大小依次降到第一次被拒时的 85%、70%、50%、35% 再试（<Src {...OC} p="packages/core/src/session/compaction.ts" l="672-682" />）。每次怎么缩？它把旧对话按"一条用户消息加上它后面的回复"分成一轮一轮，从最早的一轮开始，逐级缩短（<Src {...OC} p="packages/core/src/session/compaction.ts" l="124-149" />、<Src {...OC} p="packages/core/src/session/compaction.ts" l="726-771" />）：
+
+<Flow
+  label="opencode 缩短一轮旧对话的顺序"
+  dir="RIGHT"
+  nodes={[
+    { id: 'a', label: '原样' },
+    { id: 'b', label: '工具输出截短', sub: '头尾共 2,000 字符' },
+    { id: 'c', label: '去掉工具输出' },
+    { id: 'd', label: '只留用户的话' },
+    { id: 'e', label: '整轮省略', kind: 'bad' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b' }, { from: 'b', to: 'c' }, { from: 'c', to: 'd' }, { from: 'd', to: 'e' },
+  ]}
+  caption="从最早的一轮缩起，直到放得下；最新的一轮可以缩短，但不会被整轮省略。"
+/>
+
+**二、摘要写到一半断了，或者模型拒绝写。** 模型的输出有长度上限，摘要可能写到一半就停了；模型也可能回一句"抱歉，我不能……"。Hermes 遇到这两种情况都不保存这份摘要。注释给出的理由是：半截摘要一旦存下来，会替换掉真实的对话记录，之后每次更新摘要还会在它的基础上继续写（<Src {...HER} p="agent/context_compressor.py" l="180-200" />）。
+
+如果负责写摘要的模型一直卡住，Hermes 会让下一次压缩跳过模型，改用一份不调模型、按规则拼出来的摘要，宁可粗糙也不让会话卡死（<Src {...HER} p="agent/context_compressor.py" l="93-131" />）。
+
+## 压缩好几次以后，Agent 还记得改过哪些文件吗？
+
+摘要会丢细节，连续压几次，丢得更多。"读过哪些文件、改过哪些文件"是最容易丢、又最常用到的信息。
+
+pi 不把这件事交给摘要。每次压缩时，它把上一次压缩记下的已读、已改文件列表拿过来，再扫一遍这段对话里的工具调用，把新文件加进去，一起存进这次的压缩记录（<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="51-88" />）。
+
+举个例子：第一次压缩时记下"读过 `a.ts`，改过 `b.ts`"；第二次压缩时，第一份摘要可能把这句概括没了，但列表是直接合并过来的，`a.ts` 和 `b.ts` 都还在，再加上这段里新改的 `c.ts`。
+
+## 取舍：Pure Agent 选了什么
+
+| 问题 | 各家做法的代价 | Pure Agent 的选择（草案） |
+|---|---|---|
+| 什么时候压缩 | 压得早，缓存失效得勤；压得晚，更依赖后台准备和退路 | 触发线取"窗口减余量"和成本上限中较小的那个；到触发线的约 70% 时开始在后台准备 |
+| 先扔什么 | 每轮都裁旧输出，缓存每轮都失效 | 工具输出在产生时就截短，全文存文件；旧输出成批遮蔽，只在缓存已冷或正好要压缩时做 |
+| 谁来写摘要 | 自己写摘要的请求如果和主请求开头不同，吃不到缓存 | Claude 和 OpenAI 用服务端压缩；其他模型发一个和主请求开头相同的请求，按固定模板写 |
+| 后台准备 | 缓存冷了再做，等于整段重新计费 | 学 opencode：只在缓存还热时做 |
+| 压缩后丢规则 | 摘要会漏掉"怎么做"的要求 | 每次压缩后原样补回用户的明确要求、AGENTS.md、待办和最近改过的文件 |
+| 摘要失败 | 半截摘要会永久替换真实记录 | 压缩后必须比压缩前小；连续压缩太频繁就先大幅遮蔽，再建议开新会话 |
+
+完整的设计讨论见 [DESIGN.md](https://github.com/pixelieee/pure-agent/blob/main/DESIGN.md) 第 3、24、30 节。

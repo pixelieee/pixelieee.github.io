@@ -1,119 +1,128 @@
 ---
-title: "OpenCode 的记忆边界：规则每轮重读，Skill 缓存到重启，压缩前硬切 2,000 字符"
-titleEn: "OpenCode's Memory Boundaries: Live Rules, Cached Skills, and a 2,000-Char Compaction Cut"
-dek: "和 Pi 刚好相反：AGENTS.md 每轮重读磁盘，SKILL.md 正文却在启动时缓存在进程内存里；SQLite 保留原始工具输出，但压缩摘要只收到前 2,000 个 UTF-16 字符。"
-summary: "拆解 OpenCode v1.18.33 的项目规则、SQLite 压缩与 Skill 权限机制，解释为什么改完文件出现规则新、Skill 旧，为什么同名 Skill 会竞态，以及为什么压缩前就丢了尾部步骤。"
-summaryEn: "Trace OpenCode v1.18.33 rules, SQLite compaction and skill permissions: why rules reload live while skills stay cached until restart, why duplicate skill names race, and why compaction slices tool outputs at 2,000 UTF-16 code units."
+title: "同时改了 AGENTS.md 和 SKILL.md，为什么 OpenCode 下一轮只用上了新规则？"
+titleEn: "You Edited AGENTS.md and SKILL.md Together. Why Does OpenCode Only Pick Up the Rules?"
+dek: "因为规则每轮都从磁盘重读，Skill 正文却在启动时就缓存进了内存。顺着这一点，再看压缩怎样切掉长 Skill 的结尾，以及同名 Skill 为什么谁赢看运气。"
+summary: "对照 OpenCode v1.18.33 的源码和实测，讲清楚规则和 Skill 各在什么时候读磁盘，压缩时为什么只留工具输出的前 2,000 个字符，同名 Skill 怎么决出胜负，以及一个 Skill 存在却用不了时该查哪里。"
+summaryEn: "OpenCode rereads rule files on every request but caches skill bodies in memory at startup, so edits to the two take effect at different times. This also covers why compaction keeps only the first 2,000 characters of each tool output, why duplicate skill names resolve at random, and where to look when a skill exists but can't be used."
 date: "2026-11-18"
-updated: "2026-12-07"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "opencode v1.18.33 @ 51ef4be"
 tags:
   - 记忆
   - Skill
+  - 压缩
 ---
 import Src from '../../components/Src.astro';
 import Infer from '../../components/Infer.astro';
-import FigOpenCodeArch from '../../components/FigOpenCodeArch.astro';
-import FigOpenCodeCheckpoint from '../../components/FigOpenCodeCheckpoint.astro';
-import FigOpenCodeMemory from '../../components/FigOpenCodeMemory.astro';
+import Flow from '../../components/fig/Flow.astro';
 
-export const source = { repo: 'anomalyco/opencode', rev: '51ef4be1d3c122f18fefb510dca8d778571f4f18' };
+export const OC = { repo: 'anomalyco/opencode', rev: '51ef4be1d3c122f18fefb510dca8d778571f4f18' };
 
-**一句话结论：** OpenCode 没有统一的内置记忆库，但它的刷新节奏和 Pi 刚好相反——`AGENTS.md` 每轮重读磁盘，`SKILL.md` 正文却缓存在进程内存里直到重启，SQLite 保留原始工具记录，而压缩器只拿工具输出的前 2,000 个 UTF-16 字符写摘要。<Src {...source} p="packages/opencode/src/session/prompt.ts" l="1255-1285" /> <Src {...source} p="packages/opencode/src/session/compaction.ts" l="50-79" />
+**先说结论：** 两份文件读磁盘的时机不一样。`AGENTS.md` 在每次发请求前都重新读一遍，改完下一轮就生效；`SKILL.md` 的正文在进程启动时就连同索引一起缓存进内存，不重启，调用 Skill 拿到的永远是旧版。OpenCode 也没有自动记忆，能跨会话留下来的，只有你写进磁盘、它又能找到的文件。
 
-读完这篇，你能搞清四件事：
+这篇按这个顺序讲：
 
-1. 同一个会话中途同时改了 `AGENTS.md` 和 `SKILL.md`：为什么下一轮立刻看到**新版规则**，调用 `skill` 却还返回**旧版正文**？
-2. 一次完整的 Skill 读取经过压缩和进程重启后，为什么尾部步骤消失了，SQLite 数据库里却还能查到原文？
-3. 为什么两个目录里放了同名 Skill，8 次冷启动会随机命中不同文件，甚至让重启后的同一次请求混进两个来源？
-4. 一个 Skill 明明存在磁盘上却用不了，到底卡在**发现、清单展示、还是权限审批**哪一道门？
+- OpenCode 把要记住的东西放在哪几个地方；
+- 为什么规则是新的、Skill 是旧的；
+- 压缩之后，长 Skill 的结尾去了哪；
+- 两个同名 Skill 谁说了算，一个 Skill 存在却用不了该查哪；
+- 它会不会自己越用越好用，以及 Pure Agent 的选择。
 
-本文固定 **v1.18.33**（提交 `51ef4be`），所有实验均由正式版 `opencode run` / `opencode serve` 搭配本地回环 HTTP 服务实测完成。
+## OpenCode 把要记住的东西放在哪？
 
-## 一张图看懂：和 Pi 刚好相反的设计
+每次发请求前，OpenCode 把三样东西拼在一起：最新的项目规则和 Skill 清单放进 system 消息，从数据库读出的历史放进对话消息（<Src {...OC} p="packages/opencode/src/session/prompt.ts" l="1255-1285" />）。
 
-OpenCode 运行循环在每次发请求前，都会把三种信息拼到一起：最新项目规则与按权限过滤的 Skill 清单进 `system`，从 SQLite 读出并经过压缩/清理过滤的历史进 `messages`。<Src {...source} p="packages/opencode/src/session/prompt.ts" l="1089-1099" /> <Src {...source} p="packages/opencode/src/session/prompt.ts" l="1255-1285" />
+| 放什么 | 存在哪 | 什么时候读磁盘 |
+|---|---|---|
+| 项目规则 | `AGENTS.md`，全局配置目录和仓库里各一层 | 每次请求前重读 |
+| Skill | `SKILL.md`，解析后连正文一起存进内存 | 只在进程启动时扫一次 |
+| 会话历史 | 本地 SQLite 的 `session`、`message`、`part` 三张表 | 按会话 ID 读出，再按压缩结果过滤 |
 
-<FigOpenCodeArch />
+会话历史默认不跨会话。新开一个会话不会带上旧消息，只有用 `--session` 指定或续接最近的会话，才会按同一个会话 ID 读回历史（<Src {...OC} p="packages/core/src/session/sql.ts" l="22-36" />、<Src {...OC} p="packages/opencode/src/cli/cmd/run.ts" l="452-528" />）。
 
-| 通道 | 存在哪里 | 何时读磁盘 | 修改后何时生效 |
-|---|---|---|---|
-| **项目规则**（`AGENTS.md`） | 全局配置目录、仓库祖先目录、`read` 触发的子目录 | **每次普通请求重读** | 改完保存，下一轮立刻生效 |
-| **Skill**（`SKILL.md`） | 进程内存的实例注册表（含正文 `content`） | **进程启动时一次性扫描解析** | 必须重启进程/服务才能读到新版 |
-| **会话历史**（SQLite） | `session` / `message` / `part` 三张表 | 按 `session_id` 查询并套用过滤规则 | 原文一直在库里；模型只看到最新摘要与保留尾段 |
+## 为什么规则是新的、Skill 是旧的？
 
-如果刚读过 [Pi 的笔记](/notes/pi-memory-skills/)，会一眼发现两者的镜像反差：**Pi 缓存规则、现读 Skill 正文；OpenCode 现读规则、缓存 Skill 正文。**
+规则加载器每轮都重新读文件（<Src {...OC} p="packages/opencode/src/session/instruction.ts" l="155-168" />）。Skill 不一样：启动时扫描到的每个 `SKILL.md` 都被解析，正文存进内存里的注册表；模型调用 `skill` 工具时，返回的是注册表里那份正文（<Src {...OC} p="packages/opencode/src/skill/index.ts" l="273-299" />、<Src {...OC} p="packages/opencode/src/tool/skill.ts" l="45-54" />）。
 
-## 项目规则：每轮重读，读文件还会顺路补子目录
+<Flow
+  label="会话中途改了两份文件，各自什么时候生效"
+  groups={[{ id: 'r', label: 'AGENTS.md（规则）' }, { id: 's', label: 'SKILL.md（正文）' }]}
+  nodes={[
+    { id: 'r1', group: 'r', label: '会话中途改成 V2' },
+    { id: 'r2', group: 'r', label: '下一轮请求前重读', kind: 'key' },
+    { id: 'r3', group: 'r', label: '模型看到 V2', kind: 'end' },
+    { id: 's1', group: 's', label: '会话中途改成 V2' },
+    { id: 's2', group: 's', label: '内存里还是 V1', sub: '启动时就缓存了', kind: 'key' },
+    { id: 's3', group: 's', label: '重启进程后才是 V2', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'r1', to: 'r2' }, { from: 'r2', to: 'r3' },
+    { from: 's1', to: 's2' }, { from: 's2', to: 's3' },
+  ]}
+  caption="同一次修改，规则下一轮就生效，Skill 正文要等进程重启。"
+/>
 
-OpenCode 找规则分全局和项目两层，行为藏着两个容易看错的细节：
+在一个运行中的服务里连续调用同一个 Skill，结果是这样的：
 
-- **遇到首个命中的文件名就跳出文件名循环，但同一文件名会一路向上收集。** 全局先找配置目录的 `AGENTS.md`（兼容 `~/.claude/CLAUDE.md`）；项目层按顺序试 `AGENTS.md` → `CLAUDE.md` → 旧式 `CONTEXT.md`。一旦在工作目录到仓库根之间找到任意 `AGENTS.md`，就会把这条路径上**所有的 `AGENTS.md` 都收进来**，同时跳过后面的 `CLAUDE.md` 查找。<Src {...source} p="packages/opencode/src/session/instruction.ts" l="60-68" /> <Src {...source} p="packages/opencode/src/session/instruction.ts" l="110-150" /> <Src {...source} p="packages/core/src/fs-util.ts" l="154-166" />
-- **用 `read` 打开子目录文件时，会动态补加载附近规则。** 从仓库根启动会话时，深层子包的 `AGENTS.md` 最初并不在 `system` 里；直到模型调用 `read` 读了那个子包里的代码，工具会顺着文件路径向上找尚未加载的规则并附在结果里（跳过已在 `system`、历史或本条消息里认领过的）。配置里的 `instructions` 还能直接指定额外文件、glob 或 URL。<Src {...source} p="packages/opencode/src/tool/read.ts" l="294-314" /> <Src {...source} p="packages/opencode/src/session/instruction.ts" l="179-220" /> <Src {...source} p="packages/web/src/content/docs/rules.mdx" l="109-131" />
+| 时刻 | system 里的规则 | `skill` 返回的正文 |
+|---|---|---|
+| 改文件之前 | V1 | V1 |
+| 两份文件都改成 V2，再调一次 | V2 | V1 |
+| 重启服务，用同一个会话 ID 继续 | V2 | V2 |
 
-因为规则加载器在每轮构造请求前都会重新读盘，在同一会话里改完 `AGENTS.md` 和 `SKILL.md` 再调用，实测立刻呈现出「规则变新、Skill 仍是旧版」：
+如果你读过 [Pi 的笔记](/notes/pi-memory-skills/)，会发现两家正好相反：Pi 缓存规则、每次现读 Skill 正文；OpenCode 每次现读规则、缓存 Skill 正文。
 
-```text title="同一会话连续调用唯一技能 revision · system 规则 / 新返回 Skill 正文"
-编辑前，运行中的服务                 V1 / V1
-同时把两份文件改成 V2，再次调用      V2 / V1
-重启服务并用同一 session ID 续聊     V2 / V2
-```
-<Src {...source} p="packages/opencode/src/session/instruction.ts" l="155-168" /> <Src {...source} p="packages/opencode/src/skill/index.ts" l="273-299" /> <Src {...source} p="packages/opencode/src/tool/skill.ts" l="45-54" />
+规则从哪些地方找，有两个细节容易看错：
 
-## SQLite 与压缩：库里留原文，但摘要前硬切 2,000 字符
+- **找到 `AGENTS.md` 就不再看 `CLAUDE.md`。** 项目层按 `AGENTS.md`、`CLAUDE.md`、旧式 `CONTEXT.md` 的顺序试。只要当前目录到仓库根之间有任何一个 `AGENTS.md`，就把这条路上所有的 `AGENTS.md` 都收进来，`CLAUDE.md` 不再读（<Src {...OC} p="packages/opencode/src/session/instruction.ts" l="110-150" />）。
+- **读子目录里的文件时，顺手补上那里的规则。** 从仓库根启动时，深层子包的 `AGENTS.md` 一开始不在 system 里；等模型用 `read` 打开那个子包里的文件，工具会沿路径往上找还没加载的规则，附在读取结果后面（<Src {...OC} p="packages/opencode/src/tool/read.ts" l="294-314" />、<Src {...OC} p="packages/opencode/src/session/instruction.ts" l="179-220" />）。
 
-OpenCode 把会话拆成 `session`、`message`、`part` 三张 SQLite 表，事件投影器负责落库；新开会话不共享旧消息，只有传 `--session` 或续接最近顶层会话时才按同一个 `session_id` 加载历史。<Src {...source} p="packages/core/src/session/sql.ts" l="22-36" /> <Src {...source} p="packages/core/src/session/sql.ts" l="68-98" /> <Src {...source} p="packages/opencode/src/cli/cmd/run.ts" l="452-528" />
+## 压缩之后，长 Skill 的结尾去了哪？
 
-上下文变长时，OpenCode 有两套截然不同的瘦身机制，**都不会擦除 SQLite 里的原始字符串**：
+对话太长时，OpenCode 有两种瘦身办法。两种都不会删 SQLite 里的原文，区别在于模型还能看到多少。
 
-1. **工具输出清理（`prune`）——保护 `skill`，只打时间戳。** 从新往旧扫描已完成的工具输出，保留最近约 **40,000** token 的保护区且跳过 `skill` 工具；当更早的可清理输出超过 **20,000** token 时，给对应 part 写上 `state.time.compacted`。之后发给模型时，转换器看到这个时间戳就输出 `[Old tool result content cleared]`，数据库里的原文本身一字未删。<Src {...source} p="packages/opencode/src/session/compaction.ts" l="28-33" /> <Src {...source} p="packages/opencode/src/session/compaction.ts" l="271-315" /> <Src {...source} p="packages/opencode/src/session/message-v2.ts" l="290-302" />
-2. **会话压缩（`compaction`）——不保护 `skill`，进摘要前直接按 2,000 字符硬切。** 自动阈值超限或手动调用 `/session/{id}/summarize` 时，OpenCode 把旧历史序列化后交给 compaction agent 写摘要，并把保留近期原文的起点记在 `tail_start_id`。但序列化工具输出时，**所有工具一律按前 2,000 个 UTF-16 代码单元硬截断**：
+**第一种是清理旧工具输出（prune）。** 从新往旧数，最近约 40,000 token 的工具输出不动，`skill` 工具的输出也不动；更早的可清理输出超过 20,000 token 时，给它们打上一个「已清理」的时间戳。之后发给模型时，这些输出变成一行 `[Old tool result content cleared]`，数据库里的原文还在（<Src {...OC} p="packages/opencode/src/session/compaction.ts" l="271-315" />、<Src {...OC} p="packages/opencode/src/session/message-v2.ts" l="290-302" />）。
 
-```ts title="packages/opencode/src/session/compaction.ts · 51–52, 76–79"
+**第二种是会话压缩（compaction）。** 把旧历史整理成文字，交给一个专门写摘要的 Agent，再记下从哪条消息开始保留原文（`tail_start_id`）。问题出在整理这一步：每段工具输出都只取前 2,000 个字符，后面接一行 `[truncated]`，`skill` 也不例外（<Src {...OC} p="packages/opencode/src/session/compaction.ts" l="50-85" />）：
+
+```ts title="packages/opencode/src/session/compaction.ts · 51–52"
 const truncate = (value: string) =>
   value.length <= TOOL_OUTPUT_MAX_CHARS ? value : `${value.slice(0, TOOL_OUTPUT_MAX_CHARS)}\n[truncated]`
-
-const output = part.state.time.compacted
-  ? "[Old tool result content cleared]"
-  : truncate([part.state.output, ...attachments].join("\n"))
-return [call, `[Tool result]: ${output}`]
 ```
-<Src {...source} p="packages/opencode/src/session/compaction.ts" l="50-85" />
 
-用正式版程序实测一份首尾带 `HEAD_CHECKPOINT_PROBE` 与 `TAIL_CHECKPOINT_PROBE`（中间填 2,500 个 `x`）的发布 Skill，设 `tail_turns: 1` 手动压缩后重启续聊，结果把三层视图彻底拉开：
+实测：一个 Skill 的正文开头写 `HEAD_CHECKPOINT_PROBE`，结尾写 `TAIL_CHECKPOINT_PROBE`，中间填 2,500 个 `x`。调用一次，手动压缩，再重启续聊（[实测脚本](/experiments/opencode-checkpoint.py)）：
 
-<FigOpenCodeCheckpoint />
+<Flow
+  label="一份长 Skill 输出在压缩前后的去向"
+  maxWidth={560}
+  nodes={[
+    { id: 'a', label: 'Skill 输出 2,894 字符', sub: '首尾各有一个标记' },
+    { id: 'b', label: 'SQLite：完整保存', sub: '首尾标记都在', kind: 'end' },
+    { id: 'c', label: '压缩器只取前 2,000 字符', kind: 'key' },
+    { id: 'd', label: '摘要里没有结尾', sub: '结尾标记在第 2,574 位', kind: 'bad' },
+    { id: 'e', label: '重启后模型只看到摘要', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b', label: '落库' },
+    { from: 'a', to: 'c', label: '压缩' },
+    { from: 'c', to: 'd' },
+    { from: 'd', to: 'e' },
+  ]}
+  caption="原文一直在库里，但写摘要的模型从来没见过结尾。"
+/>
 
-- **普通调用**收到全部 2,894 字符，首尾标记都在；
-- **压缩输入**在 `<skill_content>` 算起满 2,000 字符处直接截断并拼接 `[truncated]`，偏移 2,574 处的 `TAIL` **压根没进过摘要模型**；
-- **重启续聊**后，模型只收到 `What did we do so far?` → 摘要 `STUB_CHECKPOINT` → `tail_start_id` 指到的 `TURN_KEEP` → `OK` → `TURN_RESTART`，旧工具消息已退出上下文；
-- **直接查 SQLite**（`part.data.state.output`），`HEAD`（位置 50）和 `TAIL`（位置 2,575）完好如初。<Src {...source} p="packages/opencode/src/session/message-v2.ts" l="525-575" />
+所以一个长 Skill，如果最重要的检查步骤写在末尾，压缩之后模型就忘了，而且是在写摘要之前就丢了。<Infer /> 长 Skill 的关键步骤最好放在前面，或者拆成几个短文件。
 
-另外两个容易踩中的压缩边界：
-- **整段都装得下时，手动压缩反而什么原文都不留。** `preserve_recent_tokens` 默认取可用输入预算的 1/4（夹在 2,000～15,000 token）；如果从新往旧算下来整段历史都装得下、选出的切点为 0，代码会走「整段进摘要、不设保留边界」的分支。<Src {...source} p="packages/opencode/src/session/compaction.ts" l="115-161" /> <Src {...source} p="packages/opencode/src/session/compaction.ts" l="223-268" />
-- **摘要失败不会替换历史。** 只有已完成且无错的摘要才能在恢复时截断历史；若摘要调用本身超限报错，磁盘上虽有 `summary: true` 消息，下次恢复仍不会拿它当有效断点。<Src {...source} p="packages/opencode/src/session/compaction.ts" l="358-391" /> <Src {...source} p="packages/opencode/src/session/message-v2.ts" l="525-546" />
+还有两个边界：
 
-## Skill 三道门：发现、展示、审批，外加并发竞态
+- **历史全都装得下时，手动压缩反而一条原文都不留。** 保留原文的预算默认是可用输入的四分之一，限制在 2,000 到 15,000 token 之间。如果整段历史都在预算内，切点算出来是 0，代码就把整段都送进摘要，不留尾巴（<Src {...OC} p="packages/opencode/src/session/compaction.ts" l="115-161" />、<Src {...OC} p="packages/opencode/src/session/compaction.ts" l="223-268" />）。
+- **摘要失败不会替换历史。** 只有写成功、没报错的摘要，才会在恢复会话时用来截断历史（<Src {...OC} p="packages/opencode/src/session/compaction.ts" l="358-391" />）。
 
-排查 OpenCode 里一个 Skill 为什么「找不到」或「读不出」，要分清三道互相独立的门：
+## 两个同名 Skill，谁说了算？
 
-1. **发现门（启动扫描 + 内存缓存正文）**：扫描用户与仓库的 `.claude/skills`、`.agents/skills`、配置目录的 `skill/` 或 `skills/`，以及 `skills.paths` / `skills.urls`；解析 frontmatter 后连同**正文 `content`** 一起写进实例注册表（先登记内置技能 `customize-opencode`，所以磁盘同名文件可覆盖它）。缺少 `description` 不会被解析器拒收，照样进注册表。<Src {...source} p="packages/opencode/src/skill/index.ts" l="105-139" /> <Src {...source} p="packages/opencode/src/skill/index.ts" l="258-285" />
-2. **展示门（`<available_skills>` 在 `system` 里，不在工具描述里）**：生成清单时，`Skill.available(agent)` 过滤掉权限为 `deny` 的项并省略没写 `description` 的项（`ask` 仍展示）；清单实际插在 **`system` 消息**里，`skill` 工具说明只让模型去 `system` 里看名字（若整个 `skill` 工具被禁，整段清单省略）。<Src {...source} p="packages/opencode/src/skill/index.ts" l="310-337" /> <Src {...source} p="packages/opencode/src/session/system.ts" l="107-118" /> <Src {...source} p="packages/opencode/src/tool/skill.txt" l="1-5" />
-3. **执行审批门（调用时才触发 `ctx.ask`）**：工具按名字查内存注册表，再跑权限判定（取最后一条同时匹配工具与模式的规则）。获准后返回 `info.content`、基目录和**最多 10 条**辅助文件路径（只列路径，不执行脚本也不读文件内容）。<Src {...source} p="packages/opencode/src/tool/skill.ts" l="21-65" /> <Src {...source} p="packages/opencode/src/permission/index.ts" l="67-101" />
-
-用正式程序实测同一份 `release` 技能在三种权限下的表现：
-
-| 策略 | `system` 清单里有没有 | 调用 `skill("release")` 实际结果 |
-|---|---|---|
-| `allow`（普通 agent） | 列出 `release` | 直接返回完整正文与辅助文件列表 |
-| `deny`（`reviewer`） | 不列出 `release` | `skill` 工具仍在定义里，点名调用直接返回权限拒绝，无正文 |
-| `ask`（`approver`） | 列出 `release` | 挂起待批请求；回复 `once` 只放行这一次，同会话再调会生成新的审批 ID |
-
-### 同名 Skill 为什么会随机赢？——无界并发覆写
-
-当两个目录里出现同名的 `SKILL.md`（比如都声明 `name: probe`），扫描收集完路径后，加载器用**无界并发**逐个解析并直接往同一个键 `state.skills[md.data.name]` 赋值——**谁最后解析完、谁就覆盖前面的人**：
+谁最后解析完谁说了算，而这取决于运气。启动时 OpenCode 把找到的所有 `SKILL.md` 同时解析，不限并发数，每解析完一个就按名字写进同一个表，后写的覆盖先写的（<Src {...OC} p="packages/opencode/src/skill/index.ts" l="235-245" />）：
 
 ```ts title="packages/opencode/src/skill/index.ts · 240–243"
 yield* Effect.forEach(discovered.matches, (match) => add(state, match, events), {
@@ -121,89 +130,42 @@ yield* Effect.forEach(discovered.matches, (match) => add(state, match, events), 
   discard: true,
 })
 ```
-<Src {...source} p="packages/opencode/src/skill/index.ts" l="123-139" /> <Src {...source} p="packages/opencode/src/skill/index.ts" l="235-245" />
 
-在 Windows 正式版上用 `opencode debug skill` 连跑 8 次冷启动，`probe` **7 次命中 `BODY_EXTRA_MARKER`、1 次命中 `BODY_REPO_MARKER`**（另一组隔离复跑 8 次全中 `BODY_EXTRA_MARKER`）。这意味着**在这个版本里不存在可靠的目录覆盖优先级**；更隐蔽的是，重开进程续接同一个会话时，SQLite 保留的旧 `tool` 结果和新进程刚拼出的 `system` 清单，会在**同一次请求里指向两个不同的文件**：
+在两个目录里各放一个叫 `probe` 的 Skill，在 Windows 上冷启动 8 次：7 次用的是其中一份，1 次用的是另一份（[实测脚本](/experiments/opencode-skill-roots.py)）。也就是说，这个版本里没有「项目目录覆盖全局目录」这样可靠的优先级。
 
-<FigOpenCodeMemory />
+更隐蔽的情况出在续接旧会话时：历史里留着上次 `skill` 返回的那份正文，重启后的新进程却可能选中了另一份。同一次请求里，就混进了两个来源。
 
-## 哪些变化能跨会话留下来
+## 一个 Skill 存在却用不了，该查哪？
 
-OpenCode 没有回合结束后的自动复盘器，不会因为某个 Skill 跑成功了就自动改写 `SKILL.md`。能跨会话留存的路径只有三条：
+按顺序查三道门：
 
-1. **明确写回可发现的磁盘文件**：`/init` 命令模板引导模型阅读仓库并更新项目根 `AGENTS.md`，普通编辑工具也能按要求把流程写成 `SKILL.md`。<Src {...source} p="packages/opencode/src/command/template/initialize.txt" l="33-66" /> <Src {...source} p="packages/opencode/src/tool/registry.ts" l="211-246" />
-2. **特定模型分支的提示词记忆（非全局默认）**：无自定义提示词且命中某些模型名时，OpenCode 会走 `PROMPT_BEAST` 模板，指示模型在用户要求记住某事时写 `.github/instructions/memory.instruction.md`——但默认规则加载器根本不扫这个路径，不能当成通用的跨会话记忆保证。<Src {...source} p="packages/opencode/src/session/llm/request.ts" l="53-67" /> <Src {...source} p="packages/opencode/src/session/prompt/beast.txt" l="114-134" />
-3. **插件钩子**：`experimental.session.compacting` 允许插件在压缩时注入额外上下文或替换摘要提示词；但真正的长期记忆写入、去重和技能演进要由插件自己实现。<Src {...source} p="packages/plugin/src/index.ts" l="291-316" /> <Src {...source} p="packages/web/src/content/docs/plugins.mdx" l="350-389" />
+1. **扫到了吗？** OpenCode 扫描用户和仓库里的 `.claude/skills`、`.agents/skills`，配置目录下的 `skill/` 或 `skills/`，以及配置项 `skills.paths`、`skills.urls` 列出的位置。没写 `description` 的文件也会被收进来（<Src {...OC} p="packages/opencode/src/skill/index.ts" l="105-139" />）。
+2. **进清单了吗？** 官方文档说清单写在 `skill` 工具的说明里（<Src {...OC} p="packages/web/src/content/docs/skills.mdx" l="103-124" />），实际上它在 system 消息里。权限设为 `deny` 的、没写 `description` 的，都不会出现在清单里（<Src {...OC} p="packages/opencode/src/skill/index.ts" l="310-337" />、<Src {...OC} p="packages/opencode/src/session/system.ts" l="107-118" />）。
+3. **调用时放行了吗？** 权限在调用时才检查。放行后返回正文、所在目录，以及最多 10 个附带文件的路径；只列路径，不读内容（<Src {...OC} p="packages/opencode/src/tool/skill.ts" l="21-65" />）。
 
-## 踩坑清单与文档差异
+同一个 `release` Skill 在三种权限下的表现（[实测脚本](/experiments/opencode-checkpoint.py)）：
 
-### 实战中最容易踩的 4 个坑
-
-<Infer /> 以下基于源码与实测结果做出的工程判断：
-
-1. **改完 `SKILL.md` 看到新规则就以为 Skill 也刷新了**：`AGENTS.md` 每轮现读、Skill 正文缓存到重启，在运行中的服务里会稳定出现「规则 V2 + Skill V1」。
-2. **长 Skill 经过压缩必丢尾段**：`prune` 保护了 `skill`，但真正压缩时 `truncate()` 按 2,000 个 UTF-16 字符一刀切（含 `<skill_content>` 封装），重要收尾检查放末尾极易在进摘要前就被切掉。
-3. **同名 Skill 千万别指望「项目覆盖全局」**：无界并发解析导致后完成者覆写先完成者，跨目录重名会随机抖动，恢复会话时甚至前后不一致。
-4. **手动压缩在上下文很宽裕时可能清空全部近期原文**：整段历史都装进 `preserve_recent_tokens` 时切点为 0，反而不会设 `tail_start_id` 保留尾段。
-
-### 文档与代码不一致的地方
-
-| 主题 | 官方文档怎么写 | 代码与实测实际怎么做 |
+| 权限 | 清单里有没有 | 调用 `skill("release")` |
 |---|---|---|
-| `<available_skills>` 放哪 | 指南把可用技能清单描述为 `skill` 工具说明的一部分 <Src {...source} p="packages/web/src/content/docs/skills.mdx" l="103-124" /> | 实际插在 **`system` 消息**里，`skill` 工具说明只提示模型去那里找名字 <Src {...source} p="packages/opencode/src/session/system.ts" l="107-118" /> <Src {...source} p="packages/opencode/src/tool/skill.txt" l="1-5" /> |
-| 缺少 `description` 怎样处理 | 指南要求填写 `description` <Src {...source} p="packages/web/src/content/docs/skills.mdx" l="35-44" /> | 解析器不会拒收无说明的文件（`debug skill` 仍能看到），只是格式化清单时将它隐藏 <Src {...source} p="packages/opencode/src/skill/index.ts" l="123-139" /> <Src {...source} p="packages/opencode/src/skill/index.ts" l="310-337" /> |
+| `allow` | 有 | 直接返回正文和附带文件列表 |
+| `deny` | 没有 | 工具还在，但点名调用会被拒绝 |
+| `ask` | 有 | 等用户批准；只批这一次的话，下次调用还要再批 |
 
-## 回看开篇的四个问题
+## 它会自己越用越好用吗？
 
-**1. 同一个会话中途同时改了 `AGENTS.md` 和 `SKILL.md`，为什么下一轮立刻看到新版规则，调用 `skill` 却还返回旧版正文？**
-因为 OpenCode 的刷新逻辑刚好和 Pi 反过来：每发一次请求前，它都会重新去磁盘读一遍 `AGENTS.md`，所以改完规则立刻生效；但所有 Skill 早在进程第一次扫描时就把正文一起缓存进内存了，不重启进程，调多少次 `skill` 拿到的都是内存里的旧版。
+不会自己变。OpenCode 没有在每轮结束后复盘、改写文件的组件。能跨会话留下来的只有三条路：
 
-**2. 一次完整的 Skill 读取经过压缩和进程重启后，为什么尾部步骤消失了，SQLite 数据库里却还能查到原文？**
-OpenCode 存在 SQLite 里的原始工具记录一直都在，从不会被删改。问题出在压缩写摘要之前——压缩器只截取旧工具输出的前 2,000 个字符当素材，Skill 末尾的步骤压根没进摘要；重启进程后对话沿着这份摘要继续往下聊，模型自然就再也看不到被截掉的尾巴了。
+- **写进磁盘文件。** `/init` 命令让模型读一遍仓库，更新根目录的 `AGENTS.md`（<Src {...OC} p="packages/opencode/src/command/template/initialize.txt" l="33-66" />）；你也可以让它用普通编辑工具把流程写成 `SKILL.md`。
+- **某些模型专用的提示词。** 没有自定义提示词、又命中某些模型名时，OpenCode 用一份叫 beast 的提示词，让模型在你要求记住某事时写 `.github/instructions/memory.instruction.md`。但默认的规则加载器不读这个路径，所以它不算可靠的跨会话记忆（<Src {...OC} p="packages/opencode/src/session/llm/request.ts" l="53-67" />、<Src {...OC} p="packages/opencode/src/session/prompt/beast.txt" l="114-134" />）。
+- **插件。** 插件可以在压缩时插入额外内容或换掉写摘要的提示词（<Src {...OC} p="packages/plugin/src/index.ts" l="291-316" />）；真正的长期记忆，要插件自己实现。
 
-**3. 为什么两个目录里放了同名 Skill，8 次冷启动会随机命中不同文件，甚至让重启后的同一次请求混进两个来源？**
-因为 OpenCode 扫描多个目录时是并发同时读的，谁最后读完、谁就覆盖前面那一份，结果全看当时磁盘 I/O 谁慢半拍。恢复旧会话时，聊天记录里留着上次调用的那一份正文，而重启后的新进程可能又碰巧命中了另一个目录，于是同一次请求里就同时混进了两份来源。
+## 取舍：Pure Agent 选了什么
 
-**4. 一个 Skill 明明存在磁盘上却用不了，到底卡在发现、清单展示还是权限审批哪一道门？**
-按顺序排三道门就行：先看它有没有被扫描到（目录不对、外置路径开关没开）；再看它有没有进系统提示里的 Skill 清单（缺少 `description` 虽能被扫描到，但会被清单隐藏）；最后查权限配置，看这个名字是不是被设成了直接拒绝（`deny`）或卡在等待确认（`ask`）。
+| 问题 | OpenCode 的做法和代价 | Pure Agent 选了什么 |
+|---|---|---|
+| 规则文件 | 每轮重读，改完就生效；但 system 内容会跟着变 | `AGENTS.md`（没有就读 `CLAUDE.md`）从仓库根拼到当前目录，放在 system prompt 之后，不破坏前缀缓存（服务端对请求开头相同部分的缓存） |
+| Skill 正文 | 启动时缓存，改了要重启；同名时谁赢看运气 | 只把名字和简介放进提示词，正文用到时再读 |
+| 长期记忆 | 没有，靠写文件或插件 | 可选的 `memory` 工具写 `MEMORY.md`，注入的索引约 2k token 以内，整个会话里不变 |
+| 自动改进 | 没有 | 记忆条目可以自动写；Skill 和规则的改动要先在留出的评测集上变好 |
 
-<details>
-<summary>展开看：实验复现脚本（checkpoint / 同名竞态）与 SQLite 原文查验命令</summary>
-<div class="d-body">
-
-准备 Python 3.10+、Git 和 OpenCode `v1.18.33` 可执行文件，两套脚本都使用本地回环服务，无需模型密钥，运行后会打印临时目录供核对原始 `requests.json` 与 SQLite 数据库：
-
-- **压缩截断 + 重启 + `allow`/`deny`/`ask` 权限实测**：[下载 opencode-checkpoint.py](/experiments/opencode-checkpoint.py)
-
-```sh title="复现压缩与权限实验"
-python opencode-checkpoint.py
-```
-
-绑定脚本打印的 `:session_id`，可直接核对 SQLite 里未删减的工具原文（本次返回 `head = 50`、`tail = 2575`）：
-
-```sql title="SQLite · part.data"
-SELECT instr(json_extract(data, '$.state.output'), 'HEAD_CHECKPOINT_PROBE') AS head,
-       instr(json_extract(data, '$.state.output'), 'TAIL_CHECKPOINT_PROBE') AS tail
-FROM part
-WHERE session_id = :session_id
-  AND json_extract(data, '$.tool') = 'skill';
-```
-
-- **同名 Skill 8 次冷启动竞态实验**（隔离继承的 `OPENCODE_*` 环境变量）：[下载 opencode-skill-roots.py](/experiments/opencode-skill-roots.py)
-
-```sh title="复现同名竞态实验"
-python opencode-skill-roots.py
-```
-
-</div>
-</details>
-
-### 同系列对照
-
-| Agent | 和 OpenCode 对照着看什么 |
-|---|---|
-| [Pi](/notes/pi-memory-skills/) | 镜像反差：Pi 缓存 `AGENTS.md`、现读 Skill 正文、无专用 `skill` 工具；OpenCode 刚好完全反过来 |
-| [Hermes Agent](/notes/hermes-memory-skills/) | Hermes 的后台复盘会主动修订受管 Skill；OpenCode 无自动演进，清单变化既可能是改文件也可能是同名竞态换了赢家 |
-| [DeepSeek Harness](/notes/dsh-memory-skills/) | 同样保留底层事件/记录原文，对比 dsh 的 `surface` 遮蔽层与压缩后重发 Skill 清单 |
-| [Codex CLI](/notes/codex-memory-skills/) | Codex 用两阶段后台流水线从旧会话提炼跨会话全局记忆，OpenCode 默认不做跨会话自动提炼 |
-| [Claude Code](/notes/claude-code-memory-skills/) | 同样兼容 `CLAUDE.md` 与 Skill，对比自动记忆索引 `MEMORY.md` 写入后的生效边界 |
+完整的设计讨论见 [DESIGN.md](https://github.com/pixelieee/pure-agent/blob/main/DESIGN.md) 第 4、14、28 节。
