@@ -1,0 +1,123 @@
+---
+title: "Copilot CLI 换个模型，改文件的工具也跟着换吗？"
+titleEn: "Does Copilot CLI Switch Its File-Editing Tool When You Switch Models?"
+dek: "GitHub Copilot CLI 不开源：从文档和更新日志里，能拼出它给模型哪些工具、改文件和跑命令怎么做，以及哪些还没人说清楚。"
+summary: "会：OpenAI Codex 系列模型用 apply_patch 写补丁，其他模型用 edit 替换文字。这篇从官方文档和更新日志讲 Copilot CLI 的读、改、跑、搜四类工具，并标出哪些细节没有公开。"
+summaryEn: "Yes: OpenAI Codex models write patches with apply_patch, other models replace text with edit. From the docs and the changelog, this covers how Copilot CLI reads, edits, runs and searches, and marks what is not documented."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "npm @github/copilot@1.0.124 · docs fetched 2026-12-10"
+tags:
+  - 工具
+  - 闭源
+---
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+
+**先说结论：** 会换。文档说 `apply_patch` 是 "used by some models instead of `edit`/`create`"（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)）。它在 0.0.366 加入时，就是给 OpenAI Codex 系列模型用的（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L6183)）。其他模型用 `edit` 替换一段文字，用 `create` 新建文件。
+
+这篇按这个顺序讲：
+
+- 两条改文件的路各自修过什么；
+- 默认给模型哪些工具；
+- 命令怎么跑，为什么不再用伪终端；
+- 输出太长、搜索、已知问题，最后是取舍。
+
+先交代来源。Copilot CLI 不开源，公开仓库里只放更新日志等文件，最新一版是 1.0.124（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1)）。所以下面的事实来自文档和更新日志，工具的参数结构大多没有公开。
+
+## 两条改文件的路，各修过什么？
+
+<Flow
+  label="Copilot CLI 按模型选改文件的工具"
+  groups={[{ id: 'c', label: 'OpenAI Codex 系列' }, { id: 'o', label: '其他模型' }]}
+  nodes={[
+    { id: 'c1', group: 'c', label: '模型写一份补丁', sub: 'apply_patch' },
+    { id: 'c2', group: 'c', label: '工具应用补丁', kind: 'end' },
+    { id: 'o1', group: 'o', label: '模型给原文和新文字', sub: 'edit / create' },
+    { id: 'o2', group: 'o', label: '工具替换文字', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'c1', to: 'c2' },
+    { from: 'o1', to: 'o2' },
+  ]}
+  caption="同一个 CLI，换了模型，改文件的格式也跟着换。"
+/>
+
+更新日志里能看到两条路分别修了换行符和 BOM：
+
+- 1.0.107：`apply_patch` 在混用 LF 和 CRLF 的文件里，保留每一行没改的换行符（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L2061)）。同一版里，`create` 和 `apply_patch` 新建的文件按仓库声明的换行符来写（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1835)）。
+- 1.0.118：混合换行的文件里，没改的行保留原换行（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L419)）；编辑第一行时保留 UTF-8 BOM（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L440)）。
+
+<Infer /> 两种格式并存，换行、BOM 这类细节就要在两条路上都照顾到；换个模型，碰到的 bug 也可能不一样。
+
+`edit` 的参数从用户报告里能看到是 `old_str` 和 `new_str`（[#3254](https://github.com/github/copilot-cli/issues/3254)）。文档没写完整的参数结构、原文出现多处时怎么办、有没有「全部替换」的开关，也没写 `apply_patch` 的语法。安全说明里还提到一个 `str_replace_editor` 工具的 `view`、`create`、`str_replace`、`insert` 四种操作（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#file-and-subagent-permissions)）。
+
+## 默认给模型哪些工具？
+
+文档的工具清单如下（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)）：
+
+| 类别 | 工具 |
+|---|---|
+| 命令 | `bash` / `powershell`，以及配套的 `read_*`、`write_*`、`stop_*`、`list_*` |
+| 文件 | `view`、`edit`、`create`、`apply_patch` |
+| 搜索 | `glob`、`grep`（也叫 `rg`） |
+| 子 Agent | `task`、`list_agents`、`read_agent`、`write_agent` |
+| 其他 | `ask_user`、`skill`、`web_fetch` |
+
+`view` 能读文件也能列目录（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)），用 `view_range` 指定行范围（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3252)）。权限规则另有一套名字，比如 `shell(...)`、`read`、`write`、`url(...)`，和工具名不是一回事（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-permission-patterns)）。
+
+MCP 和外部工具可以延后加载：模型先只看到名字，用到时再取完整定义。这在 1.0.49 是实验功能（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4672)），1.0.72 对 Claude Haiku 4.5 及以上的模型打开（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3746)）。
+
+## 跑命令：为什么不再用伪终端？
+
+伪终端（PTY）是让程序以为自己运行在真的终端窗口里。Copilot CLI 早先带着 node-pty（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L6316)）。1.0.62 改成直接启动进程，不再用伪终端，也不再支持通过 `write_bash` 交互输入（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4345)）。更新日志没写原因。文档里 `write_bash` 的说明还是「给 shell 会话发送输入」（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)）。
+
+<Infer /> 结果是 `npm init` 这类会提问的程序，模型没法再一问一答地应付，只能靠命令行参数跳过提问。
+
+**后台命令。** 0.0.344 加了脱离前台运行的命令（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L6340)）；1.0.66 起能读取和停止它们（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4025)）；1.0.123 起会报告它们结束时的退出码（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L115)）。用 `-p` 非交互运行时，最多等后台命令 `COPILOT_TASK_WAIT_TIMEOUT_SECONDS` 秒，默认 600（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)）。
+
+**超时：参数名和单位都没公开。** 只知道 0.0.355 调低过默认超时（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L6253)）。
+
+**环境。** `--bash-env` 让 shell 会话加载 `BASH_ENV`（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5654)）。Agent 的 shell 里能读到 `GITHUB_TOKEN`（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5804)）。在 Linux 上，`COPILOT_CHILD_OOM_SCORE_ADJ`（默认 300）让内存不够时系统更倾向于先杀 shell 这一支进程（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)）。它有没有给子进程设 `PAGER`、`TERM` 之类的变量，没有公开。
+
+## 输出太长，留哪一段？
+
+任何工具的输出超过 20 KiB，都存进临时文件，模型拿到文件路径和一段预览，MCP 工具也一样（[上下文管理文档](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#managing-large-tool-output-for-copilot-cli)）。门槛可以用 `COPILOT_LARGE_OUTPUT_THRESHOLD_BYTES` 改，默认 20480（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)）。预览留开头还是头尾都留，文档没写。
+
+几个工具各有上限：
+
+- `view`：20KB 截断（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4329)）；只有一行的大文件只显示一部分（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5381)）。
+- `web_fetch`：一页最多 20,000 字符，用 `start_index` 和 `max_length` 翻页（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1556)）；下载最多 10 MiB（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1991)）；最多跟 10 次跳转，并用黑名单防止请求被引向内网（SSRF 防护）（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#web_fetch-ssrf-protection)）。
+
+## 搜索：自带 ripgrep，大仓库换 tgrep
+
+`grep` 和 `glob` 在 0.0.355 加入，同时自带了 ripgrep（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L6244)）。设 `USE_BUILTIN_RIPGREP=false` 改用系统的（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)）。自带的版本号没有公开。
+
+1.0.79 起，特别大的仓库改用 [tgrep](https://github.com/microsoft/tgrep)，它先给文件建索引再搜（[changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3585)）。文件数超过门槛才切换：Windows 上默认 10000 个，其他系统 50000 个（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)）。
+
+## 有哪些已知问题？
+
+以下都还开着：
+
+- 原文里有中日韩的弯引号时，`edit` 报 「No match found」（[#3254](https://github.com/github/copilot-cli/issues/3254)）。
+- Windows 上 `edit` 给文件加上 UTF-8 BOM（[#3389](https://github.com/github/copilot-cli/issues/3389)，针对 1.0.49）。
+- 1.0.117 在非交互模式下，模型的工具清单里没有 `edit`（[#5620](https://github.com/github/copilot-cli/issues/5620)）。
+- `apply_patch` 因为补丁被包进 JSON 而失败，并陷入死循环（[#4553](https://github.com/github/copilot-cli/issues/4553)）。
+- 模型常用 Python 脚本或 `cat >>` 改文件，不用自带的编辑工具（[#4781](https://github.com/github/copilot-cli/issues/4781)）。
+- shell 不继承 PowerShell 里的环境变量（[#5281](https://github.com/github/copilot-cli/issues/5281)）；Windows 上模型反复写出错误的 PowerShell（[#5302](https://github.com/github/copilot-cli/issues/5302)）。
+
+## 取舍
+
+<Infer /> 把上面的做法和它的代价并排放：
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 改文件 | 按模型给补丁或替换文字 | 换行、BOM 要在两条路上都处理 |
+| 文字匹配 | 弯引号对不上就报错 | 中日韩文本容易改不动 |
+| 跑命令 | 不用伪终端，直接启动进程 | 会提问的程序没法交互 |
+| 长输出 | 超过 20 KiB 存文件，给路径和预览 | 预览留哪段没写，模型可能要再读一次 |
+| 搜索 | 自带 ripgrep，大仓库换 tgrep | 两套搜索，结果可能不同 |
+| 工具定义 | MCP 工具延后加载 | 模型要多一步才能用上 |
+
+和其他 Agent 的对照，见[工具横评](/notes/harness-tools)。

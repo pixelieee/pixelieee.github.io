@@ -1,0 +1,178 @@
+---
+title: "Claude Code 的命令超时了，为什么没有被杀掉？"
+titleEn: "Why Doesn't Claude Code Kill a Command When It Times Out?"
+dek: "Claude Code 的内置工具怎样改文件、跑命令、截断输出，只看官方文档和 npm 包里能读到的部分。"
+summary: "Claude Code 的前台命令到了超时会转到后台继续跑。这篇按官方文档和 npm 包里的工具类型定义，讲清楚它的编辑检查、命令进程、输出上限和已知问题。"
+summaryEn: "In Claude Code, a foreground command that hits its timeout moves to the background instead of being stopped. From the official docs and the tool types in the npm package: what Edit checks, how Bash runs, where output is cut, and the known bugs."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "npm @anthropic-ai/claude-code@2.1.337 · docs fetched 2026-12-10"
+tags:
+  - 工具
+  - 命令行
+  - 文件编辑
+---
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+import Keep from '../../components/fig/Keep.astro';
+
+**先说结论：** 在 Claude Code 里，前台命令到了超时，会被转到后台继续跑，而不是被停掉；以 `sleep` 开头的命令例外（[工具文档](https://code.claude.com/docs/en/tools-reference#foreground-commands-that-move-to-the-background)）。前台超时默认 2 分钟，最多 10 分钟（[工具文档](https://code.claude.com/docs/en/tools-reference#timeout-and-output-limits)）。转到后台的命令，只在无人值守的会话里才有时间上限（[工具文档](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands)）。
+
+Claude Code 不开源。npm 包里唯一能读的工具文件是 `sdk-tools.d.ts`，里面是各个工具参数的类型定义（[sdk-tools.d.ts 第 8–56 行](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)）。所以这篇只写文档和这个文件里写明的东西；文档没写的，就说没写。
+
+这篇按下面的顺序讲：
+
+- 先回答标题：命令超时以后去了哪；
+- 默认给模型哪些工具；
+- 改文件：`Edit` 要过哪几关；
+- 跑命令：每条命令一个进程，什么会留下来；
+- 输出太长时，成功和失败为什么留的不一样；
+- 搜索、延后加载和代码模式，已知问题，最后是取舍。
+
+## 命令超时以后去了哪？
+
+`Bash` 工具有五个参数：`command`、`timeout`、`description`、`run_in_background` 和 `dangerouslyDisableSandbox`（[sdk-tools.d.ts 第 810–843 行](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)）。参数名只叫 `timeout`，单位要看说明，说明写的是 「Optional timeout in milliseconds」（同上）。默认值和上限由两个环境变量 `BASH_DEFAULT_TIMEOUT_MS`、`BASH_MAX_TIMEOUT_MS` 设置（[工具文档](https://code.claude.com/docs/en/tools-reference#timeout-and-output-limits)、[环境变量文档](https://code.claude.com/docs/en/env-vars)）。
+
+到了超时，命令不会被杀掉，而是转到后台（[工具文档](https://code.claude.com/docs/en/tools-reference#foreground-commands-that-move-to-the-background)）。
+
+<Flow
+  label="前台命令到了超时之后"
+  maxWidth={560}
+  nodes={[
+    { id: 'a', label: '前台命令开始', sub: '默认 2 分钟超时' },
+    { id: 'b', label: '超时前跑完了吗' },
+    { id: 'c', label: '结果直接回给模型', kind: 'end' },
+    { id: 'd', label: '以 sleep 开头吗' },
+    { id: 'e', label: '不转到后台', sub: '以 sleep 开头的命令', kind: 'bad' },
+    { id: 'f', label: '转到后台继续跑', kind: 'key' },
+    { id: 'g', label: '之后用 Read 读输出', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b' },
+    { from: 'b', to: 'c', label: '跑完' },
+    { from: 'b', to: 'd', label: '没跑完' },
+    { from: 'd', to: 'e', label: '是', kind: 'bad' },
+    { from: 'd', to: 'f', label: '否' },
+    { from: 'f', to: 'g' },
+  ]}
+  caption="超时只是不再等它，不等于把它停掉。"
+/>
+
+<Infer /> 这样做的好处是：模型把超时设短了，跑了一半的构建或测试不会白跑。`sleep` 例外，<Infer /> 大概是因为用 `sleep` 干等本来就没有要保留的结果。
+
+后台命令的输出怎么拿？以前有一个 `TaskOutput` 工具，文档说它 「Removed in v2.1.277」，现在模型用 `Read` 去读后台任务的输出文件（[工具文档](https://code.claude.com/docs/en/tools-reference)）。
+
+主动放到后台也可以：设 `run_in_background: true`（[工具文档](https://code.claude.com/docs/en/tools-reference#background-commands)）。这时 `timeout` 改成限制后台运行时间，说明写的是 「default 1800000 ms, max 7200000 ms」（[sdk-tools.d.ts 第 810–843 行](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)）。文档的说法是：后台命令只在无人值守的会话里有时间限制，默认 30 分钟，最多 2 小时（[工具文档](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands)）。
+
+**没有给运行中的命令输入的工具。** 要盯着一个长命令的输出，用 `Monitor`：它把标准输出逐行当成事件推给模型。`Monitor` 的参数叫 `timeout_ms`，默认 300000，最多 1800000（[sdk-tools.d.ts 第 2977–2989 行](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)）。命令是跑在伪终端（让程序以为自己连着真终端）里还是管道里，文档没有写。
+
+## 默认给模型哪些工具？
+
+工具文档的总表列了 50 多个工具名，从 `Agent`、`Bash` 到 `Workflow`、`Write`，而且随版本增减（[工具文档](https://code.claude.com/docs/en/tools-reference)，2026-12-10 查看时是 53 个）。其中跟读写和命令有关的几个，默认有没有要看平台和设置：
+
+| 工具 | 默认情况 | 出处 |
+|---|---|---|
+| `Read`、`Write`、`Edit`、`NotebookEdit` | 总表里没有标注平台条件 | [总表](https://code.claude.com/docs/en/tools-reference) |
+| `Bash` | Windows 上经 Git Bash 运行 | [环境变量文档](https://code.claude.com/docs/en/env-vars) |
+| `PowerShell` | Windows 没装 Git Bash 时自动开；Linux、macOS、WSL 上要自己开 | [PowerShell 一节](https://code.claude.com/docs/en/tools-reference#powershell-tool) |
+| `Glob`、`Grep` | Windows 上有；macOS、Linux、WSL 上默认没有 | [Glob 一节](https://code.claude.com/docs/en/tools-reference#glob-tool-behavior) |
+| `TodoWrite` | 默认关，改用 `TaskCreate` 等四个任务工具 | [总表](https://code.claude.com/docs/en/tools-reference) |
+| `REPL` | 只在代码模式打开时有 | [总表](https://code.claude.com/docs/en/tools-reference) |
+
+为什么 Unix 上没有 `Grep`，横评那篇已经专门讲过（[工具横评](/notes/harness-tools)）。
+
+## 改文件：Edit 要过哪几关？
+
+`Edit` 的参数是 `file_path`（绝对路径）、`old_string`、`new_string`，以及可选的 `replace_all`，默认为 false（[sdk-tools.d.ts 第 860–877 行](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)）。`new_string` 必须和 `old_string` 不同（同上）。文档的说法是 「The Edit tool performs exact string replacement」，也就是精确的文字替换（[Edit 一节](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior)）。
+
+一次替换要过这几关（[Edit 一节](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior)）：
+
+1. **一字不差。** `old_string` 必须原样出现在文件里，差一个空格就对不上。
+2. **只有一处。** 出现多处就报错，除非设了 `replace_all: true`。
+3. **先读过。** 这个文件必须在对话里读过；只读到一部分的 `PARTIAL view` 不算。用 `cat`、`head`、`sed -n`、`grep`、`rg` 这类命令只看一个文件、不接管道，也算读过。
+4. **按模型放宽。** Opus 4.6、Haiku 4.5 和更早的模型一律要求先读；更新的模型在读文件不会弹出确认时，可以直接改没读过的文件。
+5. **磁盘上被改过也能改。** 文件在上次读之后被改过，只要 `old_string` 和现在的内容能唯一、精确地对上，照样可以改。
+
+**编码有硬要求。** 不是合法 UTF-8、又没有 UTF-16LE 的 BOM 的文件，`Edit`、`Write`、`NotebookEdit` 都拒绝改，比如 Windows-1252、Shift-JIS 编码的文件和二进制文件（[非 UTF-8 文件一节](https://code.claude.com/docs/en/tools-reference#non-utf-8-files)）。
+
+**整个文件重写用 `Write`。** 参数是 `file_path` 和 `content`（[sdk-tools.d.ts 第 900–909 行](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)）。覆盖已有文件前同样要先读过，新文件不用（[Write 一节](https://code.claude.com/docs/en/tools-reference#write-tool-behavior)）。`NotebookEdit` 按单元格改 Jupyter 笔记本，`edit_mode` 可选替换、插入、删除（[sdk-tools.d.ts 第 1007–1028 行](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)）。
+
+**文档没写的三件事。** `Read` 返回的内容带行号（[Read 一节](https://code.claude.com/docs/en/tools-reference#read-tool-behavior)）。模型把行号一起抄进 `old_string` 时 `Edit` 怎么处理，文档没写。CRLF 换行符怎么保留、新文字里的 `$` 会不会被当成特殊符号，文档也没写。换行符这一块出过好几次问题，见后面的已知问题。
+
+## 跑命令：什么会留到下一条命令？
+
+文档写的是 「The Bash tool runs each command in a separate process」：每条命令一个新进程（[持久化一节](https://code.claude.com/docs/en/tools-reference#what-persists-between-commands)）。所以前一条命令留下的东西，大多带不到下一条（同上）：
+
+- `cd` 只在这种情况下保留：前台命令、退出码为 0、结束时还在项目目录里。否则回到原来的目录。
+- 环境变量不保留；要保留可以写进 `CLAUDE_ENV_FILE` 指向的文件。
+- `~/.bashrc`、`~/.zshrc` 里的别名和函数会被读出来，每条命令都带上。
+
+举个例子：模型先跑 `export NODE_ENV=test`，下一条 `npm test` 里就没有这个变量了；要写成一条 `NODE_ENV=test npm test`。
+
+**子进程里能看到什么。** Bash 和 PowerShell 的子进程里有 `CLAUDECODE=1` 和 `CLAUDE_CODE_CHILD_SESSION=1`（[环境变量文档](https://code.claude.com/docs/en/env-vars)）。<Infer /> 脚本可以靠它们知道自己是被 Claude Code 调起来的。
+
+**用哪个 shell。** `CLAUDE_CODE_SHELL` 只接受 bash 或 zsh 的路径，否则自动检测 `$SHELL`；`CLAUDE_CODE_SHELL_PREFIX` 可以给每条命令套一层前缀（[环境变量文档](https://code.claude.com/docs/en/env-vars)）。
+
+**Windows。** `Bash` 经 Git Bash 运行，位置由 `CLAUDE_CODE_GIT_BASH_PATH` 指定（[环境变量文档](https://code.claude.com/docs/en/env-vars)）。另有一个 `PowerShell` 工具：先找 `pwsh.exe`，没有再用 `powershell.exe`，不加载 PowerShell 的配置文件，Windows 上也没有沙箱（[PowerShell 一节](https://code.claude.com/docs/en/tools-reference#powershell-tool)）。在 PowerShell 里，等着读标准输入的子进程会直接读到文件结尾，不会卡住（[Windows 编码一节](https://code.claude.com/docs/en/tools-reference#windows-encoding-and-exit-codes)）。
+
+**内存上限。** 在 Linux 和 WSL 上，`CLAUDE_CODE_TOOL_MEMORY_LIMIT` 可以用 cgroup 给 `Bash`、`PowerShell` 和 `Monitor` 设内存上限（[内存一节](https://code.claude.com/docs/en/tools-reference#memory-limit-on-linux-and-wsl)）。cgroup 是 Linux 用来限制一组进程资源的机制。
+
+## 输出太长，留哪一段？
+
+命令输出先流进一个工作文件；超过 5 GB，命令会被杀掉（[输出上限一节](https://code.claude.com/docs/en/tools-reference#output-limits)）。之后给模型看多少，要看命令成功还是失败（同上）：
+
+<Keep
+  legend={['直接给模型的', '不在回复里的']}
+  rows={[
+    { name: '成功', head: 1, tail: 0, note: '约 3 万字符以内原样给；超过则给完整输出的文件路径，加开头最多 2000 字符的预览' },
+    { name: '失败', head: 0.5, tail: 0.5, note: '约 1 万字符以内原样给；超过则给一段首尾摘录，没有文件路径' },
+  ]}
+  caption="条带只表示留哪一头；失败时首尾各留多少，文档没写。"
+/>
+
+成功时写给模型的那个文件，超过 64 MiB 的部分会被截掉（同上）。读回的窗口由 `BASH_MAX_OUTPUT_LENGTH` 设置，默认 30,000，最多 150,000；直接放进回复的大小由 `bashOutputMaxChars` 设置，最多 128,000（同上）。
+
+<Infer /> 两种情况分开处理，大概是因为：成功时模型通常只要确认一下，真要细看可以去读文件；失败时报错多在结尾，直接给首尾，模型不用再多跑一轮。但有一个前提：模型得真的去读那个文件。有人报告过，输出被截断后模型没去读文件，而是自己编了内容（[#36596](https://github.com/anthropics/claude-code/issues/36596)）。
+
+**读文件也有上限**（[大文件一节](https://code.claude.com/docs/en/tools-reference#large-files)）：
+
+- 一次 `Read` 最多返回 25,000 token，可以用 `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS` 调整。
+- 不分页地读一个超过 256 KB 的文件会被拒绝，模型要用 `offset`、`limit` 分段读。
+- 设 `allow_large: true`（v2.1.296 起）时，按剩余的上下文来决定能读多少。
+
+MCP 工具的输出默认上限是 25,000 token；文字结果超过 50,000 字符会存进文件（[环境变量文档](https://code.claude.com/docs/en/env-vars)）。
+
+## 搜索、延后加载和代码模式
+
+**`Grep`。** 文档说它 「built on ripgrep」，遵守 `.gitignore`，默认只列出匹配的文件名（[Grep 一节](https://code.claude.com/docs/en/tools-reference#grep-tool-behavior)）。参数里的 `head_limit` 默认 250，设 0 表示不限（[sdk-tools.d.ts 第 920–981 行](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)）。设 `USE_BUILTIN_RIPGREP=0` 会改用系统里的 `rg`，不用随包带的那个（[环境变量文档](https://code.claude.com/docs/en/env-vars)）。随包带的是哪个版本，没有公开。
+
+**`Glob`。** 结果按修改时间排序，最多 100 个文件（[Glob 结果一节](https://code.claude.com/docs/en/tools-reference#glob-patterns-and-results)）。在 macOS、Linux、WSL 上这两个工具默认不给，shell 里的 `find` 和 `grep` 会换成内置的 `bfs` 和 `ugrep` 来跑（[Glob 一节](https://code.claude.com/docs/en/tools-reference#glob-tool-behavior)）。
+
+**延后加载工具。** `ENABLE_TOOL_SEARCH` 不设或设为 `true` 时，MCP 工具先不放进请求，模型用 `ToolSearch` 按需加载；设为 `auto` 时，工具定义占到上下文的 10% 才开启（[环境变量文档](https://code.claude.com/docs/en/env-vars)）。
+
+**代码模式。** 这是一个默认关的试验功能，用 `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` 打开，v2.1.323 起才有（[代码模式文档](https://code.claude.com/docs/en/code-mode)）。打开后模型写 JavaScript 来调工具，比如用 `$` 跑 shell、用 `edit(...)` 改文件，再由 `REPL` 工具执行（同上）。代码在前台最多跑 10 分钟，放到后台最多 2 小时（同上）。
+
+## 已知的问题
+
+- **CRLF 文件改不了。** `Edit` 在 CRLF 换行的文件上失败，错误地报告文件被意外修改（[#13456](https://github.com/anthropics/claude-code/issues/13456)，已关闭）。
+- **没改的行换行符也变了。** `Edit` 把无关行的 CRLF 悄悄改成了 LF（[#62713](https://github.com/anthropics/claude-code/issues/62713)，已关闭）。
+- **中文标点被抄错。** 模型在 `old_string` 里把全角标点写成半角，结果找不到原文（[#52482](https://github.com/anthropics/claude-code/issues/52482)，已关闭）。
+- **打开延后加载后搜索工具不见了。** `ENABLE_TOOL_SEARCH=true` 时，`Grep` 和 `Glob` 从工具表里整个消失（[#52121](https://github.com/anthropics/claude-code/issues/52121)，未关闭）。
+- **输出截断后模型编内容。** 见上一节（[#36596](https://github.com/anthropics/claude-code/issues/36596)，已关闭）。
+- **PowerShell 5.1 多出一个 BOM。** 管道传给外部命令的内容前面被加了 UTF-8 BOM（[#112467](https://github.com/anthropics/claude-code/issues/112467)，未关闭）。
+- **PowerShell 每条命令前等近两分钟。** 有人报告每次都要等 112 到 115 秒（[#100269](https://github.com/anthropics/claude-code/issues/100269)，未关闭）。
+
+## 取舍
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 命令超时 | 转到后台继续跑，`sleep` 开头的除外 | 交互式会话里，后台命令没有时间上限 |
+| 超时的单位 | 参数叫 `timeout`，说明里写毫秒 | 单位只在说明里，名字里看不出 |
+| 改文件 | 精确替换，多处就报错，要先读过 | CRLF 和中文标点出过错；`$`、行号怎么处理没有文档 |
+| 编码 | 只改 UTF-8 和带 BOM 的 UTF-16LE | 旧编码的文件只能让模型换别的办法 |
+| 命令之间的状态 | 每条命令一个新进程，`cd` 有条件保留 | 环境变量要写进 `CLAUDE_ENV_FILE` 才能留下 |
+| 输出太长 | 成功给文件路径加开头预览，失败给首尾摘录 | 模型可能不去读文件，而是自己编 |
+| 可查证 | 不开源，只有文档和类型定义 | 文档没写的行为，外人没法核对 |
+
+几家 Agent 的工具横向对比，见[《为什么 Claude Code 在 macOS 上默认关掉了自己的 Grep？》](/notes/harness-tools)。

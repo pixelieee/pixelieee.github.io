@@ -1,0 +1,176 @@
+---
+title: "Codex 的多数模型为什么只看到 exec 和 wait 两个工具？"
+titleEn: "Why Do Most Codex Models See Only Two Tools, exec and wait?"
+dek: "Codex 给模型哪些工具，要看模型自己的配置；多数模型拿到的是一个跑 JavaScript 的工具，其他工具都在它里面。"
+summary: "按 Codex 在固定提交上的源码，讲清楚它给模型哪些工具、代码模式怎样把工具藏进一段 JavaScript，以及 apply_patch 和 exec_command 各自检查什么、上限多少。"
+summaryEn: "From Codex's source at a pinned commit: which tools the model gets, how code mode hides them behind a JavaScript runner, and what apply_patch and exec_command check and cap."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "openai/codex @ e8bc202"
+tags:
+  - 工具
+  - 文件编辑
+  - 代码模式
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+import Keep from '../../components/fig/Keep.astro';
+
+export const CODEX = { repo: 'openai/codex', rev: 'e8bc202b80b2866430bbbc45fae4bceafd507b9f' };
+
+**先说结论：** Codex 的工具不是固定的一套，而是按模型的配置来给。随包附带的模型目录里，很多模型被设成「只用代码模式」（例如 gpt-6.2-sol，<Src {...CODEX} p="codex-rs/models-manager/models.json" l="20" />）。这时模型直接看到的只有 `exec` 和 `wait`；跑命令、打补丁、看图这些工具都藏起来，只能在 `exec` 里用 JavaScript 调用（<Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1067-1090" />）。没有这项设置的模型，比如 gpt-5.5，才直接看到 `exec_command`、`apply_patch` 这些工具（<Src {...CODEX} p="codex-rs/models-manager/models.json" l="1877" />）。
+
+这篇按下面的顺序讲：
+
+- 先回答标题：代码模式是什么，工具怎么被藏起来；
+- 不走代码模式时，模型拿到哪些工具；
+- 改文件：`apply_patch` 怎么解析、怎么匹配；
+- 跑命令：没有超时参数，命令怎么结束；
+- 输出太长留哪段，搜索怎么做；
+- 已知的问题，以及这些做法的代价。
+
+## 代码模式是什么？
+
+Codex 先看模型目录里这个模型的 `tool_mode`；没写时再看两个功能开关；都没有就是普通的直连模式（<Src {...CODEX} p="codex-rs/core/src/tools/mod.rs" l="81-103" />）。那两个开关 `code_mode_only` 和 `code_mode` 都还在开发中，默认关（<Src {...CODEX} p="codex-rs/features/src/lib.rs" l="1465-1470" />、<Src {...CODEX} p="codex-rs/features/src/lib.rs" l="1555-1560" />）。所以一个模型走不走代码模式，实际由模型目录决定。
+
+代码模式下，`exec` 和 `wait` 被放到工具列表最前面（<Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1176-1286" />）。`exec` 的说明写着：代码在一个全新的 V8 隔离环境里执行，其他工具挂在全局对象 `tools` 上，比如 `tools.exec_command`（<Src {...CODEX} p="codex-rs/code-mode-protocol/src/description.rs" l="30-40" />）。同一段说明也写明了这个环境里没有 Node、没有文件系统、没有网络、没有 console（同上）。也就是说，JavaScript 本身什么都碰不到，要读写文件、跑命令，只能经过 `tools.<名字>(…)` 回到 Codex 的工具。
+
+<Flow
+  label="同一次「跑命令」，两种模式下的路径"
+  groups={[{ id: 'd', label: '直连模式（如 gpt-5.5）' }, { id: 'c', label: '代码模式' }]}
+  nodes={[
+    { id: 'd1', group: 'd', label: '模型直接调工具', sub: 'exec_command' },
+    { id: 'd2', group: 'd', label: 'Codex 执行命令' },
+    { id: 'd3', group: 'd', label: '结果回给模型', kind: 'end' },
+    { id: 'c1', group: 'c', label: '模型写一段 JS', sub: '交给 exec 工具' },
+    { id: 'c2', group: 'c', label: '在 V8 里调用工具', sub: 'tools.<名字>(…)', kind: 'key' },
+    { id: 'c3', group: 'c', label: 'Codex 执行命令' },
+    { id: 'c4', group: 'c', label: '结果回给模型', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'd1', to: 'd2' }, { from: 'd2', to: 'd3' },
+    { from: 'c1', to: 'c2' }, { from: 'c2', to: 'c3' }, { from: 'c3', to: 'c4' },
+  ]}
+  caption="代码模式下，模型不直接调工具，而是写一段代码，由代码去调。"
+/>
+
+`exec` 和 `apply_patch` 一样是「自由格式」工具：模型直接写正文，由一份 Lark 语法约束格式，不包在 JSON 里；还可以带一行 `// @exec: {...}` 的附加说明（<Src {...CODEX} p="codex-rs/core/src/tools/code_mode/execute_spec.rs" l="6-14" />）。搜索工具也能在代码里用，说明里提到了 `tools.tool_search`（<Src {...CODEX} p="codex-rs/code-mode-protocol/src/description.rs" l="27" />）。
+
+为什么要这样？源码没有写理由。<Infer /> 一个可能的原因是：模型可以在一段代码里连着调好几个工具，用循环和条件把结果串起来，少跑几轮对话。代价是排查时要多看一层：模型「看到的工具」和「能调的工具」不再是同一张表。
+
+## 不走代码模式时，模型拿到哪些工具？
+
+以 gpt-5.5 这类直连模式的模型为例：
+
+| 工具 | 做什么 | 什么时候有 |
+|---|---|---|
+| `exec_command` | 跑命令 | 开关 `shell_tool`、`unified_exec` 默认开（<Src {...CODEX} p="codex-rs/features/src/lib.rs" l="1317-1322" />） |
+| `write_stdin` | 给还在跑的命令输入，或取新输出 | 同上（<Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1444-1479" />） |
+| `apply_patch` | 用补丁改文件 | 模型目录里设了补丁类型（<Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1698-1701" />） |
+| `view_image` | 看一张本地图片 | 开关默认开（<Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1712-1723" />） |
+| `web_search` | 联网搜索，默认只查缓存 | 模型不走 Responses Lite（<Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="872-903" />） |
+| MCP 资源工具 | 列出、读取 MCP 资源 | 配了 MCP 服务器（<Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1482-1502" />） |
+| `tool_search` | 搜索被延后加载的工具 | 模型支持，且确有延后的工具（<Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="516-540" />） |
+| `update_plan` | 记录计划和进度 | 默认关，要在配置里打开（<Src {...CODEX} p="codex-rs/core/src/config/mod.rs" l="2946-2952" />） |
+
+这张表里有三处容易看错：
+
+- **没有读文件、搜索、写整个文件的工具。** 核心工具里没有 `read_file`、`grep_files`、`list_dir`（<Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="10-67" />）。读和搜都走 shell；新建整个文件用补丁里的 `*** Add File`。
+- **目录里没有的模型，拿不到 `apply_patch`。** 未知模型的默认配置里补丁类型为空（<Src {...CODEX} p="codex-rs/models-manager/src/model_info.rs" l="100-137" />）。
+- **`web_search` 默认不联网。** 默认模式是 `Cached`，对应 `external_web_access=false`（<Src {...CODEX} p="codex-rs/protocol/src/config_types.rs" l="384-395" />、<Src {...CODEX} p="codex-rs/core/src/tools/hosted_spec.rs" l="14-46" />）。而目录里多数模型走 Responses Lite，这个工具根本不出现（<Src {...CODEX} p="codex-rs/models-manager/models.json" l="23" />）。
+
+## 改文件：apply_patch 怎么找到要改的地方？
+
+`apply_patch` 让模型直接写补丁文本，说明里写着 「do not wrap the patch in JSON」（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/apply_patch_spec.rs" l="5-28" />）。补丁的格式由一份 19 行的 Lark 语法规定（<Src {...CODEX} p="codex-rs/core/assets/tools/apply_patch.lark" l="1-19" />）：
+
+```text
+*** Begin Patch
+*** Update File: src/app.py
+@@ def main():
+-    print("hi")
++    print("hello")
+*** End Patch
+```
+
+文件头可以是 `Add File`、`Delete File` 或 `Update File`，更新时还能加一行 `*** Move to:` 改名（同上）。
+
+**解析是宽松的。** 严格模式的开关写死为关，注释说是为了照顾 gpt-4.1（<Src {...CODEX} p="codex-rs/apply-patch/src/parser.rs" l="47-53" />）。模型把补丁包在 `<<EOF` 这类 heredoc 里也能认（<Src {...CODEX} p="codex-rs/apply-patch/src/parser.rs" l="227-249" />）。
+
+**匹配从严到松，分四档**（<Src {...CODEX} p="codex-rs/apply-patch/src/seek_sequence.rs" l="1-111" />）：
+
+1. 原样比较（35–40 行）；
+2. 去掉行尾空白再比（41–53 行）；
+3. 去掉两头空白再比（54–66 行）；
+4. 把弯引号、各种破折号、不换行空格换成普通字符再比（68–108 行）。
+
+举个例子：文件里写的是 `“hello”`，模型抄成了 `"hello"`，前三档都对不上，第四档能对上。
+
+**只改补丁里改动的行。** 上下文行保留文件里原来的文字和换行符，只替换真正改动的那几行（<Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="124-153" />）。每一行原来用什么换行符就保留什么；新加的行用文件里第一次出现的换行符（<Src {...CODEX} p="codex-rs/apply-patch/src/text_file.rs" l="30-73" />）。原来最后一行没有换行符的，改完会补上一个（<Src {...CODEX} p="codex-rs/apply-patch/src/text_file.rs" l="79-109" />）。
+
+**有两处会悄悄放宽。** 一个块如果只加行、没有要删的旧行，就直接加到文件末尾（<Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="86-89" />）。一个块对不上、而它最后一行是空行时，会去掉这个空行再试一次（<Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="102-122" />）。这两处后面都对应着 issue。
+
+**增、删、改名各有规矩。** `Add File` 会覆盖已有的文件，并记下被覆盖的内容（<Src {...CODEX} p="codex-rs/apply-patch/src/lib.rs" l="473-500" />）。`Delete File` 拒绝删目录（<Src {...CODEX} p="codex-rs/apply-patch/src/lib.rs" l="501-560" />）。改名是先写新位置，再删旧文件（<Src {...CODEX} p="codex-rs/apply-patch/src/lib.rs" l="561-656" />）。
+
+**在 shell 里写 `apply_patch` 也行。** 模型如果通过 `exec_command` 跑 `apply_patch`，Codex 会拦下来，在自己进程里应用（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs" l="229-267" />）。它还在 PATH 里放了一个同名入口，Unix 上是符号链接，Windows 上是 `apply_patch.bat`（<Src {...CODEX} p="codex-rs/arg0/src/lib.rs" l="341-362" />）。
+
+## 跑命令：没有超时参数，命令怎么结束？
+
+`exec_command` 的参数里没有超时，只有一个 `yield_time_ms`：等多少毫秒就先把已有的输出交回给模型（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="13-96" />）。默认 10000 毫秒（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/unified_exec.rs" l="114-124" />）。实际值被限制在 250 到 30000 毫秒，Windows 上最少 10000（<Src {...CODEX} p="codex-rs/core/src/unified_exec/mod.rs" l="212-219" />）。
+
+等到时间命令还没跑完，进程不会被杀，而是返回一个 `session_id`，命令继续在后台跑（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="80-84" />）。模型之后用 `write_stdin` 带上这个 id 来取新输出；`chars` 留空就是只看不写（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="98-140" />）。同时最多留 64 个这样的进程，多了就清掉旧的（<Src {...CODEX} p="codex-rs/core/src/unified_exec/mod.rs" l="78" />、<Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="1841-1843" />）。
+
+举个例子：模型跑 `npm test`，10 秒后拿到前一段输出和一个 `session_id`；测试还在跑，它再调 `write_stdin` 等结果。只看不写的这次等待，会被限制在 5 秒到 300 秒之间（<Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="1165-1174" />、<Src {...CODEX} p="codex-rs/core/src/config/mod.rs" l="4419-4422" />）。
+
+**伪终端默认关。** 伪终端（PTY）是让程序以为自己运行在真的终端窗口里。工具说明写着 「Runs a command in a PTY」（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="76-86" />），但 `tty` 参数默认是 false（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/unified_exec.rs" l="114-124" />）。不开 `tty` 时 stdin 是关着的（<Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="1587-1599" />）。这时用 `write_stdin` 输入任何东西都会失败，只有 Ctrl-C 例外；报错让模型 「rerun exec_command with tty=true」（<Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="1147-1163" />、<Src {...CODEX} p="codex-rs/core/src/unified_exec/errors.rs" l="21-24" />）。
+
+**环境变量。** 每个进程都会拿到 `NO_COLOR=1`、`TERM=dumb`、`PAGER=cat` 等，让输出干净、`git log` 不卡在分页器里（<Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="92-103" />）。另一面是：默认继承你 shell 里的全部环境变量，名字带 `KEY`、`SECRET`、`TOKEN` 的过滤默认是关的（<Src {...CODEX} p="codex-rs/protocol/src/config_types.rs" l="274-285" />、<Src {...CODEX} p="codex-rs/config/src/shell_environment_policy.rs" l="135-136" />）。
+
+**Windows。** 默认 shell 是 PowerShell（<Src {...CODEX} p="codex-rs/shell-command/src/shell_detect.rs" l="370-376" />）。工具说明里会多出几条 Windows 安全规则，比如删目录前先核对目标（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="333-338" />）。
+
+## 输出太长，留哪一段？
+
+给模型的上限取两者中小的那个：参数 `max_output_tokens`（默认 10000）和模型目录里的截断设置（<Src {...CODEX} p="codex-rs/core/src/tools/context.rs" l="584-591" />）。目录里的模型一般设为 10000 token（<Src {...CODEX} p="codex-rs/models-manager/models.json" l="15-18" />）。token 按 4 字节估算（<Src {...CODEX} p="codex-rs/utils/string/src/truncate.rs" l="6" />）。
+
+超了就开头、结尾各留一半，中间换成 `…N tokens truncated…`（<Src {...CODEX} p="codex-rs/utils/string/src/truncate.rs" l="28-54" />）。最前面再加一行，告诉模型原来一共多少 token（<Src {...CODEX} p="codex-rs/utils/output-truncation/src/lib.rs" l="54-79" />）。
+
+<Keep
+  legend={['模型看到的', '丢掉的']}
+  rows={[
+    { name: 'Codex', head: 0.5, tail: 0.5, note: '默认约 10000 token，开头结尾各一半；中间丢掉，不存文件' },
+  ]}
+  caption="Codex 不把完整输出存成文件，被截掉的中间部分，模型找不回来。"
+/>
+
+进程这一层还有一道缓冲：每个进程最多存 1 MiB，同样留头尾、丢中间（<Src {...CODEX} p="codex-rs/core/src/unified_exec/process.rs" l="44-57" />、<Src {...CODEX} p="codex-rs/utils/head-tail-buffer/src/lib.rs" l="6-19" />）。在这个提交的源码里，我们没有找到把完整输出写进文件、再告诉模型路径的代码。<Infer /> 想看中间那段，只能让命令自己把输出写进文件，或者用 `rg`、`sed` 再跑一次。
+
+## 搜索交给谁？
+
+交给 shell 里的 `rg`。系统提示词让模型优先用 `rg` 和 `rg --files`，找不到再换别的（<Src {...CODEX} p="codex-rs/protocol/src/prompts/base_instructions/default.md" l="264" />）。Codex 随包带 ripgrep 16.0.0，每个平台的文件都核对 SHA-256（<Src {...CODEX} p="scripts/codex_package/rg" l="1-79" />）。启动时它把这个目录加到 PATH 最前面（<Src {...CODEX} p="codex-rs/arg0/src/lib.rs" l="183-189" />）。登录 shell 可能重置 PATH，所以有一个还在试验的开关专门处理这个问题（<Src {...CODEX} p="codex-rs/features/src/lib.rs" l="1377-1386" />）。
+
+`tool_search` 搜的是工具，不是文件。模型支持时，允许延后加载的 MCP 工具不再直接列出（<Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="371-379" />）。Codex 在本地用 BM25 给这些工具的说明打分，默认返回 8 个（<Src {...CODEX} p="codex-rs/core/src/tools/handlers/tool_search_spec.rs" l="16-106" />、<Src {...CODEX} p="codex-rs/tools/src/tool_discovery.rs" l="5-6" />）。BM25 是一种按关键词出现次数给文档打分的老办法。
+
+## 已知的问题
+
+- **文件末尾的块找不到。** 注释说 `*** End of File` 的块对不上时会退回从头找，代码里却没有这一步（[#34041](https://github.com/openai/codex/issues/34041)，<Src {...CODEX} p="codex-rs/apply-patch/src/seek_sequence.rs" l="29-66" />）。
+- **只加行的块无视 `@@` 位置。** 它会被加到文件末尾，还报告成功（[#30946](https://github.com/openai/codex/issues/30946)，<Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="86-89" />）。
+- **缺了结尾空行也不报错。** 这和去掉末尾空行再试的那一步有关（[#60876](https://github.com/openai/codex/issues/60876)，<Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="102-122" />）。
+- **宽松匹配改坏缩进。** 在这个提交上，上下文行已经保留原文，看起来处理了这种情况，但没有验证 issue 是否已修复（[#30505](https://github.com/openai/codex/issues/30505)）。
+- **Windows 上的换行和输出。** 混用 CRLF 的文件写不进换行（[#9914](https://github.com/openai/codex/issues/9914)）；PowerShell 输出的 JSON 偶尔为空或被截断（[#55356](https://github.com/openai/codex/issues/55356)）。
+- **模型把 `apply_patch` 当 shell 命令跑。** 结果是 「command not found」（[#2235](https://github.com/openai/codex/issues/2235)）；现在的拦截和 PATH 入口就是对付这种情况的。
+- **提示词还停在旧格式。** 基础提示词里仍在讲旧的 JSON 调用写法（<Src {...CODEX} p="codex-rs/protocol/src/prompts/base_instructions/default.md" l="132" />）。
+
+## 取舍
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 给模型哪些工具 | 由模型目录决定；很多模型只看到 `exec` 和 `wait` | 同一个 Codex，换个模型工具就不一样，排查要先查目录 |
+| 改文件 | 补丁格式，四档从严到松的匹配 | 只加行的块、缺空行的块会被悄悄放过 |
+| 目录外的模型 | 不给 `apply_patch` | 只能用 shell 改文件 |
+| 命令跑得久 | 不杀进程，按 `yield_time_ms` 先交回输出 | 模型要自己轮询；没开 `tty` 就不能输入 |
+| 输出太长 | 默认约 10000 token，首尾各一半 | 中间丢掉、不存文件，模型找不回 |
+| 搜索 | 不给专门工具，随包带 ripgrep 16.0.0 | 登录 shell 重置 PATH 时要另外处理 |
+| 环境变量 | 默认全部继承 | 名字带 `TOKEN` 的变量也会进到命令里 |
+
+几家 Agent 的工具横向对比，见[《为什么 Claude Code 在 macOS 上默认关掉了自己的 Grep？》](/notes/harness-tools)。

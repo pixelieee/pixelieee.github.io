@@ -1,0 +1,157 @@
+---
+title: "Maka 改文件允许三种模糊匹配，靠什么不改错地方？"
+titleEn: "Maka's Edit Allows Three Kinds of Fuzzy Match. What Keeps It from Editing the Wrong Spot?"
+dek: "Maka 的 Edit 精确匹配不上时会放宽规则再找，但每一种放宽都必须恰好找到一处。"
+summary: "顺着 Maka 的源码，讲它默认给模型的工具、Edit 的三种模糊匹配和各道限制、Bash 怎么跑前台和后台命令，以及长输出为什么不存全文。"
+summaryEn: "Maka's Edit falls back to three relaxed matching strategies, but each must find exactly one match. This covers Maka's default tools, the guards on fuzzy edits, how Bash runs foreground and background commands, and why long output is not saved in full, from the source."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "maka-agent @ b2b1b27"
+tags:
+  - 工具
+  - 文件编辑
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+import Keep from '../../components/fig/Keep.astro';
+
+export const MAKA = { repo: 'M4n5ter/maka-agent', rev: 'b2b1b279e93d33776497def10e522665c05f0c66' };
+export const EVAL = { repo: 'frontier-harness-eval/eval', rev: '84a29789534af5b316df642be279c23c84caa2e4' };
+
+**先说结论：** 靠「唯一」。Maka 的 `Edit` 先做精确匹配；找不到时，依次试三种放宽的规则：每行去掉首尾空白、合并连续空白、还原转义字符。每一种都必须恰好找到一处，否则报错（<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="107-139" />）。另外几道限制把模糊匹配挡在危险的场合之外：原文太短、文件太大、匹配到的范围比原文长出很多，都不放宽（<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="60-105" />、<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="270-277" />）。
+
+这篇按下面的顺序讲：
+
+- Maka 默认给模型哪些工具；
+- `Edit` 怎么匹配，有哪些限制；
+- `Bash` 怎么跑前台和后台命令；
+- 输出太长留哪一段、读文件和搜索；
+- 已知问题，最后是取舍。
+
+Maka 是一个开源的本地 AI 桌面助手，代码在 [M4n5ter/maka-agent](https://github.com/M4n5ter/maka-agent)。排行榜跑的是 npm 包 `maka-agent@0.2.2-dev.92.20261019`，命令是 `maka run ... --yolo`（<Src {...EVAL} p="suites/baseten-eval.json" l="317-338" />）。本文读的是仓库在 2026-12-09 的最新提交 `b2b1b27`，不是那个 npm 版本；调研核对过 npm 包里有同样的工具名和 `edit-replace.js`，但没有逐行比对。
+
+## 默认给模型哪些工具？
+
+很多。产品的工具目录里，常驻的核心工具有这些（<Src {...MAKA} p="packages/core/src/tool-catalog.ts" l="79-114" />）：
+
+| 类别 | 工具 |
+|---|---|
+| 文件 | `Read`、`ArchiveRead`、`Write`、`Edit`、`apply_patch`、`FormatJson` |
+| 搜索 | `Glob`、`Grep` |
+| 命令 | `Bash`、`WriteStdin`、`StopBackgroundTask` |
+| 网络 | `WebFetch`、`WebSearch` |
+| 子 Agent 与任务 | `ExploreAgent`、`task_create` 等、`Goal*`、`ScheduledTask` |
+| 其他 | `AskUserQuestion`、`Skill`、`SkillSearch`、`memory_remember` 等、设置读写、`request_sandbox_boundary` |
+
+还有几组按需加载：浏览器工具和 `maka_computer` 只在桌面端有；`agent_spawn`、`agent_list` 等多 Agent 工具各端都有（<Src {...MAKA} p="packages/core/src/tool-catalog.ts" l="137-196" />）。
+
+文件类工具在同一个函数里组装。`apply_patch` 只在执行器支持时加，`StopBackgroundTask` 和 `WriteStdin` 只在支持后台任务和伪终端时加（<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="298-326" />）。`apply_patch` 是 OpenAI 的 provider 工具，解析 Codex 的 V4A 补丁格式（<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="302-323" />）；`Edit` 可以用选项关掉（<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="575" />）。给哪个模型用 `apply_patch`、哪个用 `Edit`，调研没有追到。
+
+工具名和 Claude Code 一样：`Read`、`Write`、`Edit`、`Glob`、`Grep`、`Bash`。<Infer /> 这样模型照着最熟悉的一套来调用，少犯错。
+
+`--yolo` 把权限模式设为 `bypass`，也绕过执行边界（<Src {...MAKA} p="packages/cli/src/run-command-core.ts" l="320-328" />）。<Infer /> 命令行的 `maka run` 依赖 `@maka/runtime-host`（<Src {...MAKA} p="packages/cli/package.json" l="20-28" />），所以应该和桌面端一样，经由这层把命令执行、后台任务和伪终端接进工具（<Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="386-394" />）。
+
+## Edit 怎么匹配？
+
+参数是 `path`、`old_string`、`new_string`，没有 `replace_all`（<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="418-461" />）。匹配在 `computeEditedSource` 里（<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="53-139" />）：
+
+<Flow
+  label="Maka 的 Edit 怎么找到要换的那一段"
+  maxWidth={580}
+  nodes={[
+    { id: 'a', label: '精确查找' },
+    { id: 'm', label: '报错：不止一处', kind: 'bad' },
+    { id: 'g', label: '能不能放宽？', sub: '原文 ≥5 字符，文件不太大', kind: 'key' },
+    { id: 'n', label: '报错：没找到', kind: 'bad' },
+    { id: 'f', label: '依次试三种放宽', sub: '去行首尾空白 · 合并空白 · 还原转义' },
+    { id: 'c', label: '原样替换', sub: '$& 不展开，不重新缩进', kind: 'key' },
+    { id: 'e', label: '写回，返回 diff', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'c', label: '1 处' },
+    { from: 'a', to: 'm', label: '多处', kind: 'bad' },
+    { from: 'a', to: 'g', label: '0 处' },
+    { from: 'g', to: 'n', label: '不能', kind: 'bad' },
+    { from: 'g', to: 'f', label: '能' },
+    { from: 'f', to: 'c', label: '恰好 1 处' },
+    { from: 'f', to: 'n', label: '否则', kind: 'bad' },
+    { from: 'c', to: 'e' },
+  ]}
+  caption="每一种放宽都要求恰好一处。宁可报错，也不猜。"
+/>
+
+- **先精确匹配。** 恰好一处就替换，多处就报错（<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="74-84" />）。`old_string` 为空、或者和 `new_string` 一样，直接拒绝（<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="67-72" />）。
+- **再按顺序放宽。** 三种规则是 `line-trimmed`（每行去首尾空白）、`whitespace`（连续空白合成一个）、`escape`（把 `\n`、`\t`、引号、`\$` 等转义还原）（<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="107-139" />、<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="245-268" />）。只有一个候选、而且它在文件里只出现一次，这一种规则才算数。<Infer /> 比如模型把换行写成了字面上的两个字符 `\n`，精确匹配找不到，`escape` 规则还原后就能对上。
+- **什么时候不放宽。** 去掉首尾空白后 `old_string` 不足 5 个字符、文件里有 NUL 字节、文件超过 1,000,000 字符或 50,000 行，都只做精确匹配（<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="60-105" />）。匹配到的范围比 `old_string` 大出很多，也拒绝（<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="270-277" />）。
+- **从哪来。** 文件头的注释说，这些规则改编自 opencode 的 `edit.ts`（它又来自 Cline 和 Gemini CLI），只留了三种，去掉了按相似度打分的那几种（<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="1-28" />）。
+
+<Infer /> 按相似度打分的规则会在「最像」的地方下手，即使那里不是模型想改的。只留下「规整之后完全一样」的三种，配上唯一性检查，放宽了，但不会猜。
+
+**替换本身原样进行。** 用的是切片拼接，不是 `String.replace`，所以 `$&`、`$1` 都原样写进文件（<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="156" />）。`new_string` 原样写入，不会重新缩进（<Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="12-15" />）。
+
+**文件格式不做处理。** 文件按 UTF-8 读写（<Src {...MAKA} p="packages/runtime/src/workspace-executor.ts" l="258-277" />）。<Infer /> `edit-replace.ts` 里没有处理 CRLF 的代码，所以模型用 LF 写的 `old_string` 去匹配 CRLF 文件，精确匹配会失败，只能靠 `whitespace` 规则碰上；调研没有实测这一点。
+
+结果里写明用哪种规则匹配上的（`matchedVia`）、起止行号，再附一份 unified diff（<Src {...MAKA} p="packages/runtime/src/filesystem-executor.ts" l="321-347" />）。`Write` 用 `path` 和 `content` 写整个文件，也返回 diff（<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="394-417" />）。`FormatJson` 把 JSON 文件就地改成两空格缩进（<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="462-504" />）。
+
+## Bash 怎么跑命令？
+
+参数是 `command`、`timeout_ms`、`run_in_background`、`pty`，外加申请扩大沙箱范围用的 `required_boundary`（<Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="197-262" />）。超时单位是毫秒，写在名字里。
+
+| | 前台 | 后台 |
+|---|---|---|
+| 默认超时 | 120,000 毫秒 | 没有 |
+| 最长 | 10 分钟 | 24 小时 |
+| 伪终端 | 不行，走管道 | `pty=true` 时可以 |
+
+出处：<Src {...MAKA} p="packages/runtime/src/shell-run-contract.ts" l="16-24" />、<Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="215-224" />。
+
+伪终端（PTY）是让程序以为自己运行在真的终端窗口里。Maka 只许后台命令开伪终端。后台命令返回一个 `maka://runtime/background-tasks/...` 引用：用 `Read` 读它的输出，用 `WriteStdin` 给它输入，用 `StopBackgroundTask` 停掉（<Src {...MAKA} p="packages/runtime/src/shell-run-contract.ts" l="31" />、<Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="234-236" />）。同时最多 64 个运行中的命令、8 个伪终端，伪终端最大 240×100，一次输入最多 64 KiB（<Src {...MAKA} p="packages/runtime/src/shell-run-contract.ts" l="17-26" />）。伪终端用 `node-pty`（<Src {...MAKA} p="packages/runtime/package.json" l="149" />），设了 `TERM=xterm-256color` 和 `COLORTERM=truecolor`（<Src {...MAKA} p="packages/runtime/src/pty-process-driver.ts" l="30" />）；调研在 runtime 源码里没找到 `PAGER` 一类的变量。
+
+**用哪个 shell？** Unix 上是 `/bin/sh`，不是 bash；Windows 上先找 `pwsh.exe`，再找 Windows PowerShell 5.1，最后是 `cmd.exe`（<Src {...MAKA} p="packages/runtime/src/shell-detect.ts" l="33-48" />）。PowerShell 带非交互参数启动，并把 `$LASTEXITCODE` 重新抛出来，让外部命令的失败能被看见（<Src {...MAKA} p="packages/runtime/src/shell-detect.ts" l="62-90" />）。<Infer /> 在一些 Linux 发行版上 `/bin/sh` 不是 bash，模型写惯的 `[[ ... ]]`、`source` 可能跑不了。
+
+**沙箱。** 除非用 `--yolo` 绕过，命令都在会话的沙箱边界里跑；配置要求沙箱、却没法真正落实时，直接拒绝执行（<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="620-640" />）。另有一个不支持后台和伪终端的简单版 `Bash`，默认和上限同样是 120,000 和 600,000 毫秒（<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="596-626" />）。
+
+## 输出太长，留哪一段？
+
+stdout 和 stderr 各自截到 2,000 行或 50 KiB，留结尾（<Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="548-551" />、<Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="45-46" />）。截断之前先遮掉密钥（<Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="548-549" />）。
+
+<Keep
+  rows={[
+    { name: 'Maka 前台', head: 0, tail: 1, note: '每一路留最后 2,000 行或 50 KB；全文不保存，提示模型重定向到文件后重跑' },
+  ]}
+  legend={['模型看到的', '丢掉的']}
+  caption="被切掉的部分没有存进文件，要看只能重跑。"
+/>
+
+和多数 Agent 不同，前台命令的完整输出不落盘。代码注释写明没有溢出文件，提示模型在安全的前提下，把输出重定向到文件再跑一次（<Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="12-19" />、<Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="53-56" />）。<Infer /> 「安全的前提下」是因为重跑一条有副作用的命令，比如数据库迁移，代价可能比看不全输出更大。后台命令的输出留在运行时的资源里，可以再读。
+
+上下文是事后管理的：较早的工具结果超过约 2,048 个估算 token，可能被换成一个存档占位符（<Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="24" />、<Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="54" />），模型用 `ArchiveRead` 取回。
+
+## 读文件和搜索有什么限制？
+
+`Read` 的参数是 `path`、`offset`（从 0 开始的行号）、`limit`（行数）（<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="177-202" />）。两个都不给，就返回整个文件，没有默认的行数上限，也不加行号（<Src {...MAKA} p="packages/runtime/src/filesystem-worker/operations.ts" l="100-130" />）。<Infer /> 不加行号，模型也就不会把行号粘进 `old_string`；代价是一个大文件会整个进上下文，直到被存档。图片以图片引用返回（<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="372-383" />）。
+
+搜索有专门的工具。`Glob` 不分大小写，最多 200 个文件；`Grep` 用 ripgrep，可选 `path` 和 `glob`，每个文件最多 50 条、总共 200 条，超时 120 秒（<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="505-573" />、<Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="73-76" />）。本地实际跑的是 `rg -n --no-heading --max-count=N`，缓冲区 5 MB（<Src {...MAKA} p="packages/runtime/src/workspace-executor.ts" l="331-347" />）。
+
+ripgrep 不随 Maka 安装。沙箱里的文件进程在 PATH、Homebrew 和 `/usr/bin` 里找 `rg`（<Src {...MAKA} p="packages/runtime/src/filesystem-worker/launch-spec.ts" l="222-233" />）；runtime 的依赖里有 `node-pty`，没有 ripgrep（<Src {...MAKA} p="packages/runtime/package.json" l="149" />）。
+
+## 已知问题有哪些？
+
+查不到。仓库关了 issue 功能，没有公开的 bug 报告可以引用（[M4n5ter/maka-agent](https://github.com/M4n5ter/maka-agent)）。上面标了推断的几处风险，比如 CRLF 文件和 `/bin/sh`，都是读代码推出来的，没有实测。
+
+## 取舍
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 改文件匹配不上 | 三种放宽规则，每种都要恰好一处 | 规则越多，越难预料哪一种会命中 |
+| 多处匹配 | 报错，没有 `replace_all` | 要全部替换只能一处一处改 |
+| 换行符和编码 | 按 UTF-8 读写，不处理 CRLF | CRLF 文件可能只能靠模糊规则匹配 |
+| 超时 | `timeout_ms`，前台默认 120 秒 | 长任务要模型主动转后台 |
+| 交互程序 | 只有后台命令能开伪终端 | 前台命令没法回答提问 |
+| 输出太长 | 留结尾 2,000 行 / 50 KB，不存全文 | 要看被切掉的部分只能重跑 |
+| shell | Unix 上用 `/bin/sh` | bash 专有的写法可能不能用 |
+| 搜索 | 专门的 `Grep`、`Glob`，调用系统 `rg` | 没装 `rg` 时 `Grep` 用不了 |
+
+和其他 Agent 的工具放在一起比，见 [编程 Agent 的工具横评](/notes/harness-tools)。

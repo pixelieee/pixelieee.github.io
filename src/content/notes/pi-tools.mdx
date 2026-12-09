@@ -1,0 +1,177 @@
+---
+title: "pi 默认只开 4 个工具，模型要搜代码时怎么办？"
+titleEn: "Pi Turns On Only Four Tools. How Does the Model Search Code?"
+dek: "在 bash 里跑 rg 和 fd。pi 自己准备这两个程序，放在 PATH 最前面；找不到就从 GitHub 下载最新版，不固定版本。"
+summary: "对照 pi 的源码，讲清楚默认的 4 个工具和另外 4 个可选工具，搜索为什么走 bash，edit 查哪些东西，bash 的超时单位和输出截断，以及已经修过和还没修的问题。"
+summaryEn: "Pi ships with read, bash, edit and write, and searching goes through bash with rg and fd that pi installs itself, downloading the latest release when they are missing. From the source: the default and optional tools, what edit checks, how bash handles timeouts and long output, and the bugs fixed and still open."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "earendil-works/pi @ b7a6be8"
+tags:
+  - 工具
+  - 搜索
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+import Keep from '../../components/fig/Keep.astro';
+
+export const PI = { repo: 'earendil-works/pi', rev: 'b7a6be86b39cc89e8b392f8327453f108f08a11b' };
+
+**先说结论：** 在 `bash` 里跑 `rg` 和 `fd`。pi 把自己的 bin 目录加在 `PATH` 最前面，`rg` 和 `fd` 就装在这里（<Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="228-240" />、<Src {...PI} p="packages/coding-agent/src/config.ts" l="680-682" />）。这两个程序本机没有时，pi 从 GitHub 下载最新版，不固定版本，下载过程里也看不到校验（<Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="93-127" />、<Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="129-143" />）。
+
+这篇按顺序讲：
+
+- 默认给哪 4 个工具，还有哪些可以打开；
+- 搜索怎么走，`rg` 和 `fd` 从哪来；
+- `edit` 怎么改文件、查什么；
+- `bash` 怎么跑命令，输出太长留哪一段；
+- 已知问题和取舍。
+
+## 默认给哪些工具？
+
+pi 内置 8 个工具，默认只开 4 个（<Src {...PI} p="packages/coding-agent/src/core/tools/index.ts" l="95-105" />、<Src {...PI} p="packages/coding-agent/src/core/settings-manager.ts" l="86-87" />）。README 说自己是「a minimal, extensible agent harness」（<Src {...PI} p="packages/coding-agent/README.md" l="15" />）。
+
+| 工具 | 默认 | 做什么 |
+|---|---|---|
+| `read` | 开 | 读文件 |
+| `bash` | 开 | 跑命令 |
+| `edit` | 开 | 替换文字 |
+| `write` | 开 | 写整个文件 |
+| `grep` | 关 | 用 ripgrep 搜内容 |
+| `find` | 关 | 用 fd 找文件 |
+| `ls` | 关 | 列目录 |
+| `powershell` | 关 | 跑 PowerShell，只在原生 Windows 上可用 |
+
+出处见文档里的工具表（<Src {...PI} p="packages/coding-agent/docs/cli.md" l="144-153" />）和 PowerShell 的限制（<Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="201-204" />）。
+
+另有两个内置扩展工具 `codemode` 和 `tool_search`，也默认关闭（<Src {...PI} p="packages/coding-agent/docs/cli.md" l="155" />）。用 `--tools` 或 `defaultTools` 设置可以改：写工具名就整个替换，只写 `+name`、`-name` 就在默认的 4 个上增减（<Src {...PI} p="packages/coding-agent/src/core/settings-manager.ts" l="135-142" />）。还有一组只读预设：`read`、`grep`、`find`、`ls`（<Src {...PI} p="packages/coding-agent/src/core/tools/index.ts" l="204-211" />）。
+
+扩展可以用内置工具的名字注册一个新工具，直接顶替原来的，不给警告；`--no-builtin-tools` 会把内置工具全部去掉（<Src {...PI} p="packages/coding-agent/docs/extensions.md" l="2375-2388" />）。
+
+## 搜索怎么走，rg 和 fd 从哪来？
+
+默认没有专用搜索工具，模型在 `bash` 里自己写。`bash` 工具的简介就是「Execute bash commands (ls, grep, find, etc.)」（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="45-48" />）。
+
+`rg` 和 `fd` 由 pi 准备。交互模式在界面加载完后，就调用 `ensureTool` 确保两者都在，注释写的是「rg for grep tool and bash commands」（<Src {...PI} p="packages/coding-agent/src/modes/interactive/interactive-mode.ts" l="1247-1253" />）。找的顺序是先看 pi 自己的 bin 目录，再看系统 `PATH`（<Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="41-91" />）。
+
+<Flow
+  label="pi 准备 rg 和 fd 的顺序"
+  maxWidth={520}
+  nodes={[
+    { id: 'a', label: '交互模式启动', sub: 'ensureTool 检查 rg、fd' },
+    { id: 'b', label: '查 pi 自己的 bin 目录' },
+    { id: 'c', label: '查系统 PATH', sub: 'rg；fd 或 fdfind' },
+    { id: 'd', label: '下载 GitHub 最新版', sub: '不固定版本，看不到校验', kind: 'bad' },
+    { id: 'e', label: '模型在 bash 里写 rg', sub: 'PATH 最前面是 pi 的 bin', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b' },
+    { from: 'b', to: 'e', label: '有' },
+    { from: 'b', to: 'c', label: '没有' },
+    { from: 'c', to: 'e', label: '有' },
+    { from: 'c', to: 'd', label: '没有', kind: 'bad' },
+    { from: 'd', to: 'e' },
+  ]}
+  caption="本机没有 rg 时，pi 会替你下载一份，版本取决于下载那天 GitHub 上的最新版。"
+/>
+
+下载这一步有几个细节：
+
+- **版本不固定。** 版本号从 GitHub 的 `releases/latest` 跳转里取，唯一的例外是 macOS x64 上的 fd 固定在 10.3.0（<Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="246-272" />、<Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="258-260" />）。
+- **看不到校验。** 下载路径里没有核对校验和或签名的代码（<Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="246-319" />）。
+- **只支持 x64 和 arm64**，Linux 上用 musl 版本（<Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="29-39" />）。
+- **可以不下载。** 设了 `PI_OFFLINE` 就跳过；在 Android 的 Termux 上也不下载，而是让用户自己 `pkg install`（<Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="14-18" />、<Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="350-361" />）。
+
+<Infer /> 同一个 pi 版本，在两台机器上可能用着不同版本的 `rg`：一台用系统装的，一台用某天下载的最新版。搜索结果一般不受影响，但命令行参数的细节可能不同。
+
+把 `grep` 工具打开后，它跑的是 `rg --no-config --json --line-number --color=never --hidden`，再按参数加上忽略大小写、按字面匹配等选项（<Src {...PI} p="packages/coding-agent/src/core/tools/grep.ts" l="161-178" />）。参数有 `pattern`、`path`、`glob`、`ignoreCase`、`literal`、`context`、`limit`，默认最多 100 条（<Src {...PI} p="packages/coding-agent/src/core/tools/grep.ts" l="20-45" />）。
+
+`find` 跑的是 `fd --color=never --hidden`，默认最多 1,000 条（<Src {...PI} p="packages/coding-agent/src/core/tools/find.ts" l="187-203" />、<Src {...PI} p="packages/coding-agent/src/core/tools/find.ts" l="26-42" />）。在 Windows 上，带路径的匹配改用 minimatch，绕开 fd 的一个 `--full-path` 问题（<Src {...PI} p="packages/coding-agent/src/core/tools/find.ts" l="219-249" />）。`ls` 不调外部程序，用 Node 的 `readdir`，默认最多 500 条（<Src {...PI} p="packages/coding-agent/src/core/tools/ls.ts" l="10-22" />）。
+
+## edit 怎么改，查哪些东西？
+
+**替换文字，一次可以改好几处。** 参数是 `path` 和 `edits` 数组，每一项是一对 `oldText`、`newText`（<Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="18-38" />）。每一项都在**原始文件**里找，不是改完一处再在新文本里找下一处（<Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="32-35" />）。没有补丁格式，也没有按行号改的工具（<Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="144-147" />）。
+
+模型常把参数写歪，pi 会先修一下：`edits` 被写成 JSON 字符串、只给了一个对象、或者用了旧版顶层的 `oldText`、`newText`，都能接住（<Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="98-129" />）。
+
+**先精确，再宽松。** 先用 `indexOf` 精确找；找不到再宽松匹配（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="250-288" />）。宽松匹配会做 NFKC 规范化、去掉每行行尾空白、把弯引号换成直引号、把各种破折号换成 `-`、把不换行空格换成普通空格（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="77-98" />）。只要有一项需要宽松匹配，所有项都在宽松后的文本里找；改动再扩到整行，没碰到的行保持原来的字节（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="359-361" />、<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="166-214" />）。
+
+**这些情况直接报错：**
+
+- `oldText` 为空（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="353-357" />）；
+- `oldText` 出现不止一次，次数在宽松后的文本里数（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="290-294" />）；
+- 两项要改的范围有重叠（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="384-393" />）；
+- 改完和原来一模一样（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="401-403" />）。
+
+没有 `replace_all` 参数，所以出现多次永远是错误（<Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="18-38" />）。<Infer /> 要把一个变量名改掉十处，模型得给十段各不相同的上下文，或者改用 `sed`。
+
+**文件格式。** 匹配时把文件和文字都转成 LF，替换结果再拼回原文，没动的行保留各自的换行符；新插入的换行沿用替换开始那一行的换行符（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="15-68" />）。UTF-8 BOM 先去掉再匹配，写回时加上（<Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="185-187" />）。替换用 `substring` 拼接，不用 `String.replace`，`newText` 里的 `$&`、`$1` 原样写入（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="155-164" />）。
+
+**行号前缀不存在。** `read` 返回原始文本，不加行号，所以 `oldText` 里没有要剥掉的东西（<Src {...PI} p="packages/coding-agent/src/core/tools/read.ts" l="323-342" />）。
+
+**不要求先读。** `edit` 只检查文件能读能写，然后现读一遍（<Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="169-182" />）。同一个文件的 `edit` 和 `write` 按真实路径排队，一个一个来（<Src {...PI} p="packages/coding-agent/src/core/tools/file-mutation-queue.ts" l="28-32" />）。改完模型收到「Successfully replaced N block(s)」，diff 放在给界面看的详情里（<Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="193-211" />）。
+
+`write` 只有 `path` 和 `content`，先递归建好父目录，再整个覆盖（<Src {...PI} p="packages/coding-agent/src/core/tools/write.ts" l="10-13" />、<Src {...PI} p="packages/coding-agent/src/core/tools/write.ts" l="76-81" />）。
+
+## bash 怎么跑命令？
+
+**超时单位是秒，默认不设。** 参数只有 `command` 和可选的 `timeout`（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="40-43" />）。`timeout` 必须是正的有限数，乘以 1000 换成毫秒，上限 2,147,483,647 毫秒（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="22-38" />）。<Infer /> 模型不写 `timeout` 时，一条 `npm run dev` 会一直跑，直到用户手动中止。
+
+**用管道，不能交互。** 子进程用 `child_process.spawn` 启动，标准输出和标准错误合成一路（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="133-143" />、<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="173-174" />）。标准输入是 `ignore`，只有旧版 WSL 的 `bash.exe` 例外，命令本身从标准输入送进去（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="140-147" />）。<Infer /> 每次调用都启动一个新 shell，上一条命令里 `export` 的变量，下一条看不到。
+
+**没有后台参数。** shell 自己退出后，如果还有后台子进程占着管道，pi 继续读，直到 100 毫秒没有新输出（<Src {...PI} p="packages/coding-agent/src/utils/child-process.ts" l="16" />、<Src {...PI} p="packages/coding-agent/src/utils/child-process.ts" l="38-49" />）。超时时，如果 shell 其实早就退出、只是后台进程还在写，提示里会把这两件事都说清楚（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="422-430" />）。
+
+**环境变量。** 除了 `PATH` 前面的 bin 目录，还会设 `PI_SESSION_ID`、`PI_MODEL` 等几个变量，设置 `exposeSessionEnvironment: false` 可以关掉（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="226-252" />）。
+
+**找哪个 bash。** 先用用户配置的 `shellPath`。Windows 上依次找 Program Files 下的 Git Bash、从 `git.exe` 反查的 Git Bash、`PATH` 上任意的 `bash.exe`；Unix 上依次是 `/bin/bash`、`PATH` 上的 `bash`、`sh`（<Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="128-196" />）。
+
+**Windows 上命令不走命令行参数。** 对 Git Bash、MSYS2、Cygwin，命令放进环境变量 `PI_BASH_COMMAND`，再用 `eval` 执行（<Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="30-47" />）。原因是 Cygwin 运行时会在大约 8 KB 处截断带引号的参数，模型写的长脚本后半截会悄悄丢掉（[#12340](https://github.com/earendil-works/pi/issues/12340)）。
+
+可选的 `powershell` 工具和 `bash` 共用一套实现（<Src {...PI} p="packages/coding-agent/src/core/tools/powershell.ts" l="59-67" />）。它优先用 `pwsh.exe`，没有再用 `powershell.exe`，参数带 `-NoProfile -NonInteractive`（<Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="200-226" />、<Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="198" />）。
+
+**超时或中止时杀整棵进程树。** Windows 用 `taskkill /F /T`，macOS 先 `SIGSTOP` 整个进程组再 `SIGKILL`，Linux 直接 `SIGKILL` 进程组（<Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="288-335" />）。退出码非 0 时结果标为错误，写明「Command exited with code N」（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="186-189" />）。
+
+## 输出太长，留哪一段？
+
+几个工具共用一组上限：2,000 行或 50 KB，先到哪个算哪个（<Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="11-13" />）。差别在留哪一段：
+
+<Keep
+  legend={['模型看到的', '没放进这次结果的']}
+  rows={[
+    { name: 'bash', head: 0, tail: 1, note: '只留最后 2,000 行 / 50 KB，完整输出写进临时文件' },
+    { name: 'read', head: 1, tail: 0, note: '只留开头，提示下一次从哪个 offset 接着读' },
+    { name: 'codemode 调 bash', head: 0.5, tail: 0.5, note: '上限 1 MB，开头结尾各一半' },
+  ]}
+  caption="命令看结尾，读文件看开头；脚本调用拿到的是两头。"
+/>
+
+`bash` 只留结尾（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="295" />）。输出一超过上限，原始字节就开始写进临时目录下的 `pi-bash-<16 位十六进制>.log`，文件权限 0600（<Src {...PI} p="packages/coding-agent/src/core/tools/output-accumulator.ts" l="56-76" />、<Src {...PI} p="packages/coding-agent/src/utils/output-files.ts" l="14-20" />）。模型看到一行说明，写着显示的是第几行到第几行、完整输出在哪（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="378-401" />）。
+
+通过 `codemode` 用程序调用 `bash` 时，拿到的是另一份结果：上限 1 MiB（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="24" />），开头和结尾各留一半，中间标出省略（<Src {...PI} p="packages/coding-agent/src/core/tools/output-accumulator.ts" l="120-158" />）。
+
+`read` 从开头截，不会把一行切成两半，并告诉模型下一次的 `offset`（<Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="75-164" />、<Src {...PI} p="packages/coding-agent/src/core/tools/read.ts" l="323-338" />）。单行超过 50 KB 时，它让模型改用 `sed -n 'Np' | head -c` 去读（<Src {...PI} p="packages/coding-agent/src/core/tools/read.ts" l="318-322" />）。`grep` 每条匹配最长 500 个字符（<Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="273-285" />）。
+
+## 已知有哪些问题？
+
+- **混合 CRLF 和 LF 的文件，edit 会改掉没动的行的换行符**，已关闭（[#8544](https://github.com/earendil-works/pi/issues/8544)）。现在替换结果拼回原文，每行保留自己的换行符（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="15-56" />）。
+- **Windows Git Bash 悄悄截断约 8 KB 以上的命令**，已关闭（[#12340](https://github.com/earendil-works/pi/issues/12340)），修法就是上面的 `PI_BASH_COMMAND`。
+- **Windows 上超时杀进程后，MSYS2 管道里的进程成了孤儿**，因为它们的中间父进程已经退出，仍未关闭（[#9129](https://github.com/earendil-works/pi/issues/9129)）。
+- **命令早已退出，只因子进程占着管道就报「超时」**，已关闭（[#11613](https://github.com/earendil-works/pi/issues/11613)）。
+- **最后一行超过 50 KB 且以换行结尾时，截断说明显示 0B**，仍未关闭（[#10015](https://github.com/earendil-works/pi/issues/10015)）。
+- **标准输入设为 `ignore` 在 Windows 上对应 `NUL`，一些控制台程序会空转**，已关闭，未改动（[#8955](https://github.com/earendil-works/pi/issues/8955)）。
+
+## 取舍
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 给几个工具 | 默认 4 个，搜索走 `bash` | 模型得自己写好 `rg` 和 `fd` 的命令行 |
+| `rg`、`fd` 从哪来 | 本机没有就下载 GitHub 最新版 | 版本不固定，下载过程里看不到校验 |
+| 改文件 | 精确替换，失败再宽松匹配；一次可改多处 | 没有 `replace_all`，改十处要给十段上下文 |
+| 改之前要不要先读 | 不要求，同一文件排队写 | 模型没读过文件也能改，改没改对全靠原文匹配 |
+| 命令超时 | 单位是秒，默认不设 | 模型不写，长命令会一直跑 |
+| 输出太长 | `bash` 只留结尾，完整输出写临时文件 | 命令开头打印的信息看不到，要去读文件 |
+| Windows | 命令经环境变量传给 Git Bash | 杀进程树时仍可能留下孤儿进程 |
+
+几家 Agent 的工具横向对比，见[为什么 Claude Code 在 macOS 上默认关掉了自己的 Grep？](/notes/harness-tools/)。

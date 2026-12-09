@@ -1,0 +1,148 @@
+---
+title: "Goose 没有读文件的工具，用 cat 读一个长文件，模型能看到什么？"
+titleEn: "Goose Has No Read Tool. What Does the Model See When It cats a Long File?"
+dek: "Goose 让模型用 shell 读文件；输出一过 2000 行，模型只看到最后 50 行。"
+summary: "顺着 Goose 的源码，讲清楚它默认给模型的几个工具、改文件时查什么、命令怎么跑，以及长输出为什么只剩结尾 50 行。"
+summaryEn: "Goose has the model read files through the shell, and once output passes 2,000 lines the model sees only the last 50. This covers Goose's default tools, what its edit tool checks, how commands run, and where the rest of a long output goes."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "goose @ 20a5a9e"
+tags:
+  - 工具
+  - shell
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+import Keep from '../../components/fig/Keep.astro';
+
+export const GOOSE = { repo: 'aaif-goose/goose', rev: '20a5a9ec57934db486aca430753877676585a998' };
+
+**先说结论：** 只能看到最后 50 行。Goose 的编程工具里没有读文本文件的工具，读文件要用 `cat` 这类 shell 命令（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="176-180" />）。而 shell 的输出只要超过 2000 行或 50,000 字节，模型就只拿到最后 50 行，外加一句原因（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="1004-1029" />）。完整输出存在一个临时文件里，但这些文件只有 8 个位置，轮流覆盖（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="237-243" />）。
+
+这篇按下面的顺序讲：
+
+- Goose 默认给模型哪些工具；
+- 没有读工具，读文件会怎样；
+- `edit` 改文件时查什么；
+- `shell` 怎么跑命令，Windows 上有什么不同；
+- 搜索、已知问题，最后是取舍。
+
+## Goose 默认给模型哪些工具？
+
+编程用的工具现在放在 Goose 内置的 `developer` 扩展里，代码在 `goose` 这个 crate 下（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="109-189" />）。它默认开启，工具名不加前缀（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="177-189" />）。老版本里那个独立的 `goose-mcp` 开发者服务器，在这个版本里已经不提供这些工具了；Rust 代码里也找不到 `text_editor` 或 `str_replace` 工具的定义，只在一处注释里提到（<Src {...GOOSE} p="crates/goose/src/hooks/mod.rs" l="12" />）。
+
+| 扩展 | 工具 | 默认 | 出处 |
+|---|---|---|---|
+| developer | `write`、`edit`、`shell`、`tree`、`read_image` | 开 | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="109-189" /> |
+| analyze | `analyze`：用 tree-sitter 看代码结构和调用关系 | 开 | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="40-53" /> |
+| summon | `load`、`delegate`：子 Agent | 开 | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="463-465" /> |
+| Extension Manager | `search_available_extensions`、`manage_extensions` 等 | 开 | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/ext_manager.rs" l="65-68" /> |
+| Todo | 待办清单 | 关 | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="58-67" /> |
+
+tree-sitter 是一个把源码解析成语法树的库。`analyze` 依赖它，这个编译选项在命令行版本里默认打开（<Src {...GOOSE} p="crates/goose-cli/Cargo.toml" l="101-120" />）。
+
+## 没有读工具，读文件会怎样？
+
+模型得用 shell。`read_image` 的说明里写着，文本文件请用 `cat` 或 `type` 去读（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="176-180" />）；扩展的说明也让模型用 `cat` 或 `sed` 收集上下文（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="67-70" />）。所以读文件没有自己的上限，用的就是 shell 的上限。
+
+shell 的规则是这样的：stdout 或 stderr 任何一路超过 2000 行或 50,000 字节，模型只拿到这一路的最后 50 行，最多 10,000 字节，再加一句截断原因（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="164-173" />、<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="1004-1029" />）。
+
+<Keep
+  rows={[
+    { name: 'Goose', head: 0, tail: 1, note: '超过 2000 行或 50,000 字节：只给最后 50 行（最多 10,000 字节），全文存进 8 个轮换文件之一' },
+  ]}
+  caption="开头全部丢掉。超过上限之后，模型最多看到 50 行，和输出多长无关。"
+/>
+
+举个例子：模型 `cat` 一个 3000 行的文件，超过了 2000 行，它看到的只是第 2951 到 3000 行（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="1004-1029" />）。<Infer /> 想看文件开头，模型得换成 `head` 或 `sed -n '1,200p'` 这样分段读。
+
+完整输出写进一个私有临时目录，文件名从 `output-0` 到 `output-7`，8 个位置轮流用（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="169" />、<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="326-329" />）。也就是说，第 9 次保存会覆盖第 1 次存下的输出。
+
+内存里也有上限。shell 最多在内存里收 10 MiB 输出，可以用 `GOOSE_SHELL_CAPTURE_LIMIT_BYTES` 调，最小 1 KiB（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="170-172" />、<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="476-482" />）。超了就留前一半和一段滚动的结尾，记下丢了多少字节（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="450-470" />），并在结果后面附上说明（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="347-352" />）。
+
+## edit 改文件时查什么？
+
+改文件有两个工具。`write` 用 `path` 和 `content` 写整个文件；`edit` 用 `path`、`before`、`after` 做查找替换（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="10-21" />）。工具说明要求 `before` 必须精确且唯一，`after` 为空就是删除（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="123-127" />）。
+
+`edit` 只做精确匹配，必须唯一，也没有「全部替换」的选项（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="129-176" />）：
+
+<Flow
+  label="Goose 的 edit 怎么处理一次替换"
+  maxWidth={560}
+  nodes={[
+    { id: 'a', label: '收到 before 和 after' },
+    { id: 'b', label: '在文件里精确查找' },
+    { id: 'z', label: '报错并给提示', sub: '可能想找的位置 + 前 20 行', kind: 'bad' },
+    { id: 'm', label: '报错', sub: '列出前两处的行号', kind: 'bad' },
+    { id: 's', label: '报错：前后相同', kind: 'bad' },
+    { id: 'c', label: '原样替换', sub: '$ 没有特殊含义', kind: 'key' },
+    { id: 'e', label: '原样写回', sub: '不动换行符和编码', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b' },
+    { from: 'b', to: 'z', label: '0 处', kind: 'bad' },
+    { from: 'b', to: 'm', label: '多处', kind: 'bad' },
+    { from: 'b', to: 's', label: '没改动', kind: 'bad' },
+    { from: 'b', to: 'c', label: '1 处' },
+    { from: 'c', to: 'e' },
+  ]}
+  caption="宽松只体现在报错提示里，真正替换时只认一字不差。"
+/>
+
+- **0 处：** 报错，附一个「Did you mean」提示：拿 `before` 的第一行去文件里找，找到就带上前后 2 行；再附上文件前 20 行带行号的预览（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="133-142" />、<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="208-242" />）。这只是提示，不会自动按模糊结果去改。
+- **多处：** 报错，列出前两处和它们的行号（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="152-174" />）。
+- **`before` 和 `after` 一样：** 当成无效操作拒绝（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="143-150" />）。
+
+替换用的是 Rust 的 `str::replacen`，按字面替换，`$` 不会被展开（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="150" />）。
+
+**文件格式不做任何处理。** 文件用 `fs::read_to_string` 读，只认 UTF-8，别的编码读都读不进来；改完原样写回（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="83-106" />）。<Infer /> 所以一个 CRLF 换行的文件，`before` 里也得写 CRLF 才能匹配上。行号只出现在失败时的预览里（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="228-235" />）。<Infer /> 平时读文件用的是 `cat`，输出不带行号，也就少了「模型把行号粘进原文」这个问题。
+
+`write` 会自动建上级目录，按给的字节写入，回报「Created」或「Wrote」和行数（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="41-76" />）。有人报告它在写入失败时也报成功（[#14021](https://github.com/aaif-goose/goose/issues/14021)）。
+
+## shell 怎么跑命令？
+
+参数只有 `command` 和可选的 `timeout_secs`，单位是秒（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="195-201" />）。不填就用扩展的默认超时，300 秒（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="491-497" />、<Src {...GOOSE} p="crates/goose/src/config/extensions.rs" l="10" />）。超时后结果末尾会补一句「Command timed out after N seconds」（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="337-345" />）。
+
+返回给模型的是分好字段的结果：`stdout`、`stderr`、`exit_code`、`timed_out`，加上是否被截断（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="203-226" />）。
+
+**每次都是新进程，走管道。** 没有伪终端（PTY，让程序以为自己在真的终端窗口里），stdin 是 `/dev/null`，所以需要交互输入的程序跑不了；每次调用都是新进程，上一次 `cd` 过的目录不会保留（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="529-531" />）。Goose 给子进程设了 `AGENT=goose`、`GOOSE_TERMINAL=1` 和 `AGENT_SESSION_ID`，但没有设 `PAGER` 或 `GIT_EDITOR`（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="706-715" />）。
+
+**超时会杀掉整棵进程树。** Unix 上杀整个进程组，Windows 上用 Job Object（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell_process.rs" l="51-66" />、<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell_process.rs" l="97-121" />）。命令结束后只再等 500 毫秒收尾输出，所以一个放到后台、还占着管道的子进程不会让调用一直挂着；但 Goose 没有管理后台进程的功能（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="575" />）。
+
+**用哪个 shell？** Unix 上先看 `GOOSE_SHELL`，没有就用 PATH 里的 `bash`，再没有就用 `sh`；故意不读 `$SHELL`（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="146-162" />）。Windows 上默认是 `cmd`，不是 PowerShell（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="100-110" />）。工具说明里会写明当前用的是哪个 shell（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="135-152" />）。
+
+`cmd` 带来一个坑：多行命令交给 `cmd.exe`，它只会悄悄执行第一行。Goose 的办法是在 `cmd` 下直接拒绝多行命令（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="280-287" />）。副作用是开头或结尾带一个换行的命令也被拒了（[#12538](https://github.com/aaif-goose/goose/issues/12538)）。
+
+## 搜索靠什么？
+
+靠 shell。Goose 没有 grep 或 glob 工具，说明里让模型在 Unix 上用 `rg`，在 Windows 上用 `findstr` 或 `Select-String`（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="43-75" />）。ripgrep 不随 Goose 一起装，没装 `rg` 的机器上，说明照样推荐它（[#13206](https://github.com/aaif-goose/goose/issues/13206)）。
+
+`tree` 列出目录结构和每个文件的行数，遵守 `.gitignore`，默认深度 2（<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/tree.rs" l="6" />、<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/tree.rs" l="12-20" />）。<Infer /> 有了它，模型不用先 `cat` 一堆文件才知道哪个文件大，可以先挑小的读。
+
+## 已知问题有哪些？
+
+以下都是截至写作时仍未关闭的 issue：
+
+- `write` 在失败时也报告成功（[#14021](https://github.com/aaif-goose/goose/issues/14021)）。
+- 文件写入的审批和 `write` 实际写入的目标对不上（[#13941](https://github.com/aaif-goose/goose/issues/13941)）。
+- shell 会先在内存里收下无限量的输出再截断（[#12464](https://github.com/aaif-goose/goose/issues/12464)）。<Infer /> 上面说的 10 MiB 内存上限看起来就是为它加的，但 issue 还开着。
+- Windows 的 `cmd` 下，开头或结尾带换行的命令被拒（[#12538](https://github.com/aaif-goose/goose/issues/12538)）。
+- 没装 `rg` 也推荐用 `rg`（[#13206](https://github.com/aaif-goose/goose/issues/13206)）。
+- 希望 `GOOSE_SHELL` 能带自定义参数（[#11338](https://github.com/aaif-goose/goose/issues/11338)）。
+- shell 和工具子进程还没有操作系统级的沙箱边界（[#12805](https://github.com/aaif-goose/goose/issues/12805)）。
+
+## 取舍
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 读文件 | 没有读工具，用 `cat`、`sed` | 长文件只看到最后 50 行，得自己分段读 |
+| 输出太长 | 只留结尾 50 行，全文存进临时文件 | 开头全丢；只有 8 个文件位置，旧的会被覆盖 |
+| 改文件 | 精确、唯一，失败时给提示 | 没有全部替换；CRLF 文件要写对换行符 |
+| 文件编码 | 只认 UTF-8，原样写回 | 别的编码的文件改不了 |
+| 命令状态 | 每次新进程，没有 PTY | `cd` 不保留，交互程序和后台任务都不行 |
+| Windows | 默认 `cmd`，拒绝多行命令 | 模型写惯的多行脚本要改写 |
+| 搜索 | 交给系统里的 `rg` | 不随 Goose 安装；没装时说明照样推荐它 |
+
+和其他 Agent 的工具放在一起比，见 [编程 Agent 的工具横评](/notes/harness-tools)。

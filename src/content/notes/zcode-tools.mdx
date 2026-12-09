@@ -1,0 +1,183 @@
+---
+title: "ZCode 的 Edit 对不上原文时，还会再试哪 7 种匹配？"
+titleEn: "When ZCode's Edit Can't Find the Text, Which Seven Other Matches Does It Try?"
+dek: "先统一引号、去掉行号、还原转义，最后才放宽到忽略空白、缩进和按相似度找。设了 replace_all 时，最宽松的三种不用。"
+summary: "对照 ZCode 的源码，讲清楚它照着 Claude Code 做的工具表、Edit 的 8 步匹配和编码处理、Bash 的超时和 Windows 上的 shell、搜索怎样换成内置程序，以及成功和失败的命令输出各留什么。"
+summaryEn: "First quotes, line-number prefixes and escapes; only then trimmed lines, flexible indentation and fuzzy similarity, and the three loosest are skipped for replace_all. From the ZCode source: its Claude Code-style tool set, the eight-step Edit matcher and encoding handling, Bash timeouts and the Windows shell, the bundled search binaries, and what output is kept for passing and failing commands."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "zai-org/ZCode @ 82a618d"
+tags:
+  - 工具
+  - 文件编辑
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+
+export const Z = { repo: 'zai-org/ZCode', rev: '82a618d43999f50b22115cfba5d602ec2c6b9e8b' };
+
+**先说结论：** 精确匹配失败后，ZCode 先试四种窄的还原：`quote_normalized`、`line_number_prefix_stripped`、`escape_normalized`、`unicode_escape_normalized`。再试三种宽的匹配：`line_trimmed`、`indentation_flexible`，以及按编辑距离相似度不低于 0.8 来找的 `block_anchor`（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="3-32" />）。哪一种先找到候选就用哪一种；候选不止一种原文，就判为不唯一。设了 `replace_all` 时，三种宽的不试（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="43-71" />、<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="134-146" />）。
+
+ZCode 是 `zai-org` 开源的编程 Agent（[主页](https://zcode.z.ai/)），工具名、参数和报错文字都照着 Claude Code：`Read`、`Edit`、`file_path`、`old_string`，还有「File has not been read yet」（<Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/edit.ts" l="18-42" />、<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="67-69" />）。下文路径都在 `apps/zcode-cli/packages/` 下。
+
+这篇按顺序讲：
+
+- 默认给哪些工具；
+- Edit 怎么找原文，找到以后还查什么；
+- Bash 怎么跑命令，Windows 上用哪个 shell；
+- 搜索怎样换成内置程序；
+- 输出太长留什么，已知问题和取舍。
+
+## 默认给哪些工具？
+
+内置工具登记在一个数组里（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="89-100" />，数组在这一段之后还有）：
+
+| 用途 | 工具 |
+|---|---|
+| 文件 | `Read`、`Write`、`Edit` |
+| 命令 | `Bash`、`TaskOutput`、`TaskStop` |
+| 搜索 | `Glob`、`Grep`（默认被移除，见后文） |
+| 网页 | `WebFetch`、`WebSearch` |
+| 按需加载 | `ToolSearch`、`DeferredToolCall`、`SearchPlugins` |
+| 计划和提问 | `TodoRead`、`TodoWrite`、`EnterPlanMode`、`ExitPlanMode`、`AskUserQuestion` |
+| 子 Agent 和 Skill | `Agent`、`Task`、`Skill` |
+| 其他 | `Cron*`、`OffPeak*`、`js`（一个 Node REPL）和几个工作流工具 |
+
+**补丁工具写好了，但没登记。** `applyPatchToolEntry` 这一行被注释掉了（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="98" />）。一个 V4A 风格的补丁解析器还在，认 `*** Begin Patch`、`*** Update File:`，只是没人调用（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/patch-parser.ts" l="13-19" />）。
+
+**按需加载。** 有些工具一开始不放进请求，模型用 `ToolSearch` 把它们找出来（<Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/tool-search.ts" l="4" />），再用 `DeferredToolCall`，传 `name` 和 `input` 去调（<Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/deferred-tool-call.ts" l="4-10" />）。很多工具还受 `include*` 选项控制，桌面端和独立命令行各自给模型哪些工具，这次没有逐一核实。
+
+## Edit 怎么找原文？
+
+参数是 `file_path`、`old_string`、`new_string`、`replace_all`（<Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/edit.ts" l="18-42" />）。匹配前，文件和两段文字都统一成 LF 换行（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="195-197" />）。
+
+<Flow
+  label="ZCode 的 Edit 找原文的顺序"
+  maxWidth={560}
+  nodes={[
+    { id: 'a', label: '精确匹配' },
+    { id: 'b', label: '四种窄的还原', sub: '引号 · 行号 · 两种转义' },
+    { id: 'c', label: '三种宽的匹配', sub: '设了 replace_all 时跳过', kind: 'key' },
+    { id: 'z', label: '报错：没找到', kind: 'bad' },
+    { id: 'u', label: '原文唯一吗', sub: '除非设了 replace_all' },
+    { id: 'm', label: '报错：不唯一', kind: 'bad' },
+    { id: 'e', label: '替换并写回', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'u', label: '找到' },
+    { from: 'a', to: 'b', label: '没有' },
+    { from: 'b', to: 'u', label: '找到' },
+    { from: 'b', to: 'c', label: '没有' },
+    { from: 'c', to: 'u', label: '找到' },
+    { from: 'c', to: 'z', label: '没有', kind: 'bad' },
+    { from: 'u', to: 'e', label: '唯一' },
+    { from: 'u', to: 'm', label: '多处', kind: 'bad' },
+  ]}
+  caption="越往下越宽松：先改模型抄错的格式，最后才猜它想改哪一段。"
+/>
+
+**窄的四种，修的是模型抄写时的格式差。** <Infer /> 按名字看：弯引号和直引号当成一样；去掉 `read` 输出里的行号；把模型多转义一层的 `\n`、`\t` 和 `\uXXXX` 还原回来。
+
+**宽的三种，开始猜。** <Infer /> 按名字看，`line_trimmed` 忽略每行首尾的空白，`indentation_flexible` 允许缩进不同；`block_anchor` 按编辑距离算相似度，0.8 以上就算对上（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="3-32" />）。
+
+<Infer /> 越往后，越可能改到模型没想改的地方。设 `replace_all` 时关掉宽的三种，是因为一次要改很多处，猜错的代价跟着翻倍。
+
+**找到之后的几步。** 匹配到的原文在文件里必须只出现一次，除非设了 `replace_all`。用转义还原找到的，`new_string` 也做同样的还原；文件里原来是弯引号的，写回时保持弯引号（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="231-265" />）。替换传的是函数，`new_string` 里的 `$&`、`$$` 原样写入（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="686-696" />）。
+
+**删除会顺带删掉后面的换行。** `new_string` 为空时，原文后面紧跟的那个换行也一起删掉（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="669-684" />）。<Infer /> 删掉一整行 `import` 时，不会留下一个空行。
+
+## Edit 还查什么？
+
+**必须先完整读过。** 没读过，或者只读了一部分，报「File has not been read yet」；读过之后文件又被改了，报「modified since read」（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="67-69" />、<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="452-470" />）。`Write` 也有同样的检查（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/write.ts" l="55-57" />）。
+
+**保留原来的编码和换行符，包括 GBK。** 写回时用读取时测出的编码和换行符（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="549-570" />）。能认出的编码有：带 UTF-8 或 UTF-16LE 的 BOM、合法的 UTF-8，再用 iconv-lite 认 GB2312、GBK、GB18030（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/text-metadata.ts" l="10-48" />）。比如一个用 GBK 存中文注释的老 C 项目，改完还是 GBK。
+
+**认不出的不碰。** 其他编码和二进制文件一律拒绝，Edit 让模型改用 shell（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="74-77" />）。
+
+**写入是原子的。** 先写一个临时文件 `path.tmp.<pid>.<rand>`，保留原文件的权限，再改名盖掉原文件（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/index.ts" l="319-320" />、<Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/index.ts" l="701-736" />）。
+
+## Bash 怎么跑命令？
+
+**参数是 `command`、`timeout`、`description`、`run_in_background`、`dangerouslyDisableSandbox`**，`timeout` 按毫秒算，多余的参数不收（<Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/bash.ts" l="34-76" />）。
+
+**超时默认 120 秒，最多 600 秒。** 两个值都能用环境变量 `BASH_DEFAULT_TIMEOUT_MS`、`BASH_MAX_TIMEOUT_MS` 改（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/bash-timeout-policy.ts" l="6-35" />）。杀进程时先发 SIGTERM，1.5 秒后发 SIGKILL；Windows 上用 `taskkill /T /F` 杀整棵进程树（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/process-tree.ts" l="5" />、<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/node-execution-adapter-process.ts" l="175-181" />）。
+
+**用管道，不用伪终端。** 伪终端（PTY）是让程序以为自己运行在真的终端窗口里。ZCode 不用它：没有传入数据时，标准输入是 `ignore`，标准输出和标准错误走管道（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/node-execution-adapter-process.ts" l="157-160" />）。
+
+**环境变量。** 设了 `GIT_EDITOR=true` 和 `SHELL`（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/bash-shell-provider.ts" l="116-138" />）。<Infer /> `GIT_EDITOR=true` 让 `git commit` 这类要打开编辑器的命令直接过，不会卡在 vim 里。
+
+**工作目录会延续。** 每次命令结束，ZCode 把当前目录记进一个文件，下一次接着用（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/cwd-capture.ts" />）。其他 shell 状态会不会延续，这次没有核实。
+
+## Windows 上用哪个 shell？
+
+**Git Bash，没有就用 cmd，从不用 PowerShell。** 用户配置里指定了 Git Bash 或 cmd，就用指定的；没指定时自动找 Git Bash，找不到再用 `ComSpec` 指向的 `cmd.exe`。命令方言只有 `git-bash`、`cmd`、`posix` 三种（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/bash-shell-provider.ts" l="169-244" />）。MiniMax Code 正好相反，先找 PowerShell（[MiniMax Code 的工具](/notes/minimax-code-tools)）。
+
+<Flow
+  label="ZCode 在 Windows 上选 shell"
+  maxWidth={520}
+  nodes={[
+    { id: 'a', label: '用户配置指定了吗' },
+    { id: 'b', label: '用指定的', sub: 'Git Bash 或 cmd', kind: 'end' },
+    { id: 'c', label: '自动找 Git Bash' },
+    { id: 'd', label: 'Git Bash', sub: '注入搜索函数', kind: 'end' },
+    { id: 'e', label: 'cmd.exe', sub: '来自 ComSpec，不注入', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b', label: '指定了' },
+    { from: 'a', to: 'c', label: '没有' },
+    { from: 'c', to: 'd', label: '找到' },
+    { from: 'c', to: 'e', label: '没有' },
+  ]}
+  caption="PowerShell 不在候选里；退到 cmd 时，工具说明会照实告诉模型。"
+/>
+
+**为什么要照实说是 cmd。** 代码注释记了原因：以前退到 cmd 时，模型只看到一个笼统的「system shell」，于是写 bash 命令，被 cmd 拒绝；在 Windows 的回放里，36% 到 42% 的下一步都是这种情况（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/bash-shell-provider.ts" l="229-232" />）。注释没写用的是哪个模型、回放了多少次。
+
+## 搜索怎样换成内置程序？
+
+**默认没有 Glob 和 Grep。** 只要有 Bash，「内置搜索分支」就打开（<Src {...Z} p="apps/zcode-cli/packages/core/src/embedded-search/capability.ts" l="1-4" />）。这时 `Glob`、`Grep` 在登记时跳过，刷新时也会被注销（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="268-272" />、<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/embedded-search-branch.ts" l="25-30" />）。
+
+**模型照常写 `find`、`grep`、`rg`。** 一段预先注入的 shell 函数，把它们转给 ZCode 自带的 bfs、ugrep 和 ripgrep。bfs 是一个和 `find` 用法兼容的找文件程序。ugrep 加上 `--ignore-files --hidden -I`，跳过版本控制目录；有些参数会退回系统的 `grep`（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/embedded-search-prelude.ts" l="15-31" />）。这段函数要 POSIX shell 或 Git Bash，用 cmd 时不注入（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/embedded-search-prelude.ts" l="44-50" />）。Claude Code 在 Unix 上也是这样去掉 Glob 和 Grep 的（[Claude Code 的工具](/notes/claude-code-tools)）。
+
+**版本固定。** bfs 4.1.1、ripgrep 14.1.1、ugrep 7.8.4（<Src {...Z} p="scripts/native-search-tools-config.mjs" l="40-44" />）。它们作为资源打包进单文件可执行程序（SEA，Node 把程序打成一个可执行文件的方式）（<Src {...Z} p="apps/zcode-cli/packages/cli/scripts/sea-runtime-tool-assets.mjs" l="14-18" />）。
+
+**另一条分支：专用的 Grep 和 Glob。** `Grep` 的参数照抄 Claude Code，有 `-n`、`-i`、`-o`、`type`、`head_limit`、`multiline` 等（<Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/grep.ts" l="22-110" />）。给模型的结果最多 20,000 字节（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/grep.ts" l="23-25" />）。底下跑的是编译成 WASI 的 ripgrep，即 npm 上的 `ripgrep` 包 v0.3.1，放在一个工作线程里（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/index.ts" l="96-110" />、<Src {...Z} p="apps/zcode-cli/packages/adapters/package.json" l="131" />）。WASI 是让程序在 WebAssembly 里访问文件系统的接口。运行时出错，就退回一段 JavaScript 写的搜索（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/index.ts" l="464-483" />）。这个包里的 ripgrep 是哪个版本，没有核实。
+
+## 输出太长，留哪一段？
+
+**Read** 默认 2,000 行，文件最大 256 KiB，输出最多 25,000 token（<Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/read.ts" l="19-21" />）。
+
+**Bash** 的输出上限默认 30,000，用 `BASH_MAX_OUTPUT_LENGTH` 最多调到 150,000（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/bash-output-policy.ts" l="1-19" />）。超了上限以后，成功和失败的命令处理不同：
+
+| 命令结果 | 模型看到什么 | 完整输出 | 出处 |
+|---|---|---|---|
+| 成功 | 2,000 字符的预览 | 写进 `~/.zcode/cli/exec/` 下按会话和调用编号命名的 log 文件 | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/result-persistence-format.ts" l="7" />、<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/execution-utils.ts" l="18-21" /> |
+| 失败 | 开头、结尾各一半，共 10,000 字符，中间标出「[N characters truncated]」 | 不保存 | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-model-content.ts" l="70-81" />、<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/result-persistence-format.ts" l="61-86" /> |
+
+写进文件的输出，bash 最多 5 GiB，其他输出最多 50 MiB（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/execution-utils.ts" l="9-11" />）。
+
+<Infer /> 失败时，报错多在结尾，跑的是什么多在开头，所以两头都留；整段直接放进结果，模型不用再去读文件。
+
+## 已知有哪些问题？
+
+ZCode 的 GitHub 仓库关闭了 Issues（2026-12-10 用 GitHub API 查询，仓库的 `has_issues` 为 false），没有公开的问题报告可以引用。代码里用中文写的修复注释，起到了更新日志的作用，比如：
+
+- 退到 cmd 时照实告诉模型，原因见上文（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/bash-shell-provider.ts" l="229-232" />）；
+- 认不出编码时拒绝编辑，而不是硬改（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="74-77" />）；
+- 失败命令的输出改成两头截断（<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-model-content.ts" l="70-73" />）。
+
+## 取舍
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 工具长什么样 | 名字、参数、报错都照着 Claude Code | 名字一样，行为要单独去查，比如 Edit 的 7 种回退匹配 |
+| 原文对不上 | 精确匹配后再试 7 种，越往后越宽 | 宽的三种可能改到模型没想改的地方 |
+| 改之前 | 必须完整读过，读后被改就拒绝 | 大文件只读了一段，也得重读全文才能改 |
+| 编码 | 保留原编码和换行，认 GBK 一族 | 其他编码一律拒绝，只能去 shell 里改 |
+| 搜索 | 去掉 Glob、Grep，shell 里的命令换成自带程序 | 退到 cmd 时没有这层替换 |
+| Windows | Git Bash，没有就 cmd，照实告诉模型 | 不支持 PowerShell |
+| 输出太长 | 成功的写文件给预览，失败的两头各留一半 | 失败命令的完整输出不保存 |
+
+ZCode 照着做的原版，见 [Claude Code 的工具](/notes/claude-code-tools)；几家 Agent 的工具横向对比，见[为什么 Claude Code 在 macOS 上默认关掉了自己的 Grep？](/notes/harness-tools/)。

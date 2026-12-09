@@ -1,0 +1,181 @@
+---
+title: "Gemini CLI 的 replace 对不上原文时，为什么还能改成功？"
+titleEn: "Why Can Gemini CLI's replace Still Succeed When the Old Text Doesn't Match?"
+dek: "Gemini CLI 改文件时会一档一档放宽匹配；跑命令按「多久没输出」算超时；输出太长时留开头两成、结尾八成。"
+summary: "按 Gemini CLI 在固定提交上的源码，讲清楚 replace 的四档匹配、run_shell_command 的超时和伪终端、输出截断留哪一段，以及这些做法已经踩过的坑。"
+summaryEn: "From Gemini CLI's source at a pinned commit: the four matching passes behind replace, how run_shell_command times out and uses a PTY, which part of long output is kept, and the bugs these choices have hit."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "google-gemini/gemini-cli @ 47337ee"
+tags:
+  - 工具
+  - 文件编辑
+  - 模糊匹配
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+import Keep from '../../components/fig/Keep.astro';
+
+export const GEM = { repo: 'google-gemini/gemini-cli', rev: '47337ee168e88a99efc7a3f88fefcb539156d9e6' };
+
+**先说结论：** Gemini CLI 的编辑工具 `replace` 不只做精确匹配。它依次试四种办法：原样匹配、逐行去掉首尾空白、按符号切词的正则、按编辑距离的模糊匹配，前一种对不上才试下一种（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="306-359" />）。最后一档允许约 10% 的差异（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="71-73" />）。所以模型抄错了缩进或几个字符，编辑往往照样成功；<Infer /> 代价是改动可能落在模型没核对过的文字上。
+
+这篇按下面的顺序讲：
+
+- 先回答标题：四档匹配各放宽了什么；
+- 编辑之外的检查：换行符、`$`、编码、占位符；
+- 默认给模型哪些工具；
+- 跑命令：超时怎么算，什么时候用伪终端；
+- 输出太长留哪段，搜索怎么做；
+- 已知的问题，以及这些做法的代价。
+
+## 四档匹配各放宽了什么？
+
+`replace` 的参数是 `file_path`、`instruction`、`old_string`、`new_string`，都必填，另有一个可选的 `allow_multiple`（<Src {...GEM} p="packages/core/src/tools/definitions/model-family-sets/default-legacy.ts" l="349-411" />）。比常见的那套参数多了一个必填的 `instruction`。Gemini 3 用的是一份更短的说明，参数相同（<Src {...GEM} p="packages/core/src/tools/definitions/model-family-sets/gemini-3.ts" l="356-394" />）。
+
+<Flow
+  label="replace 的四档匹配"
+  maxWidth={600}
+  nodes={[
+    { id: 'a', label: '原样匹配' },
+    { id: 'b', label: '逐行去首尾空白', sub: '新文字按原缩进重排' },
+    { id: 'c', label: '按符号切词的正则', sub: '符号两边空白随意' },
+    { id: 'd', label: '编辑距离模糊匹配', sub: '差异不超过约 10%', kind: 'key' },
+    { id: 'x', label: '报错：没找到', kind: 'bad' },
+    { id: 'n', label: '数一共几处' },
+    { id: 'm', label: '报错：不止一处', sub: '可用 allow_multiple', kind: 'bad' },
+    { id: 'e', label: '替换并写回', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b', label: '没对上' },
+    { from: 'b', to: 'c', label: '没对上' },
+    { from: 'c', to: 'd', label: '没对上' },
+    { from: 'd', to: 'x', label: '没对上', kind: 'bad' },
+    { from: 'a', to: 'n', kind: 'quiet' },
+    { from: 'b', to: 'n', kind: 'quiet' },
+    { from: 'c', to: 'n', kind: 'quiet' },
+    { from: 'd', to: 'n', kind: 'quiet' },
+    { from: 'n', to: 'e', label: '1 处' },
+    { from: 'n', to: 'm', label: '多处', kind: 'bad' },
+  ]}
+  caption="每一档对上了就去数处数；四档都对不上才报「没找到」。"
+/>
+
+逐档看：
+
+1. **原样匹配。** 数原文在文件里出现几次。不止一次又没设 `allow_multiple`，就什么都不改，交给后面报错（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="142-179" />）。
+2. **逐行去首尾空白。** 每一行都 `trim()` 之后再比，所以行首缩进不同也能对上；替换进去的新文字会按第一行的缩进重新排（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="181-239" />）。
+3. **按符号切词的正则。** 在 `( ) : [ ] { } > < =` 这些符号处把原文切开，各段之间允许任意空白（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="241-304" />）。比如模型写的是 `foo(a,b)`，文件里是 `foo( a, b )`，这一档能对上。
+4. **编辑距离模糊匹配。** 编辑距离是把一段文字改成另一段最少要改几个字符。Gemini CLI 用一个按行滑动的窗口去比，差异加权后不超过 10%，空白的差异只按 0.1 倍算（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="71-73" />）。原文短于 10 个字符、或者文件太大时，这一档跳过（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="1430-1568" />）。用上这一档时，结果会告诉模型 「Applied fuzzy match at line(s) …」（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="1416-1428" />）。
+
+模糊匹配本身不看 `allow_multiple`，它返回选中了几处，再由统一的检查把「不是 1 处」挡回去（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="1430-1568" />）。这一点是读代码得出的，没有实际运行验证。
+
+**报错分三种。** 一处都没有，报 `EDIT_NO_OCCURRENCE_FOUND`，并让模型重新读文件；多处又没设 `allow_multiple`，报 `EDIT_EXPECTED_OCCURRENCE_MISMATCH`；原文和新文字一样，报 `EDIT_NO_CHANGE`（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="361-389" />）。
+
+**`old_string` 留空是新建文件。** 文件不存在时会创建它；文件已存在则报错（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="707-764" />）。
+
+**再请一个模型来修，默认关。** 第一次失败后，Gemini CLI 可以再调用一次模型，让它重新给出一对原文和新文字，再跑一遍四档匹配（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="554-677" />）。这个功能默认关：核心配置和命令行设置的默认值都是「关闭修正」（<Src {...GEM} p="packages/core/src/config/config.ts" l="1149" />、<Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="1779-1790" />）。所以默认情况下，放宽匹配全靠前面四档，不额外调用模型。
+
+## 改文件时还检查什么？
+
+**换行符。** 读文件时先记下它用不用 CRLF，再统一换成 `\n`；`old_string` 和 `new_string` 也一样换（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="694-698" />、<Src {...GEM} p="packages/core/src/tools/edit.ts" l="149-150" />）。写回时原来是 CRLF 就换回 CRLF（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="999-1006" />）。文件末尾有没有换行，也照原样保留（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="120-131" />）。
+
+**`$` 不会被当成特殊符号。** JavaScript 的字符串替换里，`$&` 代表「匹配到的原文」。Gemini CLI 替换前把新文字里的 `$` 都写成 `$$`，这样 `$&` 会原样写进文件（<Src {...GEM} p="packages/core/src/utils/textUtils.ts" l="13-28" />）。
+
+**读和改用的不是同一套解码。** `replace` 和 `write_file` 一律按 UTF-8 读，不识别 BOM（<Src {...GEM} p="packages/core/src/services/fileSystemService.ts" l="41-44" />）。BOM 是文件开头标明编码的几个字节。`read_file` 却会识别 UTF-8、16、32 的 BOM 并去掉它（<Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="274-292" />）。<Infer /> 一个 UTF-16 文件，模型读到的是正常文字，改的时候工具看到的却是另一串字节。
+
+**不让偷懒的占位符进文件。** 新文字里如果有「rest of methods ...」这类省略写法、而原文里没有，就拒绝这次编辑（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="1247-1258" />）。`write_file` 也做同样的检查（<Src {...GEM} p="packages/core/src/tools/write-file.ts" l="705-708" />）。
+
+**同一个文件不会被同时改。** 读、改、写整个过程按文件路径加锁，子 Agent 并行改同一个文件时不会互相覆盖（<Src {...GEM} p="packages/core/src/tools/edit.ts" l="929-953" />）。写入是先写临时文件再改名，原子地替换目标（<Src {...GEM} p="packages/core/src/services/fileSystemService.ts" l="46-120" />）。
+
+**不用剥行号。** `read_file` 返回的是不带行号的原始行，编辑工具里也没有剥行号的逻辑（<Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="693-707" />）。
+
+## 默认给模型哪些工具？
+
+工具都在 `createToolRegistry()` 里注册（<Src {...GEM} p="packages/core/src/config/config.ts" l="4013-4168" />）。没设 `coreTools` 时全部启用；设了就当白名单用（<Src {...GEM} p="packages/core/src/config/config.ts" l="4021-4045" />）。
+
+| 工具 | 做什么 | 什么时候有 |
+|---|---|---|
+| `read_file`、`write_file`、`replace` | 读、整个写、替换 | 默认（<Src {...GEM} p="packages/core/src/config/config.ts" l="4047-4122" />） |
+| `list_directory`、`glob`、`grep_search` | 列目录、按文件名找、按内容搜 | 默认（同上） |
+| `run_shell_command` | 跑命令 | 默认（同上） |
+| `list_background_processes`、`read_background_output` | 查看后台命令和它的输出 | 默认（同上） |
+| `google_web_search`、`web_fetch` | 搜网页、抓网页 | 默认（同上） |
+| `invoke_agent` | 调用子 Agent | 默认（<Src {...GEM} p="packages/core/src/config/config.ts" l="4160-4163" />） |
+| `enter_plan_mode`、`exit_plan_mode` | 进出计划模式 | 计划模式默认开（<Src {...GEM} p="packages/core/src/config/config.ts" l="1150" />） |
+| `write_todos` | 待办清单 | 只在 Gemini 2 的正式版模型上默认开（<Src {...GEM} p="packages/core/src/config/config.ts" l="1309-1313" />） |
+
+两处和名字对不上的地方：
+
+- **`read_many_files` 有定义，但不注册给模型。** 只有命令行里的 `@文件` 语法会直接用它（<Src {...GEM} p="packages/cli/src/ui/hooks/atCommandProcessor.ts" l="550" />）。
+- **没有 `save_memory` 工具。** 系统提示词直说 "There is no `save_memory` tool"，让模型用 `replace` 或 `write_file` 去改 `GEMINI.md`（<Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="872" />）。
+
+工具的参数说明可以按模型家族不同（<Src {...GEM} p="packages/core/src/tools/definitions/coreTools.ts" l="162-167" />）。MCP 等外部工具在内置工具之后注册（<Src {...GEM} p="packages/core/src/config/config.ts" l="4165" />）。在这个提交的工具注册表里，我们没有找到延后加载工具的逻辑。
+
+## 跑命令：超时怎么算？
+
+`run_shell_command` 只有 `command` 必填；可选的有 `description`、`dir_path`、`is_background` 和以毫秒计的 `delay_ms`（<Src {...GEM} p="packages/core/src/tools/definitions/dynamic-declaration-helpers.ts" l="85-160" />）。参数里没有超时。
+
+**超时按「多久没有输出」算，不按总时长。** 默认 300 秒没有新输出就停（<Src {...GEM} p="packages/core/src/config/config.ts" l="1321-1322" />）。每来一次输出，计时器就重置（<Src {...GEM} p="packages/core/src/tools/shell.ts" l="905-928" />）。举个例子：一个跑 40 分钟、每分钟打一行日志的构建不会被停掉；一个停在 `Continue? [y/N]` 等人回答的命令，会干等满 5 分钟。停的时候，模型看到的是命令 「exceeded the timeout of N minutes without output」（<Src {...GEM} p="packages/core/src/tools/shell.ts" l="1137-1150" />）。命令行设置里这个值按秒填（<Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="1664-1673" />）。
+
+**伪终端。** 伪终端（PTY）是让程序以为自己运行在真的终端窗口里。Gemini CLI 先试 `@lydell/node-pty`，再试 `node-pty`，两个都是可选依赖（<Src {...GEM} p="packages/core/src/utils/getPty.ts" l="20-41" />、<Src {...GEM} p="packages/core/package.json" l="97-105" />）。只有在交互式会话、并且打开了交互式 shell 时才用它（<Src {...GEM} p="packages/core/src/config/config.ts" l="3736-3742" />）。这个开关在核心库里默认关，在命令行设置里默认开（<Src {...GEM} p="packages/core/src/config/config.ts" l="1286" />、<Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="1618-1629" />）。伪终端起不来就退回普通子进程，这时标准输入被忽略（<Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="475-509" />、<Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="716-729" />）。
+
+**环境变量。** 子进程拿到 `TERM=xterm-256color`、`PAGER=cat`、`GIT_PAGER=cat` 等（<Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="603-663" />）。git 的几处设置被锁住：忽略系统级配置，清空 `credential.helper`、`core.hooksPath` 等设置，关掉各种交互提示（同上）。bash 命令前还会加一句 `shopt -u`，关掉 `nullglob`、`dotglob` 等选项（<Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="91-105" />）。
+
+**后台命令。** 设 `is_background: true` 时，命令在 `delay_ms`（默认 200 毫秒）之后转到后台（<Src {...GEM} p="packages/core/src/tools/shell.ts" l="94" />、<Src {...GEM} p="packages/core/src/tools/shell.ts" l="1021-1031" />）。在非 Windows 系统上，每条命令都包在一个子 shell 里，退出时用 `jobs -p` 记下留在后台的进程号，报告给模型（<Src {...GEM} p="packages/core/src/tools/shell.ts" l="202-219" />、<Src {...GEM} p="packages/core/src/tools/shell.ts" l="1091-1131" />）。
+
+**Windows。** 用 `pwsh.exe` 或 `powershell.exe`，固定加 `-NoProfile -NonInteractive -Command`（<Src {...GEM} p="packages/core/src/utils/shell-utils.ts" l="958-999" />）。在伪终端里，命令前会加 `chcp 65001`，让中文等 UTF-8 输出不乱码（<Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="123-139" />）。
+
+## 输出太长，留哪一段？
+
+命令输出默认超过 40,000 字符就截断（<Src {...GEM} p="packages/core/src/config/config.ts" l="487" />）。如果上下文快满了，上限还会更小：取 40,000 和「剩余 token 数的 4 倍」中小的那个（<Src {...GEM} p="packages/core/src/config/config.ts" l="3881-3888" />）。
+
+<Keep
+  rows={[
+    { name: 'Gemini CLI', head: 0.2, tail: 0.8, note: '开头 20%、结尾 80%，中间标出省略了多少字符，并给出存档文件的路径' },
+  ]}
+  caption="和横评里 Pure Agent 选的比例一样：结尾多留，开头也留一点。"
+/>
+
+完整输出写进临时目录下的 `tool-outputs/session-<id>/` 文件，模型看到一句 `For full output see: <file>`（<Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="810-834" />、<Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="839-865" />）。不过存下来的内容另有 64 KB 的上限（<Src {...GEM} p="packages/core/src/utils/constants.ts" l="14-18" />）。这套截断只用于命令输出和单段文字的 MCP 输出（<Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="210-320" />）。
+
+`read_file` 另有一套上限：默认最多 2000 行，每行最多 2000 字符，文件最大 20 MB（<Src {...GEM} p="packages/core/src/utils/constants.ts" l="10-12" />）。读不完时，开头会提示模型下次从哪一行接着读（<Src {...GEM} p="packages/core/src/tools/read-file.ts" l="177-193" />）。
+
+## 搜索怎么做？
+
+`grep_search` 默认调用 ripgrep（<Src {...GEM} p="packages/core/src/config/config.ts" l="4058-4081" />）。它先找随包带的 `vendor/ripgrep` 下的二进制，找不到才用系统 PATH 里的 `rg`，而且只认可信的系统路径（<Src {...GEM} p="packages/core/src/tools/ripGrep.ts" l="53-95" />）。这些二进制由维护者脚本从 `microsoft/ripgrep-prebuilt` 的 v13.0.0-10 下载（<Src {...GEM} p="scripts/download-ripgrep-binaries.ts" l="7-16" />）。
+
+**命中少时自动补上下文。** 只有 1 到 3 处命中、模型又没要上下文时，1 处补 50 行，2 到 3 处各补 15 行（<Src {...GEM} p="packages/core/src/tools/ripGrep.ts" l="358-378" />）。<Infer /> 这样模型往往不用再调一次 `read_file`。
+
+**上限。** 总共最多 100 处命中，搜索 30 秒超时（<Src {...GEM} p="packages/core/src/tools/constants.ts" l="6-7" />）。每行最多 2000 个字符（<Src {...GEM} p="packages/core/src/tools/grep-utils.ts" l="212-219" />）。
+
+**没有 ripgrep 时。** 退回旧的实现，依次试 `git grep`、系统 `grep`、纯 JavaScript 扫描（<Src {...GEM} p="packages/core/src/tools/grep.ts" l="438-580" />）。前两种总是不区分大小写（同上）。
+
+**`glob`。** 24 小时内改过的文件排在前面，其余按字母排（<Src {...GEM} p="packages/core/src/tools/glob.ts" l="44-71" />）。
+
+**审批。** `replace`、`write_file`、`run_shell_command` 默认要用户确认；在自动编辑模式下，改文件的两个工具改为放行，但要过路径检查（<Src {...GEM} p="packages/core/src/policy/policies/write.toml" l="30-82" />）。
+
+## 已知的问题
+
+- **`replace` 屡次出错。** 有人报告 `replace` 反复出问题，也有人报告它因为 `old_string` 匹配太严而时好时坏（[#1028](https://github.com/google-gemini/gemini-cli/issues/1028)、[#6835](https://github.com/google-gemini/gemini-cli/issues/6835)，均已关闭）。<Infer /> 现在的四档匹配，可以看作对这类问题的回应。
+- **Windows 上 CRLF 和 BOM 引发死循环。** Agent 陷入死循环，文件也被损坏（[#3841](https://github.com/google-gemini/gemini-cli/issues/3841)，已关闭）。
+- **CRLF 文件的 diff 显示整个文件都变了。** 出在 `write_file` 上（[#30480](https://github.com/google-gemini/gemini-cli/issues/30480)，未关闭）。
+- **等输入的命令卡 5 分钟。** 正好是 300 秒的无输出超时（[#24707](https://github.com/google-gemini/gemini-cli/issues/24707)，已关闭）。
+- **转后台的文件描述符泄漏。** 命令在 200 毫秒延迟之前就结束时出现（[#22814](https://github.com/google-gemini/gemini-cli/issues/22814)，已关闭）。
+- **ACP 模式不截断输出。** 大段命令输出直接超过模型的输入上限（[#29777](https://github.com/google-gemini/gemini-cli/issues/29777)，未关闭）。
+
+## 取舍
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 原文对不上 | 四档逐步放宽，最后允许约 10% 的差异 | 可能改到模型没核对过的文字；只靠结果里的一句提示告诉模型 |
+| 编码 | 读文件识别 BOM，改文件不识别 | 非 UTF-8 文件读和改看到的不一样 |
+| 并行编辑 | 按文件路径加锁 | 同一文件的编辑只能排队 |
+| 命令超时 | 按无输出时长算，默认 300 秒 | 等输入的命令要白等 5 分钟 |
+| 伪终端 | 交互式会话里默认用 | 依赖可选的原生模块，起不来就退回普通子进程 |
+| 输出太长 | 4 万字符，开头 20%、结尾 80%，其余存文件 | 存档本身也有 64 KB 上限 |
+| 搜索 | 专门的 `grep_search`，随包带 ripgrep | 多一个工具定义；没有 rg 时退回不分大小写的搜索 |
+
+几家 Agent 的工具横向对比，见[《为什么 Claude Code 在 macOS 上默认关掉了自己的 Grep？》](/notes/harness-tools)。

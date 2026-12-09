@@ -1,0 +1,164 @@
+---
+title: "MiniMax Code 让模型调 bash，在 Windows 上实际跑的是什么？"
+titleEn: "MiniMax Code Has the Model Call bash. What Actually Runs on Windows?"
+dek: "PowerShell。MiniMax Code 把 pi 的源码整份放进仓库，外面换成 Claude Code 式的参数名，里面改了 shell 的找法、输出的截法和写文件的规矩。"
+summary: "对照 MiniMax Code 的源码，讲清楚它和 pi 的关系、默认工具、edit 怎样把参数转给 pi、bash 的超时和自动转后台，以及输出截断和还没修的问题。"
+summaryEn: "PowerShell. MiniMax Code vendors pi's source, puts Claude Code-style parameter names on top, and changes how the shell is picked, how output is cut and when a file may be overwritten. From the source: the tools, how edit hands off to pi, bash timeouts and auto-backgrounding, output limits and open bugs."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "MiniMax-AI/minimax-code @ 8928e54"
+tags:
+  - 工具
+  - 文件编辑
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+
+export const MM = { repo: 'MiniMax-AI/minimax-code', rev: '8928e540d8533886f13cb78687616591cc50fe4c' };
+
+**先说结论：** 先找 PowerShell。MiniMax Code 带的 pi 源码里，找 shell 的函数在 Windows 上先找 pwsh 7，再找系统自带的 Windows PowerShell 5.1，都没有才用 Git Bash，最后是 `PATH` 上任意的 `bash.exe`（<Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/utils/shell.ts" l="141-167" />）。工具名还叫 `bash`，但工具说明会告诉模型现在用的是哪种 PowerShell（<Src {...MM} p="packages/agent-tools/src/desktop/local-bash-contract.ts" l="78-80" />）。上游 pi 在 Windows 上先找 Git Bash（[pi 的工具](/notes/pi-tools)）。
+
+这篇按顺序讲：
+
+- MiniMax Code 和 pi 是什么关系；
+- 默认给哪些工具；
+- `edit` 怎样把参数转给 pi，又加了什么；
+- `bash` 的超时、自动转后台和 Windows 上的 shell；
+- 输出太长留什么，已知问题和取舍。
+
+## 它和 pi 是什么关系？
+
+**外面是 Claude Code 的参数名，里面是改过的 pi。** `package.json` 里的名字是 `minimax-code` v0.8.5，自称「Standalone MiniMax Code TUI」（<Src {...MM} p="package.json" l="1-6" />）。仓库在 `third_party/pi-mono` 放了一整份 pi 的源码，取自上游标签 `v0.79.1`，另有一份账本 `MINIMAX_CHANGES.md` 记下每一处本地改动（<Src {...MM} p="third_party/pi-mono/MINIMAX_CHANGES.md" l="1-13" />）。
+
+read、write、edit、bash 这四个工具，最后都落到 pi 原生的 `createXxxTool` 上（<Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="1-13" />）。给模型看的参数却换成了 Claude Code 那一套：`file_path`、`old_string`、`timeout_ms`（<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="76-105" />、<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="107-131" />）。
+
+<Infer /> 这样做，模型面对的是它见得最多的参数名，底下的替换、换行符处理又不用重写。
+
+## 默认给哪些工具？
+
+本地（桌面和终端界面）有六个核心工具：
+
+| 工具 | 做什么 | 出处 |
+|---|---|---|
+| `read` | 读文件 | <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="19-55" /> |
+| `write` | 写整个文件 | <Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="1-13" /> |
+| `edit` | 替换文字 | <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="76-105" /> |
+| `bash` | 跑命令 | <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="111-162" /> |
+| `grep` | 搜内容 | <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="176-224" /> |
+| `glob` | 找文件 | <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="225-256" /> |
+
+pi 的 `find` 和 `ls` 有意不给（<Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="6-8" />）。另有 `todowrite` 和派子 Agent 的 `task`（<Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="170-214" />）。
+
+桌面端还有一批模块：Skill、网页搜索和抓取、浏览器、定时任务、记忆、向用户提问，以及 `run_code`（<Src {...MM} p="packages/agent-tools/src/desktop" label="desktop/" />、<Src {...MM} p="packages/agent-tools/src/ptc" label="ptc/" />）。`run_code` 让模型写一段程序去调别的工具。带命名空间的工具注册时标成 `loading: 'on_demand'`，也就是先不把说明书放进请求，用到时再加载（<Src {...MM} p="packages/agent-tools/src/desktop/desktop-tool-factory.ts" l="44-49" />）。终端、桌面、云端三种界面各自默认给哪些工具，这次没有逐一核实。
+
+## edit 怎样把参数转给 pi？
+
+**参数是 `file_path`、`old_string`、`new_string`、`replace_all`。** `old_string` 不能为空；不设 `replace_all` 时，它在文件里必须只出现一次（<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="76-105" />）。
+
+**转成 pi 的格式，交给 pi 去改。** MiniMax 把这次调用改写成 pi 内部的 `path` 加 `edits` 数组，每一项是 `oldText`、`newText`，再交给 pi 的 `createEditTool`。pi 的去 BOM、还原换行符、生成 diff、同一文件排队写，就都沿用了（<Src {...MM} p="packages/agent-tools/src/core-tools/write-edit-tools.ts" l="98-112" />）。
+
+**`replace_all` 由 MiniMax 自己做。** pi 的 edit 没有这个参数（[pi 的工具](/notes/pi-tools)）。设了 `replace_all` 时，MiniMax 自己拼出整个文件替换后的内容（<Src {...MM} p="packages/agent-tools/src/core-tools/write-edit-tools.ts" l="158-206" />）。
+
+<Flow
+  label="MiniMax Code 的一次 edit 怎么走"
+  maxWidth={560}
+  nodes={[
+    { id: 'a', label: '模型调用 edit', sub: 'file_path · old_string' },
+    { id: 'b', label: 'MiniMax 整文件替换', sub: '设了 replace_all' },
+    { id: 'c', label: '转成 pi 的 edits', sub: 'path · oldText · newText' },
+    { id: 'd', label: 'pi 的 createEditTool', sub: '先精确，再宽松', kind: 'key' },
+    { id: 'e', label: '去掉行号前缀再试', sub: '原文里带 N→ 时', kind: 'key' },
+    { id: 'z', label: '报错给模型', kind: 'bad' },
+    { id: 'f', label: '写回文件', sub: '补回 BOM 和换行符', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b', label: '全部' },
+    { from: 'a', to: 'c', label: '一处' },
+    { from: 'c', to: 'd' },
+    { from: 'd', to: 'f', label: '找到' },
+    { from: 'd', to: 'e', label: '没找到', kind: 'bad' },
+    { from: 'e', to: 'f', label: '找到' },
+    { from: 'e', to: 'z', label: '还是没有', kind: 'bad' },
+  ]}
+  caption="单处替换交给 pi；MiniMax 只在两头各加了一步。"
+/>
+
+**匹配沿用 pi：先精确，再宽松。** 宽松匹配会做 NFKC 规范化、去掉行尾空白、把弯引号和各种破折号换成普通字符，找到后再把位置映射回原文（<Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit-diff.ts" l="28-64" />、<Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit-diff.ts" l="160-195" />）。每一段原文都必须唯一，彼此不能重叠（<Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit.ts" l="38" />）。
+
+**BOM 和换行符。** pi 先去掉 BOM、记下原来的换行符，写回时拼成 BOM 加还原后的文本（<Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit.ts" l="347-353" />、<Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit-diff.ts" l="11-25" />）。
+
+**行号前缀失败了再剥。** MiniMax 的 `read` 在每行前加 `N→`。模型常把它一起抄进 `old_string`，比如 `12→  const x = 1`。第一次替换失败后，MiniMax 去掉这些前缀再试一次（<Src {...MM} p="packages/agent-tools/src/core-tools/write-edit-tools.ts" l="103-111" />）。pi 的 `read` 不加行号，所以没有这一步（[pi 的工具](/notes/pi-tools)）。
+
+**write 要求先读，edit 不要求。** `write` 不肯覆盖本次会话没读过的文件（`WRITE_NOT_READ`），也不肯覆盖读过之后又被改了的文件（`WRITE_STALE_READ`）（<Src {...MM} p="packages/agent-tools/src/desktop/local-pi-tools.ts" l="317-335" />、<Src {...MM} p="packages/agent-tools/src/shared/file-read-ledger.ts" l="143-152" />）。`edit` 明确不要求先读，只是改完后更新一下读取记录（<Src {...MM} p="packages/agent-tools/src/desktop/local-pi-tools.ts" l="375-383" />）。<Infer /> 整个覆盖一旦写错，原内容就没了；`edit` 至少要原文对得上才会动手。
+
+## bash 怎么跑命令？
+
+**参数是 `command`、`description`、`timeout_ms`、`run_in_background`。** 不认识的参数一律拒绝，所以模型写成 `timeout` 会校验失败，要改写（<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="107-131" />）。单位为什么写进名字，横评里讲过（[工具横评](/notes/harness-tools/)）。pi 的 `timeout` 按秒算，默认不设（[pi 的工具](/notes/pi-tools)）。
+
+**超时分三档，60 秒后自动转后台**（<Src {...MM} p="packages/agent-tools/src/desktop/local-bash-timing.ts" l="3-9" />）：
+
+| 情况 | 时间 |
+|---|---|
+| 前台命令 | 默认 120 秒，最多 300 秒 |
+| 会自动转后台的前台命令 | 合计最多 3600 秒 |
+| 明确要求后台运行 | 最多 86,400 秒 |
+
+前台命令跑满 60 秒还没完，就让给一个后台任务，进程不重启。举个例子：`npm install` 跑了一分钟，模型不再干等，安装在后台接着跑。
+
+**每次一个新 shell，不能交互。** 每次调用都在会话工作区里起一个新 shell，没有终端（TTY），也不能等标准输入提问（<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="147-162" />）。前台命令走 pi 的 `createBashTool`，换上 MiniMax 自己的输出设置（<Src {...MM} p="packages/agent-tools/src/core-tools/pi-bash.ts" l="41-49" />）。
+
+**Windows 上是 PowerShell。** 找法见开头。账本里还记了一条改动：支持 PowerShell 的受限语言模式 ConstrainedLanguage，这种模式限制脚本能用哪些功能（<Src {...MM} p="third_party/pi-mono/MINIMAX_CHANGES.md" l="124-128" />）。
+
+<Flow
+  label="MiniMax Code 在 Windows 上找 shell 的顺序"
+  maxWidth={420}
+  nodes={[
+    { id: 'a', label: 'pwsh 7', kind: 'key' },
+    { id: 'b', label: 'Windows PowerShell 5.1', kind: 'key' },
+    { id: 'c', label: 'Git Bash' },
+    { id: 'd', label: 'PATH 上的 bash.exe' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b', label: '没有' },
+    { from: 'b', to: 'c', label: '没有' },
+    { from: 'c', to: 'd', label: '没有' },
+  ]}
+  caption="从上往下找，找到哪个用哪个；两种 PowerShell 都没有，才轮到 bash。"
+/>
+
+## 搜索为什么不走 bash？
+
+**有专用的 `grep` 和 `glob`，并且不让模型在 bash 里搜。** `grep` 的参数有 `pattern`、`path`、`glob`、`output_mode`（默认 `files_with_matches`，只列文件名）、`ignoreCase`、`literal`、`context`、`limit`、`offset`（<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="176-224" />）。`glob` 的参数有 `pattern`、`path`、`include_ignored`、`limit`、`offset`、`sort`（<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="225-256" />）。两个工具的说明都告诉模型，别在 bash 里调 `grep`、`rg`、`find`（<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="176-224" />、<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="225-256" />）。上游 pi 正相反，默认没有搜索工具，搜索走 bash（[pi 的工具](/notes/pi-tools)）。
+
+**ripgrep 随包带。** 桌面端搜索启动 `@vscode/ripgrep` 包里的 ripgrep，找不到才用 `PATH` 上的 `rg`（<Src {...MM} p="packages/agent-tools/src/desktop/local-rg-runner.ts" l="1-27" />）。依赖精确固定在 1.18.0（<Src {...MM} p="packages/agent-tools/package.json" l="117" />）。包里装的是哪个版本的 ripgrep，没有核实；DeepSeek Harness 用的是同一个包（[DeepSeek Harness 的工具](/notes/deepseek-harness-tools)）。
+
+## 输出太长，留哪一段？
+
+**命令输出留开头和结尾。** 预览一共 22 KiB，是 24 KiB 减去留给回执的 2048 字节；最多收 5 GiB 输出，完整内容写进文件，结果里给出位置（<Src {...MM} p="packages/agent-tools/src/desktop/output-limit.ts" l="9-13" />、<Src {...MM} p="packages/agent-tools/src/core-tools/pi-bash.ts" l="41-49" />）。上游 pi 的 `bash` 只留结尾（[pi 的工具](/notes/pi-tools)）。
+
+**读文件和搜索。** `read` 的说明写着最多 2000 行，同时受字节上限约束（<Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="26-27" />）；桌面端读文件的文字上限是 24 KiB（<Src {...MM} p="packages/agent-tools/src/desktop/output-limit.ts" l="7-9" />）。`grep` 输出内容时上限 16 KiB（<Src {...MM} p="packages/agent-tools/src/desktop/output-limit.ts" l="7" />）。
+
+**`run_code` 里调用不受这些上限。** pi 原来固定的 2000 行、50 KB 截断被改成可以配置，`run_code` 里的子调用可以整份读最大 8 MiB 的文件（<Src {...MM} p="third_party/pi-mono/MINIMAX_CHANGES.md" l="16-23" />、<Src {...MM} p="packages/agent-tools/src/desktop/output-limit.ts" l="15-31" />）。
+
+## 已知有哪些问题？
+
+- **五个数据完整性问题**，包括 `edit` 会弄坏非 UTF-8 文件、`replace_all` 的替换次数对不上，仍未关闭（[#547](https://github.com/MiniMax-AI/minimax-code/issues/547)）。
+- **符号链接能把读写带出工作区。** 桌面端的 `read`、`write`、`edit` 只按字面解析路径，工作区里一个指向外面的符号链接就能读写工作区以外的文件，仍未关闭（[#526](https://github.com/MiniMax-AI/minimax-code/issues/526)）。
+- **大结果在对话记录里被换成回执。** 超过 64 KiB 的工具结果，在记录里被替换成一段写给模型看的回执，仍未关闭（[#622](https://github.com/MiniMax-AI/minimax-code/issues/622)）。
+- **Windows 上不能自己选 shell。** 有人请求加一个选项，这个请求也说明默认确实是 PowerShell，仍未关闭（[#474](https://github.com/MiniMax-AI/minimax-code/issues/474)）。
+
+## 取舍
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 工具从哪来 | 整份带上 pi 的源码，用账本记改动 | 上游修了什么，要自己合并进来 |
+| 参数名 | 换成 Claude Code 那一套，未知参数直接拒绝 | 模型写错名字就得重来一次 |
+| 改文件 | 单处交给 pi，`replace_all` 自己做，失败后剥行号重试 | 两条路径，`replace_all` 已有次数对不上的报告 |
+| 先读后写 | `write` 要求先读，`edit` 不要求 | 模型没读过文件也能 `edit` |
+| 命令超时 | 毫秒，默认 120 秒，60 秒后自动转后台 | 模型要记得回头看后台任务 |
+| Windows | 先找 PowerShell | 模型得写 PowerShell，不能自己换成 bash |
+| 输出太长 | 留开头和结尾共 22 KiB，完整输出写文件 | 中间的内容要去文件里找 |
+
+几家 Agent 的工具横向对比，见[为什么 Claude Code 在 macOS 上默认关掉了自己的 Grep？](/notes/harness-tools/)。

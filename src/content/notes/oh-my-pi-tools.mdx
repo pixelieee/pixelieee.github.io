@@ -1,0 +1,191 @@
+---
+title: "oh-my-pi 改文件不写 old_string，模型靠什么指明改哪里？"
+titleEn: "Oh My Pi Edits Without old_string. How Does the Model Say Where to Change?"
+dek: "靠一个文件快照标签加行号：模型抄下最近一次读文件时拿到的标签，再按行号写操作；标签不对、或者改到没看过的行，都会被拒绝。"
+summary: "对照 oh-my-pi 的源码和仓库文档，讲清楚它默认的 hashline 编辑怎么工作、查什么，内置的 Rust bash 怎么跑命令、输出留哪一段，以及它和 pi 在哪些地方走了不同的路。"
+summaryEn: "Oh My Pi's default edit format has the model copy a whole-file snapshot tag from its last read and then edit by line number, and it refuses edits to lines the model never saw. From the source and repo docs: how hashline edits are checked, how the embedded Rust bash runs commands and trims output, and where it departs from pi."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "can1357/oh-my-pi @ b03a51c"
+tags:
+  - 工具
+  - 文件编辑
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+import Keep from '../../components/fig/Keep.astro';
+
+export const OMP = { repo: 'can1357/oh-my-pi', rev: 'b03a51ce36681edb96f6c5913f11e88fdffc965a' };
+export const PI = { repo: 'earendil-works/pi', rev: 'b7a6be86b39cc89e8b392f8327453f108f08a11b' };
+
+**先说结论：** 靠一个快照标签加行号。默认的 hashline 模式下，`read` 的输出以 `[路径#标签]` 开头，每行前面带行号（<Src {...OMP} p="docs/tools/read.md" l="131-137" />）。标签是 4 位十六进制，是整个文件内容的哈希，不是每行一个（<Src {...OMP} p="docs/tools/edit.md" l="49-63" />、<Src {...OMP} p="docs/tools/edit.md" l="192" />）。模型改文件时抄下这个标签，再按行号写操作；没带标签会被拒绝，改到没给模型看过的行也会被拒绝（<Src {...OMP} p="docs/tools/edit.md" l="193" />、<Src {...OMP} p="docs/tools/edit.md" l="194" />）。
+
+<Infer /> 从名字和 `PI_` 开头的环境变量看，oh-my-pi（简称 omp）和 pi 同源（<Src {...OMP} p="docs/tools/bash.md" l="34" />），但工具几乎都换了一套。pi 的 `edit` 是 `oldText`、`newText` 精确替换（<Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="18-38" />），细节见 [pi 那篇](/notes/pi-tools/)。下文凡是和 pi 不同的地方都会点出来。
+
+这篇按顺序讲：
+
+- 默认给哪些工具，又怎么交到模型手里；
+- hashline 怎么改文件、查什么，还有哪些别的编辑模式；
+- 内置的 bash 怎么跑命令，输出太长留哪一段；
+- 搜索，和 pi 的区别，已知问题，最后是取舍。
+
+## 默认给哪些工具？
+
+比 pi 多得多。默认打开的有 15 个：`read`、`edit`、`write`、`bash`、`grep`、`glob`、`eval`、`task`、`wait`、`todo`、`ask`、`web_search`、`lsp`、`ast_edit`、`debug`（<Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="45-64" />）。pi 默认只开 4 个（<Src {...PI} p="packages/coding-agent/src/core/settings-manager.ts" l="86-87" />）。
+
+工具多了，说明书就长。omp 的办法是分两种交给模型：
+
+- **核心工具**一直作为函数给模型：`read`、`write`、`bash`、`edit`、`glob`、`find`、`eval`、`task`、`wait` 等（<Src {...OMP} p="packages/coding-agent/src/tools/essential-tools.ts" l="7-21" />）。
+- **其余工具**默认是「可发现的」（<Src {...OMP} p="packages/coding-agent/src/tools/essential-tools.ts" l="27-30" />）。`tools.commands` 设置默认打开时，它们不作为函数出现，而是挂成 `bash` 里的命令；系统提示里列出名字，`<名字> --help` 打印由参数定义生成的用法（<Src {...OMP} p="docs/custom-tools.md" l="171-172" />、<Src {...OMP} p="docs/tools/bash.md" l="75-87" />）。
+
+所以 `grep` 默认是开的，但它是一条 bash 命令，不是函数（<Src {...OMP} p="docs/tools/grep.md" l="32" />）。<Infer /> 按同样的规则，`todo`、`web_search`、`lsp` 这些默认打开、又不在核心列表里的工具，也是以命令的形式出现。
+
+另外几点：
+
+- **`find` 不是找文件，是语义搜索。** 模型用一句白话描述要找什么，再给几个关键词；omp 先按字面粗排，再让模型逐个判断（<Src {...OMP} p="docs/tools/find.md" l="3" />、<Src {...OMP} p="docs/tools/find.md" l="19" />）。它只在有原生判别模型（native judge model）可用时才打开（<Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="51-55" />）。
+- **默认关闭的**有 `ast_grep`、`github`、`gitlab`、`checkpoint`、`rewind`、`retain`、`recall`、`reflect`、`memory_edit`、`security_scan` 等（<Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="65-78" />）。
+- **Claude Code 的工具名能对上。** 比如 `MultiEdit` 对应 `edit`，`WebFetch` 和 `LS` 对应 `read`，`TodoWrite` 对应 `todo`（<Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="95-114" />）。
+
+## hashline 怎么改文件，查什么？
+
+`edit` 在 hashline 模式下只有一个参数 `input`，是一段文本（<Src {...OMP} p="packages/coding-agent/src/edit/schemas.ts" l="39-41" />）。文本里可以有好几节，每节以 `[路径#标签]` 开头，标签必须抄自最近一次带锚点的 `read`、`grep` 或 `edit` 结果（<Src {...OMP} p="docs/tools/edit.md" l="49-63" />）。`grep` 的输出用同样的头，匹配行写成 `*行号:内容`，上下文行把 `*` 换成一个空格（<Src {...OMP} p="docs/tools/grep.md" l="38-40" />）。
+
+每节下面是按行号的操作，行号都指**原始快照**里的行（<Src {...OMP} p="docs/tools/edit.md" l="67-87" />）：
+
+- `PUT N.=M:` 替换第 N 到 M 行，`PUT <N:`、`PUT >N:` 在某行前后插入，`PUT >$:` 加在文件末尾；
+- `CUT` 删除，可以剪到命名的「寄存器」里再粘贴；`REM` 删文件，`MV` 移动文件；
+- 正文每行以 `+` 开头，写的是改完的最终内容，不是「改前、改后」的对照。
+
+行号后面加 `*`，会用 tree-sitter 把整个语法块认出来，比如一整个函数（<Src {...OMP} p="docs/tools/edit.md" l="89-93" />）。
+
+<Flow
+  label="hashline 一次编辑要过的检查"
+  maxWidth={560}
+  nodes={[
+    { id: 'a', label: 'read 返回标签和行号', sub: '[路径#标签]、行号:内容' },
+    { id: 'b', label: '模型抄标签，写行号操作' },
+    { id: 'x', label: '拒绝：没有标签', kind: 'bad' },
+    { id: 'c', label: '标签过期：沿快照链恢复', sub: '结果唯一才用', kind: 'key' },
+    { id: 'd', label: '这些行模型看过吗', kind: 'key' },
+    { id: 'y', label: '拒绝：没看过的行', kind: 'bad' },
+    { id: 'e', label: '写回', sub: '恢复 BOM 和换行符', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'a', to: 'b' },
+    { from: 'b', to: 'x', label: '缺标签', kind: 'bad' },
+    { from: 'b', to: 'd', label: '标签最新' },
+    { from: 'b', to: 'c', label: '已过期' },
+    { from: 'c', to: 'd' },
+    { from: 'd', to: 'y', label: '没看过', kind: 'bad' },
+    { from: 'd', to: 'e', label: '看过' },
+  ]}
+  caption="模型不用复述原文，但必须证明自己看过要改的那几行。"
+/>
+
+逐条看这几关：
+
+- **没标签或是占位符，整节拒绝**（<Src {...OMP} p="docs/tools/edit.md" l="193" />）。
+- **标签过期**时，omp 沿着快照链尝试恢复，只有能证明结果唯一时才应用（<Src {...OMP} p="docs/tools/edit.md" l="199" />）。
+- **没看过的行不能改。** `edit.enforceSeenLines` 默认为真，改动落在模型从没看到过的行上就拒绝（<Src {...OMP} p="docs/tools/edit.md" l="194" />）。
+- **什么都没改**会返回一条诊断，连续第三次一模一样的空操作算错误（<Src {...OMP} p="docs/tools/edit.md" l="200" />）。
+
+<Infer /> 这套设计的好处是：模型不用把原文抄一遍，所以抄错一个空格导致对不上的事不会发生；标签又保证模型手里的行号对应的是它看过的那个版本。代价是改动必须以最近一次读为准，读和改之间文件被别人动过，行号就要重新核对。
+
+「没看过的行」这一关目前误伤不少：多数被它拒绝的编辑，模型原样再发一次就成功了，每次都白白多一轮，还记一次工具错误（[#17572](https://github.com/can1357/oh-my-pi/issues/17572)）。
+
+## 除了 hashline，还有哪些编辑模式？
+
+`edit` 的格式可以换：`hashline`（默认）、`apply_patch`、`patch`、`replace`、`sloppy`，还有 `magic` 和 `none`。选哪个依次看：模型专用设置、环境变量 `PI_EDIT_VARIANT`、配置 `edit.mode`，最后才是默认的 hashline（<Src {...OMP} p="docs/tools/edit.md" l="17-26" />）。
+
+**有些模型会被自动换成 replace。** hashline 来自配置、而不是环境变量强制指定时，Kimi、MiMo、MiniMax、DeepSeek、StepFun、Codex Spark、GLM 5.3 Flash、Qwen 3.8 这些模型家族会悄悄改用 `replace`；设 `PI_STRICT_EDIT_MODE` 可以关掉这个行为（<Src {...OMP} p="packages/coding-agent/src/utils/edit-mode.ts" l="23-47" />）。
+
+**replace 模式**就是熟悉的那一套：`path`、`old_string`、`new_string`，可选 `replace_all`（<Src {...OMP} p="packages/coding-agent/src/edit/schemas.ts" l="3-8" />）。先精确匹配，再模糊匹配；模糊匹配默认打开，相似度阈值 0.95（<Src {...OMP} p="packages/coding-agent/src/edit/settings.ts" l="86-102" />、<Src {...OMP} p="crates/edit/src/fuzzy.rs" l="17-30" />）。出现多处又没开 `replace_all` 就报错（<Src {...OMP} p="crates/edit/src/modes/replace.rs" l="49-51" />）。`replace_all` 用 Rust 的 `str::replace`，`$` 在替换文字里没有特殊含义（<Src {...OMP} p="crates/edit/src/fuzzy.rs" l="1295-1319" />）。这里和 pi 不同：pi 没有 `replace_all`（<Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="18-38" />），它的宽松匹配只是把字符规范化，不算相似度（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="77-98" />）。
+
+**其他几种：**
+
+- `patch` 接收 `path` 和一组 diff；`apply_patch` 接收一整份 Codex 风格的补丁；`sloppy` 用 `*** Find`、`*** Replace` 做锚点（<Src {...OMP} p="docs/tools/edit.md" l="144-157" />）。
+- `apply_patch` 找上下文时依次放宽：精确、去行尾空白、去两头空白、统一 Unicode 标点，从不按相似度打分；任何一处上下文对不上，整份补丁一个字都不写（<Src {...OMP} p="docs/tools/edit.md" l="161-167" />）。
+- 模型在 shell 里写 `apply_patch <<'EOF'`，而系统里又没有这个程序时，会被接到同一个工具上（<Src {...OMP} p="docs/tools/edit.md" l="28" />）。
+- `magic` 模式让模型用白话描述改动，再由另一个辅助模型写补丁（<Src {...OMP} p="docs/tools/edit.md" l="30-47" />）。
+
+**文件格式，所有模式都一样处理。** 改之前去掉 BOM、统一成 LF，并记下原来的换行符（<Src {...OMP} p="crates/edit/src/files.rs" l="260-283" />）。判断方法是看文件里第一个 `\n` 前面是不是 `\r`（<Src {...OMP} p="crates/edit/src/text.rs" l="28-36" />）。写回时恢复 BOM 和原来的换行符（<Src {...OMP} p="crates/edit/src/files.rs" l="49-65" />）。<Infer /> 所以一个 CRLF 和 LF 混用的文件，改完会统一成第一行的那种；pi 则让每行保留自己的换行符（<Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="15-68" />）。
+
+## bash 怎么跑命令？
+
+**不调用系统 shell。** 普通调用跑在内置的 Rust bash 引擎里，按 bash 5.3 的语义执行，就算 `shellPath` 指向 PowerShell 也一样（<Src {...OMP} p="docs/tools/bash.md" l="36" />、<Src {...OMP} p="crates/shell/Cargo.toml" l="2-3" />）。`cat`、`sed`、`grep`、`rg`、`fd`、`find`、`jq`、`rm` 等常用命令都换成了进程内的实现（<Src {...OMP} p="docs/tools/bash.md" l="48-55" />）。所以 Windows 上不需要 Git Bash（<Src {...OMP} p="docs/tools/bash.md" l="57" />）。pi 则是去找系统里的 bash，Windows 上找 Git Bash（<Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="128-196" />）。
+
+**会话跨调用保留。** 上一次设的变量和函数，下一次还在（<Src {...OMP} p="docs/bash-tool-runtime.md" l="177" />）。
+
+**超时单位是秒，默认 300。** 参数有 `command`、`timeout`、`pty`、`notify`（输出里出现匹配的行就报告），以及管理常驻服务用的 `name` 和 `ready`（<Src {...OMP} p="docs/tools/bash.md" l="23-32" />）。`timeout` 限制在 1 到 3600 秒之间，写 0 表示不设截止时间，除非配置了 `tools.maxTimeout`（<Src {...OMP} p="docs/tools/bash.md" l="28" />、<Src {...OMP} p="packages/coding-agent/src/tools/tool-timeouts.ts" l="9" />）。pi 的单位同样是秒，但默认不设（<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="40-43" />）。
+
+**超过 60 秒自动转后台。** 不用伪终端的命令，60 秒后还在跑就转到后台，给一个任务编号；离截止时间不到 60 秒时，提前 1 秒转（<Src {...OMP} p="docs/tools/bash.md" l="229" />）。之后用 `read proc://<编号>` 查看，用 `write proc://<编号>/kill` 停掉（<Src {...OMP} p="docs/tools/bash.md" l="104-107" />）。
+
+**伪终端可选。** 伪终端（PTY）是让程序以为自己运行在真的终端窗口里。默认不用；设 `pty: true` 才用，而且要有界面、没有设 `PI_NO_PTY=1`（<Src {...OMP} p="docs/tools/bash.md" l="29" />）。用伪终端时，程序可以等用户按键，omp 靠关闭回显的状态、Linux 上的 `/proc/<pid>/syscall`，或者 2 秒没输出来判断它在等输入（<Src {...OMP} p="docs/tools/bash.md" l="256" />）。
+
+**环境变量。** 每条命令都有 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_TOOL_CALL_ID`（<Src {...OMP} p="docs/tools/bash.md" l="34" />）。不用伪终端时还会加上 `PAGER=cat`、`GIT_EDITOR=true`、`TERM=dumb`、`NO_COLOR=1`、`CI=true`、`LANG=C.UTF-8` 等（<Src {...OMP} p="docs/bash-tool-runtime.md" l="244-252" />）。<Infer /> 这几个变量让 `git log` 这类命令不停在分页器里，也不弹出编辑器。用伪终端时这些都去掉，改成 `TERM=xterm-256color`（<Src {...OMP} p="docs/bash-tool-runtime.md" l="278" />）。
+
+**有一层拦截。** 默认规则会挡下有更合适专用工具的写法：`cat` 让用 `read`，`rg` 让用 `grep`，`sed -i` 让用 `edit`，重定向写文件让用 `write`（<Src {...OMP} p="docs/tools/bash.md" l="182" />）。中止时，POSIX 系统上先给进程组发 TERM，1 秒后再发 KILL（<Src {...OMP} p="docs/bash-tool-runtime.md" l="263" />）。
+
+## 输出太长，留哪一段？
+
+`bash` 的输出放进结果的预算是 50 KiB：开头留一段，默认 20 KiB，其余给滚动更新的结尾，中间标出省略（<Src {...OMP} p="docs/bash-tool-runtime.md" l="288-297" />、<Src {...OMP} p="packages/coding-agent/src/tools/streaming-output.ts" l="21-30" />）。开头的大小由 `tools.artifactHeadBytes` 控制，单行超过 `tools.outputMaxColumns`（默认 768 字节）会被截断（<Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="199-201" />、<Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="223-225" />）。这里只按字节截，不限行数（<Src {...OMP} p="docs/bash-tool-runtime.md" l="313" />）。
+
+完整输出同时写进一个 artifact 文件，上限 16 MB，超了就留前 3 MB 加滚动的结尾（<Src {...OMP} p="docs/bash-tool-runtime.md" l="288-297" />）。
+
+<Keep
+  rows={[
+    { name: 'oh-my-pi', head: 0.4, tail: 0.6, note: '50 KiB 里开头 20 KiB，其余留结尾；只按字节算' },
+    { name: 'pi', head: 0, tail: 1, note: '只留最后 2,000 行 / 50 KB' },
+  ]}
+  caption="两家都把完整输出写进文件；oh-my-pi 还给模型留下了命令开头的部分。"
+/>
+
+pi 的做法见 <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="295" />。
+
+其他工具也有一道闸：任何工具的结果超过 50 KB，就存成 artifact，结果里只留结尾（<Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="150-158" />）。几个共用常量是 3,000 行、50 KiB，搜索结果每行最多 512 字节（<Src {...OMP} p="packages/coding-agent/src/tools/streaming-output.ts" l="12-19" />）。
+
+`read` 不指定范围时默认给 300 行（<Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="298-301" />），一次最多读 3,000 行（<Src {...OMP} p="packages/coding-agent/src/tools/read.ts" l="1626" />）。100 行以上的文件可能返回一份结构摘要，中间折叠掉一部分（<Src {...OMP} p="docs/tools/read.md" l="125-127" />）。
+
+## 搜索怎么做？
+
+`grep` 和 `glob` 默认打开（<Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="49-50" />）。它们不调用 ripgrep 程序，搜索是 Rust 原生实现，先用 Rust 的 `regex`，遇到前后查找和反向引用再换 PCRE2（<Src {...OMP} p="docs/tools/grep.md" l="18-20" />、<Src {...OMP} p="docs/tools/grep.md" l="26" />）。
+
+ripgrep 的几个库被直接编进来：`grep-matcher`、`grep-regex`、`grep-searcher`、`ignore`（<Src {...OMP} p="Cargo.toml" l="397-402" />）。其中 `grep-searcher` 换成了仓库里自带的修改版，加了按块喂数据的搜索（<Src {...OMP} p="Cargo.toml" l="38-42" />）。
+
+shell 里的 `rg`、`grep`、`fd`、`find` 也是内置引擎里的实现，不是系统程序（<Src {...OMP} p="docs/tools/bash.md" l="54" />）。pi 则是把 `rg`、`fd` 的可执行文件下载到自己的目录（<Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="93-127" />）。
+
+## 和 pi 比，主要换了哪些？
+
+| | pi | oh-my-pi | 出处 |
+|---|---|---|---|
+| 默认工具 | 4 个 | 15 个，非核心的挂成 bash 命令 | <Src {...PI} p="packages/coding-agent/src/core/settings-manager.ts" l="86-87" />、<Src {...OMP} p="docs/custom-tools.md" l="171-172" /> |
+| 改文件 | `oldText`、`newText` 精确替换 | 快照标签加行号 | <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="18-38" />、<Src {...OMP} p="docs/tools/edit.md" l="67-87" /> |
+| 先读再改 | 不要求 | 标签来自最近一次读，没看过的行不能改 | <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="169-182" />、<Src {...OMP} p="docs/tools/edit.md" l="194" /> |
+| `read` 的行号 | 不加 | 每行加行号 | <Src {...PI} p="packages/coding-agent/src/core/tools/read.ts" l="323-342" />、<Src {...OMP} p="docs/tools/read.md" l="131-137" /> |
+| shell | 系统 bash | 内置 Rust bash，会话保留 | <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="128-196" />、<Src {...OMP} p="docs/tools/bash.md" l="36" /> |
+| 超时 | 秒，默认不设 | 秒，默认 300 | <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="40-43" />、<Src {...OMP} p="docs/tools/bash.md" l="28" /> |
+| 输出截断 | 只留结尾 | 开头 20 KiB 加结尾 | <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="295" />、<Src {...OMP} p="docs/bash-tool-runtime.md" l="288-297" /> |
+| 搜索 | 下载 `rg`、`fd` 程序 | ripgrep 的库编进程序 | <Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="93-127" />、<Src {...OMP} p="Cargo.toml" l="397-402" /> |
+
+## 已知有哪些问题？
+
+- **「没看过的行」检查拒绝的编辑，多数原样重发就能成功**，仍未关闭（[#17572](https://github.com/can1357/oh-my-pi/issues/17572)）。
+- **改完文件后，`grep` 读到的是缓存里的旧内容，却发了一个新标签**，已关闭（[#5343](https://github.com/can1357/oh-my-pi/issues/5343)）。
+- **在很大的目录树上，`glob` 和 `grep` 一直挂到工具超时，而不是返回部分结果**，已关闭（[#13332](https://github.com/can1357/oh-my-pi/issues/13332)）。
+- **`bash` 的说明写超时可设 1 到 3600 秒，但 `tools.maxTimeout` 会悄悄压得更低**，已关闭（[#21328](https://github.com/can1357/oh-my-pi/issues/21328)）。
+
+## 取舍
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 怎么指明改哪里 | 快照标签加行号，不用复述原文 | 读和改之间文件变了，要靠快照链恢复或重读 |
+| 防止改错地方 | 只许改模型看过的行 | 误伤多，重发一次白费一轮 |
+| 模型不习惯新格式 | 一些模型家族自动换成 `replace` | 同一个配置，不同模型走不同的检查 |
+| 工具一多说明书就长 | 非核心工具挂成 bash 命令，用 `--help` 查用法 | 模型要先知道有这条命令，才会去查 |
+| shell 跨平台 | 内置 Rust bash 和常用命令 | 内置命令和系统里的 GNU 工具可能有出入 |
+| 输出太长 | 开头 20 KiB 加结尾，完整输出存 artifact | 单行超过 768 字节会被截断，长行的后半看不到 |
+| 换行符 | 按第一个换行判定，写回时统一恢复 | 混用换行的文件会被统一成一种 |
+
+几家 Agent 的工具横向对比，见[为什么 Claude Code 在 macOS 上默认关掉了自己的 Grep？](/notes/harness-tools/)。

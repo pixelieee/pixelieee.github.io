@@ -1,0 +1,164 @@
+---
+title: "在 opencode 里，为什么 GPT 模型改文件比别的模型少过几道检查？"
+titleEn: "In opencode, Why Do GPT Models Edit Files With Fewer Checks?"
+dek: "opencode 看模型名决定给哪个改文件工具：GPT-5 一类拿到补丁工具 patch，其他模型拿到文字替换工具 edit，两条路查的东西不一样。"
+summary: "对照 opencode 的源码，讲清楚它默认给模型哪些工具，edit 和 patch 各检查什么，shell 超时后为什么不杀进程，以及输出太长时留哪一段。"
+summaryEn: "opencode picks the edit tool by model name: GPT-5-class models get a Codex-style patch tool, every other model gets exact string replacement, and the two paths check different things. From the source: the default tools, what each edit path checks, why a timed-out shell command keeps running, and what is kept when output runs long."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "anomalyco/opencode @ eba3570"
+tags:
+  - 工具
+  - 文件编辑
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+import Keep from '../../components/fig/Keep.astro';
+
+export const OC = { repo: 'anomalyco/opencode', rev: 'eba357077911af6abde7af47e9101bb76db36861' };
+
+**先说结论：** opencode 按模型名分配改文件的工具。模型 id 里带 `gpt-`、又不是 `oss` 或 `gpt-4` 的，拿到补丁工具 `patch`，`edit` 和 `write` 对它隐藏；其他模型正好反过来（<Src {...OC} p="packages/core/src/tool/model-policy.ts" l="20-23" />、<Src {...OC} p="packages/core/src/tool/model-policy.ts" l="28-37" />）。`edit` 找到多处原文会报错（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="364-368" />）。`patch` 取第一处，不查是否唯一（<Src {...OC} p="packages/util/src/patch.ts" l="346-382" />）。它还会把 CRLF 文件改成混合换行（[#45926](https://github.com/anomalyco/opencode/issues/45926)）。
+
+这篇按顺序讲：
+
+- 默认给模型哪些工具，哪些被收进了 Code Mode；
+- `edit` 和 `patch` 各检查什么；
+- `shell` 怎么跑，超时以后怎样；
+- 输出太长时留哪一段；
+- 搜索和其他工具，已知问题，最后是取舍。
+
+## 默认给模型哪些工具？
+
+先解释一个词。**Code Mode** 是 opencode 的另一种调用方式：模型写一段脚本交给 `execute` 工具，脚本里再去调宿主提供的工具。这段脚本由 `psychoscript` 解释执行，不是放进沙箱的 JavaScript（<Src {...OC} p="packages/codemode/README.md" l="1-25" />）。
+
+只要权限设置没有禁掉 `execute`，Code Mode 就是开着的（<Src {...OC} p="packages/core/src/tool.ts" l="911-913" />）。工具默认都放进 `execute` 里，除非它注册时写了 `codemode: false`（<Src {...OC} p="packages/core/src/tool.ts" l="634-642" />、<Src {...OC} p="packages/core/src/tool/runtime.ts" l="384" />）。
+
+正式发布版、非 GPT 模型拿到的工具如下：
+
+| 分类 | 工具 | 出处 |
+|---|---|---|
+| 直接给模型 | `read`、`edit`、`write`、`shell`、`grep`、`glob`、`webfetch`、`question`、`skill`、`subagent`、`execute` | <Src {...OC} p="packages/core/src/tool/plugin/read.ts" l="61-63" />、<Src {...OC} p="packages/core/src/tool/plugin/grep.ts" l="94" /> |
+| 有网页搜索服务时才有 | `websearch` | <Src {...OC} p="packages/core/src/tool/model-policy.ts" l="16" /> |
+| 只能在 `execute` 脚本里调 | `classify`、`generate_image`、MCP 工具 | <Src {...OC} p="packages/core/src/tool/plugin/classify.ts" l="152" />、<Src {...OC} p="packages/core/src/tool/mcp.ts" l="93-98" /> |
+| 要打开对应开关 | `todowrite`、`request_secret`、`cancel`、`cd`、`machine_*` | <Src {...OC} p="packages/core/src/tool/plugin/todo.ts" l="47-51" />、<Src {...OC} p="packages/core/src/tool/plugin/cancel.ts" l="82" /> |
+
+开关只在本地和开发版里默认打开，正式发布版默认关闭（<Src {...OC} p="packages/core/src/flag/resolve.ts" l="58-63" />）。`todo` 和 `env_secrets` 两个开关在任何版本里都要手动打开（<Src {...OC} p="packages/schema/src/config/flag.ts" l="52" />）。
+
+打开 `full_codemode` 开关后，`read`、`edit`、`shell` 这些也搬进 `execute`，`grep`、`glob`、`webfetch` 直接隐藏，搜索改走 shell（<Src {...OC} p="packages/core/src/tool/model-policy.ts" l="3" />、<Src {...OC} p="packages/core/src/tool/model-policy.ts" l="17-18" />）。
+
+跑命令的工具叫 `shell`，不叫 `bash`（<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="33" />）。
+
+## edit 和 patch 各检查什么？
+
+<Flow
+  label="opencode 的两条改文件路径"
+  groups={[{ id: 'e', label: 'edit：其他模型' }, { id: 'p', label: 'patch：GPT-5 一类' }]}
+  nodes={[
+    { id: 'e1', group: 'e', label: '在文件里找原文', sub: '精确、统一标点、忽略行尾空白' },
+    { id: 'e2', group: 'e', label: '多处就报错', sub: '除非 replaceAll', kind: 'key' },
+    { id: 'e3', group: 'e', label: '沿用原来的换行符', kind: 'key' },
+    { id: 'e4', group: 'e', label: '写回，再跑格式化', kind: 'end' },
+    { id: 'p1', group: 'p', label: '在文件里找上下文', sub: '精确、去空白、统一标点' },
+    { id: 'p2', group: 'p', label: '取第一处，不查唯一', kind: 'bad' },
+    { id: 'p3', group: 'p', label: '按 \\n 拼回', sub: 'CRLF 变成混合换行', kind: 'bad' },
+    { id: 'p4', group: 'p', label: '逐个文件写，不回滚', kind: 'end' },
+  ]}
+  edges={[
+    { from: 'e1', to: 'e2' }, { from: 'e2', to: 'e3' }, { from: 'e3', to: 'e4' },
+    { from: 'p1', to: 'p2' }, { from: 'p2', to: 'p3' }, { from: 'p3', to: 'p4' },
+  ]}
+  caption="同一个仓库里两条路：edit 多查了唯一性和换行符，patch 没有。"
+/>
+
+**edit：替换一段文字。** 参数是 `path`、`oldString`、`newString` 和可选的 `replaceAll`（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="21-31" />）。找原文分三级：先精确匹配；再把弯引号、破折号、特殊空格换成普通字符，一个字符换一个，位置不变；最后逐行比较、忽略行尾空白（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="181-185" />、<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="43-48" />）。
+
+找到不止一处就报错，除非 `replaceAll` 为真（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="364-368" />）。新旧文字相同会被拒绝（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="304-308" />）。`oldString` 为空也被拒绝，并提示改用 `write`，所以 `edit` 不能新建文件（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="309-313" />）。
+
+一处都没找到时，错误信息会帮模型一把：要么说 `newString` 已经在文件里了，要么列出最多 12 行最接近的原文，带行号（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="206-257" />）。这段提示只在模型本来就有权限读这个文件时才给（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="351-362" />）。
+
+文件格式这几关，`edit` 都守住了：
+
+- **换行符。** 匹配时把文件看成全是 LF，再把位置换算回原文（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="172-204" />）。新写进去的行沿用被替换那段原来的换行符（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="114-170" />）。
+- **编码。** 不是合法 UTF-8 的文件直接拒绝，免得写出一堆乱码替换符；原有的 UTF-8 BOM 会保留，最多写一个（<Src {...OC} p="packages/core/src/file-mutation.ts" l="56-73" />、<Src {...OC} p="packages/core/src/file-mutation.ts" l="160-176" />）。
+- **`$&` 之类的符号。** 替换用 `slice` 和 `join` 拼出来，不用 `String.replace`，所以 `newString` 里的 `$&`、`$1` 原样写入（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="339-345" />）。
+
+`read` 给每行加 `N: ` 前缀，`edit` 的说明让模型别把前缀带进 `oldString`（<Src {...OC} p="packages/core/src/tool/plugin/read.ts" l="41" />、<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="299" />）。改之前不要求先读文件，唯一的并发保护是同一进程内的文件锁（<Src {...OC} p="packages/core/src/file-write.ts" l="62-102" />、<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="387" />）。写完会跑配置好的格式化工具，返回给模型的 diff 是格式化之后的（<Src {...OC} p="packages/core/src/file-write.ts" l="82-89" />）。
+
+**patch：写一份补丁。** 只有一个参数 `patchText`（<Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="22-26" />）。它也以自由文本工具的形式提供，用一份 Lark 语法约束格式（<Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="75" />、<Src {...OC} p="packages/core/src/tool/patch-grammar.txt" l="1-19" />）。补丁里可以新增、删除、修改、移动文件（<Src {...OC} p="packages/core/src/tool/patch.txt" l="1-33" />）。<Infer /> 这和 Codex 的 `apply_patch` 是同一种格式，GPT-5 一类模型最熟悉它，这大概是按模型分配的原因。
+
+`patch` 找上下文时依次放宽：精确、去掉行尾空白、去掉两头空白、统一 Unicode 标点；第一处对上就用，不检查是否唯一（<Src {...OC} p="packages/util/src/patch.ts" l="346-382" />）。对不上时，会去掉末尾空行再试一次（<Src {...OC} p="packages/util/src/patch.ts" l="326-339" />）。
+
+写回时按 `\n` 切行，保留 BOM 标记，末尾总是写成恰好一个换行（<Src {...OC} p="packages/util/src/patch.ts" l="128-138" />）。举个例子：Windows 上一个全是 CRLF 的文件，`patch` 改了其中三行，这三行就变成 LF，其他行还是 CRLF（[#45926](https://github.com/anomalyco/opencode/issues/45926)）。
+
+所有修改先一起准备、一起审批，然后一个文件一个文件地写，中途失败不回滚，只报告「Completed before failure」和已完成的部分（<Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="101-211" />、<Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="88-91" />）。
+
+## shell 超时以后为什么不杀？
+
+因为 opencode 把超时当成「该转后台了」，不是「该结束了」。前台命令超时后被挪到后台继续跑；本来就在后台的命令超时才会被停掉；在自动化任务里，超时会停掉命令并让这次调用失败（<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="583-584" />、<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="500-502" />）。
+
+参数是 `command`、`workdir`、`timeout` 和 `background`，`timeout` 的单位是**毫秒**（<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="66-79" />）。默认 120,000 毫秒，没有上限，前台写 0 等于用默认值（<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="72-74" />、<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="496-498" />）。在 Code Mode 里，`timeout` 和 `background` 两个参数被去掉（<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="81" />）。
+
+<Infer /> 单位在这里有后果：模型写 `30`，心里想的是 30 秒；opencode 按 30 毫秒算，命令几乎立刻转到后台，模型拿到的是一个编号，而不是输出。
+
+转到后台后，模型拿到 shell 编号、进程号和输出文件路径，并被告知不要反复查询（<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="38-39" />）。命令结束时，会话里会收到一条通知（<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="178-227" />）。本地命令跑在单独的「进程守护」里，opencode 服务重启也不会断；守护进程不可用时，服务自己启动命令（<Src {...OC} p="packages/core/src/shell.ts" l="150-152" />、<Src {...OC} p="packages/core/src/shell.ts" l="1029-1041" />）。
+
+**不用伪终端，也不能交互。** 伪终端（PTY）是让程序以为自己运行在真的终端窗口里。opencode 用管道：没有终端，标准输入接 `/dev/null`（Windows 上是 `NUL`），标准输出和标准错误合进同一根管道（<Src {...OC} p="packages/process-daemon/SPEC.md" l="134-144" />、<Src {...OC} p="packages/core/src/shell.ts" l="641-652" />）。<Infer /> 所以 `npm init` 这种会提问的命令，拿不到任何回答。
+
+子进程的环境变量里有 `TERM=xterm-256color` 和 `OPENCODE_TERMINAL=1`（<Src {...OC} p="packages/core/src/shell.ts" l="976" />），还有 `AGENT=1`、`OPENCODE=1` 和会话 ID（<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="568-571" />）。
+
+**用哪个 shell。** 先用 `$SHELL`，但 `fish` 和 `nu` 被排除（<Src {...OC} p="packages/core/src/shell/select.ts" l="14-24" />）。Windows 上依次找 `pwsh`、`powershell`、Git Bash、`cmd.exe`（<Src {...OC} p="packages/core/src/shell/select.ts" l="102-115" />）；macOS 退到 `/bin/zsh`，其他系统退到 `bash`，再退到 `/bin/sh`（<Src {...OC} p="packages/core/src/shell/select.ts" l="141-146" />）。工具说明里会写明当前系统和选中的 shell（<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="48-51" />）。
+
+## 输出太长，留哪一段？
+
+`shell` 的输出默认上限是 2,000 行或 50 KiB，可在配置里改（<Src {...OC} p="packages/core/src/shell.ts" l="878-880" />、<Src {...OC} p="packages/core/src/tool-output.ts" l="13-14" />）。超了就**留两头**：开头、结尾各占一半，中间换成一行说明，写明切掉了哪几行、完整输出存在哪（<Src {...OC} p="packages/core/src/shell.ts" l="911-955" />、<Src {...OC} p="packages/core/src/shell.ts" l="1288-1312" />）。完整输出存 7 天，路径也作为 `fullOutputPath` 返回（<Src {...OC} p="packages/core/src/shell.ts" l="57-58" />、<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="97-99" />）。
+
+工具目录里的 AGENTS.md 说 shell 只留结尾（<Src {...OC} p="packages/core/src/tool/AGENTS.md" l="61" />），和代码对不上。以代码为准。
+
+其他工具的结果，由会话统一再截一次：已经自己截过的（比如 `shell`、`read`）跳过，其余**只留开头**，完整内容存 7 天（<Src {...OC} p="packages/core/src/tool-output.ts" l="84" />、<Src {...OC} p="packages/core/src/tool-output.ts" l="96-124" />）。
+
+<Keep
+  legend={['模型看到的', '写进文件、不给模型看的']}
+  rows={[
+    { name: 'shell', head: 0.5, tail: 0.5, note: '开头、结尾各一半，上限 2,000 行 / 50 KiB' },
+    { name: '其他工具', head: 1, tail: 0, note: '只留开头，同样的上限' },
+  ]}
+  caption="同一个 Agent 里两种截法。两种都把完整输出存成文件，保留 7 天。"
+/>
+
+`read` 每次最多 2,000 行或 50 KiB（<Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="12-13" />）。普通的行不限长度，只有单行超过 50 KiB 才换成 2,000 字符的节选（<Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="229-252" />）。`offset` 写负数就从文件末尾往前读（<Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="324-326" />）。含 NUL 字节的文件当成二进制，拒绝读取（<Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="150" />）。
+
+## 搜索和其他工具有什么值得知道的？
+
+**搜索。** `grep` 和 `glob` 是专用工具，背后都是 ripgrep；环境里没有 `rg` 时两个都拒绝运行（<Src {...OC} p="packages/core/src/tool/plugin/grep.ts" l="81-96" />、<Src {...OC} p="packages/core/src/tool/search.ts" l="8-12" />）。默认最多返回 100 条，搜索超时 30 秒（<Src {...OC} p="packages/core/src/filesystem.ts" l="68-69" />）。
+
+`rg` 按这个顺序找：系统 `PATH` 上的、环境变量指定的、发布版内置的、以前下载过的、最后才从 GitHub 现下（<Src {...OC} p="packages/core/src/ripgrep/binary.ts" l="87-149" />）。下载的版本固定在 ripgrep 16.0.0，每个平台的文件解压前都核对 SHA-256（<Src {...OC} p="packages/core/src/ripgrep/release.ts" l="3-47" />）。shell 里 opencode 把自己的 `rg` 目录加在 `PATH` **末尾**，所以用户自己装的 `rg` 优先（<Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="572-576" />）。
+
+**网页。** `webfetch` 默认超时 30 秒，最长 120 秒，最多返回 5 MiB 的 Markdown（<Src {...OC} p="packages/core/src/tool/plugin/webfetch.ts" l="14-16" />、<Src {...OC} p="packages/core/src/tool/html-markdown.ts" l="50" />）。
+
+**`read` 的两个附带动作。** 读成功后，会把附近的 AGENTS.md 或 CLAUDE.md 自动加进会话指令（<Src {...OC} p="packages/core/src/tool/plugin/read.ts" l="159-173" />）。路径不存在时，会提示拼写相近的文件名、换个根目录的路径，或最近的现有目录（<Src {...OC} p="packages/core/src/tool/plugin/read.ts" l="226-333" />）。
+
+**改完不查诊断。** 写文件后跑格式化，但语言服务器的诊断在这个版本里还标着 TODO（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="274" />、<Src {...OC} p="packages/core/src/tool/plugin/write.ts" l="31" />）。
+
+## 已知有哪些问题？
+
+- **patch 把 CRLF 文件改成混合换行**，仍未关闭（[#45926](https://github.com/anomalyco/opencode/issues/45926)）。原因在这个版本里还在：按 `\n` 切行再拼回（<Src {...OC} p="packages/util/src/patch.ts" l="128-138" />）。
+- **patch 强行补末尾换行**，仍未关闭（[#45912](https://github.com/anomalyco/opencode/issues/45912)）。这个版本里照旧（<Src {...OC} p="packages/util/src/patch.ts" l="134-135" />）。
+- **等审批时文件被外部改了，patch 会悄悄覆盖**，仍未关闭，标为高严重度（[#60595](https://github.com/anomalyco/opencode/issues/60595)）。代码是先准备好内容、再等审批、然后直接写，中间不检查文件变没变（<Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="101-243" />）。
+- **Gemma 4 用空的 `oldString` 调 edit，整个文件被覆盖**，已关闭（[#23517](https://github.com/anomalyco/opencode/issues/23517)）。现在空 `oldString` 会被拒绝（<Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="309-313" />）。
+- **旧版 bash 工具的超时没触发，一次调用挂了 6 小时 49 分**，已关闭（[#66961](https://github.com/anomalyco/opencode/issues/66961)）。新的 `shell` 工具超时后转后台，但它是否修好了这个情况，没有验证过。
+
+## 取舍
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 改文件用哪种格式 | 按模型名分：GPT-5 一类用 `patch`，其他用 `edit` | 两条路检查不同：`patch` 不查唯一、不保 CRLF、失败不回滚 |
+| 原文对不上 | `edit` 三级放宽匹配，失败时列出最接近的 12 行 | 放宽越多，越可能对上不该改的地方 |
+| 改之前要不要先读 | 不要求，只有进程内的文件锁 | 审批期间的外部改动会被 `patch` 覆盖 |
+| 命令超时 | 不杀，转到后台；超时没有上限 | 单位是毫秒，模型按秒写就会立刻转后台 |
+| 输出太长 | `shell` 留两头，其他工具留开头；完整输出存 7 天 | 自带的 AGENTS.md 写的是只留结尾，和代码不一致 |
+| 工具太多 | 不常用的和 MCP 工具收进 `execute` 脚本 | 模型要先写脚本才能调用它们 |
+| ripgrep 从哪来 | 先用系统的，没有才用内置或下载的 16.0.0 | 用户装的 `rg` 是什么版本，opencode 管不了 |
+
+几家 Agent 的工具横向对比，见[为什么 Claude Code 在 macOS 上默认关掉了自己的 Grep？](/notes/harness-tools/)。

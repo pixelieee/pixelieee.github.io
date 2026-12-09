@@ -1,0 +1,148 @@
+---
+title: "mini-SWE-agent 只给模型一个 bash，连「做完了」都靠 echo，够用吗？"
+titleEn: "mini-SWE-agent Gives the Model Only bash, Even for Saying \"Done\". Is That Enough?"
+dek: "工具少到只剩一个：没有读、没有改、没有搜索，也没有「提交」，全靠 shell 命令。"
+summary: "顺着 mini-SWE-agent 的源码，看一个只有 bash 的 Agent 怎么改文件、跑命令、截断输出、判断任务结束，以及别家工具替模型做的检查，在这里落到了谁身上。"
+summaryEn: "mini-SWE-agent gives the model a single bash tool and nothing else, not even a submit tool. This walks through how it edits files, runs commands, truncates output and detects completion, and what the missing tools used to guarantee."
+date: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "mini-swe-agent @ 04d809c"
+tags:
+  - 工具
+  - shell
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import Flow from '../../components/fig/Flow.astro';
+import Keep from '../../components/fig/Keep.astro';
+
+export const MINI = { repo: 'SWE-agent/mini-swe-agent', rev: '04d809ceab9df28f9adaed044884180159172930' };
+
+**先说结论：** 对它的目标够用。作者的判断是，对现在的模型来说，SWE-agent 那一套专用工具「not needed at all」（<Src {...MINI} p="README.md" l="38-40" />）；它也被别人拿来当比较的基准线，FrontierHarness 的汇总数据就以它为参照（[FrontierHarness API](https://frontierharness.org/api/summary)）。代价是：别家编辑工具替模型做的检查，比如原文必须唯一、保留换行符，这里一样都没有，全看模型写的 `sed` 对不对。
+
+这篇按下面的顺序讲：
+
+- 只有一个工具，长什么样，任务怎么结束；
+- 没有编辑工具，文件怎么改；
+- 命令怎么跑，超时以后会怎样；
+- 输出太长时留哪一段；
+- 已知问题，最后是取舍。
+
+本文对照 mini-SWE-agent 2.4.6（<Src {...MINI} p="src/minisweagent/__init__.py" l="11" />）。README 说它的 Agent 类只有大约 100 行 Python（<Src {...MINI} p="README.md" l="26" />）。
+
+## 只有一个工具，长什么样？
+
+工具叫 `bash`，只有一个必填的字符串参数 `command`（<Src {...MINI} p="src/minisweagent/models/utils/actions_toolcall.py" l="11-27" />）。接 LiteLLM 时传的是 `tools=[BASH_TOOL]`，别的什么都没有；其他模型后端也一样（<Src {...MINI} p="src/minisweagent/models/litellm_model.py" l="64-71" />、<Src {...MINI} p="src/minisweagent/models/openrouter_model.py" l="72" />）。
+
+模型调了别的工具名、参数不是合法 JSON、少了 `command`，或者干脆没调工具，都会得到一个 `FormatError`，错误信息发回给模型（<Src {...MINI} p="src/minisweagent/models/utils/actions_toolcall.py" l="39-76" />）。
+
+不支持原生工具调用的模型也能用。文本模式下，模型把命令写在标着 `mswea_bash_command` 的代码块里，程序用正则表达式把它取出来（<Src {...MINI} p="src/minisweagent/models/utils/actions_text.py" l="16-24" />、<Src {...MINI} p="src/minisweagent/config/mini_textbased.yaml" l="12" />）。
+
+**「做完了」也不是工具。** 模型要交卷时，执行 `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`；环境看到输出的第一行正好是这句、而且返回码是 0，就判定任务结束（<Src {...MINI} p="src/minisweagent/environments/local.py" l="45-56" />、<Src {...MINI} p="src/minisweagent/config/mini.yaml" l="18-19" />）。
+
+<Flow
+  label="mini-SWE-agent 的一步"
+  maxWidth={540}
+  nodes={[
+    { id: 'a', label: '模型回复' },
+    { id: 'x', label: 'FormatError 发回模型', sub: '工具名、参数不对或没调工具', kind: 'bad' },
+    { id: 'b', label: '取出 command' },
+    { id: 'c', label: '新开一个子进程执行', kind: 'key' },
+    { id: 'd', label: '第一行是交卷标记', sub: '且返回码为 0' },
+    { id: 'e', label: '任务结束', kind: 'end' },
+    { id: 'f', label: '输出作为下一条消息', sub: '回到模型' },
+  ]}
+  edges={[
+    { from: 'a', to: 'x', label: '格式错', kind: 'bad' },
+    { from: 'a', to: 'b', label: '格式对' },
+    { from: 'b', to: 'c' },
+    { from: 'c', to: 'd' },
+    { from: 'd', to: 'e', label: '是' },
+    { from: 'd', to: 'f', label: '否' },
+  ]}
+  caption="读、改、搜索、交卷，走的都是同一条路：一条 shell 命令。"
+/>
+
+一次回复里有多个工具调用时，按顺序一个个执行（<Src {...MINI} p="src/minisweagent/agents/default.py" l="154-157" />）。`mini` 命令默认加载 `mini.yaml` 这份配置，可以用 `MSWEA_MINI_CONFIG_PATH` 换掉（<Src {...MINI} p="src/minisweagent/run/mini.py" l="22" />）。下面说的提示词和环境变量，都来自这份默认配置。
+
+## 没有编辑工具，文件怎么改？
+
+用 shell 命令改。默认提示词教模型用 `cat <<'EOF' > file` 新建文件，用 `sed -i 's/old/new/g'` 做替换，还特别提醒 macOS 上要写 `sed -i ''`（<Src {...MINI} p="src/minisweagent/config/mini.yaml" l="57-87" />）。要看带行号的代码，提示词建议用 `nl -ba filename.py | sed -n '10,20p'`（<Src {...MINI} p="src/minisweagent/config/mini.yaml" l="89-94" />）。
+
+这意味着别家编辑工具做的那些事，这里都交给了 `sed` 和 shell：
+
+| 别家编辑工具常做的检查 | mini-SWE-agent |
+|---|---|
+| 原文找不到就报错 | 没有这一层，看 `sed` 的行为 |
+| 原文不止一处就报错 | 没有这一层 |
+| 保留换行符、BOM、编码 | 没有这一层 |
+| 新文字原样写入，不解析特殊符号 | 没有这一层，看 shell 和 `sed` 的转义规则 |
+
+<Infer /> 好处是模型用的是训练数据里见过无数次的命令，不用现学一套工具；坏处是改错了也不会有人拦，只能靠模型自己再 `nl` 一遍去核对。
+
+## 命令怎么跑？
+
+**每条命令都是一个新的子进程。** 本地环境用 `subprocess.Popen(command, shell=True, ...)`，stdout 走管道，stderr 并进 stdout，按 UTF-8 解码，解不了的字节换成替代字符；没有伪终端（PTY，让程序以为自己在真的终端窗口里），也没有 stdin，交互式程序没法用（<Src {...MINI} p="src/minisweagent/environments/local.py" l="72-85" />）。提示词明确告诉模型：`cd` 和环境变量的改动不会保留，每个动作都在新的子 shell 里跑（<Src {...MINI} p="src/minisweagent/config/mini.yaml" l="39-40" />）。
+
+举个例子：模型先跑 `cd src`，下一步跑 `ls`，看到的还是原来目录的内容。它得写成 `cd src && ls`。
+
+**超时按秒算，模型改不了。** 工具没有超时参数（<Src {...MINI} p="src/minisweagent/models/utils/actions_toolcall.py" l="11-27" />）。本地环境默认 30 秒，SWE-bench 的配置调到 60 秒（<Src {...MINI} p="src/minisweagent/environments/local.py" l="13-16" />、<Src {...MINI} p="src/minisweagent/config/benchmarks/swebench.yaml" l="117" />）。超时后，已有的部分输出保留，返回码记为 -1，再附一段 `exception_info` 说明（<Src {...MINI} p="src/minisweagent/environments/local.py" l="28-41" />）。
+
+**超时后杀进程，Windows 上只杀一个。** POSIX 系统上，命令在新会话里启动，超时就用 `os.killpg` 杀掉整个进程组；Windows 上只调用 `process.kill()`（<Src {...MINI} p="src/minisweagent/environments/local.py" l="84-91" />）。这在 Windows 上会留下孤儿子进程，甚至卡住（[#1000](https://github.com/SWE-agent/mini-swe-agent/issues/1000)）。
+
+**没有后台任务。** <Infer /> 程序用 `communicate()` 等管道关闭，一个放到后台、却还占着 stdout 的子进程，会让这次调用一直等到超时（<Src {...MINI} p="src/minisweagent/environments/local.py" l="72-85" />）。
+
+**输出尽量干净。** 默认配置设了 `PAGER=cat`、`MANPAGER=cat`、`LESS=-R`、`PIP_PROGRESS_BAR=off`、`TQDM_DISABLE=1`（<Src {...MINI} p="src/minisweagent/config/mini.yaml" l="104-110" />），叠加在系统原有的环境变量之上（<Src {...MINI} p="src/minisweagent/environments/local.py" l="29" />）。前两个让 `git log`、`man` 不停在分页器里，后两个关掉进度条。
+
+**Docker 里也一样无状态。** 每条命令都是一次独立的 `docker exec -w 目录 -e K=V 容器 bash -lc 命令`（<Src {...MINI} p="src/minisweagent/environments/docker.py" l="101-119" />、<Src {...MINI} p="src/minisweagent/environments/docker.py" l="38" />）。`forward_env` 可以把主机上的环境变量带进容器（<Src {...MINI} p="src/minisweagent/environments/docker.py" l="21-25" />）。
+
+**Windows 上的「bash」其实不是 bash。** <Infer /> 本地环境用的是 `shell=True`，按 Python 的规则，在 Windows 上命令会交给 `cmd.exe`，虽然工具名叫 `bash`（<Src {...MINI} p="src/minisweagent/environments/local.py" l="74-76" />）。提示词会把操作系统信息填进去，模型至少知道自己在什么系统上（<Src {...MINI} p="src/minisweagent/config/mini.yaml" l="51-53" />）。
+
+## 输出太长，留哪一段？
+
+截断写在提示词模板里，不在代码里。输出不到 10,000 字符就全给；超过了，模型拿到前 5,000 字符、后 5,000 字符、中间省掉了多少字符，外加一句警告（<Src {...MINI} p="src/minisweagent/config/mini.yaml" l="112-128" />）。
+
+<Keep
+  rows={[
+    { name: 'mini-SWE-agent', head: 0.5, tail: 0.5, note: '超过 10,000 字符：前 5,000 + 后 5,000，中间丢掉，模型读不回来' },
+  ]}
+  legend={['模型看到的', '不给模型看、也没有文件可读']}
+  caption="开头结尾各留一半。中间那段只存在保存下来的运行记录里。"
+/>
+
+完整的原始输出不会写进模型能读的文件，只记在保存下来的运行记录里，每条消息的 `extra.raw_output` 字段（<Src {...MINI} p="src/minisweagent/models/utils/actions_toolcall.py" l="95-104" />）。<Infer /> 模型想看中间那段，只能换个命令重跑，比如加上 `| sed -n` 只取一段。
+
+读文件也没有单独的上限，因为读文件本来就是一条 shell 命令，同样受这个截断规则约束（<Src {...MINI} p="src/minisweagent/config/mini.yaml" l="112-128" />）。
+
+整个任务有两个上限：步数上限 0（表示不限），花费上限 3 美元（<Src {...MINI} p="src/minisweagent/config/mini.yaml" l="101-103" />），每一步都会检查（<Src {...MINI} p="src/minisweagent/agents/default.py" l="132" />）。
+
+## 搜索靠什么？
+
+也靠 bash。没有搜索工具，也不自带任何程序，环境里装了 `grep`、`find` 或 `rg` 就用什么；提示词只说要先找到并读相关文件（<Src {...MINI} p="src/minisweagent/config/mini.yaml" l="13" />）。
+
+## 已知问题有哪些？
+
+几乎都集中在超时和进程清理上：
+
+- 本地环境超时后留下孤儿子进程，Windows 上可能卡住（[#1000](https://github.com/SWE-agent/mini-swe-agent/issues/1000)，未关闭）。
+- Docker 环境超时后，命令在容器里继续跑（[#1069](https://github.com/SWE-agent/mini-swe-agent/issues/1069)，未关闭）。
+- Docker 环境留下超时的进程组、泄漏容器，交卷标记前面有输出时还会认不出来（[#1007](https://github.com/SWE-agent/mini-swe-agent/issues/1007)，未关闭）。
+- `os.killpg` 抛出 `ProcessLookupError` 时，曾泄漏文件描述符并丢掉部分输出（[#893](https://github.com/SWE-agent/mini-swe-agent/issues/893)，已关闭）。
+- 模型服务在工具调用流的中途停住时，Agent 会挂起（[#874](https://github.com/SWE-agent/mini-swe-agent/issues/874)，未关闭）。
+
+<Infer /> 工具只剩一个以后，出问题的地方也就只剩这一个：跑命令和收尾。
+
+## 取舍
+
+| 问题 | 它的做法 | 代价 |
+|---|---|---|
+| 几个工具 | 只有 `bash` | 读、改、搜都没有专门的检查 |
+| 改文件 | 提示词教 `cat <<'EOF'` 和 `sed -i` | 唯一性、换行符、编码都没人管 |
+| 任务结束 | `echo` 一个固定标记 | 标记前面有输出时，Docker 环境会认不出来 |
+| 命令状态 | 每条命令新开进程，什么都不保留 | `cd` 要和后续命令写在一行；没有后台任务 |
+| 超时 | 默认 30 秒，模型不能改 | 超过 30 秒的构建和测试会被杀；Windows 上杀不干净 |
+| 输出太长 | 10,000 字符以上留前后各 5,000 | 中间那段模型再也读不到 |
+| Windows | `shell=True` | 工具叫 bash，实际可能是 `cmd.exe` |
+
+<Infer /> 它的价值在于当基准线：工具这么少的 Agent 能做到多少，别家多出来的每个工具，都要拿它来证明自己值得。和其他 Agent 的工具放在一起比，见 [编程 Agent 的工具横评](/notes/harness-tools)。
