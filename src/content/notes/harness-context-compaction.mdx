@@ -1,140 +1,226 @@
 ---
-title: "五家 Harness 的上下文管理与 Compaction：从零成本裁剪到热缓存预摘要"
-titleEn: "Context Budgets & Compaction Across Five Harnesses: From Zero-LLM Pruning to Warm-Cache Precomputation"
-dek: "真正拉开长对话体验差距的，不是那句总结提示词，而是触发线怎么算、调模型前先砍多少废料、能否借着热缓存提前在后台算好摘要，以及摘要自己溢出时怎样降级。"
-summary: "对照 Codex、DeepSeek Harness、Hermes Agent、OpenCode 与 Pi 源码，拆解上下文触发阈值、零模型成本裁剪与图片卸载、后台热缓存预压缩、原生远端压缩与尾段保护机制。"
-summaryEn: "Compare Codex, DeepSeek Harness, Hermes Agent, OpenCode, and Pi source code on context budgets, zero-LLM pruning and image offloading, warm-cache background precomputation, native compaction, and tail protection."
+title: "二十一个编码 Agent 的上下文：计数、压缩与缓存"
+titleEn: "Context in Twenty-One Coding Agents: Counting, Compaction and Caching"
+dek: "在约 1M token 的窗口上，自动压缩的触发点从窗口的 22.5% 到约 98% 不等；多数 Agent 让会话模型沿用原前缀写摘要，以复用提示缓存。"
+summary: "依据 21 个编码 Agent 的源码、文档与发布包，比较上下文的计数、压缩触发、压缩方式、保留内容、规则文件与提示缓存。"
+summaryEn: "From the source, documentation and release packages of 21 coding agents: how each counts context, when and how it compacts, what survives, how it budgets rule files and how it uses the prompt cache."
 date: "2026-12-07"
-updated: "2026-12-07"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
-pinned: "codex @ 6271f35 · dsh @ 2e39e70 · hermes @ 0d5fdd6 · opencode @ d33b578 · pi @ 653f332"
+pinned: "21 个 Agent，版本见各篇"
 tags:
-  - 上下文管理
-  - Compaction
-  - 前缀缓存
+  - 上下文
+  - 压缩
+  - 提示缓存
 ---
 import Src from '../../components/Src.astro';
 import Infer from '../../components/Infer.astro';
-import FigCompactionFlow from '../../components/FigCompactionFlow.astro';
+import FigContextCompare from '../../components/FigContextCompare.astro';
 
-export const codex = { repo: 'openai/codex', rev: '6271f35f527bf7709b9af5e4e752e9f122706a17' };
-export const dsh = { repo: 'deepseek-ai/deepseek-harness', rev: '2e39e70496aa02986ca6a820c5d497e816b69d7e' };
-export const hermes = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
-export const opencode = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
-export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
+export const CODEX = { repo: 'openai/codex', rev: 'e8bc202b80b2866430bbbc45fae4bceafd507b9f' };
+export const GEM = { repo: 'google-gemini/gemini-cli', rev: '47337ee168e88a99efc7a3f88fefcb539156d9e6' };
+export const CPSDK = { repo: 'github/copilot-sdk', rev: 'ad5179801a46b9afb6d4c6932127902980c6def8' };
+export const OC = { repo: 'anomalyco/opencode', rev: 'eba357077911af6abde7af47e9101bb76db36861' };
+export const PI = { repo: 'earendil-works/pi', rev: 'b7a6be86b39cc89e8b392f8327453f108f08a11b' };
+export const OMP = { repo: 'can1357/oh-my-pi', rev: 'b03a51ce36681edb96f6c5913f11e88fdffc965a' };
+export const HM = { repo: 'NousResearch/hermes-agent', rev: '2944df72c96f488e57f2c8a95f94c4f5516d5111' };
+export const GOOSE = { repo: 'aaif-goose/goose', rev: '20a5a9ec57934db486aca430753877676585a998' };
+export const CLINE = { repo: 'cline/cline', rev: '6e5075d51d5a4237f11b058e8500a24b58ab5366' };
+export const OHSDK = { repo: 'OpenHands/software-agent-sdk', rev: 'fb041e668a8817cf43272ce52bd988932bbd35c9' };
+export const K = { repo: 'MoonshotAI/kimi-code', rev: 'b6e86fb582632926146e85138f12e37cb3cfacba' };
+export const DSH = { repo: 'deepseek-ai/deepseek-harness', rev: 'da0d9842537f4ce472691d53ad9467eaa5a0b0a8' };
+export const MMX = { repo: 'MiniMax-AI/minimax-code', rev: '8928e540d8533886f13cb78687616591cc50fe4c' };
+export const ZC = { repo: 'zai-org/ZCode', rev: '82a618d43999f50b22115cfba5d602ec2c6b9e8b' };
+export const GB = { repo: 'xai-org/grok-build', rev: '2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8' };
+export const MSA = { repo: 'SWE-agent/mini-swe-agent', rev: '04d809ceab9df28f9adaed044884180159172930' };
+export const MAKA = { repo: 'M4n5ter/maka-agent', rev: 'b2b1b279e93d33776497def10e522665c05f0c66' };
+export const EXO = { repo: 'exoharness/exo', rev: '42add20fd1ce3c4ea0155a78d8dc684b6bcea26e' };
 
-**一句话结论：** 成熟 Harness 的上下文压缩早就分成四级阶梯：先用确定性规则裁掉旧工具输出与旧图片，临近上限时趁 KV 缓存未过期待机预算摘要，到线再原子切窗并严守尾段和文件账本。
+研究对象是 21 个编码 Agent 的上下文计数、压缩与提示缓存，各家的版本与固定提交见对应单篇。其中 Claude Code、Copilot CLI、Antigravity CLI 与 Alma 只发布二进制程序，依据是官方文档、更新日志或发布包。在约 1M token 的窗口上，自动压缩从 Goose 的 22.5% 到 Pi 的约 98% 触发，mini-SWE-agent 与 Exo 不压缩。<Src {...GOOSE} p="crates/goose/tests/auto_compact_token_limit.rs" l="78-79" /> <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="267-270" /> 多数 Agent 由会话模型沿用原前缀写摘要以复用缓存，Codex 在 OpenAI 接口上改由服务端返回加密摘要。<Src {...CODEX} p="codex-rs/core/src/compact_remote_v2_attempt.rs" l="276-278" /> 压缩后保留的近期原文从零到约 127K token 不等，其中五家把被压缩的原文留在磁盘供模型回查。<Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="179-203" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="195-197" />
 
-读完这篇，你应该能回答四个问题：
+## 概览
 
-1. 五家分别在上下文用到**百分之多少**时触发 compaction（上下文压缩），如何避免「刚算完预算就真溢出」？
-2. 在花钱调摘要模型之前，哪些 Harness 会先做**零模型成本的裁剪、占位替换或图片卸载**？
-3. 一次压缩常常卡住用户 30 到 60 秒，OpenCode 和 Codex 是怎么把摘要搬到**后台提前算好**的？
-4. 当连**摘要请求自己都超过上下文窗口**、或者摘要被 `max_tokens` 腰斩时，各家怎样兜底不把会话写坏？
-
-## 一张图看懂：四级上下文瘦身阶梯
-
-<FigCompactionFlow />
-
-先看一个真实长会话场景：你让 Agent 重构一个 30 文件的模块，40 轮对话后上下文堆满了 120,000 token，其中超过 75% 其实是 20 轮以前读过的整份代码和跑过的构建日志。
-
-如果等到模型 API 抛 400 上下文溢出错误才慌忙总结，往往会同时踩中三颗雷：用户要干等 45 秒、前缀缓存瞬间归零、连负责写摘要的请求自己都可能因为塞不下历史而失败。下面这张总览表先把五家开源 Harness 的压缩参数摆到同一张坐标纸上：
-
-| Harness | 默认触发阈值 / 预留量 | 零模型先瘦身 | 后台预压缩 | 保尾与状态留存 |
-|---|---|---|---|---|
-| **Hermes Agent** | 有效窗口 **50%**（`context_length - max_tokens` 的一半） | 先把旧终端/委派结果替换成短 stub | 无；用便宜辅助模型并支持确定性兜底 | 保护头 **3 条** + 尾预算（默认 20 条上限内按预算裁剪） |
-| **DeepSeek Harness** | 窗口 **80%** 与「窗口 − 输出预留 − **65,536 token** headroom」取小，默认模型约 **69%** | 工具输出超 **8,192 字符**裁中段 + `image/offload` 卸载旧图 | 无 | 保留（窗口 − 输出预留）的 **16%** 近期原文；写 `surfaceOp: replace` 不删原日志 |
-| **OpenCode** | 预留 **15%**（下限 **16,000 token**），未知窗口按 200K 计 | 无独立前置 pruner（5 级退化阶梯只用于摘要请求的转录） | **有**：差 **60,000 token** 且 5 分钟缓存余 >=30 秒时启动 | 保留 `keepID` 起尾段；同时支持服务商原生加密压缩 |
-| **Pi** | 预留 **16,384 token**（基于上次真实 `usage` + 尾段估算） | 无独立前置 pruner | 无 | 保留 **20,000 token** 近期原文；跨压缩滚雪球保留 `readFiles`/`modifiedFiles` |
-| **Codex** | 按模型窗口与回合前预估；支持本地、远端 V2、纯重置三引擎 | 支持**纯 token 预算重置**（跳过摘要模型直开新窗） | **有**：远端 V2 支持 `run_background_compaction` | 本地留最多 **20,000 token** 用户消息；远端 V2 留 **64,000 token** |
-
-## 第一级：触发线怎么算，才不会等溢出再补救
-
-各家对「何时该压缩」的激进程度差距高达 30 个百分点，背后反映的是不同的延迟与记忆取舍：
-
-- **早压派（Hermes：50%）**：`ContextCompressor` 默认 `threshold_percent = 0.50`，基数是 `(context_length - max_tokens) * threshold_percent`。<Src {...hermes} p="agent/context_compressor.py" l="2630-2664" /> 源码里还专门加了一层保护：小上下文模型会自动抬高下限比例（`_SMALL_CTX_THRESHOLD_PERCENT`：窗口小于 512K 时至少 75%），防止小窗口下还没聊两轮就反复触发压缩。<Src {...hermes} p="agent/context_compressor.py" l="2615-2619" />
-- **高水位派（DSH：约 69% / OpenCode：85% / Pi：窗口减 16,384）**：
-  - DSH 默认 `DEFAULT_THRESHOLD_RATIO = 0.8`、`headroomTokens = 65_536`，实际阈值取「窗口 × 0.8」与「窗口 − 输出预留 − headroom」的较小者；官方模型窗口 1,048,576、默认输出预留 256,000，算下来是 727,040 token（约 69%）。<Src {...dsh} p="packages/compaction/compaction-basic/src/config.ts" l="172-197" /> <Src {...dsh} p="packages/llm/llm-deepseek/src/models.ts" l="4-5" /> <Src {...dsh} p="packages/llm/llm-deepseek/src/defaults.ts" l="7-8" /> 同时允许通过 `modelPolicies` 为特定 `provider/model` 单独覆写比例和摘要模型。<Src {...dsh} p="packages/compaction/compaction-basic/src/config.ts" l="19-25" /> <Src {...dsh} p="packages/compaction/compaction-basic/src/config.ts" l="75-81" />
-  - OpenCode 默认按窗口留出 `RESERVE_SHARE = 0.15`（至少 `RESERVE_MIN = 16_000` token，摘要输出下限 `SUMMARY_OUTPUT_FLOOR = 32_000` token），遇到未知模型窗口大小时回退到 `UNKNOWN_WINDOW = 200_000` token。<Src {...opencode} p="packages/core/src/session/compaction.ts" l="126-136" />
-  - Pi 固定预留 `reserveTokens = 16_384` token，并用一种很务实的混合计法：先倒序找最后一条非报错、非中止且 `totalTokens > 0` 的助手消息，直接信服务端返回的真实 `usage.totalTokens`，只对它之后新增的消息做本地估算。<Src {...pi} p="packages/coding-agent/src/core/compaction/compaction.ts" l="126-130" /> <Src {...pi} p="packages/coding-agent/src/core/compaction/compaction.ts" l="148-210" />
-
-一句话总结：**把触发线压在 50% 能换来更干净的注意力，代价是更早打破 KV 前缀缓存；把触发线放宽到 70%–85% 能吃满长窗口和缓存复用，但必须配好前置瘦身或后台预计算。**
-
-## 第二级：零模型成本先瘦身，把「不该进摘要的废料」先剥掉
-
-调用一次摘要模型既消耗 token，又会带来数十秒阻塞，更会直接打破前缀缓存。因此 DSH、Hermes 和 Codex 都在「调摘要模型」之前安排了零模型成本的减负手段：
-
-1. **DSH 的确定性工具裁剪器 + 图片卸载插件**：
-   - `compaction-tool-result-pruner` 对超过 **8,192 个 Unicode 码点** 的工具输出，保留前 **4,096 字符** 和后 **1,024 字符**，中段替换成固定标记 `[... tool result middle pruned ...]`；它刻意用 `Array.from(text).length` 按码点计数，防止把 emoji 或扩展汉字的代理对（surrogate pair）拦腰截断。<Src {...dsh} p="packages/compaction/compaction-tool-result-pruner/src/config.ts" l="6-29" />
-   - 多模态会话里几张高分辨率截图就能吃掉上万 token。DSH 的 `compaction-image-offload` 会在请求超出路由的图片字节数或张数预算（报 `IMAGE_OFFLOAD_REQUIRED`）后按顺序扫描 `user/message` 与 `tool/result` 中尚未卸载的旧图片（跳过助手输出），向日志追加一条 `image/offload` 事件，以后从日志派生视图时自动跳过这些旧图片，原始日志一字节不删。<Src {...dsh} p="packages/compaction/compaction-image-offload/src/index.ts" l="27-31" /> <Src {...dsh} p="packages/compaction/compaction-image-offload/src/image-offload.ts" l="16-45" />
-2. **Hermes 的主动工具输出占位化**：
-   - 压缩前，Hermes 先走 `ProactivePruneMixin` 把早期的终端输出和子 Agent 委派输出替换成短占位符（`terminal_stub`、`delegate_stub`），并在尾段保护区内部也执行 `demote_stale_tail_tools`——源码注释明确解释，如果不把尾段里单个超大工具输出降级，就会掉进「尾段把整个窗口占满、导致没有可压缩区间」的死锁。<Src {...hermes} p="agent/context_compressor.py" l="35-43" /> <Src {...hermes} p="agent/context_compressor.py" l="1056-1062" />
-3. **Codex 的纯 token 预算切窗（零摘要模型）**：
-   - 除了本地摘要与远端加密压缩，Codex 还提供了 `compact_token_budget.rs` 路径：彻底跳过模型摘要，直接安装一个新的干净上下文窗口（`start_new_context_window`），同时照常触发 `PreCompact` / `PostCompact` 钩子并发出 `ContextCompaction` 事件，让上层 UI 和插件无感衔接。<Src {...codex} p="codex-rs/core/src/compact_token_budget.rs" l="13-76" />
-
-## 第三级：后台预摘要——趁 KV 缓存还热着先算完
-
-同步压缩最伤体感的瞬间，是用户发完一条指令后屏幕干等 45 秒「Compacting conversation...」。OpenCode 和 Codex 都把这步搬到了后台，而 OpenCode 在源码里写下了一个极精彩的缓存时间窗约束：
-
-- OpenCode 在 `compaction.ts` 中设定 `PRECOMPUTE_LEAD = 60_000` token：只要当前上下文距离上限还剩不到 60,000 token，就悄悄在后台起一次摘要任务，不阻塞当前主回合。<Src {...opencode} p="packages/core/src/session/compaction.ts" l="47-48" /> <Src {...opencode} p="packages/core/src/session/compaction.ts" l="151-155" />
-- 但后台摘要不是随时都能起——OpenCode 同时检查 `CACHE_LIFETIME = 5 * 60_000`（5 分钟）和 `CACHE_MARGIN = 30_000`（30 秒）：**只有当最近一次主请求的 KV 缓存还剩至少 30 秒寿命时，才启动后台摘要**。<Src {...opencode} p="packages/core/src/session/compaction.ts" l="157-159" /> 这样一来，后台摘要能直接命中父会话已经热好的前缀缓存，几乎不付全量预填充费用；等主会话真的顶到上限时，直接把算好的摘要和 `keepID` 之后的近期原文原子换上去即可。
-- Codex 在 `compact_remote_v2.rs` 中同样提供了 `capture_background_input` 与 `run_background_compaction`，把远端 V2 压缩准备移出主回合关键路径，并把压缩后可保留的近期消息预算放大到 `RETAINED_MESSAGE_TOKEN_BUDGET = 64_000` token。<Src {...codex} p="codex-rs/core/src/compact_remote_v2.rs" l="78-98" />
-
-## 第四级：摘要自身溢出或被截断时的兜底防线
-
-压缩最容易出事故的边缘情况有两个：**喂给摘要模型的历史本身就超窗了**，或者**摘要模型写到一半撞到 `max_tokens` 输出上限、甚至输出了一条安全拒答**。
-
-1. **OpenCode 的 5 级退化阶梯 + 4 步收缩**：
-   - 序列化旧对话准备送去写摘要时，OpenCode 定义了五个信息密度递减的档位：`0（原文）→ OUTPUTS_CLIPPED（工具输出截到 2,000 字符）→ OUTPUTS_REMOVED（移除工具输出）→ USER_ONLY（只留用户消息）→ OMITTED（省略旧转录）`，同时配了 `SHRINK_STEPS = [0.85, 0.7, 0.5, 0.35]` 四步比例收缩，并按 `IMAGE_TOKEN_ESTIMATE = 1_500`、`PDF_TOKEN_ESTIMATE = 2_000` 估算多模态开销，逐级退让直到摘要请求一定能成功发出。<Src {...opencode} p="packages/core/src/session/compaction.ts" l="124-149" />
-2. **Hermes 的「拒收半截摘要与拒答」+ 确定性兜底**：
-   - 如果摘要模型以 `finish_reason == "length"` 结束，或者开头命中 `_SUMMARY_REFUSAL_PREFIX_RE`（安全拒答模式），Hermes 明确拒绝把它当成检查点落盘，避免一份半截总结永久洗掉真实历史。<Src {...hermes} p="agent/context_compressor.py" l="180-195" />
-   - 一旦辅助摘要模型持续卡死超时，Hermes 通过 `ContextVar`（`_SUMMARY_ROUTE_PIN`）给下一次尝试钉入 `DETERMINISTIC_SUMMARY_ROUTE`，绕过摘要模型直接插入确定性兜底摘要，保证会话绝不卡死。<Src {...hermes} p="agent/context_compressor.py" l="93-131" />
-3. **Pi 的跨压缩文件账本**：
-   - 长任务连压三次后，模型最常忘记「我之前读过和改过哪些文件」。Pi 在每次压缩时把上一次 `CompactionEntry.details` 里的 `readFiles` / `modifiedFiles` 合并进来，再扫描本段消息里的工具调用追加进去，确保不管压缩多少轮，文件足迹始终跟着最新检查点走。<Src {...pi} p="packages/coding-agent/src/core/compaction/compaction.ts" l="51-88" />
-
-## 选型与自研决策表：压缩体系怎么配最稳
-
-下面这张表归纳了上面五套源码实践对应的适用边界，便于设计自己的上下文管理器：
-
-| 工程目标 | 推荐组合 | 能做到什么 | 不能做到什么（边界） |
+| Agent | 窗口与计数 | 触发条件 | 压缩方式 |
 |---|---|---|---|
-| 尽量延后第一次全量压缩、保住前缀缓存 | DSH 8,192 字符中段裁剪 + `image/offload` + 高水位阈值（默认模型约 69%） | 过线后先以零模型成本裁掉所有超长工具输出（最新的也裁），重测回到阈值以下就不触发完整摘要 | 无法压缩纯文本多轮推理本身 |
-| 消除同步压缩的 30–60 秒白屏等待 | OpenCode 提前 60K token + 热缓存余量 >=30 秒后台预摘要 | 主回合到线瞬间切换，同时吃满服务端 KV 前缀缓存折扣 | 对只支持冷启动的短会话或已过缓存期的恢复会话无加速 |
-| 长任务多轮压缩后不丢工作上下文 | Pi `CompactionEntry.details` 累积文件账本 + 保留 16%–20K 原文尾段 | 连续压缩多次仍记得已读/已改文件清单与最近几步精准报错 | 无法替代完整的结构化任务清单或磁盘持久化记忆 |
-| 防止异常摘要把整个会话写坏 | Hermes 拒收 `finish_reason=length` / 拒答 + OpenCode 5 级退化阶梯 | 哪怕对话塞进 50 万 token 垃圾日志，也能安全退化产出有效检查点 | 退化到 `USER_ONLY` 时，早期的工具执行细节不可避免丢失 |
+| [Claude Code](/notes/claude-code-context/) | 按型号查表；用量取接口报告 | 1M 型号默认 400K 压缩窗口，约 367K 压缩；另有闲置压缩 | 会话模型沿用原前缀写摘要 |
+| [Codex](/notes/codex-context/) | 服务端用量加每 4 字节 1 token 的估算 | 窗口 90%；95% 强制 | OpenAI 与 Azure 由服务端返回加密摘要；其他提供方本地摘要 |
+| [Gemini CLI](/notes/gemini-cli-context/) | 上次 `promptTokenCount` 加本地估算；表外模型按 1,048,576 | 窗口 50% | 先遮蔽旧工具输出，模型写快照后自查重写 |
+| [Copilot CLI](/notes/copilot-cli-context/) | 本地分词器与估算 | 约 80% 后台压缩，约 95% 暂停等待 | 模型写结构化摘要；超过 20 KiB 的结果先落盘 |
+| [Antigravity CLI](/notes/antigravity-cli-context/) | 用量取接口报告 | 未公开；用户在 1M 窗口上测得约 250K–276K | 会话模型写检查点，沿用工具声明 |
+| [OpenCode](/notes/opencode-context/) | 实测用量加每 4 字符 1 token | 窗口减 max(15%, 16,000) | 完整对话追加指令；提前 60,000 token 后台预写 |
+| [Pi](/notes/pi-context/) | 上次回复用量加每 4 字符 1 token | 窗口减 16,384 | 独立请求读序列化文本，不先裁剪 |
+| [oh-my-pi](/notes/oh-my-pi-context/) | 服务商用量与本地分词器取较大值 | 窗口减 max(15%, 16,384)，封顶 690,000 | 先裁剪，再按七种方法依次回退 |
+| [Hermes](/notes/hermes-context/) | 服务端 `prompt_tokens` 加增量估算 | 50%；512K 以下窗口抬到 75% | 先剪工具结果，再由辅助任务写摘要 |
+| [Goose](/notes/goose-context/) | 上报值加 `o200k_base` 估算 | 80% 与 225,000 取先到者 | 当前模型在原对话末尾写摘要 |
+| [Cline](/notes/cline-context/) | 字符数除以 3 | 可用输入的 90%，约为窗口 81% | 默认模型摘要；超长恢复只用不调模型的 `basic` |
+| [OpenHands](/notes/openhands-context/) | 分词器对整个视图计数 | 事件数超过 240；token 超过窗口 100% | 同一模型读每个事件 500 字符的预览 |
+| [Kimi Code](/notes/kimi-code-context/) | API 用量为锚，与纯估算取较大值 | 85% 或余量不足 50,000 | 同一模型、同一前缀写交接摘要 |
+| [DeepSeek Harness](/notes/deepseek-harness-context/) | 服务端用量为锚，每 4 字符估算 | min(80%, 窗口 − 输出预留 − 65,536)，默认约 69% | 先裁工具结果，再写交接摘要 |
+| [MiniMax Code](/notes/minimax-code-context/) | 服务端用量为锚，`o200k_base` 估算 | 预留输出后余量的 95%，约 70%–95% | 整段历史换成八节检查点 |
+| [ZCode](/notes/zcode-context/) | 服务端用量加每 3 字符估算 | 窗口 − 输出预留 − 13,000；200K 窗口为 166,000 | 会话模型写九节摘要；微压缩默认关闭 |
+| [Grok Build](/notes/grok-build-context/) | API 用量加 bytes/4 估算 | 85%；75% 起后台预摘要 | 先裁请求副本，同一模型写九节摘要 |
+| [mini-SWE-agent](/notes/mini-swe-agent-context/) | 不读窗口，不计 token | 不压缩；超窗即结束运行 | 未见 |
+| [Maka](/notes/maka-context/) | 字符数除以 4，轮内以实际用量为锚 | 窗口减 min(16,384, 窗口/4) | 先归档大结果，同一模型写分节摘要 |
+| [Exo](/notes/exo-context/) | 没有窗口表，只记账单用量 | 不压缩 | 未见；大结果改存工件 |
+| [Alma](/notes/alma-context/) | 接口用量加按字符估算 | 80%，输出预留至多 32,000 | 交接摘要加补漏审查；条件满足时用原生压缩 |
 
-## 回看开篇的四个问题
-
-**1. 五家分别在上下文用到百分之多少时触发 compaction，如何避免「刚算完预算就真溢出」？**
-**从 50% 到 85% 分化明显，防溢出靠「预留输出余量 + 真实 usage 锚定」。** Hermes 默认在有效窗口的 **50%** 触发；DSH 取窗口 80% 与「窗口 − 输出预留 − **65,536 token**」的较小者，默认模型约在 **69%** 触发；OpenCode 预留 **15%**（下限 **16,000 token**）；Pi 固定预留 **16,384 token**，并以上一条有效助手消息的服务端真实 `usage.totalTokens` 为锚点叠加尾段估算，避免纯字符估算漂移。
-
-**2. 在花钱调摘要模型之前，哪些 Harness 会先做零模型成本的裁剪、占位替换或图片卸载？**
-**DSH、Hermes 和 Codex 都有明确的零模型瘦身路径。** DSH 用 `compaction-tool-result-pruner` 对超 8,192 字符的工具结果裁中段，并用 `image/offload` 卸载最旧的输入图片；Hermes 先用 `ProactivePruneMixin` 把旧终端和委派输出压成短 stub 并降级尾段大输出；Codex 则提供 `compact_token_budget.rs` 跳过摘要直接开启新窗口。
-
-**3. 一次压缩常常卡住用户 30 到 60 秒，OpenCode 和 Codex 是怎么把摘要搬到后台提前算好的？**
-**核心是「提前量 + 热缓存窗口判断」。** OpenCode 在距上限还有 **60,000 token** 时触发后台摘要，且只在最新回复的 **5 分钟 KV 缓存还剩至少 30 秒** 内启动，借热缓存把预填充成本压到最低；Codex 远端 V2 同样通过 `run_background_compaction` 在后台预算替换窗口。
-
-**4. 当连摘要请求自己都超过上下文窗口、或者摘要被 `max_tokens` 腰斩时，各家怎样兜底不把会话写坏？**
-**退化阶梯保成功，质量门禁防脏写。** OpenCode 用 5 级转录退化（原文 → 截工具 2,000 字符 → 删工具 → 仅用户 → 省略）叠 4 步比例收缩，保证摘要请求总能发出去；Hermes 则拒绝落盘 `finish_reason=length` 的半截摘要与安全拒答文本，并在持续超时后切换 `DETERMINISTIC_SUMMARY_ROUTE` 生成确定性兜底摘要。
-
-## 附录
-
-<details>
-<summary>展开看：五家固定提交与源码核对命令</summary>
-<div class="d-body">
-
-| Harness | 仓库 | 固定提交 SHA | 核心压缩源码 |
+| Agent | 压缩后保留的内容 | 规则文件与预算 | 提示缓存 |
 |---|---|---|---|
-| Codex | `openai/codex` | `6271f35f527b` | `codex-rs/core/src/compact.rs`, `compact_token_budget.rs`, `compact_remote_v2.rs` |
-| DeepSeek Harness | `deepseek-ai/deepseek-harness` | `2e39e70496aa` | `packages/compaction/compaction-basic/src/config.ts`, `compaction-tool-result-pruner/src/config.ts`, `compaction-image-offload/src/image-offload.ts` |
-| Hermes Agent | `NousResearch/hermes-agent` | `0d5fdd60da58` | `agent/context_compressor.py` |
-| OpenCode | `anomalyco/opencode` | `d33b5783338b` | `packages/core/src/session/compaction.ts` |
-| Pi | `earendil-works/pi` | `653f332b6fe2` | `packages/coding-agent/src/core/compaction/compaction.ts` |
+| [Claude Code](/notes/claude-code-context/) | 摘要与近期消息；规则、记忆与至多 5 个文件从磁盘重新注入 | CLAUDE.md 逐级全部拼接；按需文件在 200K 窗口截于 40,000 字符 | `cache_control` 三层前缀；订阅主对话 1 小时 |
+| [Codex](/notes/codex-context/) | 用户原话（本地 20,000，服务端 64,000 token）、初始上下文与摘要 | AGENTS.md 合计 32 KiB | 不设断点；`prompt_cache_key` |
+| [Gemini CLI](/notes/gemini-cli-context/) | 快照加最新约 30% 原文 | GEMINI.md 三层加载，未见体积上限 | 不设断点，依赖服务端隐式缓存 |
+| [Copilot CLI](/notes/copilot-cli-context/) | 摘要、原始指令、计划与待办；检查点存档 | 九类说明文件全部合并，未见总预算 | 内容块可声明 `cacheBreakpoint` |
+| [Antigravity CLI](/notes/antigravity-cli-context/) | 检查点加近期请求与附件；完整历史留在磁盘 | 常开规则与定制项各 20,000 token，超出降为指针 | 依赖服务端前缀缓存 |
+| [OpenCode](/notes/opencode-context/) | 七段式摘要加最近 15,000 token 原文 | 全部拼接；单文件超过 512 KiB 跳过 | 至多 4 个断点；变更按时间追加 |
+| [Pi](/notes/pi-context/) | 六节摘要、读写文件清单与 20,000 token 尾段 | 每目录一份，全文拼接，未见上限 | 3 个断点；变化以补丁追加；空闲续期 |
+| [oh-my-pi](/notes/oh-my-pi-context/) | 摘要、`<files>` 文件树与 20,000 token 尾段 | 按优先级去重，放进末尾 `<project-context>` 块 | 头部 2 个断点；日期移出系统提示词；空闲预热 |
+| [Hermes](/notes/hermes-context/) | 前 3 条消息、摘要与 10K–25K 尾段；原文软归档 | 只载一类，每个文件上限为窗口的 6% | 4 个断点；按稳定、上下文、易变三层排序 |
+| [Goose](/notes/goose-context/) | 摘要加最新一条用户提示；旧消息只隐藏 | 逐级拼接，未见 token 预算 | 4 个断点；时间与目录放在追加消息 |
+| [Cline](/notes/cline-context/) | 摘要加约 20,000 token 原文；结果存侧车文件 | 7 处规则全量拼接，未见上限 | 只在最后一条 user 消息设断点 |
+| [OpenHands](/notes/openhands-context/) | 开头 2 个、尾部 117 个事件加摘要 | 五种文件转为常驻仓库 Skill，未见长度上限 | 静态块与末条消息 2 个断点 |
+| [Kimi Code](/notes/kimi-code-context/) | 只留用户原话（至多 20,000 token）、摘要与日志位置 | 全部拼接，超过 32 KB 只警告 | 3 个断点；`prompt_cache_key`；变化以提醒追加 |
+| [DeepSeek Harness](/notes/deepseek-harness-context/) | 摘要加最新约 126,812 token 原文 | 作为用户消息注入，每链 65,536 字节 | 不设断点；摘要请求重放原前缀 |
+| [MiniMax Code](/notes/minimax-code-context/) | 检查点、两条用户原话与快照路径；近期轮次 0 条 | 每层一份，项目与全局各 32 KiB | 3 个断点；检查点请求共享主请求前缀 |
+| [ZCode](/notes/zcode-context/) | 摘要、最后一轮原文与至多 5 个文件 | 只读两份 AGENTS.md，每份 100 KiB | 3 个断点；system 消息存快照 |
+| [Grok Build](/notes/grok-build-context/) | 摘要加最后一条用户消息；原文写入 `segment_*.md` | 全文注入，不截断 | 3 个断点，第四个留空；`prompt_cache_key` |
+| [mini-SWE-agent](/notes/mini-swe-agent-context/) | 不压缩；单条观察超过 10,000 字符时留首尾各 5,000 | 不读规则文件 | Claude 系模型设 1 个断点 |
+| [Maka](/notes/maka-context/) | 摘要加最近一个完整轮 | 单文件 6,000、合计 14,000 字符 | 调用级 `cacheControl`；`promptCacheKey` |
+| [Exo](/notes/exo-context/) | 不压缩；每轮重放全部事件 | 不加载规则文件 | 不设断点，也不设缓存键 |
+| [Alma](/notes/alma-context/) | 摘要加最近 4 轮用户消息；原文写入归档 | 不读项目规则，改读全局人设与记忆 | 前 2 条系统消息与后 2 条其他消息加标记 |
 
-```bash title="核对 OpenCode 后台预压缩与 5 分钟缓存余量常量"
-git show d33b5783338b8b350aafc09f7dc2701eeba52a9a:packages/core/src/session/compaction.ts | sed -n '124,160p'
-```
+## 窗口与计数：以服务端用量为锚，估算比例各异
 
-</div>
-</details>
+用量锚点（usage anchor）是服务端上一次报告的输入 token 数，本地只估算其后新增的内容。多数 Agent 采用这种做法，本地估算只覆盖最后一段增量。例如 Codex 以上次的 `total_tokens` 为基数，再加上新增内容的字节估算。<Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="1395-1419" /> Hermes、Kimi Code、DeepSeek Harness、MiniMax Code 与 ZCode 的做法相同。<Src {...HM} p="agent/usage_anchor.py" l="1-14" /> <Src {...K} p="packages/agent-core-v2/src/features/tokenCounting/session/tokens.ts" l="10-29" /> 分歧在于本地估算的折算比例，以及窗口未知时的处理。
+
+本地估算分为三类。第一类按每 4 字符或 4 字节折 1 token，包括 OpenCode、Pi、DeepSeek Harness 与 Maka。<Src {...OC} p="packages/core/src/session/compaction.ts" l="1188-1218" /> <Src {...DSH} p="packages/llm/token-meter/src/estimate.ts" l="12-19" /> Cline 与 ZCode 改按每 3 字符折 1 token，估算值更大。<Src {...CLINE} p="sdk/packages/shared/src/llms/tokens.ts" l="1-12" /> <Src {...ZC} p="config/provider/zcode-builtin.json" l="1386-1419" /> 第二类区分文字种类：Gemini CLI 的非 ASCII 字符每个折 1.5 token，Kimi Code 每个折 1 token。<Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="33-53" /> <Src {...K} p="packages/agent-core-v2/src/features/tokenCounting/session/tokens.ts" l="10-29" /> 第三类用分词器，Goose 与 MiniMax Code 一律用 `o200k_base`。<Src {...GOOSE} p="crates/oi-kit-provider-types/src/context_limit.rs" l="54-86" /> <Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="36-44" />
+
+统一的字符比例会低估中日韩文本。Pi 的注释称估算「conservative」，但所有字符一律除以 4。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="298-311" /> issue [#12572](https://github.com/earendil-works/pi/issues/12572) 报告，中日韩文本因此被低估，压缩随之失败。与 Pi 不同，Hermes 把中日韩字符按每字 1 token 计。<Src {...HM} p="agent/model_metadata.py" l="2184-2193" /> 图片也按固定值折算，例如 Codex 每张 1,844 token，Grok Build 每张 765 token。<Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="1395-1419" /> <Src {...GB} p="crates/codegen/xai-grok-models/default_models.json" l="8-13" />
+
+窗口未知时，各家的默认值最多相差约八倍。Gemini CLI 按 1,048,576 计，Hermes 回退到 256,000，Goose 默认 128,000。<Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="33-53" /> <Src {...HM} p="agent/model_metadata.py" l="2184-2193" /> MiniMax Code 的 BYOK 回退值是 512,000。<Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="36-44" /> OpenCode 与 Cline 则不猜测：窗口未知时自动压缩永不触发。<Src {...OC} p="packages/core/src/session/compaction.ts" l="1220-1233" /> <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="325-371" /> mini-SWE-agent 与 Exo 不读窗口，只记录美元成本或账单用量。<Src {...MSA} p="src/minisweagent/agents/default.py" l="26-31" /> <Src {...EXO} p="crates/cost/src/table.rs" l="8-20" />
+
+## 触发条件：1M 窗口上从 22.5% 到 98%
+
+触发线有三种算法。比例线（ratio）是窗口的固定百分比；预留线（reserve）是窗口减去一个 token 数；封顶（cap）是与窗口大小无关的绝对 token 数。比例线下触发点占窗口的份额不变，预留线下窗口越大、触发越晚。封顶则在大窗口上把触发点拉回。
+
+<FigContextCompare />
+
+比例线最常见，取值从 50% 到 90%。Gemini CLI 在 50% 压缩，Codex 在 90% 压缩、95% 强制压缩。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="655-673" /> <Src {...CODEX} p="codex-rs/protocol/src/openai_models.rs" l="580-598" /> Kimi Code 与 Grok Build 取 85%，Alma 取 80%（服务端包第 6168 行）。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="18-28" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/compaction.rs" l="25-34" /> Hermes 的默认值写作 50%，但 512K 以下的窗口被抬到 75%。<Src {...HM} p="agent/context_compressor.py" l="2636-2682" /> 因此 Hermes 在 200K 窗口上 150,000 token 触发，在 1M 窗口上 500,000 token 触发。
+
+预留线在大窗口上接近满窗。Pi 只留 16,384 token：窗口 128,000 时约 87% 触发，窗口 1,048,576 时约 98% 触发。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="267-270" /> Maka 的预留取 16,384 与窗口四分之一中的较小值，1M 窗口同样约在 98% 触发。<Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="394-402" /> OpenCode 与 ZCode 让预留随窗口增长，分别在 85% 与约 91% 触发。<Src {...OC} p="packages/core/src/session/compaction.ts" l="1220-1233" /> <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="75-93" /> ZCode 的注释记录，预留原先固定为 21,000，1M 窗口要到约 96 万输入才压缩。
+
+另有两家把比例与预留组合使用。DeepSeek Harness 取窗口的 80% 与「窗口减输出预留再减 65,536」中的较小值。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="191-194" /> 官方模型的输出预留为 256,000，因此阈值是 727,040 token，约为窗口的 69%。MiniMax Code 先为输出预留至多四分之一窗口，再取余量的 95%。<Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="45-54" /> 其文档据此写明，触发点落在窗口的约 70% 到 95% 之间。<Src {...MMX} p="docs/tui-capabilities.md" l="113-121" />
+
+三家用绝对 token 数封顶，理由都与成本有关。Goose 取 80% 与 225,000 中先到者，1M 窗口上折算为 22.5%。<Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="958-962" /> <Src {...GOOSE} p="crates/goose/tests/auto_compact_token_limit.rs" l="78-79" /> 注释写明，225,000 是为了停在 OpenAI 输入超过 272k 的计价档之下。oh-my-pi 的默认阈值封顶 690,000，理由是每次请求都要重读整个上下文。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="431-463" /> Claude Code 对 1M 型号默认使用 400K 的压缩窗口，约在 367K 压缩，文档说明目的是降低长会话的成本（[默认阈值](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds)）。
+
+其余几家不按 token 比例触发。OpenHands 的 Canvas 默认在超过 240 个事件时压缩，token 条件要超过整个窗口才成立。<Src {...OHSDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="140-177" /> Antigravity CLI 没有公开默认阈值，用户在 1M 窗口上测得约 250K 至 276K（[#2353](https://github.com/google-antigravity/antigravity-cli/issues/2353)）。mini-SWE-agent 没有压缩，请求超窗时整次运行结束。<Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="49-57" /> Exo 的规范把压缩划给 harness，而仓库自带的 harness 都没有实现。<Src {...EXO} p="exoharness/docs/spec.md" l="47" />
+
+六家支持在触发线之前提前写摘要，以免摘要阻塞对话，其中两家默认关闭。Copilot CLI 约在 80% 开始后台压缩，约到 95% 才暂停等待。<Src {...CPSDK} p="nodejs/src/types.ts" l="2571-2591" /> Grok Build 的两遍压缩默认开启，在阈值前 10 个百分点先摘要早期历史。<Src {...GB} p="crates/codegen/xai-grok-config-types/src/registry.rs" l="256-264" /> OpenCode 在触发线前 60,000 token 开始预写，oh-my-pi 的提前量是阈值的 12.5%，限定在 8,192 到 32,000 之间。<Src {...OC} p="packages/core/src/session/compaction.ts" l="352-361" /> <Src {...OMP} p="docs/compaction.md" l="543" /> Codex 的后台压缩在 65% 发起，Hermes 的 `prepare_ahead` 同样提前预写，但两者默认关闭。<Src {...CODEX} p="codex-rs/features/src/lib.rs" l="2727-2732" /> <Src {...HM} p="hermes_cli/config_defaults.py" l="678-683" />
+
+服务端报告超窗后，多数 Agent 压缩一次再重试。OpenCode 与 Pi 每轮只恢复一次，第二次超窗即报错。<Src {...OC} p="packages/core/src/session/runner/llm.ts" l="459-463" /> <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3238-3258" /> Cline 每次运行只恢复一次，Goose 每轮至多 2 次，Kimi Code 连续 3 次仍未解决才结束回合。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="45" /> <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="499-509" /> Gemini CLI 则在发送前拦截：估算超出剩余空间时拒绝发送，不自动压缩。<Src {...GEM} p="packages/core/src/core/client.ts" l="753-759" />
+
+## 压缩方式：多数由会话模型沿用原前缀写摘要
+
+同前缀摘要（in-place summary）是在原对话末尾追加一条摘要指令，由会话模型照常回复。这次请求与上一次主请求共享前缀，所以能读取已写入的提示缓存。Goose 的模块注释直接给出这一理由，OpenCode 的摘要请求也保持系统提示、工具与前缀不变。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="1-8" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="482-501" /> DeepSeek Harness 重放上一次请求的系统提示、工具与消息，MiniMax Code 默认复用主请求的前缀。<Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="28-34" /> <Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-shared-prefix.ts" l="11-26" /> ZCode 保留与主循环相同的工具列表，注释说明另选工具会使缓存无法命中。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="286-290" /> Claude Code 与 Kimi Code 的做法相同（[压缩请求](https://code.claude.com/docs/en/prompt-caching#compacting-the-conversation)）。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="77-83" />
+
+另一组 Agent 先把历史改写成文本或预览，再发出独立的摘要请求，请求前缀与主对话不同。Pi 用自己的系统提示词，把历史序列化进 `<conversation>` 标签，每条工具结果截到 2,000 字符。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="683-695" /> <Src {...PI} p="packages/coding-agent/src/core/compaction/utils.ts" l="94-156" /> Cline 的 `agentic` 策略同样把工具结果截到 2,000 字符，摘要输出上限为 8,192 token。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="28-36" /> OpenHands 截得最多：摘要模型只读每个事件 500 字符的显示预览，工具调用只留类名。<Src {...OHSDK} p="openhands-sdk/openhands/sdk/event/llm_convertible/action.py" l="176-187" /> Hermes 的摘要由可单独配置模型的辅助任务生成，默认沿用主模型。<Src {...HM} p="hermes_cli/config_defaults.py" l="742-751" /> 摘要预算为被压缩内容的 20%，限定在 2,000 到 10,000 token。<Src {...HM} p="agent/context_compressor.py" l="747-750" />
+
+两家用第二次模型调用检查摘要。Gemini CLI 先写 `<state_snapshot>`，再让模型自查后重写一遍。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="749-799" /> Alma 的第二次调用检查遗漏的标识符与规则，代码再补回缺项（服务端包第 6912–6921 行）。OpenCode、ZCode 与 Maka 只做格式检查。例如 OpenCode 拒收没有模板标题或以 `length` 结束的摘要。<Src {...OC} p="packages/core/src/session/compaction.ts" l="540-556" /> Maka 的摘要须通过分节结构与最小长度校验，失败时保留原文继续运行。<Src {...MAKA} p="packages/runtime/src/history-compact-summary-validation.ts" l="85-119" />
+
+服务端压缩（server-side compaction）是由模型提供方在服务端生成摘要的方式。Codex 在 OpenAI 与 Azure 的接口上只追加一个空的 `CompactionTrigger` 条目。<Src {...CODEX} p="codex-rs/core/src/compact_remote_v2_attempt.rs" l="276-278" /> 服务端返回的 `Compaction` 条目只有 `encrypted_content` 字段，客户端保存并回放密文，看不到摘要文字。<Src {...CODEX} p="codex-rs/protocol/src/models.rs" l="1403-1419" /> OpenCode 也支持原生压缩，但需要按服务商显式开启。<Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="179-216" /> oh-my-pi 把服务端压缩放在七种方法之首，每种方法的结果须落到阈值的 80% 以内，否则转入下一种。<Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="114-123" /> <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="215-226" />
+
+七家在调用模型之前先做免模型裁剪。Gemini CLI 保护最新 50,000 token 的工具输出，其余的写入文件，只留首尾片段。<Src {...GEM} p="packages/core/src/context/toolOutputMaskingService.ts" l="24-66" /> Hermes 按 md5 去重，并把受保护尾部之前的旧结果剪成一行存根。<Src {...HM} p="agent/context_compressor.py" l="3040-3055" /> DeepSeek Harness 只在越过阈值后裁剪，单条超过 8,192 码位时保留首 4,096、尾 1,024。<Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/config.ts" l="6-14" /> oh-my-pi、Grok Build、Maka 与 Alma 也有各自的裁剪规则。<Src {...OMP} p="packages/agent/src/compaction/pruning.ts" l="77-82" /> <Src {...GB} p="crates/codegen/xai-chat-state/src/actor/request_builder.rs" l="107-130" /> MiniMax Code 有意不逐条清空旧输出，注释说明这样做会破坏前缀缓存与思考签名。<Src {...MMX} p="packages/harness/src/compaction/automatic-context-compactor.ts" l="184-194" />
+
+## 压缩后保留的内容：近期原文从零到 127K
+
+尾段（tail）是压缩后原样保留的近期消息。四家不保留任何近期轮次。MiniMax Code 用检查点替换全部历史，只附两条用户原话。<Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="115-161" /> Grok Build 只留最后一条真实用户消息，Goose 只重发最新一条提示。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="688-711" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="61-107" /> Kimi Code 只保留用户消息，至多 20,000 token，助手消息与工具结果全部移除。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="176-215" />
+
+其余 Agent 保留一段尾部，计量方式分为三种。按固定 token 数的有 Pi 与 oh-my-pi 的 20,000、OpenCode 的 15,000，以及 Hermes 的 10K 到 25K。<Src {...PI} p="packages/coding-agent/src/core/messages.ts" l="11-17" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="1066-1108" /> Codex 保留的是用户原话，本地路径 20,000 token，服务端路径 64,000 token。<Src {...CODEX} p="codex-rs/core/src/compact.rs" l="72" /> <Src {...CODEX} p="codex-rs/core/src/compact_remote_v2.rs" l="100" /> 按比例的有 DeepSeek Harness 的约 126,812 token 与 Gemini CLI 的约 30%。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="195-197" /> <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="363-420" /> 按轮或事件的有 Maka 与 ZCode 的最后一轮、Alma 的最近 4 轮用户消息，以及 OpenHands 的尾部 117 个事件。<Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="372-387" /> <Src {...OHSDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="301-356" />
+
+几家从磁盘重新注入当前状态，而不依赖摘要转述。Claude Code 重新读取根目录 CLAUDE.md、自动记忆和至多 5 个最近的文件（[保留内容](https://code.claude.com/docs/en/context-window#what-survives-compaction)）。ZCode 同样补回至多 5 个文件，每个 5,000 token，合计 50,000 token。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-post-reminders.ts" l="28-31" /> Pi 附上读写文件清单，oh-my-pi 由代码生成至多 20 个文件的 `<files>` 树。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="1667-1692" /> Copilot CLI 保留原始用户指令与计划、待办的当前状态（[压缩做什么](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#what-compaction-does)）。
+
+五家把被压缩的原文留在磁盘，并告诉模型去哪里查。Kimi Code 在摘要末尾附上事件日志 `wire.jsonl` 的路径与行号范围。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/context-recovery-footer.md" l="1-10" /> Grok Build 把被丢弃的历史逐字写入 `segment_*.md`，MiniMax Code 附上历史快照的路径。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_mode.rs" l="64-83" /> <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="150-161" /> Hermes 把原消息软归档在同一会话下，Alma 写入 `compaction-archive/` 并要求模型用 grep 查找（服务端包第 6795–6816 行）。<Src {...HM} p="AGENTS.md" l="18-20" /> 与它们不同，Codex 的服务端摘要是密文，客户端无法检查保留了什么。<Src {...CODEX} p="codex-rs/core/src/compact_remote_v2.rs" l="506-573" />
+
+## 规则文件与预算：三家不读，七家未设上限
+
+规则文件（rule file）是 `AGENTS.md`、`CLAUDE.md` 一类写给 Agent 的项目说明。mini-SWE-agent、Exo 与 Alma 不读取项目规则。mini-SWE-agent 的指令写在配置模板中，Alma 改读全局人设与记忆文件（服务端包第 4949–5028 行）。<Src {...MSA} p="src/minisweagent/config/mini.yaml" l="1-100" /> Exo 的系统提示词就是 agent 定义文件的正文。<Src {...EXO} p="crates/managed-agents/src/lib.rs" l="70-95" />
+
+七家全文加载，未见体积上限。它们是 Gemini CLI、Copilot CLI、Pi、Goose、Cline、Grok Build 与 OpenHands。<Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="262-304" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="389-413" /> Kimi Code 在合计超过 32 KB 时只发出警告。<Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="202-210" /> 设上限的 Agent 取值差别很大。Maka 单文件 6,000、合计 14,000 字符，Codex 合计 32 KiB，ZCode 每份 100 KiB。<Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="20-23" /> <Src {...CODEX} p="codex-rs/config/src/config_toml.rs" l="76" /> <Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="26-27" /> Hermes 按窗口的 6% 计，在 20,000 到 500,000 字符之间。<Src {...HM} p="agent/prompt_builder.py" l="1043-1066" />
+
+超限后的处理也不同。Antigravity CLI 把最大的文件降为一行指针，常开规则与定制项各有 20,000 token 预算（[规则](https://antigravity.google/docs/rules)）。OpenCode 跳过超过 512 KiB 的单个文件。<Src {...OC} p="packages/core/src/session/instructions.ts" l="22-23" /> Claude Code 只截断按需加载的子目录文件，200K 窗口下截于 40,000 字符（[子目录文件](https://code.claude.com/docs/en/memory#claude-ignores-the-end-of-my-subdirectory-claude-md)）。
+
+规则的放置位置与缓存有关。DeepSeek Harness 以用户角色消息注入规则，每链 65,536 字节。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="320-323" /> Grok Build 把规则拼成一条用户侧的 `<system-reminder>`。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="389-413" /> oh-my-pi 把随目录变化的内容集中在末尾的 `<project-context>` 块。<Src {...OMP} p="docs/context-files.md" l="100-126" /> Gemini CLI 把项目规则放进首条用户消息。<Src {...GEM} p="packages/core/src/utils/environmentContext.ts" l="62-66" /> <Infer />这些安排使系统提示词在不同目录间保持不变，从而可以共享缓存。
+
+## 提示缓存：前缀只追加，四家按缓存寿命行事
+
+提示缓存（prompt cache）是服务端为重复出现的请求前缀保存计算结果的机制。缓存断点（cache breakpoint）是请求中标记「到此为止可以缓存」的位置。多数 Agent 在 Anthropic 类接口上设 2 到 4 个断点，例如 OpenCode 至多 4 个、Pi 3 个。<Src {...OC} p="packages/ai/src/cache-policy.ts" l="29-36" /> <Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="1391-1400" /> Cline 与 mini-SWE-agent 只在最后一条消息上设 1 个断点。<Src {...CLINE} p="sdk/packages/llms/src/providers/ai-sdk.ts" l="408-431" /> <Src {...MSA} p="src/minisweagent/models/utils/cache_control.py" l="49-67" /> Codex、DeepSeek Harness 与 Gemini CLI 不设断点，依赖缓存键或服务端的隐式缓存。<Src {...CODEX} p="codex-rs/core/src/client.rs" l="808-829" /> <Src {...GEM} p="packages/core/src/core/geminiChat.ts" l="1168-1171" /> Exo 既不设断点也不设缓存键，以 `store: false` 无状态重放。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="661-691" />
+
+保住前缀的通用做法是只追加、不改写。Pi 在提示词变化时只追加一条含差异的系统消息，补丁到压缩时才合并。<Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="211-228" /> OpenCode 把日期变化、`AGENTS.md` 修改与新增 Skill 作为按时间排列的消息追加。<Src {...OC} p="packages/core/src/session/instruction-state.ts" l="38-61" /> oh-my-pi 把日期与工作目录移到首条用户消息，以免缓存在午夜或换目录时失效。<Src {...OMP} p="packages/coding-agent/src/session/date-cwd-reminder.ts" l="1-15" /> ZCode 把发出的 system 消息存为快照，冷恢复与升级后前缀逐字节不变。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="1-30" /> Hermes 只在压缩时重建系统提示词，以保持缓存。<Src {...HM} p="AGENTS.md" l="18-20" />
+
+缓存时长多为 5 分钟或 1 小时。Claude Code 在订阅额度内为主对话使用 1 小时，其余请求 5 分钟（[缓存时长](https://code.claude.com/docs/en/prompt-caching#which-ttl-each-request-gets)）。oh-my-pi 按凭证区分：API key 默认 5 分钟，OAuth 默认 1 小时。<Src {...OMP} p="packages/ai/src/providers/anthropic.ts" l="446-458" /> Hermes 的人工会话用 1 小时，机器会话用 5 分钟；Goose 默认 5 分钟。<Src {...HM} p="agent/prompt_caching.py" l="505-540" /> <Src {...GOOSE} p="crates/oi-kit-provider-types/src/formats/anthropic.rs" l="127-137" /> OpenHands 对 OpenAI 模型另发 24 小时的保留设置。<Src {...OHSDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3230-3258" />
+
+四家按缓存寿命安排压缩或续期。Claude Code 自 2.1.299 起，超过 200K token 的会话闲置约 54 分钟后，在一小时缓存过期前压缩（[更新日志](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L4266-L4267)）。OpenCode 只在最近一次响应距今不超过缓存寿命减 30 秒时启动后台预写，默认寿命 5 分钟。<Src {...OC} p="packages/core/src/session/compaction.ts" l="164-167" /> Pi 默认在空闲时发送只要 1 个输出 token 的续期请求，预计节省不少于 0.05 美元才发送。<Src {...PI} p="packages/ai/src/cache-warming.ts" l="30-37" /> <Src {...PI} p="packages/ai/src/cache-warming.ts" l="78-80" /> oh-my-pi 同样默认预热，并让空闲压缩在预热点前 5 秒触发，使摘要请求仍能读到缓存。<Src {...OMP} p="docs/compaction.md" l="156" />
+
+摘要请求本身未必受益于缓存。Pi 的摘要请求设置 `cacheRetention: "none"`，且另用系统提示词，读不到主对话的缓存。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="628-634" /> issue [#12664](https://github.com/earendil-works/pi/issues/12664) 提出了复用前缀的需求。ZCode 的注释指出，同前缀摘要能命中缓存的前提是工具列表与主请求一致。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="286-290" />
+
+## 设计取舍
+
+<Infer />「各自的代价」一栏由上文事实推出，不是各家源码中的原话。
+
+| 问题 | 可选做法 | 各自的代价 | 采用者 |
+|---|---|---|---|
+| 触发线怎么定 | 窗口比例 | 份额固定，大窗口上触发前的请求可达数十万 token | Codex、Gemini CLI、Kimi Code、Grok Build、Alma |
+| | 窗口减固定预留 | 1M 窗口上约 98% 才压缩，每次请求都接近满窗 | Pi、Maka |
+| | 绝对 token 封顶 | 大窗口的大部分容量用不上，压缩更频繁 | Goose、oh-my-pi、Claude Code |
+| 谁写摘要 | 会话模型沿用原前缀 | 读得到缓存，但换用其他模型写摘要就失去这一好处 | Claude Code、Goose、OpenCode、Kimi Code、DeepSeek Harness、MiniMax Code、ZCode |
+| | 独立请求读序列化文本 | 读不到主对话的缓存，且输入经过截短 | Pi、Cline、OpenHands |
+| | 服务端生成 | 客户端看不到摘要，换提供方时行为改变 | Codex、oh-my-pi（方法链首位） |
+| 保留多少原文 | 不留近期轮次 | 释放空间最多，后续工作依赖摘要与磁盘回查 | MiniMax Code、Grok Build、Goose、Kimi Code |
+| | 固定或有上下限的 token 尾段 | 尾段占用固定，大窗口上所占比例很小 | Pi、oh-my-pi、OpenCode、Cline、Hermes |
+| | 按比例保留 | 保留多，但每次压缩腾出的空间少 | DeepSeek Harness、Gemini CLI |
+| 是否先做免模型裁剪 | 先裁剪旧工具输出 | 推迟摘要调用，但改写前缀，缓存失效 | Gemini CLI、Hermes、DeepSeek Harness、oh-my-pi、Grok Build、Maka、Alma |
+| | 不裁剪 | 前缀稳定，摘要调用来得更早 | Pi、Kimi Code、MiniMax Code |
+| 被压缩的原文 | 留在磁盘并告知路径 | 占用磁盘，模型须多一步检索 | Kimi Code、Grok Build、MiniMax Code、Hermes、Alma |
+| | 只从模型视图中移除 | 原文在日志中，模型无法自行取回 | OpenCode、Goose、OpenHands、Cline |
+| 规则文件预算 | 设上限或降为指针 | 长规则被截断或要求模型自行读取 | Antigravity CLI、Maka、Codex、Hermes、ZCode |
+| | 不设上限 | 规则过长时挤占对话空间 | Gemini CLI、Copilot CLI、Pi、Goose、Cline、Grok Build、OpenHands |
+| 缓存过期怎么办 | 空闲续期 | 每次续期都要付费 | Pi、oh-my-pi |
+| | 过期前压缩 | 闲置会话被提前压缩 | Claude Code、oh-my-pi |
+| | 默认不处理 | 闲置后第一次请求冷启动 | 其余各家 |
+
+## 文档与实现不一致之处
+
+最常见的不一致是文档中的阈值或默认值与代码不同，Hermes、Copilot CLI、OpenCode、Kimi Code、Grok Build 与 Maka 都属于这一类。
+
+| Agent | 文档或注释原文 | 代码实际 |
+|---|---|---|
+| [Gemini CLI](/notes/gemini-cli-context/) | `/compress`「Replace the entire chat context with a summary」 | 只摘要较早的约 70% <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="363-367" /> |
+| [Copilot CLI](/notes/copilot-cli-context/) | 「关于」页：约 95% 时后台压缩 | 上下文管理页与 SDK：80% 后台，95% 暂停 <Src {...CPSDK} p="nodejs/src/types.ts" l="2571-2591" /> |
+| [Antigravity CLI](/notes/antigravity-cli-context/) | 覆盖值可设「up to」窗口 | 用户报告设为 100% 时约在 786K–800K 压缩（[#2028](https://github.com/google-antigravity/antigravity-cli/issues/2028)） |
+| [OpenCode](/notes/opencode-context/) | `buffer` 默认「"15%", at least 16k」 | 窗口小于 32,000 时 16,000 下限不生效 <Src {...OC} p="packages/core/src/session/compaction.ts" l="1220-1233" /> |
+| [Pi](/notes/pi-context/) | 估算「conservative (overestimates tokens)」 | 一律除以 4，中日韩文本被低估 <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="298-311" /> |
+| [oh-my-pi](/notes/oh-my-pi-context/) | 默认方法链列五项 | 默认方法链有七项 <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="114-123" /> |
+| [Hermes](/notes/hermes-context/) | 算例：200K 窗口在 100,000 触发 | 512K 以下抬到 0.75，在 150,000 触发 <Src {...HM} p="agent/context_compressor.py" l="2636-2640" /> |
+| [Goose](/notes/goose-context/) | 旧工具输出在后台摘要 | `GOOSE_TOOL_PAIR_SUMMARIZATION` 默认 `false` <Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="59-63" /> |
+| [Cline](/notes/cline-context/) | 更新日志：按服务商实际用量触发 | 仍以字符估算比较，读数只用于收紧 <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="351-371" /> |
+| [OpenHands](/notes/openhands-context/) | 旧摘要会在下次压缩中再被摘要 | 旧摘要先被截成 497 字符 <Src {...OHSDK} p="openhands-sdk/openhands/sdk/event/base.py" l="96-101" /> |
+| [Kimi Code](/notes/kimi-code-context/) | `reserved_context_size` 默认值为「—」 | 默认 50,000 token <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="21" /> |
+| [DeepSeek Harness](/notes/deepseek-harness-context/) | 修复记录：摘要须用英文 | 固定提交上的指令不含语言要求 <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="35-49" /> |
+| [MiniMax Code](/notes/minimax-code-context/) | 大工具结果可单独触发压缩 | 触发条件只有三项，不含单条结果 <Src {...MMX} p="packages/harness/src/compaction/automatic-context-compactor.ts" l="195-217" /> |
+| [ZCode](/notes/zcode-context/) | 微压缩保留原始大小与引用 | 整段换成固定占位文本 <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="250-252" /> |
+| [Grok Build](/notes/grok-build-context/) | `two_pass_enabled: false` | 开关注册表默认开启 <Src {...GB} p="crates/codegen/xai-grok-config-types/src/registry.rs" l="256-264" /> |
+| [mini-SWE-agent](/notes/mini-swe-agent-context/) | 轨迹与发给模型的消息相同 | 发送前删除 `extra` 字段 <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="76-79" /> |
+| [Maka](/notes/maka-context/) | `highWaterRatio`「Defaults to 0.8」 | 策略构造函数默认 1 <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="219" /> |
+| [Exo](/notes/exo-context/) | 适配器状态「survive compaction」 | 示例 harness 没有压缩 <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="664-677" /> |
+
+Claude Code、Codex 与 Alma 未发现不一致。其中 Claude Code 与 Alma 只能对照文档、更新日志或插件接口。
+
+## 未解决的问题
+
+闭源产品的提示词无法核对。Claude Code、Copilot CLI 与 Antigravity CLI 的摘要提示词都没有公开，Codex 服务端压缩的提示词也不在客户端源码中。见 [Claude Code](/notes/claude-code-context/)、[Copilot CLI](/notes/copilot-cli-context/)、[Antigravity CLI](/notes/antigravity-cli-context/) 与 [Codex](/notes/codex-context/)。Antigravity CLI 各型号的默认阈值同样没有来源。
+
+重复读取的去重在多数 Agent 中未见。Hermes、oh-my-pi 与 Maka 处理重复或被取代的读取，另有十二家的单篇把它列为未见。它们是 [Codex](/notes/codex-context/)、[Gemini CLI](/notes/gemini-cli-context/)、[Copilot CLI](/notes/copilot-cli-context/)、[Antigravity CLI](/notes/antigravity-cli-context/)、[OpenCode](/notes/opencode-context/)、[Pi](/notes/pi-context/)、[Goose](/notes/goose-context/)、[Kimi Code](/notes/kimi-code-context/)、[DeepSeek Harness](/notes/deepseek-harness-context/)、[MiniMax Code](/notes/minimax-code-context/)、[Grok Build](/notes/grok-build-context/) 与 [Alma](/notes/alma-context/)。
+
+系统提示词渲染后的实际 token 数多未测得。[oh-my-pi](/notes/oh-my-pi-context/) 与 [OpenHands](/notes/openhands-context/) 等篇只统计了模板文件的字节数，代码没有运行。规则文件冲突时的优先级在 [Claude Code](/notes/claude-code-context/)、[OpenCode](/notes/opencode-context/)、[Goose](/notes/goose-context/) 与 [Kimi Code](/notes/kimi-code-context/) 中都没有裁决规则。
+
+部分取值在运行时才确定。[Grok Build](/notes/grok-build-context/) 的阈值与裁剪参数可被 xAI 下发的远程设置覆盖，仓库中只有客户端默认值。[ZCode](/notes/zcode-context/) 默认关闭的微压缩是否在某个发行配置中开启，也未能追踪到。
