@@ -1,0 +1,247 @@
+---
+title: "ZCode: Context Counting, Compaction and Caching"
+dek: "ZCode compacts once usage reaches the window minus an output reserve and a 13,000-token buffer, has the session model write the summary, and keeps the cache prefix fixed with a system snapshot."
+summary: "From the zai-org/ZCode source at commit 82a618d: how ZCode counts context usage, when it compacts, what survives compaction, and how it keeps the prompt cache stable."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "zai-org/ZCode @ 82a618d"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigZcodeContext from '../../components/FigZcodeContext.astro';
+
+export const ZC = { repo: 'zai-org/ZCode', rev: '82a618d43999f50b22115cfba5d602ec2c6b9e8b' };
+
+The subject is the ZCode TypeScript runtime at pinned commit `82a618d`, and the scope is how it counts, compacts and caches context. The auto-compaction threshold is the window minus an output reserve minus 13,000 tokens, which gives 166,000 for a 200,000-token window. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="75-93" /> The session's own model writes the summary; auto-compaction also keeps the last round verbatim and restores up to 5 files. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-post-reminders.ts" l="28-31" /> Microcompaction, which clears old tool results without calling a model, is implemented but off by default. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/microcompact.ts" l="93-104" /> The main session stores the system messages it sent as a snapshot, so the prefix stays byte-identical across cold resumes and upgrades. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="1-30" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | The window comes from a bundled rule table; usage is the latest provider input count plus an estimate of newer messages | Catch-all rule 1,000,000, `glm-5` 200,000; the increment is 3 characters per token | <Src {...ZC} p="config/provider/zcode-builtin.json" l="1386-1419" /> |
+| Triggers | Checked before every model step; one reactive compaction on a provider overflow | Window − min(max output, max(21,000, 8% of window)) − 13,000 | <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="67-93" /> |
+| Compaction | The session model writes a nine-section summary; microcompaction only clears old tool results | Summary output cap equals the output reserve; microcompaction off by default | <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="884-889" /> |
+| What survives compaction | Auto and reactive compaction keep the last round verbatim; recently read or written files are re-read from disk | At most 5 files, 5,000 tokens each, 50,000 in total | <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-post-reminders.ts" l="28-31" /> |
+| Rule files and budgets | Reads only `~/.zcode/AGENTS.md` and the `AGENTS.md` nearest to cwd | 100 KiB per file; MEMORY.md 200 lines or 25,000 characters | <Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="26-27" /> |
+| Prompt caching | Breakpoints on two system blocks and the latest non-system message; the main session snapshots its system | 3 `ephemeral` breakpoints; the summary request writes no new breakpoint | <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="230-276" /> |
+
+## Window and counting: provider usage as the base, increments at three characters per token
+
+The window size comes from the bundled provider config `zcode-builtin.json`, which matches model names with regular expressions. The catch-all rule `.*` sets a 1,000,000-token window and a 128,000-token output cap. <Src {...ZC} p="config/provider/zcode-builtin.json" l="1386-1419" /> Models whose names match `glm-5` are overridden to 200,000. <Src {...ZC} p="config/provider/zcode-builtin.json" l="1442-1446" /> When a model declares no window, the compaction policy assumes 200,000. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="6" />
+
+The usage anchor is the provider input count attached to the latest committed assistant message. To decide whether to compact, ZCode takes this count as the base and adds a local estimate of the messages appended after it. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact.ts" l="322-349" /> The local estimate counts one token per 3 characters, not the usual 4. <Src {...ZC} p="packages/shared/src/usage-stats.ts" l="9" /> It also counts reasoning blocks and tool-call arguments; the comments say both used to count as 0. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/manual.ts" l="106-142" /> The source contains no tokenizer: token counts come only from provider usage and this estimate.
+
+The output cap of each step also tightens as the window fills. When a model declares no output cap, normal requests default to 32,000 tokens. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/model-token-limits.ts" l="6-16" /> If "window − estimated usage − 1,000" is smaller, the step's `maxOutputTokens` takes that value. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/model-token-limits.ts" l="37-61" /> For example, with 190,000 tokens used in a 200,000-token window, the step may output at most 9,000 tokens.
+
+## Triggers: window minus reserve minus 13,000
+
+The output reserve is the share of the window kept for the model's reply and for the summary. It is the smaller of the model's output cap and max(21,000, 8% of the window). The threshold then subtracts a 13,000-token buffer from what remains, as computed below.
+
+```ts title="apps/zcode-cli/packages/core/src/compact/policy.ts · getAutoCompactOutputReserveTokens and getAutoCompactThreshold · 75–93"
+export function getAutoCompactOutputReserveTokens(config: AutoCompactPolicyConfig = {}): number {
+  const maxOutputTokens = positiveInt(config.maxOutputTokens);
+  const contextWindow = positiveInt(config.contextWindow) ?? DEFAULT_COMPACT_CONTEXT_WINDOW;
+  // 旧 legacy 分支为完整模型输出预留窗口，既过早压缩又要求远端选择；现在至少保留 21K。
+  // 修复原因：reserve 曾固定 21K、摘要固定封顶 20K，1M 窗口模型在约 96 万输入时才压缩，
+  // 推理和摘要挤在 20K 里常被 length 截断。摘要上限现在等于 reserve，所以大窗口按窗口
+  // 比例加大 reserve；不超过 262.5K 的窗口仍是 21K。
+  const windowReserve = Math.max(
+    PREFLIGHT_AUTOCOMPACT_OUTPUT_RESERVE_TOKENS,
+    Math.floor(contextWindow * AUTOCOMPACT_OUTPUT_RESERVE_CONTEXT_WINDOW_RATIO),
+  );
+  return Math.min(maxOutputTokens ?? DEFAULT_AUTOCOMPACT_OUTPUT_RESERVE_TOKENS, windowReserve);
+}
+
+export function getAutoCompactThreshold(config: AutoCompactPolicyConfig = {}): number {
+  const effectiveContextWindow = getEffectiveContextWindowSize(config);
+  const buffer = positiveInt(config.bufferTokens) ?? AUTOCOMPACT_BUFFER_TOKENS;
+  return Math.max(0, effectiveContextWindow - buffer);
+}
+```
+
+This code shows that the reserve grows with the window but never exceeds the model's output cap. For `glm-5`, 8% of a 200,000-token window is 16,000, below 21,000, so the reserve is 21,000 and the threshold is 166,000. Under the catch-all rule the window is 1,000,000, the reserve 80,000 and the threshold 907,000. The tests pin both pairs and confirm that the old `thresholdPercentOverride: 50` no longer has any effect. <Src {...ZC} p="apps/zcode-cli/packages/core/tests/compact-policy.test.ts" l="200-217" /> The Chinese comment adds that the reserve used to be a fixed 21,000, so 1M-window models compacted only at about 960,000 input tokens.
+
+<FigZcodeContext lang="en" />
+
+In the figure, the gold line is the auto-compaction threshold and the dashed line is the microcompaction threshold, which is off by default. Auto-compaction is checked before every model step, including the follow-up steps after tool calls within a turn. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/turn-loop.ts" l="163-188" /> The check is skipped when the history is too short or after 3 consecutive failures. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="131-161" /> A rapid refill is a compaction needed fewer than 3 tool turns after the previous one. After 3 rapid refills in a row the turn fails instead of compacting again. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/turn-loop-state.ts" l="197-211" />
+
+When the provider returns a context-overflow error, ZCode runs one reactive compaction and retries the request. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact.ts" l="422-446" /> Each model step gets at most one reactive compaction. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/turn-model-step.ts" l="955-1010" /> If the error text contains "N tokens > M", the difference decides how many rounds are kept out of the summary request. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts" l="394-404" />
+
+Users can also compact by hand with `/compact [instructions]`. The text after the command is appended to the summary prompt as "Additional Instructions". <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/commands.ts" l="5-15" /> <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="112-118" /> The user config file offers only the switch `features.compact`, on by default. <Src {...ZC} p="apps/zcode-cli/packages/adapters/src/config/index.ts" l="283-290" /> The runtime config field `compact` can also override the window and the buffer, but the path from the user config to that field could not be traced. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/model-token-limits.ts" l="23-35" />
+
+## Compaction: the session model writes a nine-section summary
+
+The summary is written by the model the session is using, not by a cheaper one. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="209-213" /> The summary request carries the same tool list as the main loop. A comment explains that choosing a different tool list made the whole summary request miss the main loop's prefix cache. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="286-290" /> The summary's output cap is the output reserve described above. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="884-889" /> The summary can therefore use up to 21,000 tokens with a 200,000-token window and up to 80,000 with a 1M window.
+
+The prompt opens and closes by demanding text only and no tool calls. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="1-12" /> Its body asks for an `<analysis>` block followed by a `<summary>` block with nine sections. The sections are intent, technical concepts, files and code, errors and fixes, problem solving, all user messages, pending tasks, current work and the next step. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="33-44" /> Security constraints stated by the user must be kept verbatim, and "user:" lines quoted inside assistant messages must not be attributed to the user. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="30-40" /> <Infer lang="en" />The prompt's structure closely resembles Claude Code's compaction prompt, though no word-by-word comparison was made.
+
+Several checks guard against a bad summary. If the reply contains tool calls and the selected text block has no `<summary>`, the attempt counts as a failure. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active-helpers.ts" l="119-145" /> A comment explains that a one-line preamble before a tool call used to be accepted as the summary and replaced the whole history. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="138-147" /> Auto-compaction makes at most 3 attempts, and failures count toward the consecutive-failure limit above. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="104" /> If the summary request itself is too long, auto and reactive compaction move more recent rounds into the kept segment. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts" l="60-102" /> Manual compaction instead drops the oldest rounds and inserts a truncation note. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts" l="281-337" />
+
+Microcompaction (microcompact) replaces old tool results with placeholder text without calling a model. It covers 9 tools, including Read, Bash, Grep and Edit, keeps the 5 most recent result batches, and replaces the rest with "[Old tool result content cleared]". <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="12-29" /> If it saves fewer than 256 tokens, the replacement is undone. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="150-158" /> Error results and results that contain images, video or files are never cleared. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="228-236" /> It fires after more than 60 idle minutes, or when the estimate reaches min(90% of the threshold, threshold − 2,000). <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="77-81" /> <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="183-197" /> The runtime, however, does not turn it on by default.
+
+```ts title="apps/zcode-cli/packages/core/src/runtime/methods/microcompact.ts · resolveLocalMicrocompactConfig · 93–104"
+function resolveLocalMicrocompactConfig(
+  config: AutoCompactPolicyConfig,
+): LocalMicrocompactPolicyConfig {
+  const fullCompactThreshold = getAutoCompactThreshold(config);
+  return {
+    ...config.microcompact,
+    enabled: config.microcompact?.enabled === true,
+    thresholdTokens:
+      config.microcompact?.thresholdTokens ??
+      buildDefaultMicrocompactThreshold(fullCompactThreshold),
+  };
+}
+```
+
+This code tests the switch with `=== true`, so `enabled` is `false` when nothing is configured. The threshold has a default and the switch does not, so under the default config old tool results wait for a full summary. No shipped config that turns the switch on was found in the source.
+
+Three other reductions also bypass the model. Each request has a 40 MiB media budget: current user attachments are protected, and older media are kept newest-first until the budget runs out. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/media-budget.ts" l="26-28" /> A single tool result is capped at 100,000 bytes by default, and only its head is kept. <Src {...ZC} p="apps/zcode-cli/packages/core/src/tool/executor/result-serialization.ts" l="25-32" /> A repeated Read of the same view of an unchanged file returns a one-line notice instead of the content. <Src {...ZC} p="apps/zcode-cli/packages/core/src/tool/handlers/read-text.ts" l="16-18" />
+
+## What survives compaction: the last round verbatim and five files
+
+A round is a group of messages that starts with an assistant message. Auto and reactive compaction keep the last round verbatim; manual `/compact` keeps nothing verbatim. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts" l="31-58" /> The function below makes the distinction.
+
+```ts title="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts · splitRuntimeEntriesForCompactSelection · 211–229"
+function splitRuntimeEntriesForCompactSelection(
+  inputEntries: readonly RuntimeMessageEntry[],
+  trigger: CompactTrigger,
+): {
+  groups: RuntimeMessageEntry[][];
+  prefixEntries: RuntimeMessageEntry[];
+  shouldPreserveRecent: boolean;
+} {
+  const entries = inputEntries.map(cloneRuntimeEntry);
+  const prefixCount = countContextPrefixMessages(entries);
+  const prefixEntries = entries.slice(0, prefixCount);
+  const bodyEntries = entries.slice(prefixCount);
+
+  return {
+    groups: groupRuntimeEntriesByCompactRound(bodyEntries),
+    prefixEntries,
+    shouldPreserveRecent: trigger === CompactTrigger.Auto || trigger === CompactTrigger.Reactive,
+  };
+}
+```
+
+This code keeps recent rounds only when the trigger is `Auto` or `Reactive`. The context prefix, meaning system messages and user messages that start with `<system-reminder>`, is not split into rounds. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/manual.ts" l="144-150" /> When the kept segment is not empty, the summary message ends with a note: the verbatim messages after it are newer, and the summary was written without seeing them. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="165-167" />
+
+After the summary, ZCode re-reads from disk the files most recently touched through Read, Write or Edit. It restores at most 5 files, each up to 5,000 tokens and 50,000 tokens in total. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-post-reminders.ts" l="28-31" /> The plan file, the instruction files in the context prefix and MEMORY.md are excluded. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-post-reminders.ts" l="102-129" /> Files whose read permission is denied are skipped as well.
+
+ZCode then appends a set of attachments in a fixed order. The order is restored files, background task status, the plan file, the plan-mode reminder, the ToolSearch announcement, the agent listing and the skill listing. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="624-639" /> A restatement of the environment, the model and similar facts follows, and SessionStart hook output comes last. A comment records that the agent listing once came before the restored files, which was a bug. The source shows no re-injection of the todo list after compaction; the places checked were `compact-active.ts` and `compact-post-reminders.ts`.
+
+The previous summary is an ordinary user message, so the next compaction feeds it into the summary request. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/manual.ts" l="144-150" /> <Infer lang="en" />After several compactions the model sees a summary of summaries. If the estimate after compaction is still at or above the threshold, the compaction boundary records `willRetriggerNextTurn`. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="711-714" />
+
+## Rule files and budgets: only two AGENTS.md files
+
+ZCode recognizes only the file name `AGENTS.md`; it does not read `CLAUDE.md` or `GEMINI.md`. <Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="26-27" /> The user-level file is `~/.zcode/AGENTS.md`. <Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="261-275" /> The project-level file is found by the function below.
+
+```ts title="apps/zcode-cli/packages/adapters/src/context/index.ts · findInstructionFile · 236–259"
+async function findInstructionFile(
+  startDir: string,
+  projectRoot: string | null,
+  priorityFiles: string[],
+): Promise<{ filePath: string; fileName: string } | undefined> {
+  let current = resolve(startDir);
+
+  while (true) {
+    for (const fileName of priorityFiles) {
+      const filePath = join(current, fileName);
+      if (await isInstructionFileCandidate(filePath)) {
+        return { filePath, fileName };
+      }
+    }
+
+    if (current === projectRoot || current === dirname(current)) {
+      break;
+    }
+
+    current = dirname(current);
+  }
+
+  return undefined;
+}
+```
+
+This code walks up from cwd, returns the first file it finds, and stops at the git root. So when ZCode starts in a subdirectory that has its own `AGENTS.md`, the repository root's copy is not read. The two files are concatenated, user level first and project level second, with no override rule. <Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="219-234" />
+
+Each file is read up to 100 KiB; a longer file is cut at 100 KiB and flagged `truncated`. <Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="188-205" /> The memory index MEMORY.md is capped at 200 lines or 25,000 characters. <Src {...ZC} p="apps/zcode-cli/packages/core/src/memory/index-content.ts" l="5-7" /> It is attached as a third file after the instruction files. <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/sections/request-user-context.ts" l="47-61" />
+
+A meta-user message (`meta_user`) is a context message generated by the runtime and sent in the user role. Instruction files go into such a message rather than the system prompt, under a preamble saying they "OVERRIDE any default behavior". <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/sections/request-user-context.ts" l="23-45" /> <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/sections/instruction-files.ts" l="13-14" /> Each file is hashed once with sha256, and a re-read after compaction announces only the files that changed or disappeared. <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/sections/instruction-files.ts" l="44-64" />
+
+Other context is also kept out of the system prompt where possible. The environment, the model and the date are meta-user announcements. <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="279-285" /> The skill listing is not rendered at session start; the runtime appends it incrementally from the live catalog. <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="190-192" /> Tool definitions appear only in the request's `tools` field. <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="47-52" /> The system prompt itself is at most three messages: a one-line CLI prefix, a stable body and a dynamic body. <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="230-276" /> The section source files total about 20 KB, <Infer lang="en" />which suggests a system prompt of a few thousand tokens.
+
+## Prompt caching: three breakpoints and a system snapshot
+
+A cache breakpoint (`cache_control`) marks the end of a prefix the provider may cache. ZCode puts one `ephemeral` breakpoint on the stable system block and one on the dynamic system block. <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="253-273" /> These markers are mapped to the AI SDK's `providerOptions.anthropic.cacheControl`. <Src {...ZC} p="apps/zcode-cli/packages/adapters/src/model/transform.ts" l="626-640" /> The breakpoint on the messages is placed by the function below.
+
+```ts title="apps/zcode-cli/packages/core/src/runtime/helpers/provider-request-messages.ts · finalizeLatestNonSystemMessageCacheControl · 580–602"
+function finalizeLatestNonSystemMessageCacheControl(
+  messages: ModelInputMessage[],
+  options: { skipCacheWrite?: boolean } = {},
+): number | undefined {
+  clearNonSystemMessageCacheControl(messages);
+
+  const latestIndex = findPreviousNonSystemMessageIndex(messages, messages.length - 1);
+  if (latestIndex === undefined) return undefined;
+
+  // 但不作为 cache write breakpoint，marker 应前移到 compact prompt 前的真实上下文。
+  const cacheControlIndex =
+    options.skipCacheWrite === true
+      ? findPreviousNonSystemMessageIndex(messages, latestIndex - 1)
+      : latestIndex;
+  if (cacheControlIndex === undefined) return undefined;
+
+  const message = messages[cacheControlIndex]!;
+  messages[cacheControlIndex] = {
+    ...message,
+    cacheControl: { type: "ephemeral" },
+  };
+  return cacheControlIndex;
+}
+```
+
+This code first clears old markers on the messages and then marks the latest non-system message, so a request never carries more than three breakpoints. The summary request passes `skipCacheWrite`, which moves the breakpoint back one message to just before the summary prompt; the Chinese comment says the marker belongs on the real context before the compact prompt. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="341-351" /> The summary request can therefore read the cache written by the main loop, <Infer lang="en" />while the summary prompt itself does not become a new cached prefix.
+
+Two further arrangements keep the prefix stable. First, the environment, git, date, model and instruction files are sent as meta-user announcements, and changes are sent as deltas. <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="125-130" /> Second, the main session stores the system messages it sent as a prompt snapshot, and later requests send the snapshot. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="1-30" /> The snapshot is written to the session store, so the system text stays byte-identical across cold resumes and app upgrades. Tools are not snapshotted, because MCP tools can change in the middle of a session.
+
+The snapshot has a defined invalidation point. Compaction clears it, the prefix is rebuilt from current code, and the next main-loop request records a new one. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="784-791" /> Only main sessions with a session store use the snapshot; sub-agents and workflow actors do not. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="25-30" />
+
+## Design assessment
+
+### What works well
+
+- **The threshold scales with the window.** The reserve is 8% of the window, so a 1M window compacts at 907,000 instead of about 960,000 and the summary gets 80,000 tokens. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="78-86" />
+- **Counting starts from provider usage.** Only the messages after the anchor are estimated, so estimation error does not accumulate over a long session. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact.ts" l="322-349" />
+- **Compaction has two circuit breakers.** Three consecutive failures and three consecutive rapid refills both stop compaction, so the model is not called repeatedly without progress. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="143-151" /> <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/turn-loop-state.ts" l="197-211" />
+- **The summary is validated.** A one-line preamble before a tool call is not taken as the summary and cannot replace the whole history. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active-helpers.ts" l="134-143" />
+- **Prefix stability is an explicit goal.** Volatile facts live in meta-user messages, the system prompt is snapshotted, and the summary request reuses the main loop's tool list. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="1-7" />
+
+### Costs and risks
+
+- **Microcompaction is off by default.** The implementation and its threshold are ready, but under the default config old tool results wait for a full summary. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/microcompact.ts" l="99" />
+- **Manual compaction keeps nothing verbatim.** After `/compact`, even the last round survives only as a paraphrase in the summary. <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts" l="227" />
+- **Summaries stack.** An old summary re-enters the summary request as an ordinary user message, <Infer lang="en" />so early details are paraphrased once more on every compaction. <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/manual.ts" l="144-150" />
+- **Only the nearest instruction file is read.** When both a subdirectory and the repository root have an `AGENTS.md`, the root's file is ignored. <Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="236-259" />
+- **No public defect record.** The repository has Issues disabled (checked through the GitHub API on 2026-12-10), so known defects are visible only through the "fix reason" (修复原因) comments in the code.
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation text | Code |
+|---|---|---|
+| Microcompaction placeholder | Design doc: cleared results keep "只保留占位符、原始大小、tool id 和可追踪 artifact/session 引用" (only a placeholder, the original size, the tool id and a traceable artifact or session reference) <Src {...ZC} p="apps/zcode-cli/docs/design/v2/compact/README.md" l="108" /> | A cleared result is replaced wholesale by the fixed text "[Old tool result content cleared]" <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="250-252" /> |
+| Partial compaction | Design doc: compaction "至少需要三类触发路径" (needs at least three trigger paths), including a partial compact over a range the user selects in the UI <Src {...ZC} p="apps/zcode-cli/docs/design/v2/compact/README.md" l="42-48" /> | The trigger type `partial` is declared, but no caller was found in the source <Src {...ZC} p="apps/zcode-cli/packages/contracts/src/compact/index.ts" l="12-14" /> |
+
+## Open questions
+
+1. **Whether any shipped config turns microcompaction on.** Only a runtime switch that defaults to off was found; the places checked were `core/src/runtime/methods/microcompact.ts`, `adapters/src/config/` and `bootstrap/src`.
+2. **Callers of the `partial` and `session_memory` triggers.** Both are declared in `contracts/src/compact/index.ts` and only mapped in `core/src/runtime/helpers/compact.ts`.
+3. **The purpose of two summary-message options.** No caller was found for the `transcriptPath` and `replStateCleared` options of `buildCompactSummaryMessage`.
+4. **How the user switch reaches the runtime.** The path from the user config's `features.compact` to the runtime's `compact.enabled` could not be traced; the places checked were `adapters/src/config/index.ts` and `model-token-limits.ts`.
+5. **Whether the todo list is re-injected after compaction.** It is not in the post-compaction attachment list; the places checked were `compact-active.ts` and `compact-post-reminders.ts`.

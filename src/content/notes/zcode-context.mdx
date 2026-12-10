@@ -1,0 +1,249 @@
+---
+title: "ZCode：上下文计数、压缩与缓存"
+titleEn: "ZCode: Context Counting, Compaction and Caching"
+dek: "ZCode 在窗口减去输出预留和 13,000 token 缓冲处压缩，由会话模型写摘要，并用 system 快照保持缓存前缀不变。"
+summary: "依据 zai-org/ZCode 固定提交 82a618d 的源码，说明 ZCode 怎样计算上下文用量、何时压缩、压缩后保留什么，以及怎样维持提示缓存。"
+summaryEn: "From the zai-org/ZCode source at commit 82a618d: how ZCode counts context usage, when it compacts, what survives compaction, and how it keeps the prompt cache stable."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "zai-org/ZCode @ 82a618d"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigZcodeContext from '../../components/FigZcodeContext.astro';
+
+export const ZC = { repo: 'zai-org/ZCode', rev: '82a618d43999f50b22115cfba5d602ec2c6b9e8b' };
+
+研究对象是固定提交 `82a618d` 上的 ZCode 运行时，范围是上下文的计数、压缩与缓存。自动压缩的阈值是窗口减去输出预留、再减 13,000 token，200,000 窗口对应 166,000。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="75-93" /> 摘要由会话模型自己生成，自动压缩还保留最后一轮原文，并补回至多 5 个文件。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-post-reminders.ts" l="28-31" /> 只清理旧工具结果、不调用模型的微压缩已经实现，但默认关闭。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/microcompact.ts" l="93-104" /> 主会话把发出的 system 消息存为快照，冷恢复和升级后前缀逐字节不变。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="1-30" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口取自随包规则表；用量以最近一次服务端输入用量为底，加上新增消息的估算 | 通配规则 1,000,000，`glm-5` 为 200,000；增量按 3 字符折 1 token | <Src {...ZC} p="config/provider/zcode-builtin.json" l="1386-1419" /> |
+| 触发条件 | 每个模型步骤前检查；服务端报溢出时被动压缩一次 | 窗口 − min(输出上限, max(21,000, 窗口 × 8%)) − 13,000 | <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="67-93" /> |
+| 压缩方式 | 会话模型按九节提示词写摘要；微压缩只清旧工具结果 | 摘要输出上限等于输出预留；微压缩默认关闭 | <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="884-889" /> |
+| 压缩后保留的内容 | 自动与被动压缩保留最后一轮原文；从磁盘补回最近读写的文件 | 至多 5 个文件，每个 5,000 token，合计 50,000 token | <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-post-reminders.ts" l="28-31" /> |
+| 规则文件与预算 | 只读 `~/.zcode/AGENTS.md` 与离 cwd 最近的一份 `AGENTS.md` | 每份 100 KiB；MEMORY.md 200 行或 25,000 字符 | <Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="26-27" /> |
+| 提示缓存 | 两个 system 块和最新一条非 system 消息加断点；主会话 system 存快照 | 3 个 `ephemeral` 断点；摘要请求不写入新断点 | <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="230-276" /> |
+
+## 窗口与计数：服务端用量为底，增量按三字符估
+
+窗口大小来自随包的提供方配置 `zcode-builtin.json`，其中按正则表达式匹配模型名。通配规则 `.*` 给出 1,000,000 token 窗口与 128,000 token 输出上限。<Src {...ZC} p="config/provider/zcode-builtin.json" l="1386-1419" /> 名称匹配 `glm-5` 的模型被单独改为 200,000。<Src {...ZC} p="config/provider/zcode-builtin.json" l="1442-1446" /> 模型没有声明窗口时，压缩策略按 200,000 计算。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="6" />
+
+用量锚点（usage anchor）是最近一条已提交助手消息所带的服务端输入用量。判断是否压缩时，ZCode 以这个用量为底数，再加上其后新增消息的本地估算。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact.ts" l="322-349" /> 本地估算按每 3 个字符折 1 token，而不是常见的 4 个。<Src {...ZC} p="packages/shared/src/usage-stats.ts" l="9" /> 估算还计入推理块和工具调用参数，注释说明两者过去都被计为 0。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/manual.ts" l="106-142" /> 源码中未见分词器，token 数只来自服务端用量与上述估算。
+
+每一步请求的输出上限也随剩余窗口收紧。模型未声明输出上限时，普通请求默认 32,000 token。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/model-token-limits.ts" l="6-16" /> 若「窗口 − 估算用量 − 1,000」更小，该步的 `maxOutputTokens` 改取这个值。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/model-token-limits.ts" l="37-61" /> 例如 200,000 窗口已用 190,000 时，该步的输出上限降为 9,000。
+
+## 触发条件：窗口减预留再减 13,000
+
+输出预留（output reserve）是为模型回复和摘要留出的窗口份额。它取模型输出上限与 max(21,000, 窗口 × 8%) 中较小的一个。阈值再从剩下的部分扣除 13,000 token 缓冲，计算过程如下。
+
+```ts title="apps/zcode-cli/packages/core/src/compact/policy.ts · getAutoCompactOutputReserveTokens 与 getAutoCompactThreshold · 75–93"
+export function getAutoCompactOutputReserveTokens(config: AutoCompactPolicyConfig = {}): number {
+  const maxOutputTokens = positiveInt(config.maxOutputTokens);
+  const contextWindow = positiveInt(config.contextWindow) ?? DEFAULT_COMPACT_CONTEXT_WINDOW;
+  // 旧 legacy 分支为完整模型输出预留窗口，既过早压缩又要求远端选择；现在至少保留 21K。
+  // 修复原因：reserve 曾固定 21K、摘要固定封顶 20K，1M 窗口模型在约 96 万输入时才压缩，
+  // 推理和摘要挤在 20K 里常被 length 截断。摘要上限现在等于 reserve，所以大窗口按窗口
+  // 比例加大 reserve；不超过 262.5K 的窗口仍是 21K。
+  const windowReserve = Math.max(
+    PREFLIGHT_AUTOCOMPACT_OUTPUT_RESERVE_TOKENS,
+    Math.floor(contextWindow * AUTOCOMPACT_OUTPUT_RESERVE_CONTEXT_WINDOW_RATIO),
+  );
+  return Math.min(maxOutputTokens ?? DEFAULT_AUTOCOMPACT_OUTPUT_RESERVE_TOKENS, windowReserve);
+}
+
+export function getAutoCompactThreshold(config: AutoCompactPolicyConfig = {}): number {
+  const effectiveContextWindow = getEffectiveContextWindowSize(config);
+  const buffer = positiveInt(config.bufferTokens) ?? AUTOCOMPACT_BUFFER_TOKENS;
+  return Math.max(0, effectiveContextWindow - buffer);
+}
+```
+
+这段代码说明预留随窗口按比例增长，但不超过模型的输出上限。以 `glm-5` 为例，窗口 200,000 的 8% 是 16,000，低于 21,000。因此预留为 21,000，阈值为 166,000。通配规则下窗口为 1,000,000，预留为 80,000，阈值为 907,000。测试用例固定了这两组数，并确认旧参数 `thresholdPercentOverride: 50` 不再生效。<Src {...ZC} p="apps/zcode-cli/packages/core/tests/compact-policy.test.ts" l="200-217" /> 注释还记录，预留曾固定为 21,000，1M 窗口模型要到约 96 万输入才压缩。
+
+<FigZcodeContext />
+
+图中金色竖线是自动压缩阈值，虚线是默认关闭的微压缩阈值。自动压缩在每个模型步骤之前检查，包括一轮之内工具调用之后的续轮。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/turn-loop.ts" l="163-188" /> 历史过短或连续失败达到 3 次时，本次检查直接跳过。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="131-161" /> 快速回填（rapid refill）是指压缩后不到 3 个工具轮又需要压缩。连续 3 次快速回填时，本轮报错结束，不再压缩。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/turn-loop-state.ts" l="197-211" />
+
+服务端返回上下文溢出错误时，ZCode 做一次被动压缩（reactive compaction），然后重试请求。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact.ts" l="422-446" /> 每个模型步骤至多被动压缩一次。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/turn-model-step.ts" l="955-1010" /> 错误文本含「N tokens > M」时，两数之差用来决定多少轮不进入摘要请求。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts" l="394-404" />
+
+用户也可以输入 `/compact [instructions]` 手动压缩。命令后的文字作为「Additional Instructions」接在摘要提示词之后。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/commands.ts" l="5-15" /> <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="112-118" /> 用户配置文件只提供开关 `features.compact`，默认开启。<Src {...ZC} p="apps/zcode-cli/packages/adapters/src/config/index.ts" l="283-290" /> 运行时配置 `compact` 还能覆盖窗口与缓冲，但源码中未追踪到用户配置怎样传入这一字段。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/model-token-limits.ts" l="23-35" />
+
+## 压缩方式：会话模型写九节摘要
+
+摘要由会话当前使用的模型生成，不换用更便宜的模型。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="209-213" /> 摘要请求携带与主循环相同的工具列表。注释说明，另选工具会使整个摘要请求无法命中主循环的前缀缓存。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="286-290" /> 摘要的输出上限直接取上文的输出预留。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="884-889" /> 因此 200,000 窗口下摘要至多 21,000 token，1M 窗口下至多 80,000 token。
+
+提示词的开头和结尾都要求只输出文本、不调用工具。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="1-12" /> 正文要求先写 `<analysis>` 再写 `<summary>`，摘要分为九节。九节依次是意图、技术概念、文件与代码、错误与修复、问题解决、全部用户消息、待办、当前工作与下一步。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="33-44" /> 用户提出的安全约束须逐字保留，助手消息里形似「user:」的引文不得算作用户发言。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="30-40" /> <Infer />这份提示词的结构与 Claude Code 的压缩提示词高度相似，但未逐字比对。
+
+摘要失败有几道检查。摘要回复带工具调用、而选出的文本块里没有 `<summary>` 时，按失败处理。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active-helpers.ts" l="119-145" /> 注释说明，过去模型先说一句再调用工具，这一句会被当成摘要替换整段历史。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="138-147" /> 自动压缩至多尝试 3 次，失败计入上文的连续失败计数。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="104" /> 摘要请求本身超长时，自动与被动压缩把更多近期轮次移入保留段。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts" l="60-102" /> 手动压缩则丢弃最早的轮次，并插入一行截断说明。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts" l="281-337" />
+
+微压缩（microcompact）是不调用模型、只把旧工具结果换成占位文字的压缩。它作用于 Read、Bash、Grep、Edit 等 9 个工具，只保留最近 5 批结果。其余结果换成「[Old tool result content cleared]」。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="12-29" /> 节省不足 256 token 时，替换被撤销。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="150-158" /> 出错的结果，以及含图片、视频或文件的结果，都不清理。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="228-236" /> 触发条件是空闲超过 60 分钟，或估算值达到 min(阈值 × 90%, 阈值 − 2,000)。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="77-81" /> <Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="183-197" /> 然而运行时并不默认启用它。
+
+```ts title="apps/zcode-cli/packages/core/src/runtime/methods/microcompact.ts · resolveLocalMicrocompactConfig · 93–104"
+function resolveLocalMicrocompactConfig(
+  config: AutoCompactPolicyConfig,
+): LocalMicrocompactPolicyConfig {
+  const fullCompactThreshold = getAutoCompactThreshold(config);
+  return {
+    ...config.microcompact,
+    enabled: config.microcompact?.enabled === true,
+    thresholdTokens:
+      config.microcompact?.thresholdTokens ??
+      buildDefaultMicrocompactThreshold(fullCompactThreshold),
+  };
+}
+```
+
+这段代码用 `=== true` 判断开关，未配置时 `enabled` 为 `false`。阈值有默认值，开关却没有，所以默认配置下旧工具结果只能等完整摘要处理。源码中未见任何发行配置打开这个开关。
+
+另有三处削减不经过模型。每次请求的媒体预算为 40 MiB，当前用户附件受保护，更早的媒体从新到旧保留到预算用完。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/media-budget.ts" l="26-28" /> 单个工具结果默认上限为 100,000 字节，超出时只保留开头。<Src {...ZC} p="apps/zcode-cli/packages/core/src/tool/executor/result-serialization.ts" l="25-32" /> 文件未变时重复读取同一视图，Read 只返回一句提示，不再返回内容。<Src {...ZC} p="apps/zcode-cli/packages/core/src/tool/handlers/read-text.ts" l="16-18" />
+
+## 压缩后保留的内容：最后一轮原文与五个文件
+
+轮（round）是从一条助手消息开始的一组消息。自动与被动压缩保留最后一轮原文，手动 `/compact` 不保留任何原文。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts" l="31-58" /> 这一区别由下面的函数决定。
+
+```ts title="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts · splitRuntimeEntriesForCompactSelection · 211–229"
+function splitRuntimeEntriesForCompactSelection(
+  inputEntries: readonly RuntimeMessageEntry[],
+  trigger: CompactTrigger,
+): {
+  groups: RuntimeMessageEntry[][];
+  prefixEntries: RuntimeMessageEntry[];
+  shouldPreserveRecent: boolean;
+} {
+  const entries = inputEntries.map(cloneRuntimeEntry);
+  const prefixCount = countContextPrefixMessages(entries);
+  const prefixEntries = entries.slice(0, prefixCount);
+  const bodyEntries = entries.slice(prefixCount);
+
+  return {
+    groups: groupRuntimeEntriesByCompactRound(bodyEntries),
+    prefixEntries,
+    shouldPreserveRecent: trigger === CompactTrigger.Auto || trigger === CompactTrigger.Reactive,
+  };
+}
+```
+
+这段代码只在触发类型为 `Auto` 或 `Reactive` 时保留近期轮次。上下文前缀不参与分轮，即 system 消息与以 `<system-reminder>` 开头的用户消息。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/manual.ts" l="144-150" /> 保留段非空时，摘要消息末尾加一段说明：其后的原文比摘要更新，摘要写成时并未看到它们。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/prompt.ts" l="165-167" />
+
+摘要之后，ZCode 从磁盘重新读取最近经 Read、Write 或 Edit 访问过的文件。补回至多 5 个文件，每个不超过 5,000 token，合计不超过 50,000 token。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-post-reminders.ts" l="28-31" /> 计划文件、上下文前缀中的指令文件与 MEMORY.md 不在补回之列。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-post-reminders.ts" l="102-129" /> 读权限被拒绝的文件同样跳过。
+
+随后，ZCode 按固定顺序追加一组附件。顺序是文件补回、后台任务状态、计划文件、计划模式提醒、ToolSearch 公告、agent 列表与 skill 列表。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="624-639" /> 其后是环境与模型等信息的重述，最后是 SessionStart hook 的输出。注释记录，agent 列表曾排在文件补回之前，属于顺序错误。源码中未见压缩后重新注入待办列表。检查过的位置是 `compact-active.ts` 与 `compact-post-reminders.ts`。
+
+上一次的摘要是一条普通用户消息，所以再次压缩时它会进入摘要请求。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/manual.ts" l="144-150" /> <Infer />多次压缩之后，模型看到的是摘要的摘要。压缩后估算值仍不低于阈值时，压缩边界记录 `willRetriggerNextTurn`。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="711-714" />
+
+## 规则文件与预算：只读两份 AGENTS.md
+
+ZCode 只识别 `AGENTS.md` 一种文件名，不读取 `CLAUDE.md` 或 `GEMINI.md`。<Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="26-27" /> 用户级文件是 `~/.zcode/AGENTS.md`。<Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="261-275" /> 项目级文件由下面的函数查找。
+
+```ts title="apps/zcode-cli/packages/adapters/src/context/index.ts · findInstructionFile · 236–259"
+async function findInstructionFile(
+  startDir: string,
+  projectRoot: string | null,
+  priorityFiles: string[],
+): Promise<{ filePath: string; fileName: string } | undefined> {
+  let current = resolve(startDir);
+
+  while (true) {
+    for (const fileName of priorityFiles) {
+      const filePath = join(current, fileName);
+      if (await isInstructionFileCandidate(filePath)) {
+        return { filePath, fileName };
+      }
+    }
+
+    if (current === projectRoot || current === dirname(current)) {
+      break;
+    }
+
+    current = dirname(current);
+  }
+
+  return undefined;
+}
+```
+
+这段代码从 cwd 向上逐级查找，找到第一份即返回，到 git 根目录为止。因此在子目录中启动时，子目录有 `AGENTS.md` 就不再读取仓库根目录的那一份。两份文件按用户级在前、项目级在后拼接，没有覆盖规则。<Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="219-234" />
+
+每份文件最多读取 100 KiB，超出时只读前 100 KiB，并标记 `truncated`。<Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="188-205" /> 记忆索引 MEMORY.md 限 200 行或 25,000 字符。<Src {...ZC} p="apps/zcode-cli/packages/core/src/memory/index-content.ts" l="5-7" /> 它作为第三份文件附在指令文件之后。<Src {...ZC} p="apps/zcode-cli/packages/core/src/context/sections/request-user-context.ts" l="47-61" />
+
+元用户消息（meta user / `meta_user`）是由运行时生成、以用户角色发送的上下文消息。指令文件不进 system，而放在这样一条消息中。消息开头的说明称其「OVERRIDE any default behavior」。<Src {...ZC} p="apps/zcode-cli/packages/core/src/context/sections/request-user-context.ts" l="23-45" /> <Src {...ZC} p="apps/zcode-cli/packages/core/src/context/sections/instruction-files.ts" l="13-14" /> 每份文件计算一次 sha256，压缩后重新读取时只宣告变化或删除的文件。<Src {...ZC} p="apps/zcode-cli/packages/core/src/context/sections/instruction-files.ts" l="44-64" />
+
+其他上下文也尽量不进 system。环境、模型与日期都是元用户公告。<Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="279-285" /> Skill 列表不在会话开始时渲染，由运行时按目录增量追加。<Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="190-192" /> 工具定义只出现在请求的 `tools` 字段中。<Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="47-52" /> system 本身至多三条：一行 CLI 前缀、稳定段与动态段。<Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="230-276" /> 各段源文件合计约 20 KB，<Infer />据此估计 system 约为数千 token。
+
+## 提示缓存：三个断点与 system 快照
+
+缓存断点（cache breakpoint / `cache_control`）标记服务端可缓存前缀的终点。ZCode 在稳定 system 块和动态 system 块上各加一个 `ephemeral` 断点。<Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="253-273" /> 这些标记最终映射为 AI SDK 的 `providerOptions.anthropic.cacheControl`。<Src {...ZC} p="apps/zcode-cli/packages/adapters/src/model/transform.ts" l="626-640" /> 消息部分的断点由下面的函数放置。
+
+```ts title="apps/zcode-cli/packages/core/src/runtime/helpers/provider-request-messages.ts · finalizeLatestNonSystemMessageCacheControl · 580–602"
+function finalizeLatestNonSystemMessageCacheControl(
+  messages: ModelInputMessage[],
+  options: { skipCacheWrite?: boolean } = {},
+): number | undefined {
+  clearNonSystemMessageCacheControl(messages);
+
+  const latestIndex = findPreviousNonSystemMessageIndex(messages, messages.length - 1);
+  if (latestIndex === undefined) return undefined;
+
+  // 但不作为 cache write breakpoint，marker 应前移到 compact prompt 前的真实上下文。
+  const cacheControlIndex =
+    options.skipCacheWrite === true
+      ? findPreviousNonSystemMessageIndex(messages, latestIndex - 1)
+      : latestIndex;
+  if (cacheControlIndex === undefined) return undefined;
+
+  const message = messages[cacheControlIndex]!;
+  messages[cacheControlIndex] = {
+    ...message,
+    cacheControl: { type: "ephemeral" },
+  };
+  return cacheControlIndex;
+}
+```
+
+这段代码每次先清除消息上的旧标记，再给最新一条非 system 消息加一个，所以全程只有三个断点。摘要请求传入 `skipCacheWrite`，断点前移一条，落在摘要提示词之前。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="341-351" /> 摘要请求因此能读取主循环写入的缓存，<Infer />而摘要提示词本身不会成为新的缓存前缀。
+
+前缀的稳定还依赖两项安排。第一，环境、git、日期、模型与指令文件都以元用户公告发送，变化时只发增量。<Src {...ZC} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="125-130" /> 第二，主会话把发出的 system 消息存为提示快照（prompt snapshot），之后的请求按快照发送。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="1-30" /> 快照写入会话存储，冷恢复和应用升级后 system 文本保持逐字节相同。工具不进快照，因为 MCP 工具会在会话中途变化。
+
+快照有明确的失效点。压缩时快照被清除，前缀按当前代码重建，下一次主循环请求重新记录。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="784-791" /> 只有带会话存储的主会话使用快照，子 agent 与工作流 actor 不使用。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="25-30" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **阈值随窗口放大。** 预留按窗口的 8% 计算，1M 窗口的阈值从约 960,000 降到 907,000。摘要也因此可用 80,000 token。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="78-86" />
+- **计数以服务端用量为底。** 只有锚点之后的新增消息使用估算，估算误差不会随会话长度累积。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact.ts" l="322-349" />
+- **压缩有两道熔断。** 连续失败 3 次与连续快速回填 3 次都会停止压缩，避免反复调用模型却不推进任务。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/policy.ts" l="143-151" /> <Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/turn-loop-state.ts" l="197-211" />
+- **摘要的有效性受检查。** 调用工具前的一句开场白不会被当作摘要，也就不会替换整段历史。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active-helpers.ts" l="134-143" />
+- **前缀稳定是明确目标。** 易变信息放在元用户消息中，system 存快照，摘要请求沿用主循环的工具列表。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="1-7" />
+
+### 代价与风险
+
+- **微压缩默认关闭。** 实现与阈值都已就绪，但默认配置下旧工具结果只能等完整摘要处理。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/methods/microcompact.ts" l="99" />
+- **手动压缩不保留原文。** `/compact` 之后，最后一轮也只剩摘要中的转述。<Src {...ZC} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-selection.ts" l="227" />
+- **摘要层层叠加。** 旧摘要作为普通用户消息再次进入摘要请求，<Infer />早期细节每压缩一次就再转述一次。<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/manual.ts" l="144-150" />
+- **指令文件只取最近一份。** 子目录与仓库根目录都有 `AGENTS.md` 时，根目录的文件被忽略。<Src {...ZC} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="236-259" />
+- **缺少公开的缺陷记录。** 仓库关闭了 Issues（2026-12-10 经 GitHub API 查询）。已知缺陷只能从代码中的「修复原因」注释了解。
+
+## 文档与实现不一致之处
+
+| 主题 | 文档原文 | 代码实际 |
+|---|---|---|
+| 微压缩的占位内容 | 设计文档：清理旧结果时「只保留占位符、原始大小、tool id 和可追踪 artifact/session 引用」<Src {...ZC} p="apps/zcode-cli/docs/design/v2/compact/README.md" l="108" /> | 被清理的结果整段换成固定文本「[Old tool result content cleared]」<Src {...ZC} p="apps/zcode-cli/packages/core/src/compact/microcompact.ts" l="250-252" /> |
+| 局部压缩 | 设计文档：Compact「至少需要三类触发路径」，其中包括用户在界面中选定范围的局部 compact <Src {...ZC} p="apps/zcode-cli/docs/design/v2/compact/README.md" l="42-48" /> | 触发类型 `partial` 已经声明，源码中未见调用方 <Src {...ZC} p="apps/zcode-cli/packages/contracts/src/compact/index.ts" l="12-14" /> |
+
+## 未解决的问题
+
+1. **微压缩是否在任何发行配置中开启。** 只找到默认关闭的运行时开关，位于 `runtime/methods/microcompact.ts`。适配层的 `adapters/src/config/` 与 `bootstrap/src` 中也未见开启。
+2. **`partial` 与 `session_memory` 两种触发的调用方。** 两者在 `contracts/src/compact/index.ts` 中声明。除此之外，只在 `runtime/helpers/compact.ts` 中出现映射。
+3. **摘要消息两个选项的用途。** 摘要消息构造函数有 `transcriptPath` 与 `replStateCleared` 两个选项。该函数是 `buildCompactSummaryMessage`，检索后未见传入这两个选项的调用方。
+4. **用户开关怎样到达运行时。** 用户配置的 `features.compact` 怎样传到运行时的 `compact.enabled`，未能追踪到。检查过 `adapters/src/config/index.ts` 与 `model-token-limits.ts`。
+5. **压缩后是否重新注入待办列表。** 压缩后的附件列表中没有待办列表。检查过 `compact-active.ts` 与 `compact-post-reminders.ts`。

@@ -1,0 +1,268 @@
+---
+title: "DeepSeek Harness: Compaction and Prompt Caching"
+dek: "DeepSeek Harness takes the output reservation and headroom off the window first, so it compacts at about 69% by default, and its summary call replays the previous request's prefix to reuse the provider cache."
+summary: "From the deepseek-ai/deepseek-harness source at commit da0d984: how DeepSeek Harness counts tokens, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "deepseek-ai/deepseek-harness @ da0d984"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigDeepseekHarnessContext from '../../components/FigDeepseekHarnessContext.astro';
+
+export const DSH = { repo: 'deepseek-ai/deepseek-harness', rev: 'da0d9842537f4ce472691d53ad9467eaa5a0b0a8' };
+
+The subject is the DeepSeek Harness source at pinned commit `da0d984`, and the scope is token counting, compaction and prompt caching. Every mechanism involved is a cordis plugin, and the default `dsh-base` composition mounts five of them: counting, compaction, pruning, image offload and `/compact`. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="370-379" /> <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="453-463" /> The trigger is the smaller of 80% of the window and "window minus output reservation minus 65,536". With the official models' defaults that is 727,040 tokens, about 69% of the window. <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="191-194" /> The summary call replays the previous request's system prompt, tools and messages so that the provider's prefix cache is reused. <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="28-34" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | The window comes from the adapter's model catalog; the last call's provider usage is the anchor, and later additions are estimated from characters | 1,048,576 tokens for the official models; 4 characters per token | <Src {...DSH} p="packages/llm/token-meter/src/estimate.ts" l="12-19" /> |
+| Triggers | Checked before every step; overflow errors and `/compact` are two further paths | Threshold is the smaller of window × 0.8 and window − output reservation − 65,536; 727,040 tokens by default | <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="172-197" /> |
+| Compaction | A model-free tool-result prune first; if still over the threshold, the same route writes a handoff summary | A result over 8,192 code points keeps the first 4,096 and the last 1,024 | <Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/config.ts" l="6-14" /> |
+| What survives compaction | The newest nodes are kept verbatim, counted back by tokens; the older span becomes one user message | (window − output reservation) × 0.16, about 126,812 tokens by default | <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="195-197" /> |
+| Rule files and budgets | `AGENTS.md`, `CLAUDE.md` and their `.local` variants, injected as user-role messages | 1 MiB per file; 65,536 bytes per chain | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="320-323" /> |
+| Prompt caching | No `cache_control` breakpoints; changes to the system prompt and tools are appended as messages | The summary call extends the previous request's prefix | <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="538-569" /> |
+
+## Window and counting: provider usage as anchor, deltas estimated
+
+The context window comes from the DeepSeek adapter. The adapter first looks up `contextWindow` in its model catalog and otherwise uses `defaultContextWindow`. <Src {...DSH} p="packages/llm/llm-deepseek/src/model-info.ts" l="69-80" /> The built-in catalog lists two official models, both with a 1,048,576-token window. <Src {...DSH} p="packages/llm/llm-deepseek/src/models.ts" l="4-22" /> The fallback window is 1,000,000 tokens, and the default per-request output cap is 256,000 tokens. <Src {...DSH} p="packages/llm/llm-deepseek/src/defaults.ts" l="7-10" /> The provider's `/models` listing can override the window and caps `maxTokens` at `max_output_tokens`. <Src {...DSH} p="packages/llm/llm-deepseek/src/listed-catalog.ts" l="66-69" />
+
+The token meter (`token-meter`) combines an anchor with a delta. The anchor is the provider usage of the last successful call: input, cache read, cache write and output added together. <Src {...DSH} p="packages/llm/token-meter/src/index.ts" l="55-61" /> Only content added after the anchor is estimated. The estimate uses no tokenizer: text counts as one token per 4 characters, plus 4 tokens of structure per block and per message. <Src {...DSH} p="packages/llm/token-meter/src/estimate.ts" l="12-19" /> <Src {...DSH} p="packages/llm/token-meter/src/estimate.ts" l="42-63" />
+
+```ts title="packages/llm/token-meter/src/index.ts · measure · 160–185"
+    let baseline: TokenMeasurementBaseline
+    let surfaceDeltaTokens: number
+    if (anchor !== null && optionalHeaderEquals(this._cachedHeader(state, anchor.headerSeq), header)) {
+      // Matching headers share one route, so the anchored snapshot reprices
+      // under the same pricing as the current surface and the signed delta
+      // compares like with like.
+      const anchorSurfaceTokens = priceSurface(state.anchorNodes, pricing, fileText).surfaceTokens
+        + anchor.assistantTokens
+      const estimatedAnchorTokens = estimateToolsTokens(header) + anchorSurfaceTokens
+      const usage = anchor.usage
+      // Signed heuristic deltas remain conservative only from an anchor
+      // that is at least as large as the matching full heuristic price.
+      baseline = usage !== null && usageTokens(usage) >= estimatedAnchorTokens
+        ? { kind: 'usage', tokens: usageTokens(usage), usage }
+        : { kind: 'estimated', tokens: estimatedAnchorTokens }
+      surfaceDeltaTokens = surface.surfaceTokens - anchorSurfaceTokens
+    } else if (header === undefined && surface.surfaceTokens === 0) {
+      baseline = { kind: 'none', tokens: 0 }
+      surfaceDeltaTokens = 0
+    } else {
+      baseline = {
+        kind: 'estimated',
+        tokens: estimateToolsTokens(header) + surface.surfaceTokens,
+      }
+      surfaceDeltaTokens = 0
+    }
+```
+<Src {...DSH} p="packages/llm/token-meter/src/index.ts" l="160-185" />
+
+This code shows that provider usage serves as the baseline only under two conditions. First, the current request header must match the header at the anchor; second, the reported usage must be at least the estimate for the same content. If either fails, the whole request is priced by estimate and the delta is zero. After a model switch or a change of tool set, counting therefore relies entirely on the four-characters-per-token estimate.
+
+The output reservation (reserved completion tokens) is the number of tokens a request sets aside for output, which shares the window with the input. It is the request's own `maxTokens`, or else the adapter default of 256,000 tokens. <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="80-88" /> It is subtracted from the window before the threshold is computed. <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="172-181" /> An archived bug-fix note in the repository also records that the summary call reports no usage, so the usage ring in the UI once stayed frozen after compaction. <Src {...DSH} p=".agents/notes/archived/bug-fix/2026-08-05-context-meter-blind-to-compaction.md" l="1-19" />
+
+## Triggers: the smaller of two terms, about 69% by default
+
+`resolveCompactSpec` computes the threshold. It subtracts the output reservation from the window to get the message budget. It then subtracts the headroom (`headroomTokens`) to get the pressure budget; headroom defaults to 65,536 tokens. <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="75-80" /> The threshold is the smaller of the window times `thresholdRatio` (default 0.8) and the pressure budget. <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="19-23" />
+
+```ts title="packages/compaction/compaction-basic/src/config.ts · resolveCompactSpec · 172–197"
+  const messageBudgetTokens = contextWindow - reservedCompletionTokens
+  // ... (omitted: throws a config error when the message budget is not positive)
+  const pressureBudgetTokens = messageBudgetTokens - policy.headroomTokens
+  // ... (omitted: same for the pressure budget)
+  const thresholdTokens = Math.floor(Math.min(
+    contextWindow * policy.thresholdRatio,
+    pressureBudgetTokens,
+  ))
+  const retainTokens = policy.retainTokens === undefined
+    ? Math.floor(messageBudgetTokens * policy.retainRatio)
+    : policy.retainTokens
+```
+
+This code decides when 0.8 applies. The official models have a 1,048,576-token window, and 0.8 of it is 838,860 tokens. The pressure budget is 1,048,576 − 256,000 − 65,536, or 727,040 tokens. The smaller wins, so the threshold is 727,040 tokens, about 69% of the window. The 0.8 ratio takes effect only when the output reservation plus headroom is under 20% of the window. With `maxTokens` set to 32,000, for example, the pressure budget is 951,040 and the threshold returns to 838,860 tokens.
+
+<FigDeepseekHarnessContext lang="en" />
+
+The check runs in the `agent/pre-step` hook before every step, so it can fire in the middle of a turn. <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="191-228" /> On a model switch, if the history already exceeds the new model's threshold, the previous model compacts it first. If that fails, the switch is refused with `MODEL_SWITCH_COMPACTION_FAILED`. <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="196-215" /> Every setting can be overridden per `provider/model`, and `auto: false` turns automatic compaction off. <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="112-139" />
+
+Two further paths ignore the threshold. The first is overflow: the provider's error text is classified by regex as `CONTEXT_WINDOW_EXCEEDED`. <Src {...DSH} p="packages/llm/llm/src/error.ts" l="144-150" /> The `agent/request-error` hook then prunes tool results, compacts with a retain budget of 0 and retries. <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="240-284" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="332-338" /> Each sequence retries at most `maxOverflowRetries` times, once by default, and a successful response resets the count. <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="232-238" /> The second is the manual `/compact` command. It takes no arguments and runs with a retain budget of 0 while the agent is idle, so it works below the threshold. <Src {...DSH} p="packages/compaction/command-compact/src/index.ts" l="64-66" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="437-453" />
+
+## Compaction: prune tool results, then write a handoff summary
+
+The tool-result pruner is a model-free pass that only shortens tool output. A tool result over 8,192 Unicode code points keeps its first 4,096 and last 1,024 code points. <Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/config.ts" l="6-14" /> The middle becomes a `[... tool result middle pruned ...]` marker. Counting is by code point, so surrogate pairs are never split. <Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/config.ts" l="22-29" /> The pruner handles every over-size `tool/result` on the current surface, the newest included, with no recency protection. <Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/index.ts" l="136-150" /> Each cut replaces a single node, and the original result stays in the log. <Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/index.ts" l="160-171" />
+
+```ts title="packages/compaction/compaction-basic/src/index.ts · compactPressure · 372–395"
+    if (measurement.totalTokens < spec.thresholdTokens) return null
+
+    // Once pressure qualifies, land the model-free pass before choosing a
+    // summary range, then remeasure through the singleton replay fold.
+    if (prune !== undefined) {
+      prune.pruneSession(agent.session)
+      measurement = meter.measure(agent.session, header)
+    }
+    if (measurement.totalTokens < spec.thresholdTokens) return null
+
+    let result: CompactionResult | null = null
+    for (let attempt = 0; attempt <= spec.compactionRetries; attempt += 1) {
+      const range = selectCompactableRange(agent.session, measurement, spec.retainTokens)
+      if (range === null) {
+        if (result === null && !requireBelowThreshold) return null
+        throw new Error(
+          'no safe compaction range can reduce context below threshold '
+          + `(${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`,
+        )
+      }
+      result = await this.compactRegion(range.start, range.end, agent, signal)
+      measurement = meter.measure(agent.session, header)
+      if (measurement.totalTokens < spec.thresholdTokens) return result
+    }
+```
+
+This code shows that pruning is not a pre-pass. The first line returns when pressure is below the threshold, so the pruner runs only after the threshold is reached. The meter then remeasures, and if pressure is back under the threshold no summary is written. Otherwise the summary loop runs; `compactionRetries` defaults to 1, so there are at most two rounds before an error. <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="105-106" />
+
+By default the summary comes from the route that produced the latest assistant message, then the latest header, then the agent options. <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="90-103" /> Setting `summarizationProvider` and `summarizationModel` selects another model. <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="111-119" /> The summary's output cap defaults to `headroomTokens`, which is 65,536 tokens. <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="75-77" /> The instruction is appended as the final user message after the replayed conversation.
+
+```ts title="packages/compaction/compaction-basic/src/summarizer.ts · COMPACTION_INSTRUCTION · 35–49"
+const COMPACTION_INSTRUCTION = [
+  'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.',
+  '',
+  'Include:',
+  '- Current progress and key decisions made',
+  '- Important context, constraints, or user preferences',
+  '- What remains to be done (clear next steps)',
+  '- Any critical data, examples, or references needed to continue',
+  '',
+  'Be concise, structured, and focused on helping the next LLM seamlessly continue the work.',
+  '',
+  '- Output only the checkpoint text: do not call any tool.',
+  `- If the conversation contains an earlier ${SUMMARY_OPEN_TAG} block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.`,
+  '',
+].join('\n')
+```
+
+This code lists four kinds of content for the summary, and files changed or errors met are not among them. The source has no code that keeps a file list outside the summary either. <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="38-42" /> Whether the model still knows which files it changed after compaction therefore depends on whether the summarizer counted them as "critical data".
+
+A failed summary always raises an error; an incomplete result is never accepted. Three outputs are rejected: one cut off at the token cap, one with no text, and a summary no smaller than what it replaces. <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="180-183" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="423-428" /> A failed attempt still writes a `compaction/end` event with the error. <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="241-251" /> On the threshold path the failure is only logged as "continuing the turn". <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="216-226" /> The next request may then overflow and take the overflow path with a retain budget of 0.
+
+Images have a separate offload mechanism whose trigger has nothing to do with the token window. The image-offload plugin responds only to the failure code `IMAGE_OFFLOAD_REQUIRED`. <Src {...DSH} p="packages/compaction/compaction-image-offload/src/index.ts" l="27-31" /> A route raises that code when retained images exceed its per-request byte or count budget. <Src {...DSH} p="packages/llm/llm/src/request-images.ts" l="67-71" /> The plugin marks input images oldest first, in user messages and tool results only; assistant output is untouched. <Src {...DSH} p="packages/compaction/compaction-image-offload/src/image-offload.ts" l="7-46" /> Later requests send placeholder text in place of offloaded images. <Src {...DSH} p="packages/compaction/compaction-image-offload/src/index.ts" l="1-9" />
+
+## What survives compaction: one summary plus the newest verbatim
+
+The retain budget is the message budget times `retainRatio` (default 0.16), that is, (window − output reservation) × 0.16. <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="22-23" /> With the official models' defaults, (1,048,576 − 256,000) × 0.16 is about 126,812 tokens. <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="195-197" /> The range is selected by the code below.
+
+```ts title="packages/compaction/compaction-basic/src/region.ts · selectCompactableRange · 132–149"
+  const firstIdx = systemHead(session, surfaceNodes[0]!) === undefined ? 0 : 1
+
+  let accumulated = 0
+  let keepFromIdx = pricedNodes.length
+  for (let index = pricedNodes.length - 1; index >= 0; index -= 1) {
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    accumulated += pricedNodes[index]!.tokens
+    keepFromIdx = index
+    if (accumulated >= retainTokens) break
+  }
+  if (keepFromIdx <= firstIdx) return null
+
+  while (keepFromIdx > firstIdx) {
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    if (toolPairingBalancedBefore(session, surfaceNodes[keepFromIdx]!)) break
+    keepFromIdx -= 1
+  }
+  if (keepFromIdx <= firstIdx) return null
+```
+
+This code adds up tokens from the newest node backwards and stops at the retain budget; nodes after the cut are kept verbatim. The cut then moves further back until it no longer separates a tool call from its result. The leading system node never takes part. <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="131-149" /> Retention is counted in tokens alone, and user messages get no special protection. <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="134-141" />
+
+The compacted span is replaced by one user message. Its preamble tells the model to treat the summary as "established background". The summary itself is wrapped in a `<compacted-summary>` tag. <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="51-53" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="165-171" /> The replacement is an event carrying `surfaceOp: replace`, and the shadowed originals stay in the append-only log. <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="497-515" /> The start, summary and end events of a compaction are written to the log only and never enter a request. <Src {...DSH} p="docs/subsystems/compaction.md" l="11" />
+
+A later compaction starts at the first non-system node, so it includes the previous summary. The instruction asks the model to keep facts from the old summary that still hold and to merge newer information into them. <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="47" /> If compaction shadows the runtime-context snapshot, its projection is cleared and the next request sends a fresh one. <Src {...DSH} p="packages/core/agent-loop/src/runtime-context.ts" l="41-66" /> The rule-file baseline is looked up among visible nodes, and <Infer lang="en" />a new baseline is loaded once the old one is shadowed. <Src {...DSH} p="packages/context/agent-instructions/src/index.ts" l="51-68" /> The first request after compaction also rebuilds a complete system-prompt head. <Src {...DSH} p="packages/core/system-prompt/README.md" l="78" />
+
+## Rule files and budgets: 64 KiB per chain, sent as user messages
+
+The candidate rule files are `AGENTS.md` and `CLAUDE.md`, plus their `.local` overlay variants. The project root is marked by `.git`, and each file is read up to 1 MiB. <Src {...DSH} p="packages/context/agent-instructions/src/config.ts" l="11-14" /> The user-global chain comes first and reads `AGENTS.md` from `$DSH_HOME` and then from the agents home. <Src {...DSH} p="packages/context/agent-instructions/src/files.ts" l="350-360" /> The project chain walks from the project root down to the working directory, broadest first, with base files before `.local` files. <Src {...DSH} p="packages/context/agent-instructions/src/files.ts" l="257-276" /> `dsh-base` caps each chain at 65,536 bytes. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="320-323" />
+
+Rule files in subdirectories load on demand. After the model successfully calls `read`, `write` or `edit` in a deeper directory, the next request carries that directory's rule file. <Src {...DSH} p="packages/context/agent-instructions/README.md" l="34" /> Within a candidate group, files whose trimmed content is identical render once, for example a `CLAUDE.md` that repeats its `AGENTS.md`. Conflicts are not resolved in code; the preamble only tells the model that more specific rules take precedence. <Src {...DSH} p="packages/context/agent-instructions/src/render.ts" l="18-20" />
+
+Rule files are not part of the system prompt; they are user-role messages wrapped in `<system-reminder>`. <Src {...DSH} p="packages/context/agent-instructions/src/state.ts" l="94-104" /> The context group's README states that injected rules and references enter session history as user messages and are compacted like other content. <Src {...DSH} p="packages/context/README.md" l="12" /> The only context plugin mounted by default is `agent-instructions`; time and tmux context must be mounted separately.
+
+The system prompt is assembled from sections registered in order, and the first is a fixed identity line saying the agent is powered by DeepSeek Harness. <Src {...DSH} p="packages/core/system-prompt/src/index.ts" l="514-532" /> The other sections are usage notes that each mounted tool registers. <Src {...DSH} p="packages/core/system-prompt/src/index.ts" l="191-228" /> The only required runtime fact is the working directory, written as `Current working directory: "<path>".`. <Src {...DSH} p="packages/session/working-directory/src/index.ts" l="151-157" /> The skill catalog is published as one `<available_skills>` message with each description capped at 500 characters. <Src {...DSH} p="packages/skill/tool-skill/src/index.ts" l="30-36" /> Tool definitions are repeated on every request. <Src {...DSH} p="packages/core/system-prompt/README.md" l="195" />
+
+## Prompt caching: no breakpoints, the summary replays the prefix
+
+DeepSeek Harness marks no cache breakpoints in its requests. A search for `cache_control` in `packages/llm/llm-deepseek/src` finds nothing. The compaction code's comments show that it relies on the provider's prefix (KV) cache instead. <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="287-290" /> The pi-ai adapter only passes through a `cacheRetention` setting. <Src {...DSH} p="packages/llm/llm-pi-ai/src/adapter.ts" l="161" /> Cache hits therefore depend on the request prefix staying unchanged, and the design is built around that.
+
+The summary call extends the previous request's prefix. It replays that request's system prompt, tool definitions and the messages of the compacted span, and then appends the instruction.
+
+```ts title="packages/compaction/compaction-basic/src/region.ts · buildSummarizationInput · 550–569"
+function buildSummarizationInput(
+  session: Session,
+  shadowedSeqs: readonly SessionSeq[],
+): SummarizationInput {
+  const header = session.requestHeader()
+  // shadowedSeqs are current surface seqs, so the surface has a node 0.
+  // oxlint-disable-next-line typescript/no-non-null-assertion
+  const head = systemHead(session, session.surface.nodes[0]!)
+  const system = head === undefined ? null : session.deriveEventMessage(head)
+  const regionMessages = shadowedSeqs
+    // shadowedSeqs are current surface seqs, so each is a valid log index.
+    // Existing Session history read; migration deferred.
+    // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
+    .map(seq => session.deriveEventMessage(session.eventAt(seq)!))
+    .filter((message): message is Message => message !== null)
+  return {
+    ...header?.tools === undefined ? {} : { tools: header.tools },
+    messages: system === null ? regionMessages : [system, ...regionMessages],
+  }
+}
+```
+
+This code takes the system prompt on node 0 and the tool definitions in the request header, then the messages of the compacted span. The span starts at the first non-system node, so this sequence matches the start of the previous request. The instruction goes at the end, which makes the whole summary call an extension of the previous request's prefix, and the provider can reuse its KV cache. A bug-fix note in the repository records that the old summarizer used its own system prompt, so every compaction paid for the whole history again. <Src {...DSH} p=".agents/notes/archived/bug-fix/2026-07-21-compaction-summary-prefix-cache-reuse.md" l="1-14" />
+
+Changes to the request are appended rather than edited in place. For a model that declares `systemPromptUpdate: 'in-history'`, system-prompt changes are appended as `system` messages. Only `deepseek-flash` declares it in the catalog. <Src {...DSH} p="packages/llm/llm-deepseek/src/serialize.ts" l="84-116" /> <Src {...DSH} p="packages/llm/llm-deepseek/src/models.ts" l="9-16" /> Tool-set changes become `tool-addition` and `tool-removal` developer messages instead of a rewritten tool list. <Src {...DSH} p="packages/core/agent-loop/src/agent.ts" l="674-688" /> A runtime-context snapshot is appended only when it differs from the previous one. <Src {...DSH} p="packages/core/agent-loop/src/runtime-context.ts" l="69-79" /> Process-specific paths and endpoints are also kept out of the cached system prompt. <Src {...DSH} p="packages/core/system-prompt/src/index.ts" l="233-242" />
+
+Sub-agents are designed with the cache in mind too. `subagent_fork` starts the child with the parent's log up to the last `turn/end`. <Src {...DSH} p="packages/subagent/subagent-fork-in-process/src/index.ts" l="1-8" /> A comment in the `dsh-base` config says the fork takes no model-selection arguments "for KV Cache reuse". <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="415-423" /> When a sub-agent finishes, the parent receives only its last non-empty assistant message. <Src {...DSH} p="packages/subagent/subagent/src/continuation-messages.ts" l="83-96" />
+
+## Design assessment
+
+### What works well
+
+- **The threshold accounts for the output reservation.** Output shares the window with input, so the threshold subtracts the reservation and headroom before comparing with the ratio. <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="172-194" /> <Infer lang="en" />A request with a large output cap therefore does not overflow before compaction runs.
+- **The summary call hits the prefix cache.** It replays the previous request's prefix and appends only the instruction. <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="538-569" /> Most of the input for one compaction can be read from the provider cache.
+- **Compaction deletes nothing.** Summaries and prunes are replacement events in an append-only log, and the originals remain. <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="497-515" /> The full pre-compaction content can be recovered from the log when debugging.
+- **Failed summaries do not degrade silently.** Truncated, empty and not-smaller summaries are rejected, so no partial checkpoint replaces history. <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="180-183" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="423-428" />
+- **Request changes are appended.** Changes to the system prompt, the tool set and the runtime snapshot go to the end of history, leaving the existing prefix intact. <Src {...DSH} p="packages/llm/llm-deepseek/src/serialize.ts" l="84-116" />
+
+### Costs and risks
+
+- **The nominal ratio differs from the real threshold.** `thresholdRatio` defaults to 0.8, but the official models trigger at about 69% of the window. <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="19-20" /> A reader who looks only at the setting will misjudge when compaction fires.
+- **The newest tool results are pruned too.** Once the threshold is reached, every result over 8,192 code points keeps only 5,120 code points from its ends, including one that just arrived. <Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/index.ts" l="136-150" /> If the model still needs the middle, it has to run the tool again.
+- **The summary keeps no file list.** The instruction does not ask for changed files, and no deterministic file record exists outside the summary. <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="35-49" />
+- **Failures on the threshold path are only logged.** After a failed pressure compaction the turn continues, the next request may overflow, and compaction then runs with a retain budget of 0. <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="216-226" /> The recent verbatim tail then goes into the summary as well.
+- **Counting falls back to estimates after a route change.** Once the request header changes the anchor is invalid, and counting relies on the four-characters-per-token estimate. <Src {...DSH} p="packages/llm/token-meter/src/index.ts" l="160-185" />
+- **There is no public issue tracker.** GitHub Issues are disabled on the repository. Searching issues and PRs for compact, context and token on 2026-12-10 returned nothing. Bug records exist only as archived notes in the repository.
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation | Code |
+|---|---|---|
+| Summary language | Archived bug-fix note (status implemented): "`COMPACTION_INSTRUCTION` requires an English-language internal engineering checkpoint" <Src {...DSH} p=".agents/notes/archived/bug-fix/2026-07-31-english-compaction-checkpoints.md" l="12-14" /> | `COMPACTION_INSTRUCTION` at the pinned commit contains no language requirement <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="35-49" /> |
+
+The threshold formula in the `compaction-basic` README matches the code. <Src {...DSH} p="packages/compaction/compaction-basic/README.md" l="64" />
+
+## Open questions
+
+1. **The real size of the system prompt.** The prompt is assembled at run time from sections that plugins register, so it cannot be measured without running. No complete prompt file exists in `packages/core/system-prompt/src` or `packages/preset`.
+2. **Git status, OS and date in the default context.** Nothing injects them in `packages/context/*` or `CONTEXT_ORDERS`, and the working-directory plugin provides only the path. The date comes only from the separately mounted `time-context` package.
+3. **Deduplication of repeated reads and age-based clearing of old output.** The only model-free passes in `packages/compaction/*` are the tool-result prune and image offload, and the prune looks only at length.
+4. **A memory feature.** No memory package exists under `packages/`, and the `dsh-base` plugin list has no such entry.
+5. **When the English-summary requirement was removed.** The language requirement described in the bug-fix note is absent at the pinned commit. The local clone is shallow, so the commit that removed it cannot be found.

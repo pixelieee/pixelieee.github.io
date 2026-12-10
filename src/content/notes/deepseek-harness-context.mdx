@@ -1,0 +1,396 @@
+---
+title: "DeepSeek Harness：压缩与提示缓存"
+titleEn: "DeepSeek Harness: Compaction and Prompt Caching"
+dek: "DeepSeek Harness 先从窗口中扣除输出预留与余量，默认在约 69% 处触发压缩，摘要请求重放上一次请求的前缀以复用服务端缓存。"
+summary: "依据 deepseek-ai/deepseek-harness 固定提交 da0d984 的源码，说明 DeepSeek Harness 怎样计数、何时压缩、压缩后保留什么，以及怎样维持提示缓存。"
+summaryEn: "From the deepseek-ai/deepseek-harness source at commit da0d984: how DeepSeek Harness counts tokens, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "deepseek-ai/deepseek-harness @ da0d984"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigDeepseekHarnessContext from '../../components/FigDeepseekHarnessContext.astro';
+
+export const DSH = { repo: 'deepseek-ai/deepseek-harness', rev: 'da0d9842537f4ce472691d53ad9467eaa5a0b0a8' };
+
+研究对象是 DeepSeek Harness 在固定提交 `da0d984` 上的源码，范围是计数、压缩与提示缓存。相关机制都是 cordis 插件，默认组合 `dsh-base` 挂载计数、压缩、裁剪与图片卸载等五个插件。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="370-379" /> <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="453-463" /> 触发阈值取窗口的 80% 与「窗口减输出预留再减 65,536」中的较小值。按官方模型的默认值，阈值为 727,040 token，约为窗口的 69%。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="191-194" /> 摘要请求重放上一次请求的系统提示、工具与消息，以复用服务端的前缀缓存。<Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="28-34" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口取自适配器的模型目录；以上一次调用的服务端用量为锚点，之后的增量按字符估算 | 官方模型 1,048,576 token；每 4 字符折 1 token | <Src {...DSH} p="packages/llm/token-meter/src/estimate.ts" l="12-19" /> |
+| 触发条件 | 每一步之前检查；另有溢出报错与 `/compact` 两条路径 | 阈值为窗口 × 0.8 与窗口 − 输出预留 − 65,536 中的较小值，默认 727,040 token | <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="172-197" /> |
+| 压缩方式 | 先做不调用模型的工具结果裁剪，仍超阈值再由同一路由的模型写交接摘要 | 单条结果超过 8,192 码位时保留首 4,096、尾 1,024 | <Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/config.ts" l="6-14" /> |
+| 压缩后保留的内容 | 最新节点按 token 倒序保留原文，较早部分替换为一条用户消息 | (窗口 − 输出预留) × 0.16，默认约 126,812 token | <Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="195-197" /> |
+| 规则文件与预算 | `AGENTS.md`、`CLAUDE.md` 及其 `.local` 版本，以用户角色消息注入 | 单个文件 1 MiB；每条链 65,536 字节 | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="320-323" /> |
+| 提示缓存 | 不设 `cache_control` 断点；系统提示与工具的变化以追加消息表达 | 摘要请求是上一次请求的前缀延伸 | <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="538-569" /> |
+
+## 窗口与计数：服务端用量为锚，增量按字符估算
+
+上下文窗口取自 DeepSeek 适配器。适配器先查模型目录中的 `contextWindow`，没有时用 `defaultContextWindow`。<Src {...DSH} p="packages/llm/llm-deepseek/src/model-info.ts" l="69-80" /> 内置目录列出两个官方模型，窗口都是 1,048,576 token。<Src {...DSH} p="packages/llm/llm-deepseek/src/models.ts" l="4-22" /> 回退窗口是 1,000,000 token，单次请求的默认输出上限是 256,000 token。<Src {...DSH} p="packages/llm/llm-deepseek/src/defaults.ts" l="7-10" /> 服务端的 `/models` 列表可以覆盖窗口值，并以 `max_output_tokens` 限制 `maxTokens`。<Src {...DSH} p="packages/llm/llm-deepseek/src/listed-catalog.ts" l="66-69" />
+
+计数器（token meter / `token-meter`）采用锚点加增量的混合方式。锚点是上一次成功调用的服务端用量，即输入、缓存读、缓存写与输出四项之和。<Src {...DSH} p="packages/llm/token-meter/src/index.ts" l="55-61" /> 锚点之后新增的内容才用估算补上。估算不使用分词器，文本按每 4 字符折 1 token，每个内容块与每条消息再各加 4 token 结构开销。<Src {...DSH} p="packages/llm/token-meter/src/estimate.ts" l="12-19" /> <Src {...DSH} p="packages/llm/token-meter/src/estimate.ts" l="42-63" />
+
+<CodeTr>
+
+```ts title="packages/llm/token-meter/src/index.ts · measure · 160–185"
+    let baseline: TokenMeasurementBaseline
+    let surfaceDeltaTokens: number
+    if (anchor !== null && optionalHeaderEquals(this._cachedHeader(state, anchor.headerSeq), header)) {
+      // Matching headers share one route, so the anchored snapshot reprices
+      // under the same pricing as the current surface and the signed delta
+      // compares like with like.
+      const anchorSurfaceTokens = priceSurface(state.anchorNodes, pricing, fileText).surfaceTokens
+        + anchor.assistantTokens
+      const estimatedAnchorTokens = estimateToolsTokens(header) + anchorSurfaceTokens
+      const usage = anchor.usage
+      // Signed heuristic deltas remain conservative only from an anchor
+      // that is at least as large as the matching full heuristic price.
+      baseline = usage !== null && usageTokens(usage) >= estimatedAnchorTokens
+        ? { kind: 'usage', tokens: usageTokens(usage), usage }
+        : { kind: 'estimated', tokens: estimatedAnchorTokens }
+      surfaceDeltaTokens = surface.surfaceTokens - anchorSurfaceTokens
+    } else if (header === undefined && surface.surfaceTokens === 0) {
+      baseline = { kind: 'none', tokens: 0 }
+      surfaceDeltaTokens = 0
+    } else {
+      baseline = {
+        kind: 'estimated',
+        tokens: estimateToolsTokens(header) + surface.surfaceTokens,
+      }
+      surfaceDeltaTokens = 0
+    }
+```
+
+<div slot="tr">
+
+```ts title="packages/llm/token-meter/src/index.ts · measure · 160–185"
+    let baseline: TokenMeasurementBaseline
+    let surfaceDeltaTokens: number
+    if (anchor !== null && optionalHeaderEquals(this._cachedHeader(state, anchor.headerSeq), header)) {
+      // 请求头相同即路由相同，因此锚点快照与当前内容
+      // 按同一计价方式重新估算，带符号的增量
+      // 是同口径的比较。
+      const anchorSurfaceTokens = priceSurface(state.anchorNodes, pricing, fileText).surfaceTokens
+        + anchor.assistantTokens
+      const estimatedAnchorTokens = estimateToolsTokens(header) + anchorSurfaceTokens
+      const usage = anchor.usage
+      // 只有锚点不小于同一内容的完整估算值时，
+      // 带符号的估算增量才保持保守。
+      baseline = usage !== null && usageTokens(usage) >= estimatedAnchorTokens
+        ? { kind: 'usage', tokens: usageTokens(usage), usage }
+        : { kind: 'estimated', tokens: estimatedAnchorTokens }
+      surfaceDeltaTokens = surface.surfaceTokens - anchorSurfaceTokens
+    } else if (header === undefined && surface.surfaceTokens === 0) {
+      baseline = { kind: 'none', tokens: 0 }
+      surfaceDeltaTokens = 0
+    } else {
+      baseline = {
+        kind: 'estimated',
+        tokens: estimateToolsTokens(header) + surface.surfaceTokens,
+      }
+      surfaceDeltaTokens = 0
+    }
+```
+
+</div>
+</CodeTr>
+<Src {...DSH} p="packages/llm/token-meter/src/index.ts" l="160-185" />
+
+这段代码说明服务端用量只在两个条件下充当基线。第一，当前请求头与锚点时的请求头相同；第二，服务端用量不低于同一内容的估算值。任一条件不满足时，整个请求改按估算重新计价，增量记为 0。因此换模型或改工具集合之后，计数暂时完全依赖每 4 字符折 1 token 的估算。
+
+输出预留（reserved completion tokens）是请求为输出保留、与输入共用窗口的 token 数。取值是请求自身的 `maxTokens`，没有时使用适配器默认值，即 256,000 token。<Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="80-88" /> 计算阈值之前，这部分先从窗口中扣除。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="172-181" /> 仓库中一份已归档的修复记录还写明，摘要调用不报告用量，所以界面上的用量环曾在压缩后保持不变。<Src {...DSH} p=".agents/notes/archived/bug-fix/2026-08-05-context-meter-blind-to-compaction.md" l="1-19" />
+
+## 触发条件：两项取小，默认约为窗口 69%
+
+阈值由 `resolveCompactSpec` 计算。函数先从窗口中扣除输出预留，得到消息预算。再扣除余量（headroom / `headroomTokens`），得到压力预算。余量默认 65,536 token。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="75-80" /> 阈值取窗口乘以 `thresholdRatio`（默认 0.8）与压力预算中的较小值。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="19-23" />
+
+```ts title="packages/compaction/compaction-basic/src/config.ts · resolveCompactSpec · 172–197"
+  const messageBudgetTokens = contextWindow - reservedCompletionTokens
+  // ...（省略：消息预算不为正时抛出配置错误）
+  const pressureBudgetTokens = messageBudgetTokens - policy.headroomTokens
+  // ...（省略：压力预算不为正时抛出配置错误）
+  const thresholdTokens = Math.floor(Math.min(
+    contextWindow * policy.thresholdRatio,
+    pressureBudgetTokens,
+  ))
+  const retainTokens = policy.retainTokens === undefined
+    ? Math.floor(messageBudgetTokens * policy.retainRatio)
+    : policy.retainTokens
+```
+
+这段代码决定了 0.8 何时生效。官方模型窗口为 1,048,576 token，0.8 倍是 838,860 token。压力预算是 1,048,576 − 256,000 − 65,536，即 727,040 token。两者取小，阈值为 727,040 token，约为窗口的 69%。只有输出预留与余量之和小于窗口的 20% 时，0.8 才会生效。例如 `maxTokens` 设为 32,000 时，压力预算为 951,040，阈值回到 838,860 token。
+
+<FigDeepseekHarnessContext />
+
+检查发生在每一步之前的 `agent/pre-step` 钩子中，所以一轮对话进行到一半也可以触发。<Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="191-228" /> 切换模型时，若历史已超过新模型的阈值，先用上一个模型压缩。压缩失败则拒绝切换，报错 `MODEL_SWITCH_COMPACTION_FAILED`。<Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="196-215" /> 各项参数可以按 `provider/model` 单独覆盖，`auto: false` 关闭自动压缩。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="112-139" />
+
+另有两条不看阈值的路径。第一条是溢出：服务端报错文本经正则归类为 `CONTEXT_WINDOW_EXCEEDED`。<Src {...DSH} p="packages/llm/llm/src/error.ts" l="144-150" /> 此时 `agent/request-error` 钩子先裁剪工具结果，再以保留预算 0 压缩并重试。<Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="240-284" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="332-338" /> 每个序列至多重试 `maxOverflowRetries` 次，默认 1 次，收到成功响应后计数清零。<Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="232-238" /> 第二条是手动命令 `/compact`。它不接受参数，在 Agent 空闲时以保留预算 0 执行，因此低于阈值也能压缩。<Src {...DSH} p="packages/compaction/command-compact/src/index.ts" l="64-66" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="437-453" />
+
+## 压缩方式：先裁剪工具结果，再写交接摘要
+
+工具结果裁剪器（tool-result pruner）是不调用模型、只截短工具输出的处理。单条工具结果超过 8,192 个 Unicode 码位时，保留开头 4,096 与结尾 1,024 个码位。<Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/config.ts" l="6-14" /> 中间部分换成 `[... tool result middle pruned ...]` 标记。计数按码位进行，不会拆开代理对。<Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/config.ts" l="22-29" /> 裁剪器处理当前会话中每一条超限的 `tool/result`，最新的结果也在其中，没有按时间保护的规则。<Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/index.ts" l="136-150" /> 每次裁剪都是对单个节点的替换，原始结果仍留在日志中。<Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/index.ts" l="160-171" />
+
+<CodeTr>
+
+```ts title="packages/compaction/compaction-basic/src/index.ts · compactPressure · 372–395"
+    if (measurement.totalTokens < spec.thresholdTokens) return null
+
+    // Once pressure qualifies, land the model-free pass before choosing a
+    // summary range, then remeasure through the singleton replay fold.
+    if (prune !== undefined) {
+      prune.pruneSession(agent.session)
+      measurement = meter.measure(agent.session, header)
+    }
+    if (measurement.totalTokens < spec.thresholdTokens) return null
+
+    let result: CompactionResult | null = null
+    for (let attempt = 0; attempt <= spec.compactionRetries; attempt += 1) {
+      const range = selectCompactableRange(agent.session, measurement, spec.retainTokens)
+      if (range === null) {
+        if (result === null && !requireBelowThreshold) return null
+        throw new Error(
+          'no safe compaction range can reduce context below threshold '
+          + `(${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`,
+        )
+      }
+      result = await this.compactRegion(range.start, range.end, agent, signal)
+      measurement = meter.measure(agent.session, header)
+      if (measurement.totalTokens < spec.thresholdTokens) return result
+    }
+```
+
+<div slot="tr">
+
+```ts title="packages/compaction/compaction-basic/src/index.ts · compactPressure · 372–395"
+    if (measurement.totalTokens < spec.thresholdTokens) return null
+
+    // 压力达标后，先完成不调用模型的裁剪，再选择摘要范围，
+    // 然后经单次重放折叠重新计量。
+    if (prune !== undefined) {
+      prune.pruneSession(agent.session)
+      measurement = meter.measure(agent.session, header)
+    }
+    if (measurement.totalTokens < spec.thresholdTokens) return null
+
+    let result: CompactionResult | null = null
+    for (let attempt = 0; attempt <= spec.compactionRetries; attempt += 1) {
+      const range = selectCompactableRange(agent.session, measurement, spec.retainTokens)
+      if (range === null) {
+        if (result === null && !requireBelowThreshold) return null
+        throw new Error(
+          'no safe compaction range can reduce context below threshold '
+          + `(${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`,
+        )
+      }
+      result = await this.compactRegion(range.start, range.end, agent, signal)
+      measurement = meter.measure(agent.session, header)
+      if (measurement.totalTokens < spec.thresholdTokens) return result
+    }
+```
+
+</div>
+</CodeTr>
+
+这段代码说明裁剪不是提前进行的预处理。第一行在压力低于阈值时直接返回，裁剪器只在压力达到阈值之后运行。裁剪后重新计量，已降到阈值以下就不再写摘要。否则进入摘要循环，`compactionRetries` 默认为 1，即至多两轮，仍超阈值则报错。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="105-106" />
+
+摘要默认由产生最新助手消息的路由完成，其次是最新请求头，最后是 Agent 选项。<Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="90-103" /> 配置 `summarizationProvider` 与 `summarizationModel` 后改用指定的模型。<Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="111-119" /> 摘要的输出上限默认等于 `headroomTokens`，即 65,536 token。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="75-77" /> 摘要指令作为最后一条用户消息追加在重放的对话之后。
+
+<CodeTr>
+
+```ts title="packages/compaction/compaction-basic/src/summarizer.ts · COMPACTION_INSTRUCTION · 35–49"
+const COMPACTION_INSTRUCTION = [
+  'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.',
+  '',
+  'Include:',
+  '- Current progress and key decisions made',
+  '- Important context, constraints, or user preferences',
+  '- What remains to be done (clear next steps)',
+  '- Any critical data, examples, or references needed to continue',
+  '',
+  'Be concise, structured, and focused on helping the next LLM seamlessly continue the work.',
+  '',
+  '- Output only the checkpoint text: do not call any tool.',
+  `- If the conversation contains an earlier ${SUMMARY_OPEN_TAG} block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.`,
+  '',
+].join('\n')
+```
+
+<div slot="tr">
+
+```ts title="packages/compaction/compaction-basic/src/summarizer.ts · COMPACTION_INSTRUCTION · 35–49"
+const COMPACTION_INSTRUCTION = [
+  '你正在执行上下文检查点压缩。为将要接手任务的另一个 LLM 写一份交接摘要。',
+  '',
+  '包括：',
+  '- 当前进展与已做出的关键决定',
+  '- 重要的背景、约束或用户偏好',
+  '- 尚待完成的工作（明确的后续步骤）',
+  '- 继续工作所需的关键数据、示例或引用',
+  '',
+  '简洁、有结构，专注于帮助下一个 LLM 无缝接续工作。',
+  '',
+  '- 只输出检查点文本：不要调用任何工具。',
+  `- 如果对话中有更早的 ${SUMMARY_OPEN_TAG} 块，保留仍然成立的事实，把新信息合并进本次摘要，而不是原样照抄。`,
+  '',
+].join('\n')
+```
+
+</div>
+</CodeTr>
+
+这段代码列出了摘要要求的四类内容，其中没有改动过的文件或遇到的错误。源码中也未见在摘要之外另存文件清单的代码。<Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="38-42" /> 因此压缩后模型是否还记得改过哪些文件，取决于摘要模型是否把它们写进了「关键数据」。
+
+摘要失败时一律报错，不接受不完整的结果。三种输出会被拒绝：因达到 token 上限而截断的输出，没有文本的输出，以及不比被替换内容更小的摘要。<Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="180-183" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="423-428" /> 失败的尝试同样写入 `compaction/end` 事件并记录错误。<Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="241-251" /> 在阈值路径上，失败只记一条「continuing the turn」日志。<Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="216-226" /> 下一次请求因此可能溢出，再进入保留预算为 0 的溢出路径。
+
+图片有单独的卸载机制，触发条件与 token 窗口无关。图片卸载插件只响应失败码 `IMAGE_OFFLOAD_REQUIRED`。<Src {...DSH} p="packages/compaction/compaction-image-offload/src/index.ts" l="27-31" /> 路由在保留图片超出单次请求的字节或数量预算时给出这个失败码。<Src {...DSH} p="packages/llm/llm/src/request-images.ts" l="67-71" /> 插件从最旧的输入图片开始标记，只涉及用户消息与工具结果，助手输出不受影响。<Src {...DSH} p="packages/compaction/compaction-image-offload/src/image-offload.ts" l="7-46" /> 此后的请求用占位文字代替被卸载的图片。<Src {...DSH} p="packages/compaction/compaction-image-offload/src/index.ts" l="1-9" />
+
+## 压缩后保留的内容：一条摘要加最新原文
+
+保留预算是消息预算乘以 `retainRatio`（默认 0.16），即 (窗口 − 输出预留) × 0.16。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="22-23" /> 按官方模型的默认值计算，(1,048,576 − 256,000) × 0.16 约为 126,812 token。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="195-197" /> 选择压缩范围的代码如下。
+
+```ts title="packages/compaction/compaction-basic/src/region.ts · selectCompactableRange · 132–149"
+  const firstIdx = systemHead(session, surfaceNodes[0]!) === undefined ? 0 : 1
+
+  let accumulated = 0
+  let keepFromIdx = pricedNodes.length
+  for (let index = pricedNodes.length - 1; index >= 0; index -= 1) {
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    accumulated += pricedNodes[index]!.tokens
+    keepFromIdx = index
+    if (accumulated >= retainTokens) break
+  }
+  if (keepFromIdx <= firstIdx) return null
+
+  while (keepFromIdx > firstIdx) {
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    if (toolPairingBalancedBefore(session, surfaceNodes[keepFromIdx]!)) break
+    keepFromIdx -= 1
+  }
+  if (keepFromIdx <= firstIdx) return null
+```
+
+这段代码从最新的节点向前累加 token，达到保留预算即停，切点之后的节点保留原文。随后切点继续向前移动，直到不会把工具调用与其结果分到两侧。开头的系统节点不参与压缩。<Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="131-149" /> 保留只按 token 计算，用户消息没有单独的保护规则。<Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="134-141" />
+
+被压缩的区间替换为一条用户消息。消息开头的前言要求模型把摘要当作「established background」。摘要正文包在 `<compacted-summary>` 标签中。<Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="51-53" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="165-171" /> 替换通过带 `surfaceOp: replace` 的事件完成，被遮蔽的原始事件仍保存在只追加的日志中。<Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="497-515" /> 压缩的开始、摘要与结束三类事件只写入日志，不进入请求。<Src {...DSH} p="docs/subsystems/compaction.md" l="11" />
+
+再次压缩时，范围从第一个非系统节点开始，所以会包含上一次的摘要。摘要指令要求保留旧摘要中仍然成立的事实，并把新信息合并进去。<Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="47" /> 若压缩遮蔽了运行时上下文快照，快照投影会被清空，下一次请求重新发送一份。<Src {...DSH} p="packages/core/agent-loop/src/runtime-context.ts" l="41-66" /> 规则文件的基线按当前可见节点查找，<Infer />被遮蔽后会加载一份新的基线。<Src {...DSH} p="packages/context/agent-instructions/src/index.ts" l="51-68" /> 压缩后的第一次请求还会重建完整的系统提示头部。<Src {...DSH} p="packages/core/system-prompt/README.md" l="78" />
+
+## 规则文件与预算：每链 64 KiB，作为用户消息
+
+规则文件的候选名是 `AGENTS.md` 与 `CLAUDE.md`，以及两者的 `.local` 覆盖版本。项目根以 `.git` 标识，单个文件的读取上限是 1 MiB。<Src {...DSH} p="packages/context/agent-instructions/src/config.ts" l="11-14" /> 用户全局链在前，依次读取 `$DSH_HOME` 与 agents 主目录下的 `AGENTS.md`。<Src {...DSH} p="packages/context/agent-instructions/src/files.ts" l="350-360" /> 项目链从项目根逐级向下到工作目录，范围大的在前，基础文件在 `.local` 文件之前。<Src {...DSH} p="packages/context/agent-instructions/src/files.ts" l="257-276" /> `dsh-base` 把每条链限制在 65,536 字节。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="320-323" />
+
+子目录的规则文件按需加载。模型对更深的目录成功调用 `read`、`write` 或 `edit` 之后，下一次请求带上该目录的规则文件。<Src {...DSH} p="packages/context/agent-instructions/README.md" l="34" /> 同一组候选中，去掉首尾空白后内容相同的文件只出现一次，例如与 `AGENTS.md` 相同的 `CLAUDE.md`。冲突不由代码裁决，只在引言中告诉模型：范围越具体的规则越优先。<Src {...DSH} p="packages/context/agent-instructions/src/render.ts" l="18-20" />
+
+规则文件不属于系统提示，而是包在 `<system-reminder>` 中的用户角色消息。<Src {...DSH} p="packages/context/agent-instructions/src/state.ts" l="94-104" /> 上下文插件组的说明写明，注入的规则与引用作为用户消息进入会话历史，与其他内容一样参与压缩。<Src {...DSH} p="packages/context/README.md" l="12" /> 默认挂载的上下文插件只有 `agent-instructions`，时间与 tmux 信息需要另外挂载。
+
+系统提示由按顺序注册的段落拼成，第一段是一句固定的身份声明，写明 Agent 由 DeepSeek Harness 驱动。<Src {...DSH} p="packages/core/system-prompt/src/index.ts" l="514-532" /> 其余段落是各工具的使用说明，由挂载的工具各自注册。<Src {...DSH} p="packages/core/system-prompt/src/index.ts" l="191-228" /> 运行时信息中必需的只有工作目录，格式为 `Current working directory: "<path>".`。<Src {...DSH} p="packages/session/working-directory/src/index.ts" l="151-157" /> Skill 目录作为一条 `<available_skills>` 消息发布，每条描述上限 500 字符。<Src {...DSH} p="packages/skill/tool-skill/src/index.ts" l="30-36" /> 工具定义随每次请求重复发送。<Src {...DSH} p="packages/core/system-prompt/README.md" l="195" />
+
+## 提示缓存：不设断点，摘要请求重放原前缀
+
+DeepSeek Harness 不在请求中标记缓存断点。在 `packages/llm/llm-deepseek/src` 中检索 `cache_control` 没有结果。压缩代码的注释表明，它依赖服务端的前缀缓存（KV cache）。<Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="287-290" /> pi-ai 适配器只透传一个 `cacheRetention` 配置项。<Src {...DSH} p="packages/llm/llm-pi-ai/src/adapter.ts" l="161" /> 因此缓存命中率取决于请求前缀是否保持不变，各项设计都围绕这一点。
+
+摘要请求是上一次请求的前缀延伸。它重放上一次请求的系统提示、工具定义和被压缩区间的消息，再追加摘要指令。
+
+<CodeTr>
+
+```ts title="packages/compaction/compaction-basic/src/region.ts · buildSummarizationInput · 550–569"
+function buildSummarizationInput(
+  session: Session,
+  shadowedSeqs: readonly SessionSeq[],
+): SummarizationInput {
+  const header = session.requestHeader()
+  // shadowedSeqs are current surface seqs, so the surface has a node 0.
+  // oxlint-disable-next-line typescript/no-non-null-assertion
+  const head = systemHead(session, session.surface.nodes[0]!)
+  const system = head === undefined ? null : session.deriveEventMessage(head)
+  const regionMessages = shadowedSeqs
+    // shadowedSeqs are current surface seqs, so each is a valid log index.
+    // Existing Session history read; migration deferred.
+    // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
+    .map(seq => session.deriveEventMessage(session.eventAt(seq)!))
+    .filter((message): message is Message => message !== null)
+  return {
+    ...header?.tools === undefined ? {} : { tools: header.tools },
+    messages: system === null ? regionMessages : [system, ...regionMessages],
+  }
+}
+```
+
+<div slot="tr">
+
+```ts title="packages/compaction/compaction-basic/src/region.ts · buildSummarizationInput · 550–569"
+function buildSummarizationInput(
+  session: Session,
+  shadowedSeqs: readonly SessionSeq[],
+): SummarizationInput {
+  const header = session.requestHeader()
+  // shadowedSeqs 是当前可见节点的序号，所以一定存在 0 号节点。
+  // oxlint-disable-next-line typescript/no-non-null-assertion
+  const head = systemHead(session, session.surface.nodes[0]!)
+  const system = head === undefined ? null : session.deriveEventMessage(head)
+  const regionMessages = shadowedSeqs
+    // shadowedSeqs 是当前可见节点的序号，每个都是有效的日志下标。
+    // 沿用旧的 Session 历史读取方式，迁移暂缓。
+    // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
+    .map(seq => session.deriveEventMessage(session.eventAt(seq)!))
+    .filter((message): message is Message => message !== null)
+  return {
+    ...header?.tools === undefined ? {} : { tools: header.tools },
+    messages: system === null ? regionMessages : [system, ...regionMessages],
+  }
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码取 0 号节点上的系统提示和请求头中的工具定义，再接上被压缩区间的消息。被压缩的区间从第一个非系统节点开始，所以这串消息与上一次请求的开头一致。摘要指令追加在末尾，整个摘要请求因而是上一次请求的前缀延伸，服务端可以复用已有的 KV 缓存。仓库的修复记录写明，旧的摘要器使用自己的系统提示，每次压缩都要为整段历史重新付费。<Src {...DSH} p=".agents/notes/archived/bug-fix/2026-07-21-compaction-summary-prefix-cache-reuse.md" l="1-14" />
+
+请求的变化以追加而非修改的方式表达。声明了 `systemPromptUpdate: 'in-history'` 的模型，系统提示变化以 `system` 消息追加。目录中只有 `deepseek-flash` 这样声明。<Src {...DSH} p="packages/llm/llm-deepseek/src/serialize.ts" l="84-116" /> <Src {...DSH} p="packages/llm/llm-deepseek/src/models.ts" l="9-16" /> 工具集合的变化写成 `tool-addition` 与 `tool-removal` 开发者消息，不改写工具列表。<Src {...DSH} p="packages/core/agent-loop/src/agent.ts" l="674-688" /> 运行时上下文快照只在与上一份不同时追加。<Src {...DSH} p="packages/core/agent-loop/src/runtime-context.ts" l="69-79" /> 与具体进程有关的路径和端点也不放进被缓存的系统提示。<Src {...DSH} p="packages/core/system-prompt/src/index.ts" l="233-242" />
+
+子 Agent 的设计同样考虑缓存。`subagent_fork` 以父会话截至上一个 `turn/end` 的日志作为子会话的开头。<Src {...DSH} p="packages/subagent/subagent-fork-in-process/src/index.ts" l="1-8" /> `dsh-base` 的配置注释写明，fork 不接受选择模型的参数，目的是「KV Cache reuse」。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="415-423" /> 子 Agent 结束后，父会话只收到它最后一条非空的助手消息。<Src {...DSH} p="packages/subagent/subagent/src/continuation-messages.ts" l="83-96" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **阈值计入输出预留。** 输出与输入共用窗口，阈值先扣除输出预留与余量，再与比例阈值取小。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="172-194" /> <Infer />输出上限很大的请求因此不会在压缩前就溢出。
+- **摘要请求命中前缀缓存。** 摘要请求重放上一次请求的前缀，只在末尾追加指令。<Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="538-569" /> 压缩一次所需的输入大部分可以从服务端缓存读取。
+- **压缩不删除记录。** 摘要与裁剪都以替换事件写入只追加的日志，原始事件保留。<Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="497-515" /> 排查压缩问题时，可以从日志中还原压缩前的完整内容。
+- **摘要失败时不降级。** 截断、空白和不比原文小的摘要都被拒绝，不会以残缺的检查点替换历史。<Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="180-183" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/region.ts" l="423-428" />
+- **请求变化以追加表达。** 系统提示、工具集合与运行时快照的变化都追加到历史末尾，已有前缀保持不变。<Src {...DSH} p="packages/llm/llm-deepseek/src/serialize.ts" l="84-116" />
+
+### 代价与风险
+
+- **名义比例与实际阈值不同。** `thresholdRatio` 默认 0.8，但官方模型的实际阈值约为窗口的 69%。<Src {...DSH} p="packages/compaction/compaction-basic/src/config.ts" l="19-20" /> 只看配置项的读者容易误判触发时机。
+- **最新的工具结果也会被裁剪。** 达到阈值后，每条超过 8,192 码位的结果都只剩首尾 5,120 个码位，包括刚刚返回的结果。<Src {...DSH} p="packages/compaction/compaction-tool-result-pruner/src/index.ts" l="136-150" /> 模型若仍需要中间内容，只能重新运行工具。
+- **摘要没有文件清单。** 摘要指令不要求列出改动过的文件，摘要之外也没有确定性的文件记录。<Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="35-49" />
+- **阈值路径的失败只记日志。** 压力压缩失败后本轮继续，下一次请求可能溢出，再以保留预算 0 压缩。<Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="216-226" /> 这时近期的原文尾部也会进入摘要。
+- **换路由后计数退回估算。** 请求头变化后锚点失效，计数完全依赖每 4 字符折 1 token 的估算。<Src {...DSH} p="packages/llm/token-meter/src/index.ts" l="160-185" />
+- **没有公开的问题跟踪。** 仓库关闭了 GitHub Issues。在 2026-12-10 以 compact、context、token 检索 issue 与 PR，均无结果。问题记录只见于仓库内的归档笔记。
+
+## 文档与实现不一致之处
+
+| 主题 | 文档原文 | 代码实际 |
+|---|---|---|
+| 摘要语言 | 已归档的修复记录（状态 implemented）：「`COMPACTION_INSTRUCTION` requires an English-language internal engineering checkpoint」<Src {...DSH} p=".agents/notes/archived/bug-fix/2026-07-31-english-compaction-checkpoints.md" l="12-14" /> | 固定提交上的 `COMPACTION_INSTRUCTION` 不含语言要求 <Src {...DSH} p="packages/compaction/compaction-basic/src/summarizer.ts" l="35-49" /> |
+
+`compaction-basic` 的 README 给出的阈值公式与代码一致。<Src {...DSH} p="packages/compaction/compaction-basic/README.md" l="64" />
+
+## 未解决的问题
+
+1. **系统提示的实际大小。** 系统提示在运行时由插件注册的段落拼成，不运行无法计量。`packages/core/system-prompt/src` 与 `packages/preset` 中未见完整的提示文件。
+2. **默认上下文中的 git 状态、操作系统与日期。** `packages/context/*` 与 `CONTEXT_ORDERS` 中均未见注入，工作目录插件只提供路径。日期只由另外挂载的 `time-context` 包提供。
+3. **重复读取的去重与按时间清理旧输出。** `packages/compaction/*` 中不调用模型的处理只有工具结果裁剪与图片卸载，裁剪只按长度判断。
+4. **记忆功能。** `packages/` 下未见记忆包，`dsh-base` 的插件列表中也没有对应条目。
+5. **英文摘要要求何时移除。** 修复记录描述的语言要求在固定提交上已不存在。本地克隆是浅克隆，查不到移除这项要求的提交。
