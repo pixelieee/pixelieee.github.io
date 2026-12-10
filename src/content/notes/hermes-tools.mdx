@@ -1,10 +1,11 @@
 ---
-title: "Hermes 的 patch 没找到原文，为什么还是改成功了？"
-titleEn: "Hermes's patch Didn't Find the Exact Text. Why Did the Edit Still Go Through?"
-dek: "Hermes 改文件时不止做精确匹配：对不上就换一种方式再找，一共 10 种，最后两种只看相似度。"
-summary: "顺着 Hermes 的源码，讲清楚它的 patch 怎样一步步放宽匹配、这样做的代价，以及 terminal、搜索和输出截断各自怎么工作。"
-summaryEn: "Hermes's patch tool does not stop at an exact match: it tries ten strategies, the last two based on similarity alone. This walks through that chain and its cost, plus how terminal, search and output truncation work, from the source."
+title: "Hermes：模糊匹配、命令超时与输出截断"
+titleEn: "Hermes Agent: Fuzzy Matching, Command Timeouts and Output Truncation"
+dek: "Hermes 的 patch 依次尝试十种匹配，最后两种只看相似度；命令超时即被终止，超长输出按首 40%、尾 60% 截断，全文写入文件。"
+summary: "依据 NousResearch/hermes-agent 固定提交 2944df7 的源码，说明 Hermes Agent 给模型哪些工具、patch 怎样逐级放宽匹配、terminal 怎样运行命令，以及输出在哪里被截断。"
+summaryEn: "From the NousResearch/hermes-agent source at commit 2944df7: which tools Hermes Agent gives the model, how patch loosens its matching step by step, how terminal runs commands, and where output is truncated."
 date: "2026-12-10"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "hermes-agent @ 2944df7"
@@ -13,159 +14,320 @@ tags:
   - 文件编辑
 ---
 import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
-import Keep from '../../components/fig/Keep.astro';
+import FigHermesTools from '../../components/FigHermesTools.astro';
 
 export const HER = { repo: 'NousResearch/hermes-agent', rev: '2944df72c96f488e57f2c8a95f94c4f5516d5111' };
 
-**先说结论：** 因为 `patch` 找原文时，精确匹配只是第一步。对不上，它会依次换 10 种方式再找，最后两种只要求「足够像」，相似度过线就替换（<Src {...HER} p="tools/fuzzy_match.py" l="312-323" />）。这让模型少报错，代价是偶尔改错地方，已经有人报过（[#54572](https://github.com/NousResearch/hermes-agent/issues/54572)）。
+研究对象是 Hermes Agent 在固定提交 `2944df7` 上的 Python 源码，范围是模型可以调用的内置工具。读、写、改、搜文件各有专用工具，工具说明要求模型不用 shell 中的 `cat`、`sed` 与 `grep`。<Src {...HER} p="tools/file_tools.py" l="1282-1325" /> <Src {...HER} p="tools/file_tools.py" l="1401-1403" /> 改文件的 `patch` 依次尝试 10 种匹配方式，最后两种只比较相似度。只有一个候选时，首尾行一致、中间相似度达到 0.50 即替换。<Src {...HER} p="tools/fuzzy_match.py" l="253-322" /> 命令按秒计时，默认 180 秒，到时进程被终止；请求超过 600 秒的命令改为后台运行。<Src {...HER} p="tools/terminal_tool.py" l="1771-1775" /> 超过 50,000 字符的输出保留开头 40% 与结尾 60%，完整输出写入文件并把路径交给模型。<Src {...HER} p="tools/terminal_tool_result.py" l="188-211" />
 
-这篇按下面的顺序讲：
+## 全景
 
-- Hermes 默认给模型哪些工具；
-- `patch` 的 10 种匹配方式，和它用来防止改错的几道检查；
-- `terminal` 怎么跑命令、超时怎么算；
-- 输出太长时留哪一段；
-- 搜索、其他工具和已知问题，最后是取舍。
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 工具清单 | CLI 与各聊天平台共用核心列表 `_HERMES_CORE_TOOLS`，部分工具再经 `check_fn` 筛选 | 文件工具 4 个、命令工具 2 个；8 个工具集新安装默认关闭 | <Src {...HER} p="tools/toolsets.py" l="28-59" /> |
+| 读文件 | `read_file` 返回 `行号\|内容`，超出预算时给出 `next_offset` | 每次至多 2,000 行、约 100,000 字符；单行超过 2,000 字符截断 | <Src {...HER} p="tools/file_tools.py" l="55-71" /> |
+| 改文件 | `patch` 依次尝试 10 种匹配；`write_file` 覆盖整个文件，须先完整读过 | 相似度门槛 0.50、0.70 与 0.80 | <Src {...HER} p="tools/fuzzy_match.py" l="311-326" /> |
+| 执行命令 | `terminal` 每次新起 `bash -c`，靠会话快照保留环境变量与工作目录；超时终止进程 | 默认 180 s，前台上限 600 s；超过上限转为后台进程 | <Src {...HER} p="tools/terminal_tool.py" l="1759-1806" /> |
+| 输出截断 | 采集与返回两处按首 40%、尾 60% 截断，完整输出写入溢出文件 | 50,000 字符；溢出文件至多 5,000,000 字符，保留 7 天 | <Src {...HER} p="terminal_backends/environment_output.py" l="42-48" /> |
+| 搜索 | `search_files` 同时搜内容与文件名，宿主机上调用随包的 ripgrep | `limit` 默认 50；ripgrep 15.2.0 | <Src {...HER} p="tools/file_operations_search.py" l="574-622" /> |
+| 其他工具 | 三个桥接工具按 BM25 检索延后加载的工具；`execute_code` 运行调用工具的 Python | 单个结果超过 100,000 字符存入文件，MCP 工具为 50,000 | <Src {...HER} p="tools/results.py" l="58-65" /> |
 
-## Hermes 默认给模型哪些工具？
+## 工具清单：核心列表共用，文件操作有专用工具
 
-很多。命令行和所有聊天平台共用一份核心列表 `_HERMES_CORE_TOOLS`（<Src {...HER} p="tools/toolsets.py" l="33-59" />）：
+核心工具列表（`_HERMES_CORE_TOOLS`）是 CLI 与所有聊天平台共用的一份工具名单。<Src {...HER} p="tools/toolsets.py" l="28-59" /> 名单按用途可分为以下几组：
 
 | 用途 | 工具 |
 |---|---|
 | 文件 | `read_file`、`write_file`、`patch`、`search_files` |
 | 命令 | `terminal`、`process_manage` |
-| 网页与浏览器 | `web_search`、`web_extract`、`browser_exec` 等 |
+| 网页与浏览器 | `web_search`、`web_extract`、`browser_exec`、`browser_cdp`、`browser_dialog`、`browser_vault` |
 | Skill 与记忆 | `skills_list`、`skill_view`、`skill_manage`、`memory`、`session_search` |
-| 其他 | `execute_code`、`delegate_task`、`cronjob_manage`、`todo_list`、`clarify`、`vision_analyze` 等 |
+| 其他 | `execute_code`、`delegate_task`、`cronjob_manage`、`todo_list`、`clarify`、`vision_analyze`、`image_generate`、`text_to_speech`、`computer_use`、`manage_connections` 与一组 `kanban_*` 工具 |
 
-命令行用的 `hermes-cli` 工具集，就是这份核心列表再加上定时任务管理（<Src {...HER} p="tools/toolsets.py" l="215" />）。Kanban、Home Assistant 和 `computer_use` 还要再过各自的 `check_fn` 检查才会出现（<Src {...HER} p="tools/toolsets.py" l="28-32" />）。`spotify`、`discord`、`kanban` 等工具集在新安装里默认关闭（<Src {...HER} p="tools/toolsets.py" l="728-731" />）。
+CLI 使用的 `hermes-cli` 工具集由这份名单构成。它的说明是「all default tools plus cronjob management」。<Src {...HER} p="tools/toolsets.py" l="215" /> 名单中的工具不一定都出现在请求里。Kanban、Home Assistant 与 `computer_use` 还要通过各自的 `check_fn` 检查。<Src {...HER} p="tools/toolsets.py" l="28-32" /> `spotify`、`discord`、`video`、`kanban` 等 8 个工具集在新安装中默认关闭，用户需要手动开启。<Src {...HER} p="tools/toolsets.py" l="728-731" />
 
-<Infer /> 工具这么多，说明书也就长。Hermes 的办法是**工具搜索**：MCP 工具、插件工具和一部分核心工具可以先藏起来，只给模型 `tool_search`、`tool_describe`、`tool_call` 三个入口，用 BM25（一种按关键词打分的检索算法）按需找出来（<Src {...HER} p="tools/deferral.py" l="1-15" />）。核心工具除非在配置里点名，否则不会被藏（同上）。
+四个文件工具同属 `file` 工具集，注册时都声明 `max_result_size_chars` 为 100,000。<Src {...HER} p="tools/file_tools.py" l="1501-1524" /> 它们的说明都写明替代哪些 shell 命令。例如 `read_file` 要求「instead of cat/head/tail/ls」，`patch` 要求「instead of sed/awk」。<Src {...HER} p="tools/file_tools.py" l="1282-1325" /> 与 Codex CLI 不同，Hermes 的文件操作走专用工具，shell 主要用来运行程序。
 
-## patch 找不到原文时，会做什么？
+## 读文件：行数与字符数双重上限
 
-`patch` 是「找到原文、换成新文字」的工具，参数是 `path`、`old_string`、`new_string` 和可选的 `replace_all`，默认 false（<Src {...HER} p="tools/file_tools.py" l="1312-1355" />）。
+`read_file` 的参数是 `path`、`offset` 与 `limit`，返回格式为 `LINE_NUM|CONTENT`。<Src {...HER} p="tools/file_tools.py" l="1280-1291" /> `limit` 默认 2,000 行，取值上限同为 2,000。<Src {...HER} p="tools/file_tools.py" l="1288" /> <Src {...HER} p="tools/file_operations_common.py" l="304" /> `offset` 为负数时读取最后 N 行；`path` 指向目录时，返回各条目的类型与大小。同一份说明写明，Office 文档、PDF、EPUB 与 SQLite 会被抽取成文本，图片要改用 `vision_analyze`。
 
-找原文时，`fuzzy_find_and_replace` 按顺序试 10 种方式，前一种找到了就停（<Src {...HER} p="tools/fuzzy_match.py" l="312-323" />）：
+行数之外还有字符预算（`file_read_max_chars`），默认 100,000 字符。<Src {...HER} p="tools/file_tools.py" l="55-71" /> 源码注释把它折算为约 25,000 到 35,000 token。超出预算时，内容在最后一个完整行处截断，并返回 `next_offset` 供模型续读。单行超过 2,000 字符时，该行被截断并标上 `... [truncated]`。<Src {...HER} p="tools/results.py" l="163-165" /> <Src {...HER} p="tools/file_operations.py" l="525-532" />
 
-1. `exact`：一字不差。
-2. 七种「先归一化再比」：去掉行首行尾空白、合并空白、放宽缩进、统一转义、统一 Unicode 等。
-3. 两种「只看相似度」：`block_anchor` 和 `context_aware`。
+通用的结果持久化不作用于 `read_file`。下文「其他工具」一节的超大结果会被存入文件，但 `read_file` 的阈值被固定为无穷大。<Src {...HER} p="tools/results.py" l="54-55" /> 注释说明，这样做是为了避免「存文件、读文件、再存文件」的循环。
 
-<Flow
-  label="patch 找原文的顺序"
-  maxWidth={560}
-  nodes={[
-    { id: 'a', label: '收到 old_string' },
-    { id: 'b', label: '精确匹配' },
-    { id: 'c', label: '七种归一化后再比' },
-    { id: 'd', label: '去掉粘进来的行号', sub: '只在前面都没找到时' },
-    { id: 'e', label: '两种相似度匹配', sub: '相似度过线就算找到', kind: 'key' },
-    { id: 'x', label: '报错：没找到', kind: 'bad' },
-    { id: 'f', label: '替换并写回', kind: 'end' },
-  ]}
-  edges={[
-    { from: 'a', to: 'b' },
-    { from: 'b', to: 'f', label: '找到' },
-    { from: 'b', to: 'c', label: '没有' },
-    { from: 'c', to: 'f', label: '找到' },
-    { from: 'c', to: 'd', label: '没有' },
-    { from: 'd', to: 'e' },
-    { from: 'e', to: 'f', label: '过线' },
-    { from: 'e', to: 'x', label: '不过线', kind: 'bad' },
-  ]}
-  caption="越往下越宽松。最后一级只看「像不像」，不要求一字不差。"
-/>
+## 改文件：十种匹配逐级放宽，最后两种只看相似度
 
-相似度那两种的门槛是这样的：
+`patch` 是查找替换工具，参数是 `path`、`old_string`、`new_string` 与可选的 `replace_all`，后者默认 `false`。<Src {...HER} p="tools/file_tools.py" l="1312-1355" /> 找原文时，`fuzzy_find_and_replace` 按下面的顺序尝试各种匹配方式，前一种找到即停止。
 
-- `block_anchor` 先用首行和末行定位，中间部分用 `SequenceMatcher` 比相似度：只有一个候选时 0.50 就够，有多个候选时要 0.70（<Src {...HER} p="tools/fuzzy_match.py" l="253-281" />）。
-- `context_aware` 要求每一行非空行的相似度都不低于 0.80（<Src {...HER} p="tools/fuzzy_match.py" l="284-308" />）。
+<CodeTr>
 
-举个例子：模型凭记忆写的 `old_string`，首行末行和文件对上了，中间几行只有一半像。文件里只有这一个候选，0.50 过线，这一段就被换掉了（<Src {...HER} p="tools/fuzzy_match.py" l="253-281" />）。<Infer /> 如果模型记错的恰好是另一个函数，改的就是错的地方。
+```python title="tools/fuzzy_match.py · STRATEGIES · 311–326"
+# Ordered chain: precise strategies first, similarity-based last.
+STRATEGIES: list[tuple[str, Callable[[str, str], list[Span]]]] = [
+    ("exact", _strategy_exact),
+    ("line_trimmed", _strategy_line_trimmed),
+    ("whitespace_normalized", _strategy_whitespace_normalized),
+    ("indentation_flexible", _strategy_indentation_flexible),
+    ("escape_normalized", _strategy_escape_normalized),
+    ("trimmed_boundary", _strategy_trimmed_boundary),
+    ("unicode_normalized", _strategy_unicode_normalized),
+    ("whitespace_collapsed", _strategy_whitespace_collapsed),
+    ("block_anchor", _strategy_block_anchor),
+    ("context_aware", _strategy_context_aware)]
 
-行号前缀也有专门处理。`read_file` 的输出每行带 `行号|内容` 的前缀（<Src {...HER} p="tools/file_operations.py" l="531" />）。模型把这个前缀连同原文一起粘进 `old_string` 时，Hermes 会先把前缀去掉，但只在前面的精确类方式都没找到时才这样做（<Src {...HER} p="tools/fuzzy_match.py" l="419-431" />、<Src {...HER} p="tools/fuzzy_match.py" l="483" />）。
+# Matches from these only *approximately* resemble old_string — fine for one
+# unique replacement, never safe under replace_all.
+SIMILARITY_STRATEGIES = frozenset({"block_anchor", "context_aware"})
+```
 
-工具说明里写的是「9 种」方式，代码里其实是 10 种（<Src {...HER} p="tools/file_tools.py" l="1321-1325" />、<Src {...HER} p="tools/fuzzy_match.py" l="312-323" />）。还有人发现，按现在的顺序，`indentation_flexible` 永远轮不到（[#14781](https://github.com/NousResearch/hermes-agent/issues/14781)）。
+<div slot="tr">
 
-## 宽松匹配之后，它靠什么防止改错？
+```python title="tools/fuzzy_match.py · STRATEGIES · 311–326"
+# 有序链：精确类策略在前，基于相似度的在后。
+STRATEGIES: list[tuple[str, Callable[[str, str], list[Span]]]] = [
+    ("exact", _strategy_exact),
+    ("line_trimmed", _strategy_line_trimmed),
+    ("whitespace_normalized", _strategy_whitespace_normalized),
+    ("indentation_flexible", _strategy_indentation_flexible),
+    ("escape_normalized", _strategy_escape_normalized),
+    ("trimmed_boundary", _strategy_trimmed_boundary),
+    ("unicode_normalized", _strategy_unicode_normalized),
+    ("whitespace_collapsed", _strategy_whitespace_collapsed),
+    ("block_anchor", _strategy_block_anchor),
+    ("context_aware", _strategy_context_aware)]
 
-靠几道检查（<Src {...HER} p="tools/fuzzy_match.py" l="439-477" />）：
+# 这些策略的匹配只是*大致*像 old_string——用于唯一的一处替换可以，
+# 在 replace_all 下从不安全。
+SIMILARITY_STRATEGIES = frozenset({"block_anchor", "context_aware"})
+```
 
-- 找到不止一处、又没开 `replace_all`，就报错，并列出每一处的位置。
-- 如果匹配来自相似度那两种，就不允许 `replace_all`。
-- 非精确匹配会检查转义有没有走样，并把新文字按原位置的缩进重排。
+</div>
+</CodeTr>
 
-空字符串、只有空白的字符串、新旧相同的字符串，一律拒绝（<Src {...HER} p="tools/fuzzy_match.py" l="395-417" />）。
+这段代码把 10 种方式分为两层。前 8 种是精确层：先原样比较，再依次去掉行首行尾空白、合并空白、忽略缩进、统一转义和 Unicode 字符后比较。后 2 种是相似度层，匹配结果只要求与 `old_string`「大致像」，注释也承认它们在 `replace_all` 下不安全。
 
-替换本身是原样的。Hermes 从后往前把 `new_string` 拼到匹配位置上，不走 `re.sub`，所以 `$` 和 `\1` 没有特殊含义（<Src {...HER} p="tools/fuzzy_match.py" l="774-789" />）。
+相似度层的门槛如下。`block_anchor` 要求首行与末行一致，中间部分用 `SequenceMatcher` 计算相似度：只有一个候选时达到 0.50 即可，有多个候选时需要 0.70。<Src {...HER} p="tools/fuzzy_match.py" l="253-281" /> 注释说明，更低的门槛（0.10、0.30）曾匹配到无关的代码块。`context_aware` 要求首行、末行与每一个非空行的相似度都不低于 0.80。<Src {...HER} p="tools/fuzzy_match.py" l="284-308" /> 举例来说，模型凭记忆写出一个五行的 `old_string`，首尾两行与文件一致、中间三行只有一半相同；文件中只有这一个候选时，这五行会被替换。
 
-文件格式也照顾到了。`patch_replace` 按原始字节读文件，用 `surrogateescape` 解码，不是合法 UTF-8 的字节也能原样保留；匹配时去掉 BOM，写回前把换行符统一成文件原来的样子（<Src {...HER} p="tools/file_operations.py" l="1651-1680" />）。只要前 4 KB 里出现过一次 CRLF，就认为整个文件用 CRLF（<Src {...HER} p="tools/file_operations_common.py" l="255-261" />）。
+<FigHermesTools />
 
-**另一种写法：补丁。** 主模型是 OpenAI 或 Codex 系列时，`patch` 的参数里会多一个 `patch` 字段，接受 OpenAI `apply_patch` 那种 `*** Begin Patch` 格式（<Src {...HER} p="tools/file_tools.py" l="1358-1392" />）。处理函数不看模型，两种写法谁传来都收（<Src {...HER} p="tools/file_tools.py" l="1312-1319" />）。
+图中金色框是相似度层。`read_file` 输出的行号前缀另有处理，代码如下。
 
-**整文件写入有「先读后写」，patch 没有。** `write_file` 用 `path` 和 `content` 覆盖整个文件（<Src {...HER} p="tools/file_tools.py" l="1294-1310" />）。如果文件已存在，这个任务里又没完整读过或写过它，或者读过之后它在磁盘上被改了，`write_file` 就拒绝写入；这条检查只管 `write_file`，`patch` 不要求先读（<Src {...HER} p="tools/file_tools_write_guards.py" l="1-11" />、<Src {...HER} p="tools/file_tools_write_guards.py" l="582-600" />）。写回时，原文件有 CRLF 和 BOM 的，会补回去（<Src {...HER} p="tools/file_operations.py" l="1574-1579" />）。
+<CodeTr>
 
-## terminal 怎么跑命令？
+```python title="tools/fuzzy_match.py · fuzzy_find_and_replace · 421–430"
+# A raw precise match wins (the file may really hold `N|` text). Otherwise a read_file
+# gutter paste, a single numbered line included, is stripped BEFORE any similarity
+# strategy sees it: a `41|` prefix barely moves per-line similarity, so context_aware
+# would accept the raw paste and write the prefixes into the file.
+result = _run_strategy_chain(content, old_string, new_string, replace_all, _PRECISE_STRATEGIES)
+stripped = None if result else _gutter_stripped_old(content, old_string)
+if result is None and stripped is not None:
+    result = _gutter_recovery(content, *stripped, new_string, replace_all, correction_notes)
+elif result is None:
+    result = _run_strategy_chain(content, old_string, new_string, replace_all, _SIMILARITY_TIER)
+```
 
-`terminal` 的参数有 `command`、`background`、`timeout`、`workdir`、`pty`、`notify`、`heartbeat` 和 `persist_on_release`；其中 `pty` 只在后台运行、本地后端时可用（<Src {...HER} p="tools/terminal_tool.py" l="1759-1806" />）。
+<div slot="tr">
 
-**超时按秒算。** 默认 180 秒，前台最多 600 秒，可以用环境变量 `TERMINAL_MAX_FOREGROUND_TIMEOUT` 改（<Src {...HER} p="tools/terminal_tool.py" l="78" />）。模型要的超时超过这个上限，命令就转成一个受管理的后台进程（<Src {...HER} p="tools/terminal_tool.py" l="1771-1775" />、<Src {...HER} p="tools/terminal_tool.py" l="969" />）。工作目录和环境变量在多次调用之间保留（<Src {...HER} p="tools/terminal_tool.py" l="183-185" />）。
+```python title="tools/fuzzy_match.py · fuzzy_find_and_replace · 421–430"
+# 原样的精确匹配优先（文件里可能确实有 `N|` 文本）。否则，粘贴进来的 read_file
+# 行号前缀（包括只有一行带编号的情况）会在任何相似度策略看到之前被去掉：`41|`
+# 前缀对逐行相似度影响很小，context_aware 会接受原样粘贴，把前缀写进文件。
+result = _run_strategy_chain(content, old_string, new_string, replace_all, _PRECISE_STRATEGIES)
+stripped = None if result else _gutter_stripped_old(content, old_string)
+if result is None and stripped is not None:
+    result = _gutter_recovery(content, *stripped, new_string, replace_all, correction_notes)
+elif result is None:
+    result = _run_strategy_chain(content, old_string, new_string, replace_all, _SIMILARITY_TIER)
+```
 
-**前台命令走管道。** 本地后端用 `subprocess.Popen` 跑 `bash [-l] -c 命令`，stderr 并进 stdout，不给输入时 stdin 是 `/dev/null`，进程在新会话里启动（<Src {...HER} p="terminal_backends/local.py" l="1625-1639" />）。
+</div>
+</CodeTr>
 
-**交互程序放后台。** `process_manage` 管后台任务，动作有 `poll`、`log`、`wait`、`write`、`submit`（输入后补一个回车）、`close`、`kill`、`handoff`（<Src {...HER} p="tools/process_manage_tool.py" l="10-26" />）。后台的伪终端（PTY，让程序以为自己在真的终端窗口里）用 `ptyprocess`，大小 30×120，`GIT_PAGER` 和 `PAGER` 默认设为 `cat`（<Src {...HER} p="terminal_backends/process_registry.py" l="755-765" />）。
+这段代码说明，带行号前缀的 `old_string` 不会进入相似度层。精确层找不到时，Hermes 检查 `old_string` 是否带 `N|` 前缀，且文件本身不含这种前缀。<Src {...HER} p="tools/fuzzy_match.py" l="527-535" /> 条件成立时去掉前缀，只用精确层重试；`_gutter_recovery` 的注释写明，相似度匹配一个猜出来的锚点，正是改错位置的成因。<Src {...HER} p="tools/fuzzy_match.py" l="538-558" /> 只有不带前缀的 `old_string`，才会在精确层失败后进入相似度层。
 
-**Windows 上要装 Git for Windows**，因为 Hermes 要的是 bash（<Src {...HER} p="terminal_backends/local.py" l="702-714" />）。它设了 `MSYS_NO_PATHCONV=1` 等变量，防止 Git Bash 把 `/FO` 这类参数当成路径改掉（<Src {...HER} p="terminal_backends/local.py" l="903-917" />）。超过 8,000 字符的命令先写进脚本文件再执行，因为 Git Bash 会在大约 8,186 个字符处截断 `-c` 后面的内容（<Src {...HER} p="terminal_backends/local.py" l="1621-1624" />）。
+找到匹配后还有三项检查。<Src {...HER} p="tools/fuzzy_match.py" l="439-477" />
 
-各家模型的 API key 和网关密钥在一份黑名单里，不会传给本地子进程（<Src {...HER} p="terminal_backends/local_env_policy.py" l="40-77" />）。命令也不一定在本机跑：后端有 `local`、`docker`、`modal`、`daytona`、`vercel_sandbox`、`ssh`、`device`（<Src {...HER} p="terminal_backends/backends.py" l="286-288" />）。
+1. **唯一性。** 匹配多处而未设置 `replace_all` 时报错，并列出每一处的位置。
+2. **相似度匹配不做批量替换。** 相似度层匹配到多处时，即使设置了 `replace_all` 也拒绝。
+3. **转义漂移。** 非 `exact` 匹配会检查 `new_string` 是否带有文件中不存在的转义，例如用字面的 `\n` 代替真实的换行。
 
-## 输出太长，留哪一段？
+空字符串、只含空白的字符串以及新旧相同的字符串，在匹配之前就被拒绝。<Src {...HER} p="tools/fuzzy_match.py" l="395-419" /> 匹配失败时，Hermes 先判断这次修改是否已经生效；文件已含目标文本时，返回成功且不写盘。<Src {...HER} p="tools/file_operations.py" l="1609-1621" /> 否则，错误中附一段「Did you mean?」提示，给出文件中最接近的片段。
 
-命令输出上限是 50,000 字符，超了就开头留 40%、结尾留 60%。配置项叫 `tool_output.max_bytes`，但按字符数算，不是字节（<Src {...HER} p="tools/results.py" l="163" />）。截断用的函数在这两处（<Src {...HER} p="tools/results.py" l="219-243" />、<Src {...HER} p="tools/terminal_tool_result.py" l="169-172" />）。完整输出去掉敏感信息后存进文件，路径以 `full_output_path` 写在结果里（<Src {...HER} p="tools/terminal_tool_result.py" l="195-211" />）。这类文件放在 `$TMP/hermes-results` 下（<Src {...HER} p="tools/results.py" l="248-254" />）。
+替换按位置从后向前拼接，不经过 `re.sub`，所以 `new_string` 中的 `$` 与 `\1` 没有特殊含义。<Src {...HER} p="tools/fuzzy_match.py" l="774-797" /> 非精确匹配时，`new_string` 按匹配位置原有的缩进重排。`unicode_normalized` 匹配时，未改动部分保留文件原有的破折号与弯引号。<Src {...HER} p="tools/fuzzy_match.py" l="751-772" />
 
-<Keep
-  rows={[
-    { name: 'Hermes', head: 0.4, tail: 0.6, note: '上限 50,000 字符：开头 40%、结尾 60%，完整输出存文件并给出路径' },
-  ]}
-  caption="开头和结尾都留，偏重结尾；中间那段模型要看，就自己去读文件。"
-/>
+文件编码与换行符按原样保留。`patch_replace` 读取原始字节，用 `surrogateescape` 解码，因此不合法的 UTF-8 字节也能原样写回。<Src {...HER} p="tools/file_operations.py" l="1651-1680" /> 匹配在去掉 BOM 的内容上进行，替换后的内容再统一成文件原有的换行符。前 4 KB 中只要出现一次 CRLF，整个文件就按 CRLF 处理。<Src {...HER} p="tools/file_operations_common.py" l="255-261" />
 
-读文件另有一套上限。`read_file` 默认和最多都是 2000 行（<Src {...HER} p="tools/file_tools.py" l="1288" />、<Src {...HER} p="tools/file_operations_common.py" l="304" />）。此外还有 100,000 字符的总预算，超了就返回 `next_offset`，让模型从那里接着读（<Src {...HER} p="tools/file_tools.py" l="55-71" />）。单行超过 2000 字符的，截断并标上 `... [truncated]`（<Src {...HER} p="tools/results.py" l="163-165" />）。
+模型属于 OpenAI 或 Codex 系列时，`patch` 的参数中多一个 `patch` 字段。它接受 OpenAI `apply_patch` 使用的 V4A 格式，即以 `*** Begin Patch` 开头的补丁。<Src {...HER} p="tools/file_tools.py" l="1358-1392" /> 判断依据是提供方名称，或聚合平台上模型名的前缀，如 `gpt-`、`o3`、`codex`。<Src {...HER} p="tools/file_tools.py" l="1370-1392" /> 注释说明，对其他模型隐藏这个字段，每次调用约省 148 token；处理函数则对任何模型都接受两种写法。<Src {...HER} p="tools/file_tools.py" l="1312-1319" />
 
-## 搜索和其他工具有什么特别？
+整文件写入用 `write_file`，参数是 `path` 与 `content`。<Src {...HER} p="tools/file_tools.py" l="1294-1310" /> 覆盖已有文件前，当前任务必须完整读过或写过它，且读后文件未在磁盘上被改动，否则拒绝写入。<Src {...HER} p="tools/file_tools_write_guards.py" l="582-600" /> 这项检查只作用于 `write_file`，`patch` 不要求先读。<Src {...HER} p="tools/file_tools_write_guards.py" l="1-11" /> 原文件带 CRLF 或 BOM 时，`write_file` 会把它们补回。<Src {...HER} p="tools/file_operations.py" l="1574-1579" />
 
-**搜索用专用工具，不走 shell。** `search_files` 既搜内容也搜文件名，参数有 `pattern`、`target`、`path`、`file_glob`、`limit`（默认 50）、`output_mode` 等；工具说明让模型用它，而不是 `grep`、`rg`、`find`（<Src {...HER} p="tools/file_tools.py" l="1401-1418" />）。
+## 执行命令：每次新起 bash，超时即终止
 
-**ripgrep 自带。** `search_files` 背后是 rg，搜本机时优先用 Hermes 自己固定版本的 rg，找不到才用系统里的（<Src {...HER} p="tools/file_operations_search.py" l="574-622" />）。版本是 15.2.0，每个平台都记了 sha256（<Src {...HER} p="pm/lock.json" l="721-729" />）。
+`terminal` 的参数是 `command`、`background`、`timeout`、`workdir`、`pty`、`notify`、`heartbeat` 与 `persist_on_release`。<Src {...HER} p="tools/terminal_tool.py" l="1759-1806" /> 其中 `pty`、`notify`、`heartbeat` 与 `persist_on_release` 只在 `background=true` 时有效，`pty` 还只支持本地后端。`timeout` 的单位是秒，默认 180。<Src {...HER} p="tools/terminal_tool.py" l="969" /> 前台上限默认 600 秒，可以用环境变量 `TERMINAL_MAX_FOREGROUND_TIMEOUT` 修改。<Src {...HER} p="tools/terminal_tool.py" l="78" />
 
-**让模型写代码来调工具。** `execute_code` 让模型写一段 Python，通过 RPC 调用 Hermes 的工具，只有 stdout 回到模型那里（<Src {...HER} p="tools/code_execution_tool.py" l="1-11" />）。<Infer /> 好处是一连串工具调用的中间结果不进上下文，省 token。
+模型请求的超时超过前台上限时，命令不会被拒绝，而是改为受管理的后台进程，并在结束时通知模型。<Src {...HER} p="tools/terminal_tool.py" l="1379-1380" /> 前台命令到时仍未结束，则被终止。
 
-## 已知问题有哪些？
+<CodeTr>
 
-截至写作时：
+```python title="terminal_backends/environment.py · _wait_for_process · 565–572"
+if time.monotonic() > deadline:
+    trace.timed_out()
+    _kill_and_join()
+    rendered = output.render(suffix=f"\n[Command timed out after {timeout}s]")
+    if output.total_chars == 0:
+        rendered = rendered.lstrip()
+    # The flag tells Hermes' own deadline apart from a command's own ``exit 124``.
+    return {**self._finalize_wait_result(output, rendered, 124), "hermes_timed_out": True}
+```
 
-- `old_string` 不是精确匹配时，相似度策略可能让 `patch` 改错区域（[#54572](https://github.com/NousResearch/hermes-agent/issues/54572)，未关闭）。
-- 滑动窗口类策略返回互相重叠的匹配时，`replace_all` 会悄悄毁掉内容（[#92132](https://github.com/NousResearch/hermes-agent/issues/92132)，未关闭）。
-- 大文件上做模糊匹配，`patch` 会卡住好几分钟（[#20173](https://github.com/NousResearch/hermes-agent/issues/20173)，未关闭）。
-- 策略顺序让 `indentation_flexible` 永远轮不到（[#14781](https://github.com/NousResearch/hermes-agent/issues/14781)，未关闭）。
-- `read_file`、`write_file`、`search_files` 曾间歇性地在 420 秒超时，同样的搜索用 shell 里的 `rg` 只要 0.06 秒（[#68033](https://github.com/NousResearch/hermes-agent/issues/68033)，已关闭）。
+<div slot="tr">
 
-前三条都出在宽松匹配上。<Infer /> 匹配方式越多，越难说清某个 `old_string` 最后会落在哪里。
+```python title="terminal_backends/environment.py · _wait_for_process · 565–572"
+if time.monotonic() > deadline:
+    trace.timed_out()
+    _kill_and_join()
+    rendered = output.render(suffix=f"\n[Command timed out after {timeout}s]")
+    if output.total_chars == 0:
+        rendered = rendered.lstrip()
+    # 这个标志把 Hermes 自己的超时与命令自身的 ``exit 124`` 区分开。
+    return {**self._finalize_wait_result(output, rendered, 124), "hermes_timed_out": True}
+```
 
-## 取舍
+</div>
+</CodeTr>
 
-| 问题 | 它的做法 | 代价 |
+这段代码说明，超时后 Hermes 先终止进程，再把已有输出加上 `[Command timed out after 180s]` 一行交回，退出码记为 124。在 POSIX 系统上，终止的对象是整个进程组：先发 TERM，等待后再发 KILL。<Src {...HER} p="terminal_backends/local.py" l="1288-1297" /> 与 Codex CLI、Claude Code 不同，前台命令超时后不再继续运行。唯一的例外是用户在命令运行中发来新消息：这时进程被转交到后台，不被终止。<Src {...HER} p="terminal_backends/environment.py" l="505-510" />
+
+每条命令都由一个新的 `bash -c` 进程执行。会话快照（session snapshot）是初始化时记录的环境变量、函数与别名，每条命令执行前重新加载。<Src {...HER} p="terminal_backends/environment.py" l="1-8" /> 工作目录在本地后端通过临时文件传递，在远程后端通过标准输出中的标记传递。导出的环境变量默认也会写回快照，因此 `export` 在下一条命令中仍然有效；设置 `TERMINAL_LOCAL_PERSISTENT=false` 后不再写回。<Src {...HER} p="terminal_backends/environment.py" l="268-276" /> <Src {...HER} p="tools/terminal_tool.py" l="977-981" />
+
+本地后端用 `subprocess.Popen` 启动 `bash [-l] -c <命令>`，标准错误并入标准输出。<Src {...HER} p="terminal_backends/local.py" l="1625-1639" /> 不提供输入时，标准输入是 `/dev/null`；进程在新会话中启动，因此有独立的进程组。前台命令不经伪终端，等待输入的程序会直接读到文件结尾。
+
+交互程序放到后台运行。后台任务由 `process_manage` 管理，动作有 `poll`、`log`、`wait`、`write`、`submit`、`close`、`kill` 与 `handoff`。<Src {...HER} p="tools/process_manage_tool.py" l="10-26" /> 其中 `submit` 在输入后补一个回车，`write` 只发送原始字节。伪终端（PTY）是让程序以为自己连着真实终端的设备。后台 PTY 在 Unix 上用 `ptyprocess`，在 Windows 上用 `winpty`，尺寸为 30 行 120 列。<Src {...HER} p="terminal_backends/process_registry.py" l="750-765" /> 由于 PTY 中 `git log` 会进入分页器，`GIT_PAGER` 与 `PAGER` 默认设为 `cat`。
+
+Windows 上需要 Git for Windows 提供的 bash。<Src {...HER} p="terminal_backends/local.py" l="702-714" /> Hermes 默认设置 `MSYS_NO_PATHCONV=1` 与 `MSYS2_ARG_CONV_EXCL=*`，防止 Git Bash 把 `/FO` 这类参数改写成路径。<Src {...HER} p="terminal_backends/local.py" l="903-917" /> Git Bash 会在约 8,186 个字符处截断 `-c` 之后的内容。因此，超过 8,000 字符的命令先写入一个临时脚本再执行。<Src {...HER} p="terminal_backends/local.py" l="1621-1624" />
+
+各家模型的 API 密钥与网关配置在一份黑名单中，不传给本地子进程，例如 `OPENAI_API_KEY` 与 `ANTHROPIC_API_KEY`。<Src {...HER} p="terminal_backends/local_env_policy.py" l="38-50" /> 命令也不一定在本机运行：内置后端有 `local`、`docker`、`modal`、`daytona`、`vercel_sandbox`、`ssh` 与 `device` 七种。<Src {...HER} p="terminal_backends/backends.py" l="286-288" />
+
+## 输出截断：首 40% 尾 60%，全文写入文件
+
+命令输出的上限由配置项 `tool_output.max_bytes` 决定，默认 50,000。<Src {...HER} p="tools/results.py" l="163" /> 配置项名为字节，但截断函数按字符计数，行尾注释也把它对应到 `MAX_OUTPUT_CHARS`。截断发生在两处，比例相同。
+
+第一处在采集侧。有界采集器（`_BoundedOutputCollector`）只保留开头 40% 与结尾 60% 的输出，以免冗长的子进程耗尽内存。<Src {...HER} p="terminal_backends/environment_output.py" l="42-48" /> 一旦开始丢弃中间部分，完整的输出流被同时写入溢出文件，位于 `$HERMES_HOME/cache/terminal-output`。<Src {...HER} p="terminal_backends/environment_output.py" l="354-361" /> 溢出文件至多 5,000,000 字符，超过 7 天的文件在下次创建时被清理。这一机制只用于前台 `terminal` 调用；其他内部调用（如 `patch` 读文件）保持完整输出，以免截断破坏数据。<Src {...HER} p="terminal_backends/environment.py" l="521-523" />
+
+第二处在返回侧，由下面的函数执行。<Src {...HER} p="tools/terminal_tool_result.py" l="169-172" />
+
+<CodeTr>
+
+```python title="tools/results.py · head_tail_split 与 truncate_head_tail · 219–243"
+HEAD_RATIO = 0.4
+# ...（省略：truncation_notice 的定义）
+def head_tail_split(budget: int) -> tuple[int, int]:
+    """``(head, tail)`` character budgets for ``budget`` total."""
+    head = int(budget * HEAD_RATIO)
+    return head, budget - head
+
+
+def truncate_head_tail(text: str, max_chars: int, *, label: str = "OUTPUT") -> str:
+    """``text`` unchanged when it fits ``max_chars``; otherwise head + notice + tail (the kept
+    text is exactly ``max_chars`` long, the notice rides on top)."""
+    if len(text) <= max_chars:
+        return text
+    # A cut through a registered secret leaves a fragment no later exact-value scrub matches.
+    text = redact_exact_values(text)
+    if len(text) <= max_chars:
+        return text
+    head, tail = head_tail_split(max_chars)
+    omitted = len(text) - head - tail
+    return text[:head] + truncation_notice(omitted, len(text), label=label) + text[-tail:]
+```
+
+<div slot="tr">
+
+```python title="tools/results.py · head_tail_split 与 truncate_head_tail · 219–243"
+HEAD_RATIO = 0.4
+# ...（省略：truncation_notice 的定义）
+def head_tail_split(budget: int) -> tuple[int, int]:
+    """总预算 ``budget`` 对应的 ``(开头, 结尾)`` 字符预算。"""
+    head = int(budget * HEAD_RATIO)
+    return head, budget - head
+
+
+def truncate_head_tail(text: str, max_chars: int, *, label: str = "OUTPUT") -> str:
+    """``text`` 不超过 ``max_chars`` 时原样返回；否则返回开头 + 提示 + 结尾（保留的
+    文本恰好 ``max_chars`` 长，提示另算）。"""
+    if len(text) <= max_chars:
+        return text
+    # 从已登记的密钥中间截断，会留下后续精确值擦除匹配不到的片段。
+    text = redact_exact_values(text)
+    if len(text) <= max_chars:
+        return text
+    head, tail = head_tail_split(max_chars)
+    omitted = len(text) - head - tail
+    return text[:head] + truncation_notice(omitted, len(text), label=label) + text[-tail:]
+```
+
+</div>
+</CodeTr>
+
+这段代码在 50,000 字符的预算下保留开头 20,000 与结尾 30,000 字符。中间部分换成一行提示，写明省略的字符数与总字符数。截断之前先擦除已登记的密钥值，避免把密钥切成擦除规则认不出的残段。截断之后，Hermes 再去掉 ANSI 控制符，并按命令类型擦除输出中的凭据。<Src {...HER} p="tools/terminal_tool_result.py" l="245-260" />
+
+溢出文件的路径以 `full_output_path` 字段放进结果，同时附一句说明。<Src {...HER} p="tools/terminal_tool_result.py" l="188-211" /> 说明要求模型用 `search_files` 搜索或用 `read_file` 分页阅读该文件，而不是重新运行命令。写入结果前，溢出文件本身也经过同样的凭据擦除；擦除失败时删除文件，不给出路径。`terminal` 的工具说明同样提醒模型，不要为了缩短输出而接 `head` 或 `tail`。<Src {...HER} p="tools/terminal_tool.py" l="183-185" />
+
+## 搜索：专用工具调用随包固定版本的 rg
+
+`search_files` 同时承担内容搜索与文件名搜索，说明要求模型用它代替 `grep`、`rg`、`find` 与 `ls`。<Src {...HER} p="tools/file_tools.py" l="1401-1418" /> 主要参数如下：
+
+- `target`：`content` 搜内容，`files` 按文件名搜索；
+- `limit` 默认 50，`offset` 用于翻页；
+- `output_mode`：`content`、`files_only` 或 `count`；
+- `order`：文件名搜索时可选 `modified`，按修改时间从新到旧排序，代价是可能遍历整棵目录树。
+
+搜索由 ripgrep 执行，找不到时退回 `find` 与 `grep`。<Src {...HER} p="tools/file_operations_search.py" l="574-622" /> 在宿主机上搜索时，Hermes 使用自己随包的 ripgrep，而不是 PATH 中第一个 `rg`；注释的理由是用户自己的工具在 PATH 中排在前面。随包版本是 15.2.0，各平台的下载地址与 SHA-256 摘要记录在包管理锁文件中。<Src {...HER} p="pm/lock.json" l="719-731" />
+
+## 其他工具：工具搜索与 Python 编排调用
+
+工具搜索（tool search）是把一部分工具定义先从请求中撤下、由模型按需检索的机制。MCP 工具、插件工具与少数核心工具可以藏在 `tool_search`、`tool_describe`、`tool_call` 三个桥接工具之后。<Src {...HER} p="tools/deferral.py" l="1-15" /> 检索使用 BM25，即按查询词在文档中的出现频率打分的排序方法。核心工具除非在配置的 `defer` 中点名，否则不延后加载；`tool_call` 在派发前按被调工具的参数定义校验参数。
+
+`execute_code` 让模型写一段 Python，由这段代码经 RPC 调用 Hermes 的工具，只有脚本的标准输出返回模型。<Src {...HER} p="tools/code_execution_tool.py" l="1-11" /> 源码称之为「Programmatic Tool Calling」，目的是把多步工具调用压缩到一轮推理中。本地后端为每个会话保留一个 Python 内核，远程后端要求环境中有 Python 3。
+
+工具结果另有一层通用预算，作用于全部工具。单个结果超过 100,000 字符时，完整内容存入 `$HERMES_HOME/cache/spillover`，模型拿到 1,500 字符的预览与文件路径。<Src {...HER} p="tools/results.py" l="58-65" /> <Src {...HER} p="tools/results.py" l="982-1011" /> MCP 工具的阈值更低，默认 50,000 字符；一轮所有工具结果合计的预算为 200,000 字符。上下文窗口较小的模型，这两个数分别按窗口的 15% 与 30% 下调，下限为 8,000 与 16,000 字符。<Src {...HER} p="tools/results.py" l="126-133" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **行号前缀不进入相似度层。** 带 `N|` 前缀的 `old_string` 只用精确层重试，避免把前缀写进文件，也避免猜出的锚点落到错误位置。<Src {...HER} p="tools/fuzzy_match.py" l="421-430" />
+- **相似度匹配不做批量替换。** 相似度层匹配到多处时拒绝 `replace_all`，近似匹配最多只改一处。<Src {...HER} p="tools/fuzzy_match.py" l="439-477" />
+- **截断的输出可以取回。** 完整输出写入溢出文件，结果中给出路径，并提示模型分页阅读而不是重跑命令。<Src {...HER} p="tools/terminal_tool_result.py" l="188-211" />
+- **编码与换行符按原样保留。** `surrogateescape` 解码保住非 UTF-8 字节，CRLF 与 BOM 在写回时恢复。<Src {...HER} p="tools/file_operations.py" l="1651-1680" />
+- **超时的命令不留残余进程。** 超时终止整个进程组，并在终止前记录所有子孙进程。<Src {...HER} p="terminal_backends/local.py" l="1288-1297" />
+- **子进程拿不到模型密钥。** 各提供方的 API 密钥在黑名单中，不传给本地命令。<Src {...HER} p="terminal_backends/local_env_policy.py" l="38-50" />
+
+### 代价与风险
+
+- **相似度匹配可能改错位置。** 单个候选只需 0.50 的中间相似度，`old_string` 记错时可能替换到相近的代码块（[#54572](https://github.com/NousResearch/hermes-agent/issues/54572)）。<Src {...HER} p="tools/fuzzy_match.py" l="269-270" />
+- **`replace_all` 可能写坏文件。** 只有 `exact` 去除重叠匹配，其他按行窗口匹配的策略返回所有命中的窗口。<Src {...HER} p="tools/fuzzy_match.py" l="54-59" /> <Src {...HER} p="tools/fuzzy_match.py" l="177-178" /> <Infer />因此 `line_trimmed` 等精确层策略在 `replace_all` 下仍可能拼接重叠区间，与 [#92132](https://github.com/NousResearch/hermes-agent/issues/92132) 描述的现象一致。
+- **大文件上匹配很慢。** `context_aware` 对文件中的每个行窗口都先计算首行的 `SequenceMatcher` 相似度，`fuzzy_match.py` 中未见时间上限；有用户报告 `patch` 在大文件上卡住 4 分钟以上（[#20173](https://github.com/NousResearch/hermes-agent/issues/20173)）。
+- **`patch` 不要求先读。** 先读后写的检查只作用于 `write_file`，模型可以凭记忆修改从未读过的文件。<Src {...HER} p="tools/file_tools_write_guards.py" l="1-11" />
+- **前台超时即终止。** 构建或测试的超时设短了，已完成的部分不能复用，只能带更长的超时重跑。<Src {...HER} p="terminal_backends/environment.py" l="565-572" />
+- **文件工具曾出现超时。** 有用户报告三个文件工具间歇性地在 420 秒处超时，同样的搜索用 shell 中的 `rg` 只需 0.06 秒（[#68033](https://github.com/NousResearch/hermes-agent/issues/68033)，已关闭）。
+
+以上 issue 的状态在 2026-12-10 查询：前三个仍为打开状态。
+
+## 文档与实现不一致之处
+
+| 主题 | 说明或注释原文 | 代码实际 |
 |---|---|---|
-| 原文对不上 | 10 种方式依次放宽，最后两种只看相似度 | 少报错，但可能改错地方；大文件上慢 |
-| 改错的风险 | 多处就报错；相似度匹配不许全部替换 | 检查之间会漏，`replace_all` 已出过事 |
-| 补丁格式 | 只给 OpenAI 系模型看，处理时两种都收 | 同一个工具有两套参数 |
-| 先读后写 | 只管 `write_file`，不管 `patch` | `patch` 可以改一个从没读过的文件 |
-| 命令超时 | 按秒，默认 180，超过 600 转后台 | 后台任务要另一个工具来管 |
-| 输出太长 | 50,000 字符，开头 40%、结尾 60%，全文存文件 | 中间部分要模型自己去读 |
-| 搜索 | 专用工具，自带固定版本的 rg | 多一个工具和一段说明书 |
+| 匹配方式的数量 | `patch` 的工具说明：「Uses fuzzy matching (9 strategies)」<Src {...HER} p="tools/file_tools.py" l="1321-1325" /> | `STRATEGIES` 列出 10 种；`block_anchor` 与 `context_aware` 的文档字符串分别标为「Strategy 8」「Strategy 9」，在列表中却排第 9 与第 10 <Src {...HER} p="tools/fuzzy_match.py" l="253-322" /> |
+| `indentation_flexible` 的作用 | 文档字符串：「Strategy 4: ignore leading indentation entirely」<Src {...HER} p="tools/fuzzy_match.py" l="182-184" /> | 它只去掉行首空白，而排在它前面的 `line_trimmed` 去掉行首与行尾空白，凡它能匹配的，第 2 种已先匹配（[#14781](https://github.com/NousResearch/hermes-agent/issues/14781)） |
+| 输出上限的单位 | 配置项名 `tool_output.max_bytes`，常量名 `DEFAULT_MAX_BYTES` <Src {...HER} p="tools/results.py" l="163" /> | 行尾注释写作 `terminal_tool.MAX_OUTPUT_CHARS`，`truncate_head_tail` 按 `len(text)` 计字符 <Src {...HER} p="tools/results.py" l="232-243" /> |
 
-和其他 Agent 的工具放在一起比，见 [编程 Agent 的工具横评](/notes/harness-tools)。
+## 未解决的问题
+
+1. **相似度门槛 0.50 与 0.70 的依据。** `fuzzy_match.py` 的注释只说明 0.10 与 0.30 曾匹配到无关代码块，未给出选定 0.50 与 0.70 的测试数据；`tools/` 下的其他文件中也未见。
+2. **#92132 在固定提交上是否已修复。** `_window_spans` 不去除重叠窗口，但 `_apply_replacements` 之前是否另有去重，在 `fuzzy_match.py` 与 `file_operations.py` 中未找到；该 issue 在 2026-12-10 仍为打开状态。
+3. **`patch` 不设先读要求的理由。** `file_tools_write_guards.py` 的文档字符串只写明检查限于 `write_file`，未说明 `patch` 为何不受约束。

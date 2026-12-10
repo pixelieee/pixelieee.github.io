@@ -1,0 +1,227 @@
+---
+// Hermes Kanban 的四个环节：派发租约、同卡审查交接、停机轻推与原地重试、进程指纹与权限隔离。
+const { lang = 'zh' } = Astro.props;
+const en = lang === 'en';
+const T = {
+  zh: {
+    aria: 'Hermes Kanban 多 Agent 看板架构：派发租约、同卡审查交接、停机轻推与原地重试、崩溃恢复与隔离边界',
+    tAuto: '总览',
+    tDispatch: '派发与租约',
+    tReview: '同卡审查交接',
+    tRetry: '轻推与原地重试',
+    tGuard: '崩溃恢复与隔离',
+    k1h: '1. 派发与租约',
+    k1a: 'SQLite WAL + 单 tick 排他锁',
+    k1b: '15 min 租约 · 60 min 心跳硬线',
+    k1c: '跨 profile 清洗密钥 + 钉环境变量',
+    k1d: '默认 60s 巡检 · 按内存算并发',
+    k2h: '2. 同卡审查与交接',
+    k2a: '8 列工作流（3 列禁手动拖放）',
+    k2b: 'request_review 先暂存交付附件',
+    k2c: 'request_changes 按溯源退回原实现者',
+    k2d: '15 个工具（2 个仅编排器可见）',
+    k3h: '3. 停机轻推与重试',
+    k3a: '纯文本不算完：最多注入轻推 2 次',
+    k3b: '可重试错原地恢复 3 次（15/45/90s）',
+    k3c: '限流/账单退码 75 交冷却 5 min',
+    k3d: '每次重试核验 DB + Run + 租约',
+    k4h: '4. 崩溃恢复与隔离',
+    k4a: 'PID + 启动指纹防进程号复用误判',
+    k4b: 'worktree 禁 git 钩子防恶意仓库',
+    k4c: '子代理 / cron 禁改继承的父任务卡',
+    k4d: '人工 --resume 禁写式接管看板会话',
+    notes: {
+      auto: 'Hermes Kanban 不只记录状态，还是一套建在 SQLite WAL 上的多 profile 调度与恢复系统：租约和进程指纹判断 worker 是否存活，同卡审查和附件暂存负责交接，停机轻推和原地重试处理未关单与接口错误，继承拦截与恢复守卫防止两个写手同时修改一张卡。',
+      dispatch: '派发与租约：调度器默认每 60 秒巡检一次（下限 1 秒），在排他锁下认领就绪任务并按物理内存推导默认并发上限；每张运行中卡片持有 15 分钟租约与 60 分钟心跳上限，拉起跨 profile worker 前会清洗宿主密钥，并固定 HERMES_KANBAN_TASK 等环境变量。',
+      review: '同卡审查交接：coder 调 kanban_request_review 后，数据库先把声明的产物拷贝到持久化附件区再把卡片切到 review 并转派给 reviewer；若附件保存失败则整笔事务回滚。reviewer 调 kanban_request_changes 会从最新 review_requested 事件取出原实现者溯源退回，并保留连续失败计数。',
+      retry: '轻推与原地重试：worker 若不调任何终态工具就想纯文本结束，agent/kanban_stop.py 最多注入 2 次系统轻推；遇到可重试接口错误时，agent/kanban_turn_recovery.py 原地保留上下文重试最多 3 次（15/45/90 秒），且每次重试前强制核验 DB、Run ID、Claim Lock 与未过期租约。',
+      guard: '崩溃恢复与隔离：回收僵死 worker 时同时比对 zombie 感知存活与重启稳定的进程启动指纹，杜绝 PID 复用误杀；git worktree 创建时关闭仓库 hooks 与 smudge 过滤器；delegate_task 子代理禁改继承的父任务卡；人工 CLI/Desktop --resume 直接拒绝写式接管看板会话。',
+    },
+    cap: 'Hermes Kanban 的派发、审查、重试与隔离',
+  },
+  en: {
+    aria: 'Hermes Kanban multi-agent architecture: dispatch leases, same-card review handoff, stop-nudge and in-place recovery, and crash/isolation guards',
+    tAuto: 'Overview',
+    tDispatch: 'Dispatch & lease',
+    tReview: 'Same-card review',
+    tRetry: 'Nudge & retry',
+    tGuard: 'Recovery & guards',
+    k1h: '1. Dispatch & Lease',
+    k1a: 'SQLite WAL + per-tick mutex',
+    k1b: '15m lease · 60m heartbeat cap',
+    k1c: 'Cross-profile secret scrub + env',
+    k1d: '60s tick · RAM-derived cap',
+    k2h: '2. Same-Card Review',
+    k2a: '8 columns (3 locked from drag)',
+    k2b: 'request_review stages artifacts',
+    k2c: 'request_changes routes to author',
+    k2d: '15 tools (2 orchestrator-only)',
+    k3h: '3. Nudge & Retry',
+    k3a: 'No plain-text exit: up to 2 nudges',
+    k3b: 'In-place retry x3 (15/45/90s)',
+    k3c: 'Quota/429 -> rc=75, 5m cooldown',
+    k3d: 'Verify DB + Run + Lock + lease',
+    k4h: '4. Recovery & Guards',
+    k4a: 'PID + birth fingerprint check',
+    k4b: 'worktree disables repo git hooks',
+    k4c: 'Child/cron cannot mutate parent',
+    k4d: 'Human --resume refused on card',
+    notes: {
+      auto: 'Hermes Kanban does more than record state: it is a dispatch and recovery system on SQLite WAL that combines leases and process birth fingerprints, artifact-staged same-card review, stop nudges with fail-closed in-place retry, and write-isolation guards.',
+      dispatch: 'Dispatch & lease: the dispatcher ticks every 60s by default (1s floor) under a tick lock with RAM-derived concurrency caps; active cards carry a 15-minute claim lease and a 60-minute heartbeat ceiling, scrubbing ambient host secrets before spawning another profile.',
+      review: 'Same-card review: kanban_request_review stages declared and prose-referenced deliverables into durable attachments before reassigning the card to the reviewer (rolling back if staging fails); kanban_request_changes routes back via the latest review_requested implementer provenance while keeping failure counters intact.',
+      retry: 'Nudge & retry: ending a turn in plain text triggers up to 2 synthetic stop-nudges requiring a terminal board tool; retryable provider failures retry in place up to 3 times (15/45/90s) after proving DB, Run ID, Claim Lock, and unexpired lease—while quota/billing failures exit with code 75 for dispatcher cooldown.',
+      guard: 'Recovery & guards: reclaim checks zombie-aware liveness plus restart-stable process birth fingerprints so recycled PIDs are never misread; git worktree creation runs with repo hooks and smudge filters disabled; inherited delegate_task children cannot mutate parent cards, and human --resume refuses write-capable attachment to Kanban sessions.',
+    },
+    cap: 'Dispatch, review, retry and isolation in Hermes Kanban',
+  },
+}[en ? 'en' : 'zh'];
+---
+<figure class="fig kb-fig" data-mode="auto" data-visible="1" lang={en ? 'en' : 'zh-CN'}>
+  <div class="tab-bar" role="tablist" aria-label={en ? 'Highlight Kanban subsystem' : '切换看板子系统'}>
+    <button type="button" role="tab" aria-selected="true" class="tab-btn on" data-set="auto">{T.tAuto}</button>
+    <button type="button" role="tab" aria-selected="false" class="tab-btn" data-set="dispatch">{T.tDispatch}</button>
+    <button type="button" role="tab" aria-selected="false" class="tab-btn" data-set="review">{T.tReview}</button>
+    <button type="button" role="tab" aria-selected="false" class="tab-btn" data-set="retry">{T.tRetry}</button>
+    <button type="button" role="tab" aria-selected="false" class="tab-btn" data-set="guard">{T.tGuard}</button>
+  </div>
+
+  <div class="fig-scroll">
+    <svg viewBox="0 0 840 278" role="img" aria-label={T.aria}>
+      <defs>
+        <marker id={`kb-ah-${lang}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0 0L10 5L0 10z" fill="var(--mute)" />
+        </marker>
+        <marker id={`kb-ag-${lang}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0 0L10 5L0 10z" fill="var(--plat)" />
+        </marker>
+      </defs>
+
+      <g class="zone z-dispatch" data-focus="dispatch">
+        <rect x="10" y="14" width="194" height="248" rx="11" class="box st-1" />
+        <text x="22" y="38" class="h">{T.k1h}</text>
+        <rect x="20" y="54" width="174" height="42" rx="7" class="inner" /><text x="28" y="79" class="m">{T.k1a}</text>
+        <rect x="20" y="104" width="174" height="42" rx="7" class="inner" /><text x="28" y="129" class="m">{T.k1b}</text>
+        <rect x="20" y="154" width="174" height="42" rx="7" class="inner" /><text x="28" y="179" class="m">{T.k1c}</text>
+        <rect x="20" y="204" width="174" height="42" rx="7" class="inner" /><text x="28" y="229" class="m">{T.k1d}</text>
+      </g>
+
+      <g class="zone z-review" data-focus="review">
+        <rect x="220" y="14" width="194" height="248" rx="11" class="box st-2" />
+        <text x="232" y="38" class="h">{T.k2h}</text>
+        <rect x="230" y="54" width="174" height="42" rx="7" class="inner" /><text x="238" y="79" class="m">{T.k2a}</text>
+        <rect x="230" y="104" width="174" height="42" rx="7" class="inner" /><text x="238" y="129" class="m">{T.k2b}</text>
+        <rect x="230" y="154" width="174" height="42" rx="7" class="inner" /><text x="238" y="179" class="m">{T.k2c}</text>
+        <rect x="230" y="204" width="174" height="42" rx="7" class="inner" /><text x="238" y="229" class="m">{T.k2d}</text>
+      </g>
+
+      <g class="zone z-retry" data-focus="retry">
+        <rect x="430" y="14" width="194" height="248" rx="11" class="box st-3" />
+        <text x="442" y="38" class="h">{T.k3h}</text>
+        <rect x="440" y="54" width="174" height="42" rx="7" class="inner" /><text x="448" y="79" class="m">{T.k3a}</text>
+        <rect x="440" y="104" width="174" height="42" rx="7" class="inner" /><text x="448" y="129" class="m">{T.k3b}</text>
+        <rect x="440" y="154" width="174" height="42" rx="7" class="inner" /><text x="448" y="179" class="m">{T.k3c}</text>
+        <rect x="440" y="204" width="174" height="42" rx="7" class="inner" /><text x="448" y="229" class="m">{T.k3d}</text>
+      </g>
+
+      <g class="zone z-guard" data-focus="guard">
+        <rect x="640" y="14" width="190" height="248" rx="11" class="box req st-4" />
+        <text x="652" y="38" class="h">{T.k4h}</text>
+        <rect x="650" y="54" width="170" height="42" rx="7" class="inner" /><text x="658" y="79" class="m">{T.k4a}</text>
+        <rect x="650" y="104" width="170" height="42" rx="7" class="inner" /><text x="658" y="129" class="m">{T.k4b}</text>
+        <rect x="650" y="154" width="170" height="42" rx="7" class="inner" /><text x="658" y="179" class="m">{T.k4c}</text>
+        <rect x="650" y="204" width="170" height="42" rx="7" class="inner" /><text x="658" y="229" class="m">{T.k4d}</text>
+      </g>
+
+      <g class="ln">
+        <path d="M204 138 H220" marker-end={`url(#kb-ah-${lang})`} />
+        <path d="M414 138 H430" marker-end={`url(#kb-ah-${lang})`} />
+        <path d="M624 138 H640" marker-end={`url(#kb-ag-${lang})`} class="gd" />
+      </g>
+    </svg>
+  </div>
+
+  <div class="live-note" aria-live="polite">
+    <p data-note="auto">{T.notes.auto}</p>
+    <p data-note="dispatch">{T.notes.dispatch}</p>
+    <p data-note="review">{T.notes.review}</p>
+    <p data-note="retry">{T.notes.retry}</p>
+    <p data-note="guard">{T.notes.guard}</p>
+  </div>
+  <figcaption>{T.cap}</figcaption>
+</figure>
+
+<script is:inline>
+  if (!window.__kbFigBound) {
+    window.__kbFigBound = true;
+    const init = () => {
+      document.querySelectorAll('.kb-fig').forEach((fig) => {
+        if (fig.dataset.inited) return;
+        fig.dataset.inited = '1';
+        let locked = 'auto';
+        const setActive = (mode) => {
+          fig.dataset.mode = mode;
+          fig.querySelectorAll('.tab-btn').forEach((b) => {
+            const on = b.dataset.set === mode;
+            b.classList.toggle('on', on);
+            b.setAttribute('aria-selected', on ? 'true' : 'false');
+          });
+        };
+        fig.querySelectorAll('.tab-btn').forEach((btn) => {
+          btn.addEventListener('click', () => { locked = btn.dataset.set; setActive(locked); });
+        });
+        fig.querySelectorAll('[data-focus]').forEach((zone) => {
+          const target = zone.getAttribute('data-focus');
+          zone.addEventListener('pointerenter', () => setActive(target));
+          zone.addEventListener('pointerleave', () => setActive(locked));
+          zone.addEventListener('click', () => { locked = locked === target ? 'auto' : target; setActive(locked); });
+        });
+        if ('IntersectionObserver' in window) {
+          const io = new IntersectionObserver((es) => {
+            es.forEach((e) => { fig.dataset.visible = e.isIntersecting ? '1' : '0'; });
+          }, { threshold: 0.2 });
+          io.observe(fig);
+        }
+      });
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+    else init();
+  }
+</script>
+
+<style>
+  .kb-fig { margin: 1.8em 0; }
+  .tab-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 0 22px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+  .tab-btn { position: relative; cursor: pointer; padding: 8px 2px 9px; border: 0; background: transparent; color: var(--mute); font: 400 13.5px/1.4 var(--sans); transition: color .18s ease; }
+  .tab-btn::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--plat); transform: scaleX(0); transform-origin: center; transition: transform .22s cubic-bezier(.2,.8,.2,1); }
+  .tab-btn:hover { color: var(--fg-2); }
+  .tab-btn.on { color: var(--fg); font-weight: 500; }
+  .tab-btn.on::after { transform: scaleX(1); }
+  .kb-fig svg { width: 100%; height: auto; display: block; }
+  .kb-fig .zone { cursor: pointer; transition: opacity .22s ease; }
+  .kb-fig .box { fill: var(--card); stroke: var(--line); stroke-width: 1; transition: stroke .22s, filter .22s; }
+  .kb-fig .box.req { stroke: var(--plat); stroke-width: 1.3; }
+  .kb-fig .inner { fill: var(--code); stroke: var(--line); stroke-width: 1; }
+  .kb-fig .zone:hover .box { stroke: var(--plat); }
+  .kb-fig text { fill: var(--fg); font-family: var(--sans); pointer-events: none; }
+  .kb-fig .h { font-weight: 600; font-size: 13.5px; }
+  .kb-fig .m { fill: var(--fg-2); font-size: 10.6px; }
+  .kb-fig .ln path { fill: none; stroke: var(--mute); stroke-width: 1.2; }
+  .kb-fig .ln .gd { stroke: var(--plat); stroke-width: 1.5; }
+  .live-note { margin-top: 8px; padding: 8px 12px; border: 1px solid var(--line); border-left: 2.5px solid var(--plat); border-radius: 6px; background: var(--card); font-size: 13.5px; line-height: 1.65; color: var(--fg-2); }
+  .live-note p { margin: 0 !important; display: none; }
+  .kb-fig[data-mode="auto"] .live-note [data-note="auto"],
+  .kb-fig[data-mode="dispatch"] .live-note [data-note="dispatch"],
+  .kb-fig[data-mode="review"] .live-note [data-note="review"],
+  .kb-fig[data-mode="retry"] .live-note [data-note="retry"],
+  .kb-fig[data-mode="guard"] .live-note [data-note="guard"] { display: block; }
+  .kb-fig[data-mode="dispatch"] .z-review, .kb-fig[data-mode="dispatch"] .z-retry, .kb-fig[data-mode="dispatch"] .z-guard { opacity: .34; }
+  .kb-fig[data-mode="dispatch"] .st-1 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 5px 14px var(--plat-soft)); }
+  .kb-fig[data-mode="review"] .z-dispatch, .kb-fig[data-mode="review"] .z-retry, .kb-fig[data-mode="review"] .z-guard { opacity: .34; }
+  .kb-fig[data-mode="review"] .st-2 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 5px 14px var(--plat-soft)); }
+  .kb-fig[data-mode="retry"] .z-dispatch, .kb-fig[data-mode="retry"] .z-review, .kb-fig[data-mode="retry"] .z-guard { opacity: .34; }
+  .kb-fig[data-mode="retry"] .st-3 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 5px 14px var(--plat-soft)); }
+  .kb-fig[data-mode="guard"] .z-dispatch, .kb-fig[data-mode="guard"] .z-review, .kb-fig[data-mode="guard"] .z-retry { opacity: .34; }
+  .kb-fig[data-mode="guard"] .st-4 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 5px 14px var(--plat-soft)); }
+  @media (prefers-reduced-motion: reduce) { .kb-fig * { transition: none !important; } }
+</style>

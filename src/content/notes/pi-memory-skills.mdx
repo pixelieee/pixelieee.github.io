@@ -1,162 +1,350 @@
 ---
-title: "Pi 故意不做记忆功能，要它记住的东西该放哪？"
-titleEn: "Pi Has No Memory Feature on Purpose. So Where Do You Put What It Should Remember?"
-dek: "三个地方：每次都要守的规则写进 AGENTS.md，长流程写成 Skill，当前任务的试错留在会话树里。它们读磁盘的时机不同，会话中途改文件就会新旧并存。"
-summary: "对照 Pi 的源码和实测，讲清楚规则、Skill 和会话树各管什么，为什么写在会话文件里的消息模型可能看不到，为什么中途改文件会让一次请求里新旧内容并存，以及想自己加长期记忆该从哪接入。"
-summaryEn: "Pi ships no memory store. Rules go in AGENTS.md, long procedures in skills, and the work in progress stays in an append-only session tree. This covers what the model actually sees from that tree, why editing files mid-session mixes old and new content in one request, and where to hook in if you want long-term memory."
+title: "Pi：一份会话日志，多个模型上下文"
+titleEn: "Pi: One Session Log, Several Model Contexts"
+dek: "完整支持 Skill，故意不做内置记忆库。对话、规则更新、压缩与隐藏旧消息都只是往 JSONL 末尾多写一行；模型每次看到的，是从当前节点倒推回根拼出来的一条分支。"
+summary: "Pi 为什么不做内置记忆库，会话树、AGENTS.md 和 Skill 怎样分工；为什么会话中途改文件会让新旧内容出现在同一次请求里，失败的编辑又为什么会被记成已修改。"
+summaryEn: "Why Pi skips a built-in memory store, how its session tree, AGENTS.md and skills divide the work, why editing files mid-session puts old and new content into one request, and why a failed edit still lands in modifiedFiles."
 date: "2026-11-18"
-updated: "2026-12-10"
+updated: "2026-11-19"
 topic: "Agent 工程"
 status: "published"
 pinned: "pi @ f0f9478"
 tags:
   - 记忆
   - Skill
-  - 压缩
 ---
 import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
+import FigPiArch from '../../components/FigPiArch.astro';
+import FigPiBranch from '../../components/FigPiBranch.astro';
+import FigPiSkillRequests from '../../components/FigPiSkillRequests.astro';
 
-export const PI = { repo: 'earendil-works/pi', rev: 'f0f9478a204cfa8bca49945e9c2b04922e29f7ca' };
+export const source = { repo: "earendil-works/pi", rev: "f0f9478a204cfa8bca49945e9c2b04922e29f7ca" };
 
-**先说结论：** 放三个地方。所有任务都要守的短规则写进 `AGENTS.md`，它每轮都在提示词里；几百行的操作流程写成 `SKILL.md`，平时只占清单里的一行，用到时才读全文；当前任务的来回试错留在会话里，走不通就退回分叉点重来。Pi 没有 `MEMORY.md`，没有 `memory` 工具，也没有后台复盘（<Src {...PI} p="packages/coding-agent/README.md" l="15-19" />）。
+**一句话结论：** Pi 完整支持 Skill，但故意不做内置记忆库；对话、规则更新、压缩与隐藏旧消息都只往 JSONL 树末尾追加一行，发请求时再从当前节点倒推回根拼出上下文。<Src {...source} p="packages/coding-agent/README.md" l="15-19" />
 
-这篇按这个顺序讲：
+读完这篇，你能搞清四件事：
 
-- 三个地方各放什么，什么时候读磁盘；
-- 会话文件里写着的消息，模型为什么可能看不到；
-- 会话中途改了文件，为什么一次请求里会新旧并存；
-- 压缩摘要里的「已修改文件」能不能信；
-- 想自己加长期记忆从哪接入，以及 Pure Agent 的选择。
+1. 没有内置记忆库时，**长期规则、操作步骤、临时试错**在 Pi 里分别怎么存？
+2. 为什么在 JSONL 文件里写着的消息，模型可能一次都看不到？切回旧分支时，另一条分支的压缩摘要去哪了？
+3. 会话中途同时改了 `AGENTS.md` 和 `SKILL.md`、没跑 `/reload` 就调用：为什么同一次请求里会同时带着**旧 `AGENTS.md`、旧正文和新正文**？
+4. 想自己给 Pi 加上长期记忆，该从哪几个扩展接口切入？
 
-本文对照 `@earendil-works/pi-coding-agent` 1.5.2（<Src {...PI} p="packages/coding-agent/package.json" l="2-3" />）。
+本文对照 `@earendil-works/pi-coding-agent` 1.5.2，源码固定在提交 `f0f9478`。<Src {...source} p="packages/coding-agent/package.json" l="2-3" />
 
-## 三个地方各放什么？
+## 一张图看懂：没有记忆库，知识放哪
 
-| 放什么 | 存在哪 | 什么时候读磁盘 | 怎么进到模型 |
+Hermes、Claude Code 和 Codex 都自带跨会话记忆文件和自动提炼任务。Pi 走了相反的极简路线——没有 `MEMORY.md`，没有 `memory` 工具，也没有后台复盘。
+
+一切能进入模型上下文的信息，只走下面三条路：
+
+<FigPiArch />
+
+| 通道 | 怎么进模型 | 何时读磁盘 | 适合放什么 |
 |---|---|---|---|
-| 每次都要守的规则 | `AGENTS.md` | 启动时和 `/reload` 时 | 整份放进 system prompt |
-| 长流程、手册、脚本 | `SKILL.md` | 清单在启动时扫；正文每次用时现读 | 平时只占清单里的一行 |
-| 当前任务的试错 | 会话文件 `*.jsonl` | 打开会话时读，之后边写边存 | 从当前位置倒推出一条链 |
+| **会话树**（`*.jsonl`） | 每次请求前，从当前叶节点 `leaf` 倒推回根拼装 | 打开会话时读一次，之后边追加边写盘 | 当前任务的聊天与试错（走不通就 `/tree` 退回分叉） |
+| **上下文文件**（`AGENTS.md`） | 整份塞进 system prompt，每轮都占窗口 | 只在启动和 `/reload` 时读进内存 | 简短、所有任务都要遵守的硬规则（命令、边界、风格） |
+| **Skill**（`SKILL.md`） | 平时只在 `<skills>` 清单里占一行简介和路径；需要时再读正文 | 索引表在启动/`/reload` 时扫；**正文每次调用现读磁盘** | 几百行的发布流程、排障手册和脚本 |
 
-规则文件从 `~/.pi/agent/` 读起，再从当前目录一路往上找到文件系统的根，不在 Git 仓库根停下。同一个目录里只取第一个找到的：`AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md` 依次往后（<Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="214-233" />、<Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="262-304" />）。
+抓住最后一列和「何时读磁盘」这两栏，整套系统的分工就立住了：**规则常驻、Skill 按需、试错留在分支树里**。
 
-Skill 放在 `.pi/skills`、`.agents/skills` 和用户目录里；重名时项目里的优先，其次是用户目录，最后是 Pi 包自带的（<Src {...PI} p="packages/coding-agent/src/core/skills.ts" l="426-455" />）。项目里的 Skill 要你先确认信任这个项目才会加载，`AGENTS.md` 却不用（<Src {...PI} p="packages/coding-agent/src/core/project-trust.ts" l="47-96" />）。<Infer /> 所以刚克隆的陌生仓库里如果带着 `AGENTS.md`，它会直接进提示词。
+## 唯一底层规则：只追加，不改写
 
-不同会话之间默认不共享历史，只有 `--continue` 或 `/resume` 才接着旧文件往下聊（<Src {...PI} p="packages/coding-agent/docs/sessions.md" l="5-22" />）。
+普通聊天客户端把会话存成数组：压缩就删掉旧元素换摘要，改 system prompt 就覆写第 0 项。一旦覆盖，就没法退回半小时前另试一条路，事后也还原不出当时模型到底看到了什么提示词。
 
-## 会话文件里写着的消息，模型为什么可能看不到？
+Pi 把整个会话存成一棵**只追加的 JSONL 树**。每行自带 `id` 和 `parentId`，指针 `leaf` 标记你此刻停在哪里——用 `/tree` 回到旧节点时一行不删，只是把 `leaf` 挪回去，新发言自动长出一条新分支。<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="984-995" /> <Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="1591-1602" />
 
-因为 Pi 从不把整个会话文件发给模型。
+最精巧的地方在于：**连非聊天状态的变化，也全都作为节点追加到树尾**：
 
-会话文件是一棵**只往后追加的树**。每一行都有自己的 `id` 和指向上一行的 `parentId`，另有一个指针 `leaf` 标记你现在停在哪。用 `/tree` 回到旧位置时，一行都不删，只把 `leaf` 挪回去；接着说的话会长出一条新分支（<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="984-995" />）。
+- **规则或工具变更（新 `system` 消息）**：Pi 按 `<tools>`、`<rules>`、`<project_context>`、`<skills>` 等带名字的 XML 段落组织初始提示词；`/reload` 改了规则后，不回头改第 1 条消息，只把**有变化的段落**打包成一条新 `system` 消息追加到当前分支末尾。<Src {...source} p="packages/coding-agent/src/core/system-prompt.ts" l="187-192" /> <Src {...source} p="packages/coding-agent/src/core/agent-session.ts" l="1826-1848" />
+- **上下文压缩（`compaction`）**：追加一条摘要节点，记录「从哪条近期消息开始保留原文」（`firstKeptEntryId`），同时把那一刻合并后的完整 `system` 状态存成快照。<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="1278-1305" />
+- **隐藏或替换旧消息（`context_edit`）**：追加一条指向旧条目 `targetId` 的记录，`replacement: null` 代表对模型隐藏它，原消息在 JSONL 里纹丝不动。<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="174-180" />
+- **跨分支带走结论（`branch_summary`）**：`/tree` 切走时若选择总结旧分支，摘要追加到**目标分支**，旧分支保持原样。<Src {...source} p="packages/coding-agent/src/core/agent-session.ts" l="4280-4292" />
 
-每次发请求前，Pi 分三步算出模型要看的内容：
+<CodeTr>
 
-1. **找链**：从 `leaf` 顺着 `parentId` 走回根。别的分支再新也不看（<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="390-416" />）。
-2. **截到最近一次压缩**：取链上最后一条压缩记录，用它的摘要代替更早的消息，再接上它要求保留原文的那一段（`firstKeptEntryId` 起）和压缩之后的新消息（<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="468-512" />）。
-3. **应用隐藏和替换**：链上有一种记录叫 `context_edit`，指向某条旧消息；`replacement` 为空就是对模型隐藏它，否则换成新内容。原消息在文件里不动（<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="519-574" />）。
+```ts title="packages/ai/src/types.ts · 559–568"
+/**
+ * System instructions and tool declarations at one point in the transcript.
+ *
+ * The leading system message is the system prompt. Later system messages change it:
+ * `content` adds instructions from that point on, `sections` replace or remove named
+ * prompt sections, and `toolsAdded`/`toolsRemoved` change the tool set. Replaying
+ * every system message in order yields the current prompt and tools. Providers that
+ * accept system messages mid-conversation send each one in place; other providers
+ * rebuild the leading system message from the replayed state.
+ */
+```
 
-<Flow
-  label="一份会话文件里的两条分支"
-  maxWidth={480}
-  nodes={[
-    { id: 'r', label: 'base' },
-    { id: 'a', label: '尝试 A', sub: '你现在停在这里', kind: 'key' },
-    { id: 'b', label: '尝试 B' },
-    { id: 'c', label: '压缩摘要', sub: '只属于分支 B', kind: 'note' },
-  ]}
-  edges={[
-    { from: 'r', to: 'a' },
-    { from: 'r', to: 'b' },
-    { from: 'b', to: 'c', kind: 'quiet' },
-  ]}
-  caption="模型只看到从当前位置走回根的那条链；B 的摘要还在文件里，却不在链上。"
-/>
+<div slot="tr">
 
-所以压缩摘要和隐藏记录都只属于它们所在的那条分支。切回 A，B 上的摘要就看不到了，A 的原始消息全部回来。
+```ts title="packages/ai/src/types.ts · 559–568"
+/**
+ * 对话记录中某一时刻的系统指令和工具声明。
+ *
+ * 开头那条 system 消息就是 system prompt。之后的 system 消息修改它：
+ * `content` 从此处起追加指令，`sections` 按名字替换或删除提示词段落，
+ * `toolsAdded`/`toolsRemoved` 改变工具集。按顺序重放所有 system 消息，
+ * 就得到当前的提示词和工具。支持对话中途插入 system 消息的服务商按原位置逐条发送；
+ * 其他服务商则用重放后的状态重建开头那条 system 消息。
+ */
+```
 
-压缩什么时候发生、留多少，由两个数决定（<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="126-130" />、<Src {...PI} p="packages/coding-agent/docs/compaction.md" l="27-41" />）：
+</div>
+</CodeTr>
+<Src {...source} p="packages/ai/src/types.ts" l="559-585" />
 
-- `reserveTokens` 默认 16,384，决定**什么时候压**：上下文超过「窗口大小减去它」时触发。随时也可以敲 `/compact` 手动压。
-- `keepRecentTokens` 默认 20,000，决定**压的时候留多少近期原文**。
+这样做不仅让分叉回退零成本，还能**保住服务端前缀缓存（prefix cache）**：对允许对话中途出现 `system` 消息的模型接口，新更新直接留在末尾，前面几万 token 的历史前缀一字未动；对只认开头一条 `system` 的接口，才在发送前合并成新开头。<Src {...source} p="packages/ai/src/utils/transcript.ts" l="104-120" /> 就连请求模型生成压缩摘要这种一次性调用，Pi 都特意传了 `cacheRetention: "none"`，不花冤枉钱写缓存。<Src {...source} p="packages/coding-agent/src/core/compaction/compaction.ts" l="626-632" /> 对比 [Hermes 的冻结快照](/notes/hermes-memory-skills/#一条约束不要弄脏前缀缓存)：Hermes 靠「会话中途不改 system prompt」保缓存，Pi 靠「允许更新但只往末尾追加差异」保缓存。
 
-请求因为超出上下文而失败时，Pi 先追加一条 `context_edit` 把这次失败的回答藏起来，再压缩、重试，而且只重试一次，免得反复烧钱（<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3180-3216" />）。
+## 会话树与压缩：一份文件怎样算出不同上下文
 
-## 中途改了规则，为什么不改第一条 system 消息？
+同一份会话里，`/tree` 在原文件内切分支，`/fork` 把某条历史消息拆成独立新文件，`/clone` 把当前分支拷成新会话。<Src {...source} p="packages/coding-agent/docs/sessions.md" l="36-48" /> 正因为一份 JSONL 里可能并存好几条分叉，**文件的行顺序不是模型看到的顺序**。每次发请求前，`SessionManager` 按三步组装上下文：
 
-为了不破坏前缀缓存。前缀缓存是模型服务端对「请求开头和上次相同的部分」的缓存，命中了就便宜、快。改了第一条消息，后面几万 token 的历史都要重新算。
+1. **找祖先链**：从当前 `leaf` 顺着 `parentId` 走回根，倒序排成一条消息链；所有旁支无论多新一律忽略。<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="390-416" />
+2. **截断到最近一次压缩**：取这条链上**最后一条** `compaction`，把更早的消息换成「压缩记录（先放合并好的 `system` 快照，再放摘要）+ `firstKeptEntryId` 起的近期原文 + 压缩后的新消息」。<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="468-512" />
+3. **应用 `context_edit`**：对留下的条目应用链上最后一条指向它的编辑——`null` 就隐藏，否则替换正文。<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="519-574" />
 
-所以 Pi 的提示词按带名字的段落组织，比如 `<rules>`、`<skills>`。`/reload` 之后，它不回头改第一条消息，而是把**变了的段落**打包成一条新的 system 消息，追加到当前分支末尾（<Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="187-192" />、<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="1826-1848" />）。按顺序把所有 system 消息合起来，就是当前生效的提示词。支持对话中途插入 system 消息的服务商原样发送；不支持的，在发送前合并成新的开头（<Src {...PI} p="packages/ai/src/utils/transcript.ts" l="104-120" />）。
+同一份 JSONL 在分支 A 和分支 B 上会算出两套完全不同的上下文：
 
-压缩记录里也存了那一刻合并好的完整提示词，所以从压缩点往后算时，不用再回头找更早的 system 消息（<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="1278-1305" />）。
+<FigPiBranch />
 
-## 会话中途改了文件，为什么一次请求里新旧并存？
+因为每步只沿当前祖先链计算，**压缩摘要和 `context_edit` 都严格属于它们所在的那条分支**。切回分支 A，分支 B 末端的 `checkpoint` 立刻退出视野，A 的原始消息完好回归。
 
-因为规则和 Skill 正文读磁盘的时机不同。
+```ts title="packages/coding-agent/src/core/session-manager.ts · 499–511（为什么跳过保留区里的 system）"
+const contextEntries: SessionEntry[] = [compaction];
+let foundFirstKept = false;
+for (let i = 0; i < compactionIdx; i++) {
+	const entry = path[i];
+	if (entry.id === compaction.firstKeptEntryId) {
+		foundFirstKept = true;
+	}
+	if (foundFirstKept && !(entry.type === "message" && entry.message.role === "system")) {
+		contextEntries.push(entry);
+	}
+}
+contextEntries.push(...path.slice(compactionIdx + 1));
+return contextEntries;
+```
+<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="461-512" />
 
-- **`AGENTS.md` 和 Skill 清单**在启动时读进内存，之后不再读，直到你敲 `/reload`（<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="1798-1824" />）。
-- **Skill 正文**每次用都现读。Pi 没有专门的 `skill` 工具，清单里写着每个 Skill 的名字、简介和文件路径，模型自己用 `read` 去读（<Src {...PI} p="packages/coding-agent/src/core/skills.ts" l="347-388" />）。你手敲 `/skill:名字` 时，Pi 也是当场读文件，把正文作为一条普通消息塞进对话（<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="2309-2338" />）。
+第 8 行特意跳过保留区里的旧 `system` 消息，因为压缩时 `compaction.systemMessage` 已经把此前所有提示词更新合并成一份完整快照，不跳过就会重复应用。<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="1286-1302" />
 
-实测：启动时 `AGENTS.md` 写 `RULE_A`，Skill `release` 的简介写 `DESC_A`、正文写 `BODY_A`。第 1 轮调用一次，然后把磁盘上的内容全改成 B，不跑 `/reload`，第 2 轮再调用（[实测脚本](/experiments/pi-skill-lifecycle.mjs)）：
+### 超限恢复、两个预算参数与「假修改」陷阱
 
-<Flow
-  label="会话中途改了文件，没有 /reload"
-  maxWidth={520}
-  nodes={[
-    { id: 's', label: '启动：读规则和清单', sub: 'RULE_A · DESC_A' },
-    { id: 'r1', label: '第 1 轮调用 Skill', sub: 'BODY_A 留在历史里' },
-    { id: 'ch', label: '磁盘全部改成 B' },
-    { id: 'r2', label: '第 2 轮再调用', sub: '现读到 BODY_B', kind: 'key' },
-    { id: 'q', label: '这一次请求里有', sub: 'RULE_A · BODY_A · BODY_B', kind: 'end' },
-  ]}
-  edges={[
-    { from: 's', to: 'r1' }, { from: 'r1', to: 'ch' },
-    { from: 'ch', to: 'r2' }, { from: 'r2', to: 'q' },
-  ]}
-  caption="规则缓存、正文现读，于是一次请求里旧规则、旧正文和新正文同时出现。"
-/>
+- **超限恢复为什么先写 `context_edit` 再压缩**：请求因超限报错或中途截断时，失败回答已记在树里（留着计费排查）。Pi 先追加 `context_edit(targetId, null)` 隐藏这次失败记录，再压缩并重试——**最多试一次**防止死循环烧钱；哪怕压缩本身中途失败，隐藏记录仍留在分支上，下次发请求不会再带进坏记录。<Src {...source} p="packages/coding-agent/src/core/agent-session.ts" l="3180-3216" /> <Src {...source} p="packages/coding-agent/docs/compaction.md" l="85-98" />
+- **两个最容易搞混的预算**：`reserveTokens`（默认 **16,384**）决定**什么时候触发**（`contextTokens > contextWindow - reserveTokens`，随时也能敲 `/compact [补充要求]` 手动压缩）；`keepRecentTokens`（默认 **20,000**）决定**压的时候留多少近期原文**。连续压缩会在旧摘要上增量改写，每次都会再丢一层细节；切点绝不劈开工具调用与 `toolResult`，单轮超长时则把本轮前半程单独压成第二份摘要拼接。<Src {...source} p="packages/coding-agent/src/core/compaction/compaction.ts" l="267-270" /> <Src {...source} p="packages/coding-agent/docs/compaction.md" l="27-41" /> <Src {...source} p="packages/coding-agent/src/core/compaction/compaction.ts" l="872-894" /> <Src {...source} p="packages/coding-agent/src/core/compaction/compaction.ts" l="976-1040" />
+- **「已修改文件」清单的陷阱**：摘要末尾自动附带 `<read-files>` 和 `<modified-files>`，但统计代码 `addFileOp` **只看工具调用的参数，完全不核对执行结果**（包括 codemode 批量脚本记在工具结果里的嵌套调用）——凡是调用过 `edit` 或 `write` 的路径一律归进 `modifiedFiles`（同时从 `readFiles` 剔除），跨次压缩还会一路累加。<Src {...source} p="packages/coding-agent/src/core/compaction/utils.ts" l="27-73" /> <Src {...source} p="packages/coding-agent/src/core/compaction/compaction.ts" l="57-88" /> <Src {...source} p="packages/ai/src/types.ts" l="627-639" />
 
-由此可以推出改哪种文件要不要 `/reload`：
+用固定提交源码和内存模拟服务商 `fauxProvider` 实测一次必定报错的 `edit` 调用（目标文件 `release.md` 内容为 `unchanged`，替换不存在的文字），结果直接印证了这个坑：
 
-| 改了什么 | 要不要 `/reload` | 原因 |
+```json title="失败 edit 的实测结果（工具报错、文件未动，路径仍进 modifiedFiles）"
+{
+  "toolError": true,
+  "onDisk": "unchanged",
+  "readFiles": [],
+  "modifiedFiles": ["release.md"]
+}
+```
+
+<Infer />源码没有解释为何不核对成败；从结构上看，`extractFileOpsFromMessage` 每次只单独看一条消息，不去把 `assistant` 调用和下一条 `toolResult.isError` 配对，实现最省事。代价是：`<modified-files>` 只能当「模型试图碰过的路径」参考，不能当成文件已改好的证据。
+
+<details>
+<summary>展开看：落盘细节（空文件保护、损坏行跳过）与分支实测脚本 probe.mjs</summary>
+<div class="d-body">
+
+- **默认路径**：`~/.pi/agent/sessions/--<工作目录路径（斜杠换成 -）>--/<时间戳>_<会话ID>.jsonl`，可用 `--session-dir`、`PI_CODING_AGENT_SESSION_DIR` 修改，或传 `--no-session` 纯内存运行。<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="586-595" /> <Src {...source} p="packages/coding-agent/docs/sessions.md" l="64-68" />
+- **工程防呆**：打开不说话不建空文件，第一条 `user` 消息一发出就立刻连同文件头写盘（防止首轮断网丢长提示词）；写盘抛错立刻回滚内存条目和 `leaf`；读盘遇到损坏 JSON 行直接跳过。<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="617-625" /> <Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="1168-1232" />
+- **分支切换隔离实测**（内存 `SessionManager` 实测，与上游分支压缩回归测试一致 <Src {...source} p="packages/coding-agent/test/session-manager/build-context.test.ts" l="126-147" /> <Src {...source} p="packages/coding-agent/test/session-manager/build-context.test.ts" l="211-246" />）：
+
+```js title="probe.mjs"
+import {SessionManager} from './packages/coding-agent/src/core/session-manager.ts';
+const log = SessionManager.inMemory();
+const say = text => log.appendMessage({role:'user', content:text, timestamp:0});
+const root=say('base'); const left=say('attempt A');
+log.branch(root); const right=say('attempt B');
+log.appendCompaction('checkpoint', right, 1200);   // 叶在 B → ['checkpoint', 'attempt B']
+log.branch(left);                                  // 切回 A → ['base', 'attempt A']
+log.appendContextEdit(left, null);                 // A 隐藏 → ['base']（日志三行仍在）
+```
+
+</div>
+</details>
+
+## AGENTS.md 与 Skill：为什么一次请求会新旧并存
+
+会话树管的是「单次会话怎么分叉和压缩」；能跨会话留下来的，是另外两条通道——磁盘上的 `AGENTS.md` 和 `SKILL.md`。把它们各自的读盘时机摆在一起，开头那个「新旧并存」的悬念立刻就通了。
+
+**上下文文件（`AGENTS.md`）按目录叠加、同目录覆盖，且没有文件监听。** Pi 先读 `~/.pi/agent/`，再从 `cwd` 一路向上扫到**文件系统根目录 `/`**（不停在 Git 根），同目录只取第一个命中的文件：`AGENTS.override.md > AGENTS.md > AGENTS.MD > CLAUDE.md > CLAUDE.MD`。<Src {...source} p="packages/coding-agent/src/core/resource-loader.ts" l="214-233" /> <Src {...source} p="packages/coding-agent/src/core/resource-loader.ts" l="262-304" /> 它在启动时读进内存后就不再重读——会话中途改了 `AGENTS.md`，必须敲 `/reload`，新内容才会作为一条新 `system` 更新追加进来。<Src {...source} p="packages/coding-agent/src/core/agent-session.ts" l="1798-1824" /> <Src {...source} p="packages/coding-agent/src/core/agent-session.ts" l="3831-3873" />
+
+**Skill 则完全相反：Pi 没有专门的 `skill` 工具，内存只存索引、正文现用现读。** Pi 只在 system prompt 的 `<skills>` 段落里放一张 `<available_skills>` 清单（名字 + 简介 + 磁盘绝对路径），直接让模型用 `read` 去读文件（如果连 `read` 和 `bash` 都被禁了，整段 `<skills>` 直接省掉）。<Src {...source} p="packages/coding-agent/src/core/skills.ts" l="347-388" /> <Src {...source} p="packages/coding-agent/src/core/system-prompt.ts" l="173-181" /> 而用户手敲 `/skill:name` 时，同样只查索引拿路径，然后当场 `readFileSync`：
+
+<CodeTr>
+
+```ts title="packages/coding-agent/src/core/agent-session.ts · 2321–2328"
+const skill = this.resourceLoader.getSkills().skills.find((s) => s.name === skillName);
+if (!skill) return text; // Unknown skill, pass through
+
+try {
+	const content = readFileSync(skill.filePath, "utf-8");
+	const body = stripFrontmatter(content).trim();
+	const skillBlock = `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.\n\n${body}\n</skill>`;
+	return args ? `${skillBlock}\n\n${args}` : skillBlock;
+```
+
+<div slot="tr">
+
+```ts title="packages/coding-agent/src/core/agent-session.ts · 2321–2328"
+const skill = this.resourceLoader.getSkills().skills.find((s) => s.name === skillName);
+if (!skill) return text; // 未知的 Skill，原样放行
+
+try {
+	const content = readFileSync(skill.filePath, "utf-8");
+	const body = stripFrontmatter(content).trim();
+	const skillBlock = `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.\n\n${body}\n</skill>`;
+	return args ? `${skillBlock}\n\n${args}` : skillBlock;
+```
+
+</div>
+</CodeTr>
+<Src {...source} p="packages/coding-agent/src/core/agent-session.ts" l="2309-2338" />
+
+这直接推出三条结果：
+
+1. **只改已有 Skill 的正文** → 不用 `/reload`，下次 `read` 或 `/skill:name` 立刻拿到新正文；但之前轮次展开过的旧正文作为普通 `user` 消息仍留在历史里。
+2. **改了 `description` 或 `disable-model-invocation`** → 必须 `/reload`，因为 `<skills>` 清单缓存在内存里。<Src {...source} p="packages/coding-agent/src/core/skills.ts" l="352-360" />
+3. **新建或改名了 Skill** → 必须 `/reload`，否则索引里找不到，手敲 `/skill:新名字` 会原封不动当普通聊天发给模型。
+
+下面是直接跑源码截获的五次真实请求——启动时放 `RULE_A`（`AGENTS.md`）和 `release`（`DESC_A` / `BODY_A`），第 1 轮调用后把磁盘全改成 `B` 并新建 `late`。在「改磁盘文件后」那一轮，**同一次请求里同时装着 `RULE_A · DESC_A`、旧 `BODY_A` 和新 `BODY_B`**：
+
+<FigPiSkillRequests />
+
+有个排查问题时极易误判的细节：`/reload` 后如果直接拿字符串全文搜底层请求，`RULE_A` **依然搜得到**——因为开头的第 1 条 `system` 消息没被改写，新内容是在末尾追加的第二条 `system` 更新；只有按顺序合并后（`getCurrentSystemMessage()`），生效的才是 `RULE_B · DESC_B · NEW_SKILL`。
+
+汇总成一张 4 行速查表：
+
+| 场景 | 改了 `AGENTS.md` | 改了已有 Skill 正文 | 新建 Skill 或改简介 |
+|---|---|---|---|
+| **同一会话下一轮** | 看不到（仍是旧规则） | 立刻拿到新正文；旧正文仍留在前面消息里 | 索引没变；`/skill:新名字` 当普通字发走 |
+| **执行 `/reload` 后** | 追加新 `system` 更新，生效 | 同上 | `<skills>` 索引更新，命令可正常展开 |
+| **同目录 `/new` 新会话** | 读到新文件 | 读到新文件 | 出现在初始 `<skills>` 清单（**不继承旧聊天**） |
+| **`/tree` 切回旧分支** | 下一轮前自动对比并补一条 `system` 更新同步最新规则[^tree] | 只保留该分支自己当年展开过的正文 | 同左 |
+
+[^tree]: 由 `navigateTree` 恢复旧分支与工具集，下一轮 `_preparePromptAndToolLoadout` 再对比内存里的最新资源补一条 `system` 更新（源码核对，未单独跑交互实验）。<Src {...source} p="packages/coding-agent/src/core/agent-session.ts" l="4311-4314" /> <Src {...source} p="packages/coding-agent/src/core/agent-session.ts" l="1836-1848" />
+
+<details>
+<summary>展开看：Skill 扫描目录、重名优先级、git worktree 去重与信任门边界</summary>
+<div class="d-body">
+
+- **文件形态与校验**：支持 `skills/<name>/SKILL.md`（识别到后不继续递归子目录，方便放 `scripts/`）以及 Skill 根目录下的独立 `.md` 文件。没写 `description` 或留空会跳过；名字超 64 字符或含大写只记一条警告、**照样加载**。<Src {...source} p="packages/coding-agent/src/core/skills.ts" l="163-167" /> <Src {...source} p="packages/coding-agent/src/core/skills.ts" l="277-345" />
+- **扫描范围与重名优先级**：用户级扫 `~/.pi/agent/skills` 和 `~/.agents/skills`；项目级扫 `.pi/skills` 及向上**到 Git 仓库根即止**的 `.agents/skills`，外加 Pi 包。同名保留先扫到的，顺序固定为 **项目 Skill > 用户 Skill > Pi 包**。<Src {...source} p="packages/coding-agent/src/core/package-manager.ts" l="538-557" /> <Src {...source} p="packages/coding-agent/src/core/package-manager.ts" l="2700-2754" /> <Src {...source} p="packages/coding-agent/src/core/skills.ts" l="426-455" />
+- **`git worktree` 防重复**：若额外检出的工作树建在主仓库里面（如 `repo/.worktrees/feat`）且自带上下文文件，Pi 会跳过主仓库根那份 `AGENTS.md`，避免规则加载两遍。<Src {...source} p="packages/coding-agent/src/core/resource-loader.ts" l="235-260" />
+- **信任门的不对称**：项目内的 `.pi/skills`、`.agents/skills`、`.pi/extensions` **必须通过项目信任确认**（`defaultProjectTrust` 默认 `ask`），但同一仓库的 `AGENTS.md` 免信任确认。<Src {...source} p="packages/coding-agent/src/core/project-trust.ts" l="47-96" /> <Src {...source} p="packages/coding-agent/docs/configuration.md" l="41-47" /> <Infer />从弹窗提示语看，信任门守的是「可执行代码与外部包」而不是提示词注入。另外 `skills.md` 提到的 `allowed-tools` 字段源码中并无任何拦截逻辑，Pi 把沙箱隔离交给外部容器。<Src {...source} p="packages/coding-agent/docs/skills.md" l="78" /> <Src {...source} p="README.md" l="90" />
+
+</div>
+</details>
+
+## 想自己加长期记忆，从哪接入
+
+默认不同会话互不共享历史（只有 `--continue` 或 `/resume` 才续接旧文件）。<Src {...source} p="packages/coding-agent/docs/sessions.md" l="5-22" /> 如果你想自己搭类似 Hermes 的后台复盘或结构化记忆，Pi 提供了四个互不打架的扩展接口：
+
+1. **`pi.appendEntry(customType, data)`**：往当前分支存自定义状态，重启或切分支可恢复，**完全不发给模型**、不占 token。<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="118-132" /> <Src {...source} p="packages/coding-agent/docs/extensions.md" l="1683-1690" />
+2. **`custom_message`（`sendMessage`）**：同样挂在分支上，但**会转成消息进上下文**。<Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="147-165" />
+3. **`before_agent_start`**：每轮前动态修改 `systemPromptOptions.sections`（比如从外部库检索记忆塞进自定义段落，Pi 自动对比变化并追加更新）。<Src {...source} p="packages/coding-agent/docs/extensions.md" l="615-657" />
+4. **`session_before_compact` 与 `agent_end`**：前者接管压缩摘要怎么写，后者在回合结束后异步提炼经验落盘。<Src {...source} p="packages/coding-agent/docs/extensions.md" l="534-552" />
+
+官方自带的两个示例很值得抄作业：`todo.ts` 把待办快照记在工具结果的 `details` 里，收到 `session_tree` 就顺着当前分支恢复——用 `/tree` 回退时连待办列表都会「时光倒流」；`handoff.ts` 的 `/handoff` 则把当前分支浓缩成一份可人工修改的交接草稿放进新会话，用人工确认代替黑盒自动记忆。<Src {...source} p="packages/coding-agent/examples/extensions/todo.ts" l="106-133" /> <Src {...source} p="packages/coding-agent/examples/extensions/handoff.ts" l="160-190" />
+
+## 踩坑清单与文档差异
+
+### 实战中最容易踩的 4 个坑
+
+以下是我基于源码机制做的工程判断：
+
+1. **改了规则没任何刷新提示**：会话运行中改了 `AGENTS.md` 或 Skill 简介，界面不会提醒「需 `/reload`」，很容易对着旧规则白查半天。
+2. **反复改 Skill 反复调，新旧正文会同框**：每次 `/skill:name` 都把正文写成永久 `user` 消息，同一会话里多版正文并存，只能靠模型自己分哪条最新。
+3. **`modifiedFiles` 把「试图改」记成「已改过」**：`edit` 报错照样进清单、跨压缩一路累加，长会话多次压缩后可能误导模型跳过本该重做的修改。
+4. **`AGENTS.md` 免信任且一路扫到 `/`** ：刚克隆的陌生仓库带 `AGENTS.md` 就会直接进 system prompt；家目录 `~/` 放了全局 `AGENTS.md`，在 `~/tmp/` 做测试也会顺带扫进去。
+
+### 文档与代码不一致的地方
+
+| 主题 | 官方文档怎么写 | 代码实际怎么做 |
 |---|---|---|
-| `AGENTS.md` | 要 | 规则只在启动和 `/reload` 时读 |
-| 已有 Skill 的正文 | 不要 | 正文每次现读；但旧正文还留在前面的对话里 |
-| Skill 的简介，或新建、改名 | 要 | 清单缓存在内存里（<Src {...PI} p="packages/coding-agent/src/core/skills.ts" l="352-360" />）；不重载的话，`/skill:新名字` 会被当成普通文字发出去 |
+| `CompactionEntry` 字段 | 压缩参考文档的接口定义漏了 `system` 快照字段 <Src {...source} p="packages/coding-agent/docs/compaction.md" l="140-163" /> | 实际包含 `systemMessage`，存压缩边界处合并后的完整提示词与工具集（`session-format.md` 写对了） <Src {...source} p="packages/coding-agent/src/core/session-manager.ts" l="91-104" /> <Src {...source} p="packages/coding-agent/docs/session-format.md" l="242" /> |
+| 改 Skill 要不要 `/reload` | “Run `/reload` after editing a skill during an active session” <Src {...source} p="packages/coding-agent/docs/skills.md" l="89" /> | 只改正文时 `/skill:name` 和 `read` 每次现读磁盘，不重载立刻生效；只有新建、改名或改简介才须 `/reload` <Src {...source} p="packages/coding-agent/src/core/agent-session.ts" l="2321-2325" /> |
+| `enableSkillCommands` 作用 | 设置速查表写 “Register skills as `/skill:name` commands” <Src {...source} p="packages/coding-agent/docs/settings.md" l="160" /> | 设为 `false` 只从自动补全菜单隐藏；手敲 `/skill:name` 仍照常展开（`skills.md` 写明了这一点） <Src {...source} p="packages/coding-agent/src/modes/interactive/interactive-mode.ts" l="836-845" /> <Src {...source} p="packages/coding-agent/docs/skills.md" l="53" /> |
 
-官方文档说会话中改了 Skill 就要 `/reload`（<Src {...PI} p="packages/coding-agent/docs/skills.md" l="89" />），按上表，只改正文其实不用。
+<details>
+<summary>配置速查表（11 项默认值与源码出处）</summary>
+<div class="d-body">
 
-排查时还有一个容易误判的地方：`/reload` 之后，在原始请求里全文搜 `RULE_A` 依然能搜到。因为第一条 system 消息没改，新规则是追加在后面的；合并之后生效的才是 `RULE_B`。
+| 配置项 | 默认值 | 作用 | 出处 |
+|---|---|---|---|
+| `compaction.enabled` | `true` | 是否开启自动压缩（关闭后仍可手动 `/compact`） | <Src {...source} p="packages/coding-agent/src/core/settings-defaults.ts" l="9-13" /> |
+| `compaction.reserveTokens` | `16384` | 触发阈值：上下文剩余空间低于此值时启动自动压缩 | <Src {...source} p="packages/coding-agent/src/core/compaction/compaction.ts" l="126-130" /> |
+| `compaction.keepRecentTokens` | `20000` | 压缩时原样保留的近期对话 token 预算 | <Src {...source} p="packages/coding-agent/src/core/compaction/compaction.ts" l="126-130" /> |
+| `compaction.modelOverrides` | 无 | 按 `provider/modelId` 单独覆盖上面两个预算值 | <Src {...source} p="packages/coding-agent/docs/compaction.md" l="439-457" /> |
+| `branchSummary.reserveTokens` | `16384` | `/tree` 切分支生成摘要时的预算 | <Src {...source} p="packages/coding-agent/src/core/settings-defaults.ts" l="14-17" /> |
+| `branchSummary.skipPrompt` | `false` | 切分支时是否跳过「要不要总结旧分支」的确认提示 | <Src {...source} p="packages/coding-agent/src/core/settings-defaults.ts" l="14-17" /> |
+| `defaultProjectTrust` | `"ask"` | 遇到含 `.pi` 扩展或项目 Skill 的未授权目录时如何处理 | <Src {...source} p="packages/coding-agent/src/core/settings-defaults.ts" l="30" /> |
+| `enableSkillCommands` | `true` | 是否在 `/` 补全菜单里列出 `/skill:name`（`false` 时手敲仍会展开） | <Src {...source} p="packages/coding-agent/src/modes/interactive/interactive-mode.ts" l="836-845" /> |
+| `disable-model-invocation` | `false` | Skill frontmatter 字段；设为 `true` 时不进 `<skills>` 清单，仅限手动调用 | <Src {...source} p="packages/coding-agent/src/core/skills.ts" l="347-359" /> |
+| Skill 名称 / 描述上限 | `64` / `1024` 字符 | 超长只记警告仍加载；唯独 `description` 缺失或为空时不加载 | <Src {...source} p="packages/coding-agent/src/core/skills.ts" l="10-14" /> |
+| `--session-dir` / `PI_CODING_AGENT_SESSION_DIR` | `~/.pi/agent/sessions/` | 自定义会话 JSONL 存储根目录 | <Src {...source} p="packages/coding-agent/docs/sessions.md" l="66" /> |
 
-## 压缩摘要里的「已修改文件」能信吗？
+</div>
+</details>
 
-只能当「模型碰过的文件」看，不能当「已经改好的文件」看。
+## 回看开篇的四个问题
 
-压缩摘要末尾会附两份清单：读过的文件和改过的文件。统计代码只看工具调用的参数，不看调用成没成功：只要调用过 `edit` 或 `write`，路径就算「改过」，而且跨多次压缩一路累加（<Src {...PI} p="packages/coding-agent/src/core/compaction/utils.ts" l="27-73" />、<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="57-88" />）。
+**1. 没有内置记忆库时，长期规则、操作步骤、临时试错在 Pi 里分别怎么存？**
+长期规则直接写进项目里的 `AGENTS.md` 或 `CLAUDE.md`，启动时拼进系统提示；可复用的操作步骤写成 `SKILL.md`，平时只把名字和简介放进清单，真要用时再让模型用 `read` 去读全文；至于临时的试错过程，就留在会话的 JSONL 日志树里，聊太长时压缩成摘要。
 
-举个例子：模型调用 `edit` 去替换 `release.md` 里一段不存在的文字，工具报错，文件一个字没动，`release.md` 照样进了「改过」的清单。<Infer /> 长会话压缩几次之后，模型可能因此以为某处已经改好，跳过本该重做的修改。
+**2. 为什么 JSONL 文件里写着的消息，模型可能一次都看不到？切回旧分支时，另一条分支的压缩摘要去哪了？**
+因为 Pi 从不把整个日志文件一股脑发给模型，而是每次从你当前所在的节点一路往回找，拼出一条链；一旦在链上碰到最近的压缩记录，就只从压缩保留点往后拿，更早的旧消息直接跳过。切回旧分支时，另一条分支上生成的摘要还在文件里躺着，但已经不在当前这条链上，所以模型完全看不到它。
 
-## 想自己加长期记忆，从哪接入？
+**3. 会话中途同时改了 `AGENTS.md` 和 `SKILL.md`、没跑 `/reload` 就调用，为什么同一次请求里会同时带着旧 `AGENTS.md`、旧正文和新正文？**
+因为两者的刷新方式不同：`AGENTS.md` 和 Skill 清单在会话启动时就读进内存缓存了，不跑 `/reload` 就一直是旧的；但调用 `/skill:name` 或 `read` 每次都会直接去磁盘读最新文件。于是旧正文还留在前面的聊天记录里，新调用又把磁盘上的新正文塞了进来，再加上一直没刷新的旧 `AGENTS.md`，三份内容就同框出现在了一次请求里。
 
-Pi 不做，但留了接口。按一次请求的生命周期，有四个入口：
+**4. 想自己给 Pi 加上长期记忆，该从哪几个扩展接口切入？**
+顺着发请求的生命周期挑四个入口就够了：想在每轮开始前塞进记忆或提示词，接 `before_agent_start`；想在发给模型前改写或裁剪消息，接 `context`；想接管压缩和切分支时怎么写摘要，接 `session_before_compact` 和 `session_before_tree`；想往会话日志里存给插件自己看的私有状态，用 `appendEntry`。
 
-1. **`before_agent_start`**：每轮开始前改提示词的段落，比如从外部记忆库检索相关内容，塞进一个自定义段落。Pi 会自动比较变化，追加更新（<Src {...PI} p="packages/coding-agent/docs/extensions.md" l="615-657" />）。
-2. **`session_before_compact` 和 `agent_end`**：前者接管压缩摘要怎么写，后者在一轮结束后把经验提炼出来存盘（<Src {...PI} p="packages/coding-agent/docs/extensions.md" l="534-552" />）。
-3. **`pi.appendEntry`**：往当前分支存插件自己的状态，切分支、重启都能恢复，不发给模型，不占 token（<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="118-132" />）。
-4. **`sendMessage`**：同样挂在分支上，但会作为消息进入上下文（<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="147-165" />）。
+<details>
+<summary>自己核对源码、复现实验脚本与仍未实测项</summary>
+<div class="d-body">
 
-官方有两个示例可以参考。`todo.ts` 把待办列表存在工具结果里，切分支时顺着当前分支恢复，用 `/tree` 退回去，待办也跟着退回去（<Src {...PI} p="packages/coding-agent/examples/extensions/todo.ts" l="106-133" />）。`handoff.ts` 提供 `/handoff`，把当前分支浓缩成一份交接草稿，你改完再带进新会话（<Src {...PI} p="packages/coding-agent/examples/extensions/handoff.ts" l="160-190" />）。后者用人工确认代替了自动记忆。
+文中所有带行号的引用均固定在 `f0f9478a204cfa8bca49945e9c2b04922e29f7ca`，核对命令：
 
-## 取舍：Pure Agent 选了什么
+```bash title="取出固定提交里的指定行"
+git show f0f9478a204cfa8bca49945e9c2b04922e29f7ca:packages/coding-agent/src/core/session-manager.ts | sed -n '468,512p'
+```
 
-| 问题 | Pi 的做法和代价 | Pure Agent 选了什么 |
-|---|---|---|
-| 规则文件 | 一路扫到文件系统根，不需信任确认；改了要 `/reload` | `AGENTS.md`（没有就读 `CLAUDE.md`）从仓库根拼到当前目录，放在 system prompt 之后，保住前缀缓存 |
-| Skill | 清单缓存、正文现读，同一会话里可能新旧并存 | 只把名字和简介放进提示词，正文按需读；默认不内置任何 Skill |
-| 长期记忆 | 不做，留给扩展 | 可选的 `memory` 工具写 `MEMORY.md`，注入的索引约 2k token 以内，整个会话里不变 |
-| 后台整理 | 没有 | 可选，默认关闭，因为它花的是用户没要求花的 token |
-| 自动改进 | 没有 | 记忆条目可以自动写，有大小上限并提交到 git；Skill 和规则的改动要先在留出的评测集上变好 |
+[下载完整复现脚本](/experiments/pi-skill-lifecycle.mjs)，放到该提交的 Pi 仓库根目录执行（Node 22.23.1；脚本只检查实验自己写入的标记，不受上层目录可能存在的 `AGENTS.md` 影响）：
 
-完整的设计讨论见 [DESIGN.md](https://github.com/pixelieee/pure-agent/blob/main/DESIGN.md) 第 4、14、28 节。
+```sh title="在固定提交的 Pi 仓库根目录运行"
+npm ci --ignore-scripts
+npm run build --workspace packages/schema
+npm pack @earendil-works/pi-ai@1.5.2 --silent
+node -e "require('node:fs').mkdirSync('packages/ai/src/providers/data',{recursive:true})"
+tar -xf earendil-works-pi-ai-1.5.2.tgz -C packages/ai/src/providers/data --strip-components 4 package/dist/providers/data
+node --import ./packages/coding-agent/src/experimental/source-resolver.ts pi-skill-lifecycle.mjs
+```
+
+**仍未单独实测的三项：**
+
+- `/tree` 切回旧分支后的首轮 `system` 同步更新（仅核对源码调用链）；
+- 各服务商适配器的 `supportsMidConvoSystemMessages` 支持矩阵；
+- 真实摘要模型连续压缩后的细节留存率。
+
+</div>
+</details>
+
+### 同系列对照
+
+| Agent | 和 Pi 对照着看什么 |
+|---|---|
+| [Hermes Agent](/notes/hermes-memory-skills/) | 同样保前缀缓存：Hermes 冻结记忆快照 + 后台复盘，Pi 末尾追加 `system` 更新 + 不内置记忆库 |
+| [Codex CLI](/notes/codex-memory-skills/) | 两阶段后台流水线从旧会话提炼全局记忆 vs. Pi 全靠直接改磁盘文件 |
+| [Claude Code](/notes/claude-code-memory-skills/) | 同样有 `CLAUDE.md` 与 Skill，对比中途写自动记忆索引后下一轮读到哪一份 |
+| [OpenCode](/notes/opencode-memory-skills/) | 专用 `skill` 工具 + 缓存正文 + 压缩前截断旧工具输出，与 Pi 现读磁盘的做法刚好相反 |
+| [DeepSeek Harness](/notes/dsh-memory-skills/) | 同样基于只追加事件日志，对比压缩遮盖旧清单后怎样自动重发 Skill 清单 |

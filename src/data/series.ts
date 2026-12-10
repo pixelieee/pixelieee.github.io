@@ -1,115 +1,155 @@
+import { AGENTS } from './agents';
+
 export interface SeriesDef {
   key: string;
   zh: string;
   en: string;
-  /** The column's comparison note first, then one note per agent. */
-  order: string[];
+  /** The note that compares all agents on this part. */
+  compare?: string;
+  /** One note per agent: agent key (see agents.ts) → note id. */
+  agents: Record<string, string>;
 }
 
-// One column per part of an agent. Columns with no published note yet are hidden on the home page.
+// One column per part of an agent. The home page shows them as a matrix of columns × agents.
 export const SERIES: SeriesDef[] = [
   {
     key: 'loop',
     zh: '循环与交互',
     en: 'The loop',
-    order: ['harness-loop-tools'],
+    compare: 'harness-loop-tools',
+    agents: {},
   },
   {
     key: 'tools',
     zh: '工具',
     en: 'Tools',
-    order: [
-      'harness-tools',
-      'claude-code-tools',
-      'codex-tools',
-      'gemini-cli-tools',
-      'opencode-tools',
-      'pi-tools',
-      'oh-my-pi-tools',
-      'kimi-code-tools',
-      'grok-build-tools',
-      'cline-tools',
-      'hermes-tools',
-      'goose-tools',
-      'mini-swe-agent-tools',
-      'antigravity-cli-tools',
-      'copilot-cli-tools',
-      'deepseek-harness-tools',
-      'minimax-code-tools',
-      'zcode-tools',
-      'openhands-tools',
-      'maka-tools',
-      'exo-tools',
-      'alma-tools',
-    ],
+    compare: 'harness-tools',
+    agents: {
+      'claude-code': 'claude-code-tools',
+      'codex': 'codex-tools',
+      'gemini-cli': 'gemini-cli-tools',
+      'opencode': 'opencode-tools',
+      'pi': 'pi-tools',
+      'oh-my-pi': 'oh-my-pi-tools',
+      'kimi-code': 'kimi-code-tools',
+      'grok-build': 'grok-build-tools',
+      'cline': 'cline-tools',
+      'hermes': 'hermes-tools',
+      'goose': 'goose-tools',
+      'mini-swe-agent': 'mini-swe-agent-tools',
+      'antigravity-cli': 'antigravity-cli-tools',
+      'copilot-cli': 'copilot-cli-tools',
+      'deepseek-harness': 'deepseek-harness-tools',
+      'minimax-code': 'minimax-code-tools',
+      'zcode': 'zcode-tools',
+      'openhands': 'openhands-tools',
+      'maka': 'maka-tools',
+      'exo': 'exo-tools',
+      'alma': 'alma-tools',
+    },
   },
   {
     key: 'context',
     zh: '上下文',
     en: 'Context',
-    order: ['harness-context-compaction'],
+    compare: 'harness-context-compaction',
+    agents: {
+      'claude-code': 'claude-code-context',
+      'codex': 'codex-context',
+      'gemini-cli': 'gemini-cli-context',
+      'copilot-cli': 'copilot-cli-context',
+      'antigravity-cli': 'antigravity-cli-context',
+      'opencode': 'opencode-context',
+      'pi': 'pi-context',
+      'oh-my-pi': 'oh-my-pi-context',
+      'hermes': 'hermes-context',
+      'goose': 'goose-context',
+      'cline': 'cline-context',
+      'openhands': 'openhands-context',
+      'kimi-code': 'kimi-code-context',
+      'deepseek-harness': 'deepseek-harness-context',
+      'minimax-code': 'minimax-code-context',
+      'zcode': 'zcode-context',
+      'grok-build': 'grok-build-context',
+      'mini-swe-agent': 'mini-swe-agent-context',
+      'maka': 'maka-context',
+      'exo': 'exo-context',
+      'alma': 'alma-context',
+    },
   },
   {
     key: 'sessions',
     zh: '会话与轨迹',
     en: 'Sessions',
-    order: [],
+    agents: {},
   },
   {
     key: 'permissions',
     zh: '权限与沙箱',
     en: 'Permissions',
-    order: ['harness-permissions-sandbox'],
+    compare: 'harness-permissions-sandbox',
+    agents: {},
   },
   {
     key: 'models',
     zh: '模型接入',
     en: 'Models',
-    order: [],
+    agents: {},
   },
   {
     key: 'memory',
     zh: '记忆与 Skill',
     en: 'Memory & skills',
-    order: [
-      'hermes-memory-skills',
-      'claude-code-memory-skills',
-      'codex-memory-skills',
-      'dsh-memory-skills',
-      'opencode-memory-skills',
-      'pi-memory-skills',
-    ],
+    agents: {
+      'hermes': 'hermes-memory-skills',
+      'claude-code': 'claude-code-memory-skills',
+      'codex': 'codex-memory-skills',
+      'deepseek-harness': 'dsh-memory-skills',
+      'opencode': 'opencode-memory-skills',
+      'pi': 'pi-memory-skills',
+    },
   },
   {
     key: 'extensions',
     zh: '扩展',
     en: 'Extensions',
-    order: ['harness-extensions-mcp'],
+    compare: 'harness-extensions-mcp',
+    agents: {},
   },
   {
     key: 'multi-agent',
     zh: '多 Agent 与后台',
     en: 'Multi-agent',
-    order: ['harness-multi-agent', 'hermes-kanban'],
+    compare: 'harness-multi-agent',
+    agents: {
+      'hermes': 'hermes-kanban',
+    },
   },
   {
     key: 'embedding',
     zh: '嵌入与接口',
     en: 'Embedding',
-    order: ['harness-runtime-compare'],
+    compare: 'harness-runtime-compare',
+    agents: {},
   },
   {
     key: 'evals',
     zh: '评测',
     en: 'Evals',
-    order: [],
+    agents: {},
   },
 ];
 
+/** The column's notes in reading order: the comparison first, then each agent in AGENTS order. */
+export function orderOf(s: SeriesDef): string[] {
+  const perAgent = AGENTS.map((a) => s.agents[a.key]).filter((id): id is string => Boolean(id));
+  return s.compare ? [s.compare, ...perAgent] : perAgent;
+}
+
 export function seriesOf(id: string): SeriesDef | undefined {
-  return SERIES.find((s) => s.order.includes(id));
+  return SERIES.find((s) => orderOf(s).includes(id));
 }
 
 export function canonicalOrder(): string[] {
-  return SERIES.flatMap((s) => s.order);
+  return SERIES.flatMap(orderOf);
 }

@@ -1,0 +1,249 @@
+---
+title: "Codex CLI: Tool Definitions, Command Execution and Output Truncation"
+dek: "Codex lets the model catalog decide the tool set, hands back command output at a deadline instead of killing the process, and drops the middle of long output after two head-and-tail cuts."
+summary: "From the openai/codex source at commit e8bc202: which tools Codex CLI gives the model, how it edits files with patches, how it runs commands, and where their output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "openai/codex @ e8bc202"
+tags:
+  - Tools
+  - File editing
+  - Code mode
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigCodexTools from '../../components/FigCodexTools.astro';
+
+export const CODEX = { repo: 'openai/codex', rev: 'e8bc202b80b2866430bbbc45fae4bceafd507b9f' };
+
+The subject is the OpenAI Codex CLI source at pinned commit `e8bc202`, and the scope is the built-in tools the model can call. The bundled model catalog decides the tool set: 13 of its 14 models can call tools only by writing JavaScript, and the only tools they see directly are `exec` and `wait`. <Src {...CODEX} p="codex-rs/models-manager/models.json" l="20" /> Files can be changed only by writing a patch, whose format is constrained by a Lark grammar and whose context is matched in four passes from strict to loose. <Src {...CODEX} p="codex-rs/core/assets/tools/apply_patch.lark" l="1-19" /> Commands take no timeout parameter: when the wait time runs out, Codex returns the output so far and a `session_id`, and the process keeps running. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="13-96" /> Output passes through two head-and-tail cuts, the model gets about 10,000 tokens by default, and the dropped middle is not written to any file. <Src {...CODEX} p="codex-rs/core/src/tools/context.rs" l="584-591" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | The catalog's `tool_mode` wins, feature flags come second; in code mode other tools are callable only inside `exec` | 13 of the 14 catalog models are `code_mode_only` | <Src {...CODEX} p="codex-rs/core/src/tools/mod.rs" l="81-103" /> |
+| Reading files | No read tool; files are read by running commands through `exec_command`; images go through `view_image` | Reads are bounded by the command output caps | <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="10-67" /> |
+| Editing files | `apply_patch`, a freeform patch constrained by a Lark grammar | Four matching passes; models outside the catalog do not get the tool | <Src {...CODEX} p="codex-rs/apply-patch/src/seek_sequence.rs" l="1-111" /> |
+| Running commands | `exec_command` returns a `session_id` at the deadline; `write_stdin` fetches more output | `yield_time_ms` defaults to 10,000 ms, range 250–30,000 ms; at most 64 processes | <Src {...CODEX} p="codex-rs/core/src/unified_exec/mod.rs" l="69-78" /> |
+| Output truncation | Two head-and-tail cuts, in the process buffer and before the model; nothing spills to a file | 1 MiB per process; 10,000 tokens by default, split evenly between head and tail | <Src {...CODEX} p="codex-rs/utils/string/src/truncate.rs" l="28-54" /> |
+| Search | No search tool; the prompt asks for `rg` in the shell | Bundled ripgrep 16.0.0 | <Src {...CODEX} p="scripts/codex_package/rg" l="1-79" /> |
+| Other tools | `view_image`, `web_search`, `tool_search`, `update_plan` and the MCP resource tools appear under conditions | `web_search` reads only the cache by default; `tool_search` returns 8 tools by default | <Src {...CODEX} p="codex-rs/tools/src/tool_discovery.rs" l="5-6" /> |
+
+## Tool list: the catalog decides, and most models see only exec
+
+The tool mode (`ToolMode`) decides which tools the model sees directly. Codex first reads the model's `tool_mode` from the catalog; if it is unset, it checks the `code_mode_only` and `code_mode` feature flags; if neither is on, the mode is direct. <Src {...CODEX} p="codex-rs/core/src/tools/mod.rs" l="81-92" /> Both flags are under development and off by default. <Src {...CODEX} p="codex-rs/features/src/lib.rs" l="1465-1470" /> <Src {...CODEX} p="codex-rs/features/src/lib.rs" l="1555-1560" /> Whether a model runs in code mode is therefore decided by the bundled catalog.
+
+```rust title="codex-rs/core/src/tools/mod.rs · requested_tool_mode · 81–92"
+pub(crate) fn requested_tool_mode(turn_context: &TurnContext, model_info: &ModelInfo) -> ToolMode {
+    model_info.tool_mode.unwrap_or_else(|| {
+        if turn_context.config.features.enabled(Feature::CodeModeOnly) {
+            ToolMode::CodeModeOnly
+        } else if turn_context.config.features.enabled(Feature::CodeMode) {
+            ToolMode::CodeMode
+        } else {
+            ToolMode::Direct
+        }
+    })
+}
+```
+
+This code shows that the feature flags are only a fallback: `unwrap_or_else` reads them only when `model_info.tool_mode` is empty. For a model whose catalog entry sets `tool_mode`, turning either flag on or off does not change its tool mode.
+
+Code mode (`code_mode_only`) is a way of working in which the model writes a piece of JavaScript and that code calls the other tools. The bundled `models.json` lists 14 models, and 13 of them set `tool_mode` to `code_mode_only`, for example gpt-6.2-sol. <Src {...CODEX} p="codex-rs/models-manager/models.json" l="20" /> Only gpt-5.5 has `tool_mode: null` and runs in direct mode. <Src {...CODEX} p="codex-rs/models-manager/models.json" l="1877" /> Under `code_mode_only`, every tool that can be called from code mode is hidden from the direct list, including `exec_command`, `apply_patch` and `view_image`. <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1067-1090" />
+
+The hidden tools are reached through `exec`. `exec` and `wait` are inserted at the front of the tool registry. <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1278-1283" /> The `exec` description says the code runs as an async module in a fresh V8 isolate, with the other tools on a global `tools` object, for example `tools.exec_command`. <Src {...CODEX} p="codex-rs/code-mode-protocol/src/description.rs" l="30-40" /> The same description says the environment has "no Node, no file system, no network access, no console". The JavaScript itself therefore cannot touch files or the network; it can only go back to Codex's tools through `tools.<name>(…)`.
+
+A freeform tool (`ToolSpec::Freeform`) takes no JSON arguments; a grammar constrains its body instead. `exec` is one, and the first line of its body may be `// @exec: {...}` to set parameters such as `yield_time_ms`. <Src {...CODEX} p="codex-rs/core/src/tools/code_mode/execute_spec.rs" l="6-14" /> The source gives no reason for moving most models to code mode. <Infer lang="en" />One likely benefit is that the model can chain several tool calls in one piece of code and so need fewer conversation turns. The cost is an extra layer when debugging: the tools the model sees and the tools it can call are no longer the same list.
+
+In direct mode (gpt-5.5, for example), the model sees the tools in this table directly:
+
+| Tool | Purpose | When it appears | Source |
+|---|---|---|---|
+| `exec_command` | Runs a command | The `shell_tool` and `unified_exec` flags are on by default | <Src {...CODEX} p="codex-rs/features/src/lib.rs" l="1347-1352" /> |
+| `write_stdin` | Writes to a running command, or fetches more output | Registered together with `exec_command` | <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1444-1479" /> |
+| `apply_patch` | Edits files with a patch | The catalog sets `apply_patch_tool_type` | <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1698-1701" /> |
+| `view_image` | Views a local image | The `view_image` flag is on by default | <Src {...CODEX} p="codex-rs/features/src/lib.rs" l="1323-1328" /> |
+| `web_search` | Searches the web, cache only by default | The model does not use Responses Lite | <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="872-903" /> |
+| MCP resource tools | List and read MCP resources | MCP servers are configured, or the mode is `code_mode_only` | <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1482-1502" /> |
+| `tool_search` | Searches deferred tools | The model supports it and deferred tools exist | <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="516-540" /> |
+| `update_plan` | Records a plan and progress | Off by default; must be enabled in config | <Src {...CODEX} p="codex-rs/core/src/config/mod.rs" l="2946-2952" /> |
+
+Models outside the catalog get fallback metadata. That fallback leaves `apply_patch_tool_type` empty, so these models do not get `apply_patch`. <Src {...CODEX} p="codex-rs/models-manager/src/model_info.rs" l="100-137" /> Their `shell_type` is still unified exec, so they can change files only through shell commands.
+
+## Reading files: no dedicated tool, reads go through the shell
+
+Codex's core tools include no file-read tool. The handlers imported by `spec_plan.rs` include no `read_file`, `list_dir` or `grep_files`. <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="10-67" /> A tool named `read_file` exists only in the `notes` extension namespace and is not a core tool. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/extension_tools.rs" l="118-134" /> The model therefore reads files by running commands through `exec_command`.
+
+Whatever the shell returns is bound by the two cuts described below; the source has no separate limit on lines read or line length. For example, a 200 KB log comes to about 51,000 tokens at 4 bytes per token. <Src {...CODEX} p="codex-rs/utils/string/src/truncate.rs" l="6" /> If the model runs `cat` on the whole file, it sees only about 5,000 tokens from the start and 5,000 from the end.
+
+Images are read with `view_image`, whose only required parameter is `path`. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/view_image_spec.rs" l="16-48" /> It returns the image as a data URL; when the model supports original resolution, `detail` can request `original`. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/view_image_spec.rs" l="50-70" />
+
+## Editing files: a grammar-constrained patch, matched in four passes
+
+`apply_patch` is a freeform tool whose description is a single sentence asking the model to "do not wrap the patch in JSON". <Src {...CODEX} p="codex-rs/core/src/tools/handlers/apply_patch_spec.rs" l="5-28" /> A 19-line Lark grammar defines the patch format: it starts with `*** Begin Patch` and ends with `*** End Patch`. <Src {...CODEX} p="codex-rs/core/assets/tools/apply_patch.lark" l="1-19" /> File headers are `Add File`, `Delete File` or `Update File`, and an update may add a `*** Move to:` line to rename. Change lines start with a space, `+` or `-`, and `@@` lines give context for locating the change.
+
+```text title="A patch that edits src/app.py"
+*** Begin Patch
+*** Update File: src/app.py
+@@ def main():
+-    print("hi")
++    print("hello")
+*** End Patch
+```
+
+Parsing is lenient. The strict-mode switch is hard-coded to `false`; the comment says only gpt-4.1 needs lenient parsing, but leniency applies to every model so that no strictness flag has to be threaded through. <Src {...CODEX} p="codex-rs/apply-patch/src/parser.rs" l="47-53" /> Lenient mode also accepts a patch wrapped in heredoc lines such as `<<EOF`. <Src {...CODEX} p="codex-rs/apply-patch/src/parser.rs" l="227-249" />
+
+To locate context, `seek_sequence` tries four comparisons in turn and moves to the next only when the previous one finds nothing: <Src {...CODEX} p="codex-rs/apply-patch/src/seek_sequence.rs" l="1-111" />
+
+1. exact comparison; <Src {...CODEX} p="codex-rs/apply-patch/src/seek_sequence.rs" l="35-40" />
+2. ignoring trailing whitespace; <Src {...CODEX} p="codex-rs/apply-patch/src/seek_sequence.rs" l="41-53" />
+3. ignoring leading and trailing whitespace; <Src {...CODEX} p="codex-rs/apply-patch/src/seek_sequence.rs" l="54-66" />
+4. trimming, then mapping typographic dashes, curly quotes and special spaces to ASCII. <Src {...CODEX} p="codex-rs/apply-patch/src/seek_sequence.rs" l="68-108" />
+
+```rust title="codex-rs/apply-patch/src/seek_sequence.rs · normalise inside seek_sequence · 77–95"
+fn normalise(s: &str) -> String {
+    s.trim()
+        .chars()
+        .map(|c| match c {
+            // Various dash / hyphen code-points → ASCII '-'
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+            | '\u{2212}' => '-',
+            // Fancy single quotes → '\''
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+            // Fancy double quotes → '"'
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+            // Non-breaking space and other odd spaces → normal space
+            '\u{00A0}' | '\u{2002}' | '\u{2003}' | '\u{2004}' | '\u{2005}' | '\u{2006}'
+            | '\u{2007}' | '\u{2008}' | '\u{2009}' | '\u{200A}' | '\u{202F}' | '\u{205F}'
+            | '\u{3000}' => ' ',
+            other => other,
+        })
+        .collect::<String>()
+}
+```
+
+This code is the complete mapping for the fourth pass. When the file has `“hello”` and the model writes `"hello"`, the first three passes fail and the fourth matches. The ideographic space U+3000 is in the table and becomes a normal space. Full-width CJK punctuation such as the comma "，" and the full stop "。" is not, so if the file has "，" and the model writes ",", all four passes fail.
+
+After a match, only the changed lines are replaced. Context lines keep the file's original text and line endings, and the comment mentions files with mixed endings in particular. <Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="124-153" /> The file is split on LF, CRLF and lone CR, each line keeps its own ending, and inserted lines take the first ending found in the file. <Src {...CODEX} p="codex-rs/apply-patch/src/text_file.rs" l="30-73" /> A last line that had no ending gets one after the edit. <Src {...CODEX} p="codex-rs/apply-patch/src/text_file.rs" l="79-109" />
+
+Two relaxations apply without any error. A chunk that only adds lines and has no old lines is appended at the end of the file, whatever its `@@` context says. <Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="86-89" /> When a match fails and the pattern ends with an empty line, the search is retried without that line. <Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="102-122" /> These correspond to issues [#30946](https://github.com/openai/codex/issues/30946) and [#60876](https://github.com/openai/codex/issues/60876).
+
+Adding, deleting and moving each follow their own rules. `Add File` overwrites an existing file and records the overwritten content. <Src {...CODEX} p="codex-rs/apply-patch/src/lib.rs" l="473-500" /> `Delete File` refuses directories and deletes non-recursively. <Src {...CODEX} p="codex-rs/apply-patch/src/lib.rs" l="501-560" /> An update with `Move to` writes the new content to the destination first and then removes the original. <Src {...CODEX} p="codex-rs/apply-patch/src/lib.rs" l="561-656" /> The core tools include no whole-file write tool, so new files can be created only with `*** Add File`.
+
+Models sometimes run `apply_patch` as a shell command. `exec_command` intercepts such commands and applies the patch inside the Codex process without starting a child process. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs" l="229-267" /> Codex also puts an alias of the same name on PATH: a symlink on Unix and `apply_patch.bat` on Windows. <Src {...CODEX} p="codex-rs/arg0/src/lib.rs" l="341-362" /> Both target the "command not found" failure recorded in issue [#2235](https://github.com/openai/codex/issues/2235).
+
+## Running commands: no timeout, output returns at the wait deadline
+
+Unified exec (`unified_exec`) is how Codex runs commands: each command runs in a process session that can be resumed. When it is on, Codex registers two tools, `exec_command` and `write_stdin`. <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1444-1479" /> Only managed requirements can turn unified exec off. In that case a one-shot `exec_command` is registered with a `timeout_ms` parameter, 10,000 ms by default, and the process is terminated on timeout. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs" l="358-387" />
+
+<FigCodexTools lang="en" />
+
+The top row is the call direction, the bottom row the return direction, and the gold boxes are the two cuts. The parameters of `exec_command` are `cmd`, `workdir`, `tty`, `yield_time_ms`, `max_output_tokens`, `shell` and `login`; none of them is a timeout. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="13-96" /> `yield_time_ms` is how many milliseconds to wait before handing the output so far back to the model, 10,000 ms by default. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/unified_exec.rs" l="114-124" /> The effective value is bounded by the function below.
+
+```rust title="codex-rs/core/src/unified_exec/mod.rs · constants and clamp_yield_time · 69–74, 212–219"
+pub(crate) const MIN_YIELD_TIME_MS: u64 = 250;
+pub(crate) const WINDOWS_INITIAL_EXEC_YIELD_TIME_FLOOR_MS: u64 = 10_000;
+// Minimum yield time for an empty `write_stdin`.
+pub(crate) const MIN_EMPTY_YIELD_TIME_MS: u64 = 5_000;
+pub(crate) const MAX_YIELD_TIME_MS: u64 = 30_000;
+pub(crate) const DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 300_000;
+// ... (omitted: other constants and helpers)
+pub(crate) fn clamp_yield_time(yield_time_ms: u64) -> u64 {
+    let yield_time_ms = if cfg!(windows) {
+        yield_time_ms.max(WINDOWS_INITIAL_EXEC_YIELD_TIME_FLOOR_MS)
+    } else {
+        yield_time_ms
+    };
+    yield_time_ms.clamp(MIN_YIELD_TIME_MS, MAX_YIELD_TIME_MS)
+}
+```
+<Src {...CODEX} p="codex-rs/core/src/unified_exec/mod.rs" l="212-219" />
+
+This code keeps the wait between 250 and 30,000 ms. On Windows the floor is first raised to 10,000 ms, so a model that passes 1,000 ms still waits the full 10 seconds. The constant `DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS` is the default ceiling for the empty polls described next.
+
+When the wait ends and the command is still running, the process is not terminated: `exec_command` returns a `session_id` and the command keeps running in the background. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="80-84" /> The model then calls `write_stdin` with that id to fetch more output; an empty `chars` means wait without writing. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="98-140" /> Such an empty poll waits between 5,000 ms and `background_terminal_max_timeout`, which defaults to 300,000 ms. <Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="1165-1174" /> <Src {...CODEX} p="codex-rs/core/src/config/mod.rs" l="4419-4422" /> For example, the model runs `npm test` and gets the first output and a `session_id` after 10 seconds; each later empty `write_stdin` waits at least 5 seconds and at most 5 minutes.
+
+At most 64 processes are kept at once. <Src {...CODEX} p="codex-rs/core/src/unified_exec/mod.rs" l="78" /> When the table is full, processes are evicted by last use: the 8 most recently used are protected, and among the rest exited processes go first. <Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="1886-1912" /> The text returned to the model starts with a header that lists the chunk id, wall time, exit code or session id, and original token count, followed by `Output:` and the output itself. <Src {...CODEX} p="codex-rs/core/src/tools/context.rs" l="602-626" />
+
+A pseudo-terminal (PTY, `tty`) is a device that makes a program believe it is attached to a real terminal. The tool description says "Runs a command in a PTY", but `tty` defaults to `false`, and the parameter description says "false or omitted uses plain pipes". <Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="13-96" /> <Src {...CODEX} p="codex-rs/core/src/tools/handlers/unified_exec.rs" l="114-124" /> At spawn time `stdin_open` takes the value of `tty`, so without `tty` standard input is closed. <Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="1587-1599" /> Any `write_stdin` input then fails, except Ctrl-C, which is turned into an interrupt. <Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="1147-1163" /> The error tells the model to "rerun exec_command with tty=true". <Src {...CODEX} p="codex-rs/core/src/unified_exec/errors.rs" l="21-24" />
+
+Every process gets a fixed set of environment variables, including `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat`, `GIT_PAGER=cat` and `CODEX_CI=1`. <Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="92-103" /> <Infer lang="en" />Their effect is to keep color codes out of the output and to stop `git log` from waiting in a pager. These variables are layered on top of the environment computed by `shell_environment_policy`. <Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="1611-1631" /> By default that policy inherits every variable and leaves the filter for names containing `KEY`, `SECRET` or `TOKEN` switched off. <Src {...CODEX} p="codex-rs/protocol/src/config_types.rs" l="274-285" /> <Src {...CODEX} p="codex-rs/config/src/shell_environment_policy.rs" l="135-136" />
+
+Commands are started by the user's shell. bash, zsh and sh use `-lc` or `-c`; PowerShell adds `-NoProfile` when it is not a login shell and then `-Command`. <Src {...CODEX} p="codex-rs/core/src/shell.rs" l="24-51" /> On Windows the default shell is PowerShell, and `CODEX_POWERSHELL_PATH` can point to a specific binary. <Src {...CODEX} p="codex-rs/shell-command/src/shell_detect.rs" l="370-376" /> On Windows the `exec_command` description also carries a few safety rules, such as checking the target path before a recursive delete. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="333-338" />
+
+## Output truncation: two head-and-tail cuts, nothing on disk
+
+A head-tail buffer (`HeadTailBuffer`) is a fixed-size buffer that, once full, keeps the start and the latest end and drops the middle. The first cut happens on the process side: each process keeps its pending output and its full transcript in one such buffer each. <Src {...CODEX} p="codex-rs/core/src/unified_exec/process.rs" l="44-57" /> The capacity is 1 MiB, split evenly between head and tail. <Src {...CODEX} p="codex-rs/core/src/unified_exec/mod.rs" l="76" /> <Src {...CODEX} p="codex-rs/utils/head-tail-buffer/src/lib.rs" l="6-19" /> The buffer records only how many bytes it dropped, not what they were.
+
+The second cut happens before the output reaches the model. The limit is the smaller of the `max_output_tokens` argument (10,000 by default) and the model's truncation policy in the catalog. <Src {...CODEX} p="codex-rs/core/src/tools/context.rs" l="584-591" /> All 14 catalog models use a policy of 10,000 tokens, for example gpt-6.2-sol. <Src {...CODEX} p="codex-rs/models-manager/models.json" l="15-18" /> The cut itself is planned by this function.
+
+```rust title="codex-rs/utils/string/src/truncate.rs · plan_token_truncation · 28–40"
+pub fn plan_token_truncation(s: &str, max_tokens: usize) -> Option<TextTruncation> {
+    let max_bytes = approx_bytes_for_tokens(max_tokens);
+    if s.len() <= max_bytes {
+        return None;
+    }
+    let (left_budget, right_budget) = split_budget(max_bytes);
+    let removed = s.floor_char_boundary(left_budget)..s.ceil_char_boundary(s.len() - right_budget);
+    let removed_tokens = approx_tokens_from_byte_count(s.len() - max_bytes);
+    Some(TextTruncation {
+        removed,
+        marker: format!("…{removed_tokens} tokens truncated…"),
+    })
+}
+```
+
+This code converts the token budget to bytes at 4 bytes per token, and `split_budget` gives half to the head and half to the tail. <Src {...CODEX} p="codex-rs/utils/string/src/truncate.rs" l="149-152" /> The removed middle becomes a `…N tokens truncated…` marker, where N is the estimated number of removed tokens. Two lines are then prepended that give the original token count and the total line count. <Src {...CODEX} p="codex-rs/utils/output-truncation/src/lib.rs" l="54-79" />
+
+With the header added, the whole result can still exceed the serialization budget of the history. Codex then shrinks the truncation budget and cuts again; the comment says this keeps already-truncated output from being truncated a second time. <Src {...CODEX} p="codex-rs/core/src/tools/context.rs" l="628-653" /> The source has no code that writes the full output to a file and tells the model the path; the places checked were `core/src/unified_exec/`, `core/src/tools/context.rs` and `utils/output-truncation/`. The dropped middle is therefore gone for the model. <Infer lang="en" />To see it, the model has to rerun the command and narrow the output with `rg`, `sed -n` or similar.
+
+## Search: handed to the bundled rg
+
+Codex has no dedicated file-search tool; search goes through the shell. The fallback default base prompt asks the model to prefer `rg` and `rg --files` for text and files, and to use alternatives only if `rg` is missing. <Src {...CODEX} p="codex-rs/protocol/src/prompts/base_instructions/default.md" l="264" /> Catalog models carry their own prompt templates, and the gpt-5.5 template also asks for `rg` first. <Src {...CODEX} p="codex-rs/models-manager/models.json" l="1929" />
+
+The package bundles ripgrep 16.0.0. A DotSlash manifest (`scripts/codex_package/rg`) records the download URL, size and SHA-256 digest for each macOS, Linux and Windows target. <Src {...CODEX} p="scripts/codex_package/rg" l="1-79" /> At startup `arg0` prepends the package's `codex-path` directory to PATH. <Src {...CODEX} p="codex-rs/arg0/src/lib.rs" l="183-189" /> A login shell can reset PATH at startup, which is why an experimental flag, `login_shell_package_path`, exists and is off by default. <Src {...CODEX} p="codex-rs/features/src/lib.rs" l="1377-1386" />
+
+## Other tools: most depend on a flag or a model capability
+
+Deferred loading (`ToolExposure::Deferred`) means a tool's definition is left out of the request until the model searches for it. When the model supports the search tool, MCP tools that allow deferral are no longer listed directly. <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="371-379" /> `tool_search` searches the metadata of those tools, not files; the client scores them with BM25 and returns 8 by default. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/tool_search_spec.rs" l="16-106" /> <Src {...CODEX} p="codex-rs/tools/src/tool_discovery.rs" l="5-6" /> BM25 is a ranking method that scores documents by how often the query terms occur in them. `tool_search` appears in the list only when deferred tools actually exist. <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="516-540" />
+
+`web_search` is a hosted tool executed by the Responses API server. Its default mode is `Cached`, which maps to `external_web_access=false`: it reads only the cache and does not fetch live pages. <Src {...CODEX} p="codex-rs/protocol/src/config_types.rs" l="384-395" /> <Src {...CODEX} p="codex-rs/core/src/tools/hosted_spec.rs" l="14-46" /> Responses Lite (`use_responses_lite`) is a catalog switch, and the comment says it accepts only client-executed tools. <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="872-903" /> All 13 catalog models other than gpt-5.5 turn it on, so they do not get `web_search`. <Src {...CODEX} p="codex-rs/models-manager/models.json" l="23" /> <Src {...CODEX} p="codex-rs/models-manager/models.json" l="1880" />
+
+The remaining tools have simple conditions. `update_plan` records a plan and progress; it is off by default and must be enabled under `[tools.update_plan]` in the config. <Src {...CODEX} p="codex-rs/core/src/config/mod.rs" l="2946-2952" /> The three MCP resource tools, `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource`, are registered when MCP servers are configured or the mode is `code_mode_only`. <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1482-1502" />
+
+## Design assessment
+
+### What works well
+
+- **The patch format is grammar-constrained.** `apply_patch` and `exec` describe their bodies with a Lark grammar instead of wrapping them in JSON. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/apply_patch_spec.rs" l="5-28" /> <Infer lang="en" />This constrains the patch structure while it is generated, and the model does not have to escape newlines and quotes inside a JSON string.
+- **Untouched lines stay as they were.** Context lines keep their text and line endings, so in a file that mixes CRLF and LF only the changed lines change. <Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="124-153" /> <Src {...CODEX} p="codex-rs/apply-patch/src/text_file.rs" l="79-109" />
+- **Long commands are not killed.** Output comes back at the deadline and the model can keep waiting; when the process table is full, exited processes go first and the 8 most recently used are protected. <Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="1886-1912" />
+- **The output environment is predictable.** `NO_COLOR`, `TERM=dumb` and three `PAGER` variables are always set, so output format does not depend on the user's terminal settings. <Src {...CODEX} p="codex-rs/core/src/unified_exec/process_manager.rs" l="92-103" />
+- **The search binary is pinned.** The bundled ripgrep version and the SHA-256 digest for each platform are written in the manifest. <Src {...CODEX} p="scripts/codex_package/rg" l="1-79" />
+
+### Costs and risks
+
+- **The tool set changes with the model.** The same Codex build shows different tools to gpt-5.5 and gpt-6.2-sol. <Src {...CODEX} p="codex-rs/models-manager/models.json" l="20" /> <Src {...CODEX} p="codex-rs/models-manager/models.json" l="1877" /> Debugging a tool call starts with the model catalog.
+- **Relaxed patch matching does not report errors.** An add-only chunk ignores its `@@` position, is appended at the end, and reports success ([#30946](https://github.com/openai/codex/issues/30946)). <Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="86-89" /> A missing final blank context line raises no error either ([#60876](https://github.com/openai/codex/issues/60876)). <Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="102-122" />
+- **Truncated output cannot be recovered.** Both cuts drop the middle and neither writes it to a file, so the model can only rerun the command. <Src {...CODEX} p="codex-rs/utils/head-tail-buffer/src/lib.rs" l="6-19" />
+- **All environment variables are inherited by default.** Variables named with `TOKEN` or `SECRET` also reach the commands the model runs. <Src {...CODEX} p="codex-rs/protocol/src/config_types.rs" l="274-285" />
+- **Without `tty` there is no interaction.** A command that needs input must be rerun with `tty=true`, and the work already done cannot be reused. <Src {...CODEX} p="codex-rs/core/src/unified_exec/errors.rs" l="21-24" />
+- **Windows has open problems.** Files with mixed CRLF fail to get newlines written ([#9914](https://github.com/openai/codex/issues/9914)), and PowerShell JSON output is sometimes empty or incomplete ([#55356](https://github.com/openai/codex/issues/55356)); both were still open on 2026-12-10.
+
+## Where documentation and implementation disagree
+
+| Topic | Description or comment | What the code does |
+|---|---|---|
+| Whether `exec_command` uses a PTY | Tool description: "Runs a command in a PTY" <Src {...CODEX} p="codex-rs/core/src/tools/handlers/shell_spec.rs" l="76-86" /> | `default_tty()` returns `false`; parameter description: "false or omitted uses plain pipes" <Src {...CODEX} p="codex-rs/core/src/tools/handlers/unified_exec.rs" l="114-124" /> |
+| Fallback for end-of-file chunks | Doc comment on `seek_sequence`: "fall back to searching from `start` if needed" <Src {...CODEX} p="codex-rs/apply-patch/src/seek_sequence.rs" l="1-6" /> | All four passes start at `eof_start.max(start)`; none retries from `start` ([#34041](https://github.com/openai/codex/issues/34041)) <Src {...CODEX} p="codex-rs/apply-patch/src/seek_sequence.rs" l="29-66" /> |
+| How to call `apply_patch` | The default base prompt gives a JSON form, `{"command":["apply_patch", …]}` <Src {...CODEX} p="codex-rs/protocol/src/prompts/base_instructions/default.md" l="132" /> | Tool description: "do not wrap the patch in JSON" <Src {...CODEX} p="codex-rs/core/src/tools/handlers/apply_patch_spec.rs" l="5-28" /> |
+
+The third row affects only models that use the default base prompt. `default.md` is the default value of `BaseInstructions`, while catalog models carry their own prompt templates. <Src {...CODEX} p="codex-rs/protocol/src/models.rs" l="1856-1863" /> <Src {...CODEX} p="codex-rs/models-manager/models.json" l="78" />
+
+## Open questions
+
+1. **Why 13 models use code mode only.** The catalog gives only the `tool_mode` values; `core/src/tools/mod.rs`, `core/src/tools/spec_plan.rs` and `code-mode-protocol/src/description.rs` contain no comment explaining the choice.
+2. **Whether issue #30505 is fixed.** The issue reports that fuzzy matching corrupts the indentation of context lines ([#30505](https://github.com/openai/codex/issues/30505)). At the pinned commit, context lines keep the file's original text, which appears to cover that case. <Src {...CODEX} p="codex-rs/apply-patch/src/file_update.rs" l="124-153" /> The issue was still open on 2026-12-10, and the shallow clone at the pin does not contain a fixing commit to check.

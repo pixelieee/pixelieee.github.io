@@ -1,0 +1,316 @@
+---
+title: "Cline CLI: File Editing, Command Execution and Output Truncation"
+dek: "Cline switches between two file-editing tools by model name, kills a command and its children after 30 seconds, and cuts command output twice so the model sees about 8,000 characters."
+summary: "From the cline/cline source at commit 6e5075d: which tools the Cline CLI gives the model, how it edits files and runs commands, and the two places where output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "cline/cline @ 6e5075d"
+tags:
+  - Tools
+  - File editing
+  - Command line
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigClineTools from '../../components/FigClineTools.astro';
+
+export const CL = { repo: 'cline/cline', rev: '6e5075d51d5a4237f11b058e8500a24b58ab5366' };
+
+The subject is the Cline command-line client `@cline/cli` 3.0.76 (pinned commit `6e5075d`), and the scope is the built-in tools it provides through the SDK package `@cline/core`. <Src {...CL} p="apps/cli/package.json" l="2-4" /> <Src {...CL} p="apps/cli/package.json" l="100" /> The file-editing tool depends on the model name: in act mode, a model ID containing `gpt` or `codex` gets the patch tool `apply_patch`, and every other model gets the exact-replacement tool `editor`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/model-tool-routing.ts" l="60-75" /> Commands time out after 30 seconds by default; the whole process tree is then killed, and the output collected so far is not passed to the model. <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="215-253" /> Command output goes through two head-and-tail cuts: the executor keeps 48,000 characters, and each result is cut again to 8,000 characters when the request is built. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="19-20" /> <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="29" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | Nine built-in tools enabled per mode (act, plan, yolo); act mode switches between `editor` and `apply_patch` by model name | 7 tools in act mode, 4 in yolo mode | <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="25-110" /> |
+| Reading files | `read_files` reads several files per call and pages by line range | At most 2,000 lines and 48,000 characters per read; 2,000 characters per line | <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="42-49" /> |
+| Editing files | `editor` replaces exact, unique text; `apply_patch` matches in four passes and rejects the whole patch if any hunk misses | Similarity threshold 0.66; `editor` text should stay under 6,000 characters | <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="347-431" /> |
+| Running commands | `run_commands` takes several commands and runs them concurrently over pipes; the model cannot set a timeout | 30,000 ms each; on timeout the tree is killed and the output dropped | <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="515-535" /> |
+| Output truncation | A head-and-tail cut in the executor, then another per string when the request is built; built-in tools keep no full copy | 48,000 characters, then 8,000; file reads 50,000 | <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="29-34" /> |
+| Search | `search_codebase` uses the system `rg` if present, otherwise a JavaScript regex scan | `rg`: one match per file, case-insensitive; at most 100 results | <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="183-185" /> |
+| Other tools | Web fetch, questions, skills, submit and sub-agents; oversized MCP results are cached in full | 16 MiB cache; entries unread for 5 turns are evicted | <Src {...CL} p="sdk/packages/core/src/session/services/tool-result-cache.ts" l="5-8" /> |
+
+## Tool list: nine built-in tools, varied by mode and model
+
+There are nine built-in tools: `read_files`, `search_codebase`, `run_commands`, `fetch_web_content`, `apply_patch`, `editor`, `skills`, `ask_question` and `submit_and_exit`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/constants.ts" l="12-22" /> The CLI selects a mode with `--plan`, `--yolo` (`-y`) and `--zen`, and uses act when none is given. <Src {...CL} p="apps/cli/src/commands/program.ts" l="135" /> The SDK distinguishes only plan and yolo; every other mode, zen included, gets the act tool preset. <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="118-128" />
+
+| Mode | Tools enabled | Source |
+|---|---|---|
+| act (default) | Read, search, commands, web fetch, `editor`, skills, questions, plus sub-agent and team tools | <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="25-37" /> |
+| plan | As act but without `editor`; shell commands that edit files are blocked by a hook | <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="39-57" /> |
+| yolo | Only `read_files`, `run_commands`, `editor` and `submit_and_exit` | <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="94-110" /> |
+
+Yolo mode does more than skip approvals; it also shrinks the tool set. It has no search, web fetch, questions or sub-agents, so the model has to search code through `run_commands`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="94-110" /> Unlike act, yolo enables `submit_and_exit`, which lets an unattended run end the task with a summary.
+
+A tool routing rule (`ToolRoutingRule`) enables or disables tools by provider and model ID. When nothing else is configured, the runtime uses the two default rules below. <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/runtime-builder.ts" l="157-163" />
+
+```ts title="sdk/packages/core/src/extensions/tools/model-tool-routing.ts · DEFAULT_MODEL_TOOL_ROUTING_RULES · 60–75"
+export const DEFAULT_MODEL_TOOL_ROUTING_RULES: ToolRoutingRule[] = [
+	{
+		name: "openai-native-use-apply-patch",
+		mode: "act",
+		providerIdIncludes: ["openai-native"],
+		enableTools: ["apply_patch"],
+		disableTools: ["editor"],
+	},
+	{
+		name: "codex-and-gpt-use-apply-patch",
+		mode: "act",
+		modelIdIncludes: ["codex", "gpt"],
+		enableTools: ["apply_patch"],
+		disableTools: ["editor"],
+	},
+];
+```
+
+This code shows that only two things decide the switch to the patch tool: the provider name and the model ID. Matching is a lowercase substring test, so `openai/gpt-oss-120b` called through another provider also gets `apply_patch`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/model-tool-routing.ts" l="77-102" /> Both rules are limited to `mode: "act"`, and a rule whose mode differs from the current one does not apply. In yolo mode, GPT models therefore still use `editor`.
+
+Most tools take a batch of inputs. `read_files` takes a list of files and line ranges, `search_codebase` a list of regexes, and `run_commands` a list of commands. <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="44-63" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="111-157" /> Argument parsing is lenient: a bare string, `file_path` or `filePath` in place of `path`, and `cmd` in place of a command are all normalized to the canonical shape. <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="70-106" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="163-176" />
+
+## Reading files: at most 2,000 lines per read, paged by line number
+
+The `read_files` argument is a `files` array; each entry has a `path` and optional `start_line` and `end_line`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="44-63" /> Each read returns at most 2,000 lines; a line longer than 2,000 characters is cut and marked `[line truncated]`, and the whole read stays under 48,000 characters. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="42-49" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="138-154" /> Lines carry line numbers by default, in the form `  12 | text`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="165-173" />
+
+When a read stops early, a footer gives the line range returned and the total line count, and asks for `start_line` and `end_line` to continue. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="184-192" /> Without a range, at most 50,000 lines are scanned, and beyond that the total is reported as an estimate such as `50000+ lines`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="94-99" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="130-133" /> Reading a 3,000-line log, for example, returns lines 1 to 2,000 with the footer first, and the second read starts at line 2,001.
+
+File size has two limits. Images may not exceed 10,000,000 bytes, and image content is returned only when the model accepts image input. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="57-61" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="248-256" /> Other files are streamed line by line, and a file over 100,000,000 bytes is refused with advice to use `sed`, `grep`, `head` or `tail`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="63" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="271-275" /> Each file read has a 10-second limit, and the whole tool call has 20 seconds. <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="268-283" />
+
+## Editing files: exact replacement or a patch, by model name
+
+### `editor`: exact replacement, which must be unique
+
+`editor` takes `path`, `old_text`, `new_text` and `insert_line`, and one tool covers replacing, creating and inserting. <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="198-233" /> With `insert_line` it inserts before that line; if the file does not exist it creates it from `new_text`; if the file exists and `old_text` is missing, it returns an error that explains how to recover. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="230-267" /> The argument descriptions ask for old and new text under 6,000 characters, but the executor does not enforce that limit. <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="208-220" /> The replacement itself is done by this function.
+
+```ts title="sdk/packages/core/src/extensions/tools/executors/editor.ts · replaceInFile · 169–188"
+	const content = await fs.readFile(filePath, encoding);
+	const eol = detectLineEnding(content);
+	const normalizedOldStr = normalizeLineEndings(oldStr, eol);
+	const normalizedNewStr = normalizeLineEndings(newStr ?? "", eol);
+	const occurrences = countOccurrences(content, normalizedOldStr);
+
+	if (occurrences === 0) {
+		throw new Error(`No replacement performed: text not found in ${filePath}.`);
+	}
+
+	if (occurrences > 1) {
+		throw new Error(
+			`No replacement performed: multiple occurrences of text found in ${filePath}.`,
+		);
+	}
+
+	// Replacer function so "$"-sequences in new_text ($&, $', $`, $$, $n)
+	// are inserted literally instead of being expanded by String.replace.
+	const updated = content.replace(normalizedOldStr, () => normalizedNewStr);
+	await fs.writeFile(filePath, updated, { encoding });
+```
+
+This code shows that `editor` has a single matching pass: it first converts the line endings of the old and new text to the file's own, then counts exact occurrences. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/line-endings.ts" l="31-37" /> A count of 0 or more than 1 is an error; there is no replace-all option and no looser match. A file that contains `\r\n` anywhere is treated as CRLF, so LF text written by the model still matches a CRLF file. The replacer function makes sure sequences such as `$&` and `$1` in `new_text` are written literally.
+
+New files get CRLF on Windows unless the content already contains `\r`; this rule answers issue [#13504](https://github.com/cline/cline/issues/13504). <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/line-endings.ts" l="3-18" /> Reads and writes use UTF-8, and the source has no handling for byte-order marks. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="221-228" /> Relative paths must stay inside the working directory, while absolute paths are accepted as given. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="42-65" /> A successful edit returns a diff whose lines carry `-N:` or `+N:` numbers, with at most 200 removed and added lines in total. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="77-139" />
+
+### `apply_patch`: four passes, and one missed hunk rejects the patch
+
+`apply_patch` has a single argument, `input`, holding a patch that starts with `*** Begin Patch` and ends with `*** End Patch`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="238-253" /> If those markers are missing, the executor strips leading and trailing lines that start with `%%bash`, `apply_patch`, `EOF` or three backticks, then adds the markers. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="79-140" /> Before comparing, both the file and the patch are normalized: NFC, dashes, curly and guillemet quotes and non-breaking spaces mapped to ASCII, and backslashes before quotes removed. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="58-83" />
+
+Context is located in four passes: exact, ignoring trailing whitespace, ignoring leading and trailing whitespace, and finally by edit-distance similarity. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="347-431" /> Similarity is the length of the longer string minus the edit distance, divided by the length of the longer string. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="312-320" /> The fourth pass reads as follows.
+
+```ts title="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts · findCore inside findContext · 404–418"
+		const similarityThreshold = 0.66;
+		for (let i = startIdx; i < lines.length; i++) {
+			const segment = canonicalize(
+				lines.slice(i, i + context.length).join("\n"),
+			);
+			const similarity = calculateSimilarity(segment, canonicalContext);
+			if (similarity >= similarityThreshold) {
+				return [i, 1000, similarity];
+			}
+			if (similarity > bestSimilarity) {
+				bestSimilarity = similarity;
+			}
+		}
+
+		return [-1, 0, bestSimilarity];
+```
+
+This code scans forward from the start position and returns the first position whose similarity reaches 0.66, not the most similar one. For a 100-character context, up to 34 differing characters still count as a match. The 1000 in the return value is the fuzz; the four passes score 0, 1, 100 and 1000. A successful result ends with `Patch applied with fuzz factor N`, so the model can tell whether similarity matching was used. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="415-424" />
+
+When all four passes fail, the parser records a warning for the hunk and skips it. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="237-248" /> The executor, however, does not accept a result with warnings, as the next function shows.
+
+```ts title="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts · computePatchChanges · 379–394"
+	const { encoding = "utf-8", restrictToCwd = true } = options;
+	const normalizedInput = normalizePatchInput(patchText);
+	const loaded = await loadFiles(
+		normalizedInput.lines,
+		cwd,
+		encoding,
+		restrictToCwd,
+	);
+	const parser = new PatchParser(normalizedInput.lines, loaded.files);
+	const { patch, fuzz } = parser.parse();
+	if (patch.warnings && patch.warnings.length > 0) {
+		throw new DiffError(formatSkippedHunkFailure(patch.warnings));
+	}
+
+	return { changes: patchToChanges(patch, loaded), fuzz };
+}
+```
+
+This code checks the warnings before anything is written: if a single hunk was skipped, the whole patch fails, and the error lists the number and context of every unmatched hunk. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="297-314" /> Files are written only after this step, so a rejected patch changes no file. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="404-413" /> A patch that edits three places, one of which does not match, writes none of them.
+
+Adding, deleting and renaming each have rules. `Add File` fails on an existing file instead of overwriting it. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="273-277" /> An update with `Move to` writes the target path first and then deletes the original. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="346-355" /> Patches are computed in LF, and each file is written back with its own line endings. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="247-277" /> <Infer lang="en" />A multi-file patch is written one file at a time, so if a write fails midway, the files already written are not rolled back. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="316-366" />
+
+## Running commands: run together, and the whole tree is killed at 30 s
+
+The `run_commands` argument is a list of command strings, each described as at most 12,000 characters; the model cannot set a timeout. <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="127-157" /> A `{command, args}` entry skips the shell and starts the executable directly. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="1152-1164" /> All commands in one call are started together with `Promise.all`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="194-196" /> The tool description therefore asks the model to batch only independent commands. <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="484-490" /> <Infer lang="en" />If the model puts `npm install` and `npm test` in one call, the tests start before the dependencies are installed.
+
+<FigClineTools lang="en" />
+
+In the figure the top row is the call direction, the bottom row the return direction, the dashed line the timeout path, and the gold box the cut that decides what the model sees. Two timers implement the timeout: the tool layer gives each command 30,000 ms by default, and the whole tool call twice that. <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="515-535" /> The CLI source (`apps/cli/src`) has no code that changes `bashTimeoutMs`. What the model receives after a timeout is decided by this code.
+
+```ts title="sdk/packages/core/src/extensions/tools/definitions.ts · running one command · 216–226, 235–252"
+					const output = await withTimeout(
+						executor(command, cwd, commandContext),
+						timeoutMs,
+						`Command timed out after ${timeoutMs}ms`,
+					);
+					return {
+						query,
+						result: output,
+						success: true,
+					};
+				} catch (error) {
+					// ... (omitted: timeout telemetry)
+					if (
+						error instanceof CommandExitError ||
+						error instanceof CommandTerminationError
+					) {
+						return {
+							query,
+							result: error.output,
+							error: error.message,
+							success: false,
+						};
+					}
+					const msg = formatError(error);
+					return {
+						query,
+						result: "",
+						error: `Command failed: ${msg}`,
+						success: false,
+					};
+```
+
+This code shows that a non-zero exit returns the output with the error, while a timeout does not. The `TimeoutError` thrown by `withTimeout` belongs to neither of the first two error classes, so it falls into the last branch, where `result` is an empty string. <Src {...CL} p="sdk/packages/core/src/extensions/tools/helpers.ts" l="39-60" /> The model sees only `Command failed: Command timed out after 30000ms`, and any build or test output printed so far is dropped.
+
+Meanwhile the executor's own timer, also 30,000 ms, kills the whole process tree. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="1133-1143" /> On Unix the child starts in its own process group, and the timeout sends `SIGKILL` to the whole group; on Windows the executor runs `taskkill /T /F` and kills the child directly if that has not finished within 5 seconds. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="773-817" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="837-843" /> This fixed timeout is the subject of issue [#13246](https://github.com/cline/cline/issues/13246), which is still open.
+
+A pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal. Cline does not use one; it starts the process with three plain pipes, and the environment is the current process's variables plus configured extras. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="733-742" /> Standard input is closed as soon as the optional input is written, so interactive programs cannot be driven. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="1116" /> `bash.ts` sets no `PAGER`-style variables; the tool description only asks for non-interactive commands and flags such as `--no-pager`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="421-423" />
+
+A command can escape the 30-second limit in two ways. The first is up to the model: the tool description asks it to run long commands in the background and redirect their output to a temporary file. <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="490" /> If the shell exits while background children still hold the pipes, the executor waits 1 second and then completes the call with a one-line notice. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="1049-1095" /> The second is started by the host program, which can release a running command from its tool call; the timer is cleared at that point. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/run-command-execution-controller.ts" l="8-43" /> The released command's output goes to a temporary log `cline-command-*/output.log`, capped at 10 MB and kept for 24 hours. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="39-45" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="850-897" />
+
+Commands run through `/bin/bash -c` on Unix and `powershell` on Windows by default. <Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="11-13" /> <Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="409-419" /> PowerShell is started with `-NoProfile` and `-NonInteractive`, the script is sent over UTF-8 standard input, and the command line itself stays ASCII. <Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="365-407" /> The script runs under `$ErrorActionPreference='Stop'` and stops at the first error. Nested `powershell -Command` wrappers are unwrapped layer by layer so that `$` is not expanded twice, which addresses issue [#13284](https://github.com/cline/cline/issues/13284). <Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="338-364" />
+
+## Output truncation: two cuts leave 8,000 characters
+
+The first cut happens in the executor. stdout and stderr each have a collector that keeps the first half verbatim and rolls the second half so the latest output survives; memory use is therefore bounded. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="453-506" /> When the command ends, the combined output goes to the following function.
+
+```ts title="sdk/packages/core/src/extensions/tools/executors/output-limits.ts · truncateCommandOutput · 20–40"
+export const MAX_COMMAND_OUTPUT_CHARS = 48_000;
+
+export function truncateCommandOutput(
+	text: string,
+	options: { maxChars?: number; totalChars?: number } = {},
+): string {
+	const maxChars = options.maxChars ?? MAX_COMMAND_OUTPUT_CHARS;
+	const totalChars = options.totalChars ?? text.length;
+	if (text.length <= maxChars && totalChars <= maxChars) {
+		return text;
+	}
+
+	const headLimit = Math.ceil(maxChars / 2);
+	const tailLimit = Math.max(1, maxChars - headLimit);
+	return (
+		`${text.slice(0, headLimit)}\n` +
+		`[... output truncated: ${totalChars} chars total. ` +
+		"Refine the command (grep, head, tail) to view the elided middle ...]\n" +
+		text.slice(-tailLimit)
+	);
+}
+```
+
+This code counts characters, keeps 24,000 at the start and 24,000 at the end, and inserts between them a notice with the original length and how to narrow the output. Search results are cut the same way, at 48,000 characters per query. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="509-521" />
+
+The second cut happens when the request is built. The message builder (`MessageBuilder`) is the component that turns the session record into request messages before every request. <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="1306-1320" /> Its default caps are these.
+
+```ts title="sdk/packages/core/src/session/services/message-builder.ts · default caps · 29–34"
+export const DEFAULT_MAX_TOOL_RESULT_CHARS = 8_000;
+// File content (user attachments and read-tool results) gets a looser cap:
+// the read tools already bound a window at ~48k characters and tell the
+// model exactly which lines it received, so the tool-result cap would cut
+// a window the model was just told it has in full.
+export const DEFAULT_MAX_FILE_CONTENT_CHARS = 50_000;
+```
+
+This code sets two caps: 50,000 characters for file reads and 8,000 for every other tool result. <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="173-181" /> Truncation is on by default for every tool result; for structured results such as `run_commands`, each string field is cut separately, which means each command's output. <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="318-324" /> <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="1154-1191" /> The cut keeps head and tail and splits what remains after the marker `...[truncated N chars]...` evenly between them. <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="1619-1641" /> The environment variable `CLINE_MESSAGE_BUILDER_MAX_TOOL_RESULT_CHARS` changes the cap. <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="48-52" />
+
+An example shows how the two cuts combine. A command prints 100,000 characters, and the executor keeps 24,000 at each end with the notice in between. When the request is built, those roughly 48,000 characters are cut again to about 3,980 at each end. The executor's notice sits near character 24,000, inside the part removed by the second cut, so the model sees only `...[truncated N chars]...`. The session record holds the roughly 48,000-character version, but built-in tools have no way to read it back, so the removed part can only be recovered by running the command again (see "Other tools" below).
+
+## Search: system rg first, one match per file
+
+`search_codebase` takes a list of regexes. The executor first runs `rg --version` to see whether ripgrep is installed and caches the answer for the process. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="138-172" /> The CLI does not ship ripgrep: `apps/cli/package.json` has no such dependency, and only the VS Code app has a ripgrep download script. <Src {...CL} p="apps/vscode/package.json" l="356" /> With `rg` available, it is called with the arguments below and given at most 5,000 ms. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="174-192" />
+
+```ts title="sdk/packages/core/src/extensions/tools/executors/search.ts · searchWithRipgrep · 183–185"
+		const child = spawn(
+			"rg",
+			["--json", `--context=${contextLines}`, "--max-count=1", "-i", query],
+```
+
+In this code, `--max-count=1` returns only the first match in each file, and `-i` makes matching case-insensitive. Two lines of context are included on each side by default, and results stop at 100. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="332-341" /> <Infer lang="en" />When looking for every call of a function, the second and later calls in the same file are missing from the results.
+
+Without `rg`, or when `rg` times out and returns nothing, the executor scans a file index with a JavaScript regex, filtered by extension and excluded directories. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="357-425" /> This path uses the `gim` flags and returns every match on every line, without the one-per-file limit. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="434-470" /> The same query therefore returns a different number of results on machines with and without `rg`. The default tools include no directory-listing or glob tool; listing files goes through `run_commands`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="421-423" />
+
+## Other tools: oversized MCP results can be read back from a cache
+
+The tool result cache (`ToolResultCache`) is session memory that holds the full text of oversized tool results. Only tools that declare `resultPolicy: "cache-oversized"` use it, MCP tools for example; the built-in read, search and command tools do not declare it. <Src {...CL} p="sdk/packages/core/src/extensions/mcp/tools.ts" l="29-31" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="1205-1222" /> When such a result exceeds 8,000 characters, the model receives the truncated text and a `cline://cache/…` address, and is told that only `read_files` can read it. <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="279-298" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="218-230" /> The cache holds 16 MiB in total, evicts the oldest entries when full, and also drops entries not read for 5 turns. <Src {...CL} p="sdk/packages/core/src/session/services/tool-result-cache.ts" l="5-8" /> <Src {...CL} p="sdk/packages/core/src/session/services/tool-result-cache.ts" l="75-84" />
+
+The remaining tools are simpler:
+
+- `fetch_web_content` takes a list of URLs, each with a question; by default it waits 30 seconds and accepts at most 5,000,000 bytes, and returns the first 50,000 characters of the page followed by a `Prompt: …` line. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/web-fetch.ts" l="101-108" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/web-fetch.ts" l="227-244" />
+- `ask_question` requires 2 to 5 options; `submit_and_exit` takes a summary of at least 10 characters and a "verified" boolean. <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="270-298" />
+- Sub-agents are created with `spawn_agent`, and team tools such as `team_spawn_teammate`, `team_run_task` and `team_send_message` exist alongside it. <Src {...CL} p="sdk/packages/core/src/extensions/tools/team/spawn-agent-tool.ts" l="121" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/team/team-tools.ts" l="305" />
+- In plan mode, the CLI's interactive session adds `switch_to_act_mode`, which ends the current run and continues in a rebuilt act session. <Src {...CL} p="apps/cli/src/runtime/interactive/mode.ts" l="31-62" />
+
+## Design assessment
+
+### What works well
+
+- **A patch applies in full or not at all.** If any hunk misses, the whole patch is rejected, and writing happens only after that check. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="387-393" /> When fuzzy matching was used, the result says so with the fuzz factor. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="415-424" />
+- **Exact replacement handles line endings and `$`.** Old and new text are converted to the file's line endings, and the replacer function does not expand `$` sequences. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="169-187" />
+- **A timeout cleans up the whole process tree.** Unix kills the process group and Windows uses `taskkill /T`, so background children are not left behind. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="773-817" />
+- **Output collection uses bounded memory.** A fixed head and a rolling tail keep memory near 48,000 characters however long the output is. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="453-506" />
+- **PowerShell calls avoid code-page problems.** The script travels over UTF-8 standard input, and nested `-Command` wrappers are unwrapped. <Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="338-407" />
+
+### Costs and risks
+
+- **Two edit semantics switched by model name.** Moving the same task to a model whose ID contains `gpt` changes matching from unique exact match to four progressively looser passes. <Src {...CL} p="sdk/packages/core/src/extensions/tools/model-tool-routing.ts" l="60-102" />
+- **Similarity matching takes the first hit.** The fourth pass returns the first position that reaches 0.66, so a near-duplicate block can be edited instead of the intended one. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="404-412" />
+- **A timeout drops the output so far.** The 30-second limit is fixed, the model cannot change it, and a timed-out result has an empty `result`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="246-252" /> A user reported GPT-5.5 sending an unsupported `timeout` field to `run_commands` ([#10743](https://github.com/cline/cline/issues/10743), open).
+- **The model sees far less command output than the description says.** Each command's output ends up at about 8,000 characters, the executor's notice is lost in the second cut, and built-in tools have no read-back address. <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="29" />
+- **Search results depend on the environment.** Whether `rg` is installed decides between one match per file and every match. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="183-185" />
+- **Absolute paths ignore the working directory.** Both `editor` and `apply_patch` accept absolute paths as given. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="59-77" /> <Infer lang="en" />A model that writes an absolute path can edit files outside the project.
+- **Windows and plan mode still have open issues.** Mangled PowerShell quoting once made `rmdir /s /q` run against a drive root ([#14864](https://github.com/cline/cline/issues/14864)); after the SDK migration, plan mode does not respect edit permissions ([#13140](https://github.com/cline/cline/issues/13140)). Both were still open when checked on 2026-12-10.
+
+## Where documentation and implementation disagree
+
+| Topic | Description or comment | What the code does |
+|---|---|---|
+| Command output cap | `run_commands` description: "Output beyond ~48k characters is middle-truncated" <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="489" /> | When the request is built, each command's output is cut to 8,000 characters <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="318-324" /> |
+| Search output cap | `search_codebase` description: "Output beyond ~48k characters per query is middle-truncated" <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="373-377" /> | As above; every tool result other than file reads is cut at 8,000 characters <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="1123-1128" /> |
+| Whether the notice survives | `output-limits.ts` comment: "keeping the notices at the edges means the recovery guidance survives that cut too" <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="10-16" /> | The command and search notices sit between the head and the tail; the second cut keeps about 3,980 characters at each end and removes the notice <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="32-39" /> |
+
+## Open questions
+
+1. **Whether the CLI can let a command keep running.** The executor and the runtime host implement the release mechanism, but searching `apps/cli/src` for `proceedWhileRunning` and `proceed` finds no entry point that triggers it. <Src {...CL} p="sdk/packages/core/src/runtime/host/local-runtime-host.ts" l="1456-1462" />
+2. **Why the tool descriptions still say 48,000 characters.** The `output-limits.ts` comment acknowledges that the request-time cap is tighter for command and search output, but neither `definitions.ts` nor `message-builder.ts` explains why the descriptions were not updated. <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="10-16" />

@@ -1,11 +1,11 @@
 ---
-title: "你今天纠正了 Hermes 一次，它下次还记得吗？"
-titleEn: "You Corrected Hermes Today. Will It Remember Next Time?"
-dek: "一条经验在 Hermes 里会落进记忆、Skill 或会话历史。落在哪里，决定了它什么时候、以什么方式再回到模型眼前。"
-summary: "顺着 Hermes 的源码追踪一条经验：谁把它记下来，存在哪里，下一次在什么时刻被模型看到，以及什么时候会被清理掉。"
-summaryEn: "Following one lesson through Hermes's source code: who writes it down, where it lives, when the model sees it again, and when it gets cleaned up."
+title: "Hermes Agent：记忆、Skill 与跨会话演进"
+titleEn: "Hermes Agent: Memory, Skills and Cross-Session Evolution"
+dek: "三类存储、三条写入路径，以及把它们串在一起的一条约束：不要弄脏前缀缓存。"
+summary: "Hermes 的记忆、会话历史和 Skill 分别怎样存储、由谁写入、什么时候被读到。"
+summaryEn: "How Hermes stores its memory, session history and skills, who writes to them, and when they are read."
 date: "2026-11-16"
-updated: "2026-12-10"
+updated: "2026-11-19"
 topic: "Agent 工程"
 status: "published"
 pinned: "hermes-agent @ bf0203a"
@@ -14,250 +14,672 @@ tags:
   - Skill
 ---
 import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
+import FigArch from '../../components/FigArch.astro';
+import FigReview from '../../components/FigReview.astro';
+import FigCurator from '../../components/FigCurator.astro';
+import Journey from '../../components/Journey.astro';
 
-**先说结论：** 记得，但要看它被存在哪里。不管做什么都成立的事实进记忆文件，**下一次会话**开头整份放进提示词；只对某类任务有用的做法进 Skill，平时只露出名字，**做到那类任务时**才打开；很快会过时的东西哪里都不进，留在会话历史里，**搜了才找得回来**。模型当场忘了存，回答完之后还有一个后台 Agent 回头补记。
+**一句话结论：** Hermes 把经验拆进「每轮注入的极小记忆文件、按需检索的会话历史库、按需加载的 Skill」三类存储，靠前台自主写入、回合后后台复盘和 curator 定期归档来持续更新与清理，而整套设计最核心的约束只有一条：**不要弄脏 system prompt 的前缀缓存。**
 
-这篇按一条经验的一生往下走：
+读完这篇，你应该能回答六个问题：
 
-- 它会被存到哪里；
-- 写进记忆以后，什么时候真正被看到；
-- 记忆为什么这么小，Skill 为什么可以很长，什么都没存的还能不能找回；
-- 模型忘了存，后台怎么补，又被限制了什么；
-- 不用的 Skill 会怎样，谁和谁共享这些存储；
-- 最后是 Pure Agent 的选择。
+1. 一条事实写进记忆之后，**什么时候**、**被谁**看到？
+2. 后台复盘**什么时候**触发，为什么记忆和 Skill 的触发时机不一样？
+3. 后台 Agent **能改什么、不能改什么**，改不了的去了哪里？
+4. Skill 怎样从创建走到归档，**restore 之后为什么可能马上又被归档**？
+5. 同一台机器上的 profile、项目和子 Agent 之间，**谁和谁共享**这些存储？
+6. 前台会话**什么时候自己总结记忆和 Skill**，驱动它的原版 prompt 是什么、是常驻还是动态注入？
 
-## 一条经验会被存到哪里？
+## 全景
 
-Hermes 有三个地方放经验：
+<FigArch />
 
-| | 记忆文件 | Skill | 会话历史 |
+三类存储的差异决定了后面所有机制的形状：
+
+| | 记忆文件 | 会话历史 | Skill |
 |---|---|---|---|
-| 文件 | `MEMORY.md`、`USER.md` | `skills/<名字>/SKILL.md` | `state.db` |
-| 存什么 | 每次会话都成立的事实 | 某类任务的做法 | 每一条消息 |
-| 模型怎么看到 | 整份放进 system prompt | 清单在提示词里，正文按需读 | 调用 `session_search` 去搜 |
+| 位置 | `memories/MEMORY.md`、`USER.md` | `state.db` 的 `messages` 表 | `skills/<name>/SKILL.md` |
+| 存什么 | 跨任务都成立的稳定事实 | 每一条消息，含工具调用与结果 | 某类任务的可复用做法 |
+| 怎样进入模型 | 加载时全量取快照（仅去重与安全遮盖），注入 system prompt | 恢复会话时读取历史，模型可用 `session_search` 主动检索 | 清单进 system prompt，中途增删会在下一轮用户消息末尾通知，正文按需读 |
+| 大小限制 | 默认 2200 / 1375 字符（约 800 / 500 token），可配置 | 库内全量保存，检索返回时按模式截短单条长消息（1200 / 2000 / 4000 字符） | 无固定字符上限，正文按需读取，由 curator 定期归档久未使用的受管 Skill |
+| 谁来写 | 前台模型、后台复盘 | 运行时自动写入 | 前台模型、后台复盘、curator |
 
-存到哪里，由模型自己判断。Hermes 在三处提示词里写了同一条分流规则：`memory` 工具的说明、system prompt 里的常驻指引、后台复盘的提示词（<Src p="tools/memory_tool.py" l="375-398" />、<Src p="agent/prompt_builder.py" l="192-230" />）。
+这张表里最重要的一行是「怎样进入模型」。`MEMORY.md` 和 `USER.md` 会在每轮对话全量发给模型，所以体积必须很小；往期会话历史存在 `state.db` 里，开新对话时不会自动塞进上下文，只有模型主动调用 `session_search` 检索（或你手动恢复某条旧会话）时才去读，所以可以放心全量留存；Skill 介于两者之间，平时只有名字和一句描述常驻在 system prompt 里，正文内容由 Agent 按需读取。后面关于「什么该存在哪里」的规则，都从这一点推出来。
 
-<Flow
-  label="一条经验在 Hermes 里的去向"
-  maxWidth={520}
-  nodes={[
-    { id: 'a', label: '学到一件事' },
-    { id: 'q1', label: '每次会话都成立？' },
-    { id: 'm', label: '记忆文件', sub: '每轮整份进提示词', kind: 'key' },
-    { id: 'q2', label: '某类任务能复用？' },
-    { id: 's', label: 'Skill', sub: '清单常驻，正文按需读', kind: 'key' },
-    { id: 'h', label: '只留在会话历史', sub: '搜了才找得回' },
-  ]}
-  edges={[
-    { from: 'a', to: 'q1' },
-    { from: 'q1', to: 'm', label: '是' },
-    { from: 'q1', to: 'q2', label: '否' },
-    { from: 'q2', to: 's', label: '是' },
-    { from: 'q2', to: 'h', label: '否' },
-  ]}
-  caption="门槛最高的是记忆：只有和任务无关、每次都成立的事实才进去。"
-/>
+## 一条约束：不要弄脏前缀缓存
 
-常驻指引的原文是这样排优先级的：
+Hermes 把 system prompt 分成三档，按「重建时变化的可能性」从低到高排列：stable（身份、指引）、context（项目上下文）、volatile（Skill 目录、记忆、时间戳）。记忆被放在最后一档：
 
-> Skills come first … Memory is the narrow exception for facts that apply to EVERY session regardless of task
+<CodeTr>
 
-意思是：先想 Skill。只有用户是谁、环境什么样、长期约定这类「不管做什么任务都成立」的事实，才进记忆。理由写在工具说明里：记忆**每一轮都会整份发给模型**，所以必须小；Skill 只在相关时才加载（<Src p="tools/memory_tool.py" l="376-377" />）。
+```python title="agent/system_prompt.py · 782–785"
+# ── Volatile tier (most likely to differ on a rebuild; kept last so the stable prefix stays reusable) ──
+# Skills are runtime-mutable, so the index leads the volatile band: on a longest-prefix
+# backend an unchanged index stays inside the reused prefix; a changed one re-prefills from here.
+volatile_parts: list[str] = [skills_prompt, *_memory_parts(agent)]
+```
 
-所以，你纠正了它写 TypeScript 的方式，这条纠正进的是 Skill，不是 `USER.md`：它只在写 TypeScript 时有用。同一件事也不该两处都写，那样两个地方都会更快写满。
+<div slot="tr">
 
-指引还要求记忆写成陈述句，不写成命令。「用户偏好简短回答」可以，「永远简短回答」不行。原因是命令句在以后的会话里会被当成指令重读，可能盖过用户当下的要求（<Src p="agent/prompt_builder.py" l="192-230" />）。
+```python title="agent/system_prompt.py · 782–785"
+# ── Volatile 档（重建时最可能变化；放在最后，让 stable 前缀保持可复用）──
+# Skill 在运行时可变，所以目录排在 volatile 段最前面：在按最长前缀复用的后端上，
+# 目录没变就仍落在复用的前缀里；目录变了，就从这里开始重新预填充。
+volatile_parts: list[str] = [skills_prompt, *_memory_parts(agent)]
+```
 
-## 写进记忆以后，这一轮为什么还看不到？
+</div>
+</CodeTr>
+<Src p="agent/system_prompt.py" l="736-799" />
 
-因为 system prompt 在会话开始时就定下来了，中途不改。
+进入 system prompt 的 memory 文本是**加载时冻结的快照**。会话中途写入会更新磁盘文件和 `MemoryStore` 的实时条目：
 
-这是为了**前缀缓存**。模型服务商会缓存请求的开头：这次请求的开头和上次一字不差，这一段就不用重新计算，又快又便宜；开头改了一个字，从那里往后都要重算。一次会话里每轮请求都以同一段 system prompt 开头，只要它不变，每轮都能命中缓存。
+<CodeTr>
 
-Hermes 为此把 system prompt 分成三档：身份和指引这类最不会变的放最前面，项目上下文居中，Skill 清单和记忆这类可能变的放最后（<Src p="agent/system_prompt.py" l="736-799" />）。放进去的记忆是加载时拍下的快照，源码注释写明：会话中途的写入不会改动它，以此保住前缀缓存（<Src p="tools/memory_tool_store.py" l="618-621" />）。
+```python title="tools/memory_tool_store.py · 618–621"
+def format_for_system_prompt(self, target: str) -> Optional[str]:
+    """Frozen load-time snapshot (NOT live state — mid-session writes don't touch
+    it, preserving the prefix cache); None if empty."""
+    return self._system_prompt_snapshot.get(target, "") or None
+```
 
-那么，一条记忆写下之后：
+<div slot="tr">
 
-- **写入那一刻**，磁盘文件已经改了，工具结果告诉模型写成功了；
-- **同一会话里**，只有提示词重建时才从磁盘重读。会触发重建的有：上下文压缩之后、CLI 里用 `/new`、`/resume`、`/branch` 切换会话、回退历史（<Src p="agent/system_prompt.py" l="814-832" />、<Src p="agent/conversation_compression.py" l="3096" />）；
-- **新会话**启动时读入。
+```python title="tools/memory_tool_store.py · 618–621"
+def format_for_system_prompt(self, target: str) -> Optional[str]:
+    """加载时冻结的快照（不是实时状态——会话中途的写入不会改动它，
+    以此保住前缀缓存）；为空时返回 None。"""
+    return self._system_prompt_snapshot.get(target, "") or None
+```
 
-Skill 走的是另一条路。新增或删掉一个 Skill，Hermes 不改 system prompt，而是每轮对比提示词里的清单和磁盘上的现状，把差别写成一条通知，附在下一条用户消息的末尾（<Src p="agent/skills_index_delta.py" l="1-13" />、<Src p="agent/turn_context.py" l="864-868" />）。通知在缓存的开头之后，不会打破缓存。哪怕是另一个进程装的 Skill，当前会话下一轮也能知道。记忆不走这条通道。
+</div>
+</CodeTr>
+<Src p="tools/memory_tool_store.py" l="618-621" />
 
-<Flow
-  label="写入之后，模型什么时候看到"
-  groups={[{ id: 'm', label: '记忆' }, { id: 's', label: 'Skill' }]}
-  nodes={[
-    { id: 'm1', group: 'm', label: '模型写入记忆', sub: '磁盘文件立刻改变' },
-    { id: 'm2', group: 'm', label: '本轮提示词不变', sub: '保住前缀缓存', kind: 'key' },
-    { id: 'm3', group: 'm', label: '重建时从磁盘重读', sub: '压缩 · 切换会话 · 新会话', kind: 'end' },
-    { id: 's1', group: 's', label: '新增一个 Skill', sub: '哪个进程装的都行' },
-    { id: 's2', group: 's', label: '下条用户消息末尾', sub: '附一条增删通知', kind: 'key' },
-    { id: 's3', group: 's', label: '模型按需读正文', sub: '用 skill_view', kind: 'end' },
-  ]}
-  edges={[
-    { from: 'm1', to: 'm2' }, { from: 'm2', to: 'm3' },
-    { from: 's1', to: 's2' }, { from: 's2', to: 's3' },
-  ]}
-  caption="两条路都不碰 system prompt 的开头：记忆等重建，Skill 走消息末尾的通知。"
-/>
+「保住前缀缓存」这个目标在代码里至少出现了五次，每次都有注释写明理由：
 
-这带来两个后果。
+- **记忆冻结**：会话中途写入不改 prompt，上面已经看到。
+- **记忆排在最后**：让前面的 stable 部分成为可复用的最长前缀。
+- **同模型复盘继承父会话的缓存前缀和工具列表**。注释引用的是一次 Sonnet 4.5 的端到端测量，成本约降 26%。 <Src p="agent/background_review.py" l="1005-1018" />
+- **后台只在派发时限制工具**，发给模型的工具列表与父会话保持一致。<Src p="agent/background_review.py" l="1088-1092" />
+- **记忆在提示词失效时重读**：在固定提交 `bf0203a` 里，除新会话启动初始化外，只有**上下文压缩之后**、**CLI 切换/新建/恢复/分支会话（`/new`、`/resume`、`/branch`）**以及**回退历史并要求重建提示词**这几类入口会调用 `invalidate_system_prompt()` 从磁盘重读记忆。<Src p="agent/system_prompt.py" l="814-832" /> <Src p="agent/conversation_compression.py" l="3096" /> <Src p="hermes_cli/cli_session_switch.py" l="22-37" /> <Src p="hermes_cli/cli_session_mixin.py" l="629-630" /> <Src p="hermes_cli/cli_session_mixin.py" l="759-768" />
 
-**文档说得比代码保守。** 官方文档说，中途写入的记忆「要到下一次会话开始才会出现在 system prompt 里」（<Src p="website/docs/user-guide/features/memory.md" l="57" />）。实际上压缩和切换会话时就会重读。
+这条线能解释为什么写入记忆不会马上改变 system prompt。Skill 增删则走了另一条不破坏缓存的路径：每轮对比冻结清单与磁盘上的当前 Skill，把新增或移除的通知附在下一轮用户消息末尾（内置记忆 `MEMORY.md` / `USER.md` 不走这条通道），前面的 system prompt 前缀仍可复用。 <Src p="agent/skills_index_delta.py" l="1-13" /> <Src p="agent/turn_context.py" l="864-868" />
 
-**同时开着的两个会话，可能看到不同的记忆。** 同一个 profile 下的会话共用磁盘上的文件。一个会话写了记忆，另一个在自己重建提示词之前，一直按旧快照回答。
+## 记忆文件：小、冻结、可审计
 
-## 记忆为什么只给两千来个字符？
+### 格式、大小限制与安全扫描
 
-因为它每一轮都在。`MEMORY.md` 记环境和约定，上限 2200 字符；`USER.md` 记用户，上限 1375 字符。配置注释折算成大约 800 和 500 token（<Src p="tools/memory_tool_store.py" l="186" />、<Src p="cli-config.yaml.example" l="1034-1035" />）。<Infer /> 预算卡得这么紧，也逼着模型把长步骤放进 Skill、把细节留在会话历史里，`MEMORY.md` 才不会越滚越大。
+`MEMORY.md` 和 `USER.md` 都是纯文本文件，里面按顺序存着一条条**记忆条目（entry）**，条目之间用**独占一行的 `§`**（源码分隔常量为 `"\n§\n"`）隔开。因为分隔符要求 `§` 必须单独占一整行，所以单条记忆可以自由跨多行，写在句子里的 `§`（比如「见 §3.2」）也只当普通文字，不会被误拆成两条：<Src p="tools/memory_tool_store.py" l="25" /> <Src p="tools/memory_tool_store.py" l="665-667" />
 
-文件本身是纯文本，一条记忆一段，条目之间用独占一行的 `§` 隔开（<Src p="tools/memory_tool_store.py" l="25" />）：
-
-```text title="MEMORY.md 里的两条记忆"
+```text title="MEMORY.md 在磁盘上的实际格式（两条记忆条目示例）"
 这个仓库使用 pnpm，不要运行 npm install。
 §
 发布前需值班人确认（详见规范 §3.2）。
+单条记忆允许换行写多行。
 ```
 
-因为 `§` 必须单独占一行，句子里的「§3.2」不会把一条记忆拆成两条。
+`MEMORY.md` 记环境与约定，上限 2200 字符（官方配置注释约 800 token）；`USER.md` 记用户资料，上限 1375 字符（约 500 token）。<Src p="tools/memory_tool_store.py" l="186" /> <Src p="agent/agent_init.py" l="1336-1337" /> <Src p="cli-config.yaml.example" l="1034-1035" /> 之所以把两份文件合计压在约 1300 token 这么小的上限里，工具描述里的直接理由是记忆**每轮都会全量注入 system prompt**，必须保持高信噪比。<Src p="tools/memory_tool.py" l="376-377" /> <Infer />更深一层，用硬预算把记忆卡小，也是在结构上倒逼模型把长步骤和任务级经验分流进按需加载的 Skill、把细节留在会话历史里，避免 `MEMORY.md` 越滚越大。
 
-模型用 `memory` 工具改它，只有三种操作：`add` 追加一条，`patch` 改掉某条里的一段文字，`remove` 删掉一整条（<Src p="tools/memory_tool.py" l="399-436" />）。有几处细节是为模型设计的：
+两条保护措施体现了同一种态度：**出了问题要让人看得见，而不是悄悄处理掉。**
 
-- **写满了，可以一次做完「先删后加」。** 多个操作放进一次调用的 `operations` 数组，原子执行，字符上限只按整批做完后的结果检查。单独 `add` 超限时，报错会顺带返回现有的全部条目，方便模型下一轮对照着合并（<Src p="tools/memory_tool_store.py" l="322-336" />、<Src p="tools/memory_tool_store.py" l="578-598" />）。
-- **写成功时故意不返回条目列表。** 注释的理由是：把全部条目递回去，会诱导模型「再找点东西改」（<Src p="tools/memory_tool_store.py" l="623-636" />）。
-- **两个会话同时写不会互相覆盖。** 写入时先加文件锁，在锁里重新读一遍磁盘，再写临时文件、原子替换（<Src p="tools/memory_tool_store.py" l="338-367" />）。
+- 文件被手工改到超限时，加载**不截断**，只告警，并禁止继续添加，直到回到上限以内。<Src p="tools/memory_tool_store.py" l="246-252" />
+- 每条 `entry` 在**写入时**和**加载时**都会过一遍本地威胁扫描（`tools/threat_patterns.py`，`scope="strict"`，不调模型）：先拦截文本中隐藏的不可见 Unicode 字符（如零宽空格、文本方向控制符），再用正则匹配提示词注入、凭据/上下文外泄、SSH 后门、篡改 `AGENTS.md`/配置及硬编码密钥。写入时命中直接拒绝；如果是用户手动修改或外部写入带进来的可疑条目，加载时在 system prompt 快照里会替换成 `[BLOCKED: …]`，**磁盘原文件不动**。注释的理由是：记忆会进入 system prompt，一条被投毒的条目会跨会话持续生效；静默丢弃则会把攻击藏起来，用户无从发现和删除。<Src p="tools/threat_patterns.py" l="1-145" /> <Src p="tools/memory_tool_store.py" l="28-31" /> <Src p="tools/memory_tool_store.py" l="221-253" />
 
-另外两条保护，态度一致：**出了问题让人看得见，而不是悄悄处理掉。**
+### `memory` 工具：三种操作与原子批次
 
-- 有人手工把文件改到超限，加载时不截断，只告警，并且在回到上限以内之前不许再添加（<Src p="tools/memory_tool_store.py" l="246-252" />）。
-- 每条记忆在写入和加载时都过一遍本地扫描，查隐藏的不可见字符、提示词注入、外泄凭据这类模式，不调用模型。写入时命中就拒绝；加载时发现可疑条目，只在提示词里换成 `[BLOCKED: …]`，磁盘上的原文不动。注释说，被投毒的记忆会跨会话一直生效，而悄悄丢掉会把攻击藏起来，用户无从发现和删除（<Src p="tools/threat_patterns.py" l="1-145" />、<Src p="tools/memory_tool_store.py" l="221-253" />）。
+`memory` 工具通过 `target` 指定目标文件（`memory` 对应 `MEMORY.md`，`user` 对应 `USER.md`），只支持三种操作（`action`）：<Src p="tools/memory_tool.py" l="399-436" />
 
-## Skill 为什么可以写得很长？
+| 操作 | 必填参数 | 行为 |
+|---|---|---|
+| `add` | `content` | 追加一条新条目 |
+| `patch` | `old_text`、`content` | 定位到包含 `old_text` 的条目，**只把命中的那一段**替换成 `content`，条目其余内容保留 |
+| `remove` | `old_text` | 删除包含 `old_text` 的整条条目 |
 
-因为它常驻的只有一行。system prompt 里只放一份目录：每个 Skill 的名字和一句描述（<Src p="agent/prompt_builder.py" l="1309-1372" />）。正文由模型用 `skill_view` 打开，附带的文件也可以按路径读（<Src p="tools/skills_tool.py" l="592-694" />）。
+（旧版整条覆盖式的 `replace` 已被显式拒绝。<Src p="tools/memory_tool.py" l="261-262" />）
 
-模型什么时候主动写 Skill？前台没有定时器，也不会在对话中途插提醒，全靠会话开头就写进提示词的几句指引。其中一句是"摸索出一套不简单的工作流，就用 `skill_manage` 记下来"；目录上方还有一句：加载的 Skill 漏了步骤、命令有误，就在结束前修好它（<Src p="agent/prompt_builder.py" l="257-264" />、<Src p="agent/prompt_builder.py" l="1362-1375" />）。用户也可以用 `/learn` 或直接要求保存。
+只改一处时直接传上面的字段即可；如果要对同一文件做多项改动（尤其是文件写满后要先删旧、再加新），工具要求把它们放进一次调用的 `operations` 数组，原子执行，且**字符上限只检查整批执行完的最终结果**。两种超限报错的返回内容也不同：单独调 `add` 超过上限时，报错会顺带把文件里现有的全部条目返回给模型，方便模型下一轮直接对照着打包发一次 `operations` 合并写入；而如果一次 `operations` 批量调用执行完依然超限，整批改动都不会写入磁盘，报错只返回当前字符用量和超限原因，不再重复附上全部条目。 <Src p="tools/memory_tool_store.py" l="322-336" /> <Src p="tools/memory_tool_store.py" l="578-598" />
 
-Skill 从哪里找，有四层，同名时前面的覆盖后面的：受信任的项目目录、当前 profile 的 `skills/`、`skills.create_dir`、`skills.external_dirs`（<Src p="agent/skill_utils.py" l="398-420" />）。项目目录要先加进 `skills.trusted_project_dirs` 才会被扫描。注释的理由是：项目里的 Skill 是提示词注入的入口，不能因为克隆了一个仓库就自动加载（<Src p="agent/skill_utils.py" l="507-596" />）。
+```json title="批量 operations：一次调用先删旧再加新，只按最终结果检查字符上限"
+{
+  "target": "memory",
+  "operations": [
+    { "action": "remove", "old_text": "这个仓库用 npm" },
+    { "action": "add", "content": "这个仓库用 pnpm，测试命令为 pnpm test。" }
+  ]
+}
+```
 
-读和写不对称。新建的 Skill 写进当前 profile（或 `skills.create_dir`）；修改时查找目标会跳过项目层，所以项目里的 Skill 从不被 `skill_manage` 改写（<Src p="tools/skill_manager_tool.py" l="200-208" />、<Src p="agent/skill_utils.py" l="423-426" />）。后果是：模型读的是项目版，用同一个名字提交修改，改到的却可能是 profile 里的同名副本。我没有找到任何提醒模型这一点的地方。
+只有一处改动时可以用单次写法：
 
-## 什么都没存下的，还能找回来吗？
+```json title="单次 add"
+{
+  "target": "memory",
+  "action": "add",
+  "content": "这个仓库用 pnpm。"
+}
+```
 
-能，只要它还在 `state.db` 里。模型可以调用 `session_search` 搜以前的对话。关键词检索用的是 SQLite 自带的全文索引 FTS5，不调用模型（<Src p="tools/session_search_tool.py" l="2-8" />）。整个存储和检索层里没有向量索引，也就是只按字面匹配，不按意思相近来找。<Infer /> 源码没解释原因；这个工具要找的多是用户原话、文件名和命令输出，按字面找往往更准，也省掉了维护向量模型的开销。
+```json title="单次 patch：只替换命中的那一段"
+{
+  "target": "memory",
+  "action": "patch",
+  "old_text": "这个仓库用 npm",
+  "content": "这个仓库用 pnpm"
+}
+```
 
-几处取舍：
+几条边界：
 
-- **默认不搜工具输出。** 只搜用户和助手的消息，显式指定才搜工具结果（<Src p="tools/session_search_tool.py" l="330-385" />）。中文这种不靠空格分词的文字另有一张三字组索引，但不收工具消息：注释估计这张索引约为原文的 2.6 倍大，而工具输出占了消息字节的九成左右（<Src p="hermes_state_common.py" l="1025-1039" />）。
-- **返回的长消息会截短。** 按模式分别截到 1200、2000、4000 字符。注释记了一次事故：没限长之前，一次读取吐出 7.4 万字符，一步把请求从约 5 万 token 推到约 8.9 万（<Src p="tools/session_search_tool.py" l="34-40" />、<Src p="tools/session_search_tool.py" l="447-462" />）。
+- `add` 去掉首尾空白后与已有条目完全相同就跳过；措辞不同则算新条目。<Src p="tools/memory_tool_store.py" l="369-388" />
+- `patch` 和 `remove` 用 `old_text` 定位。命中多个**不同**条目返回 `ambiguous`；完全相同的重复条目不算歧义。`replace` 被明确拒绝。<Src p="tools/memory_tool_store.py" l="419-461" /> <Src p="tools/memory_tool.py" l="261-262" />
+- 写入流程是加独占文件锁、在锁内从磁盘重读最新条目、校验、写临时文件、原子替换。因为既有文件锁排他，每次拿到锁后又重新读盘（而不是拿自己内存里的旧列表直接覆写），两个同时运行的会话才不会互相覆盖对方的写入。<Src p="tools/memory_tool_store.py" l="338-367" /> <Src p="tools/memory_tool_store.py" l="675-683" />
+- 写入成功的返回值**故意不附上现有条目列表**。注释说把全部条目返回回去会诱导模型「再找点东西改」，重复发出同样的操作。<Src p="tools/memory_tool_store.py" l="623-636" />
 
-## 模型忘了存，谁来补？
+### 什么该进记忆，什么该进 Skill
 
-一个后台 Agent。Hermes 叫它 Background Review（后台复盘）：一轮回答送出之后，另起一个临时 Agent，回看这段对话，决定往记忆或 Skill 里写什么。
+这是整套设计里最重要的一条分流规则，Hermes 在三处提示词里反复强调了三遍：`memory` 工具描述、system prompt 里的常驻指引、后台复盘提示词。<Src p="tools/memory_tool.py" l="375-398" /> <Src p="agent/prompt_builder.py" l="192-230" /> <Src p="agent/background_review.py" l="370-388" /> 下面这张表，归纳的就是这三处提示词**写给模型看的分流标准、典型内容与写法要求**：
 
-**多久复盘一次？** 记忆和 Skill 各数各的，默认都是 10，单位不同：
+| | 进记忆（`MEMORY.md` / `USER.md`） | 进 Skill（`SKILL.md`） | 都不进（跳过） |
+|---|---|---|---|
+| 判断标准 | 不管做什么任务、每次会话都成立 | 只在做某类任务时才有用 | 很快会过时，或随时能重新查到 |
+| 提示词列出的典型内容 | 用户是谁、稳定的环境事实、不归属具体任务的长期约定 | 具体操作步骤、踩过的坑、用户对**这类任务**的偏好与纠正 | 任务进度、完成记录、临时待办 |
+| 写法 / 处理方式 | 用陈述句（源码示例：「用户偏好简短回答」✓），不用祈使句（「永远简短回答」✗），免得日后覆盖用户当下的要求 | 按顺序写成可执行的步骤与避坑规则 | 不写入任何长期文件，留在会话历史里，需要时用 `session_search` 找 |
 
-- 记忆数的是**用户消息**，每来一条加一。在一轮的**开头**就决定这一轮答完要不要复盘（<Src p="agent/turn_context.py" l="758-767" />）。
-- Skill 数的是**模型请求**，每次调用模型加一。到一轮的**结尾**才检查（<Src p="agent/turn_finalizer.py" l="763-770" />）。
+理由写在工具描述里：记忆**每一轮都会注入**，所以必须小；Skill 只在相关时才加载。这也解释了一个初看反直觉的选择：「用户对 TypeScript 任务的纠正」进的是 Skill，而不是 `USER.md`。同一事实也不该两处都写，注释说那样会让两个文件都更快顶到上限。
 
-举个例子。你说一句「修好测试」，模型先读两个文件，再跑测试，最后作答，这是 1 条用户消息、3 次模型请求。模型自己调用 `memory` 或 `skill_manage`，对应的计数就清零（<Src p="agent/tool_executor.py" l="746-758" />）。
+## 会话历史与 `session_search`
 
-为什么一个在开头、一个在结尾？要看历史。在提交 [`45058b4105`](https://github.com/NousResearch/hermes-agent/commit/45058b410597ff5ff99c2e744e7e626a6e426fe6) 之前，Hermes 没有后台复盘，而是在每轮开头把「记得存记忆」之类的提醒直接拼到用户消息末尾。提交说明记录，15 个会话里 43% 的用户消息被拼进了这种提醒，还出现过模型先花工具调用去回应提醒、耽误正事的情况。改成后台复盘时，Skill 的检查挪到了结尾，记忆的检查留在了原位。结果是：记忆复盘一旦在开头定下来，这一轮里模型自己存了记忆也取消不了。
+`state.db` 保存会话消息。模型需要主动找回旧对话时，可以用 `session_search`，其中关键词查询使用 SQLite FTS5，**不调用 LLM**。返回内容取自库里的消息，单条长消息会按模式截短（检索头尾预览 1,200 字符、`read` 模式 2,000 字符、`scroll` 展开 4,000 字符；注释 `#114344` 记过未限长前一次 `read` 吐出 74K 字符、一步把请求从 ~50K 推到 ~89K token 的事故）。除了给模型检索，你在终端执行 `hermes --resume` 或 `/resume` 恢复历史对话时，CLI 也是从这个数据库把旧会话消息完整加载回来。 <Src p="tools/session_search_tool.py" l="2-8" /> <Src p="tools/session_search_tool.py" l="34-40" /> <Src p="tools/session_search_tool.py" l="447-462" /> <Src p="hermes_cli/cli_agent_setup_mixin.py" l="620-630" />
 
-**什么时候不跑？** 回答被打断、没有最终答复时不跑；定时任务这类没人看着的执行也不跑，注释说一次复盘大约要花 3 万 token（<Src p="agent/turn_finalizer.py" l="778-792" />）。
+Hermes 的整套内置会话存储与检索层（根目录下的 `hermes_state*.py` 模块，含 `hermes_state_fts.py`、`hermes_state_search.py` 与 `tools/session_search_tool.py`）里，**没有任何向量索引或 embedding 检索代码**——也就是说，内置的 `session_search` 纯粹是本地 SQLite 词法检索，零模型调用、离线可用，但也不做语义向量匹配（如需语义/向量记忆，需额外接入 `memory.provider` 外部记忆插件）。<Infer />源码没有注释解释内置搜索为何不用向量；这个工具要找回的是用户原话、文件名和命令输出，精确词法匹配往往比语义相似更直接，也省掉了维护 embedding 模型和额外调用的开销。
 
-**后台 Agent 是什么样的？** 它是照着当前会话复制出来的一个临时 Agent，有几处特意的安排（<Src p="agent/background_review.py" l="965-1018" />）：
+几处细节：
 
-- 用同一个模型时，它直接沿用父会话的提示词和工具列表，好复用缓存。注释引用的一次 Sonnet 4.5 端到端测量显示，成本约降 26%。
-- 它和前台共用同一个记忆对象，写下的就是前台看到的同一份（<Src p="agent/background_review.py" l="992" />）。
-- 它不写 `state.db`。注释记下了不这样做的后果：它自己的复盘指令会写进真实会话，下一轮被当成常驻指令读回来。
-- 它看到的是当前会话还保留的全部消息，包括工具调用和结果；已经被压缩掉的不会补回来。
+- 默认只搜 `user` 和 `assistant`，显式传 `role_filter="tool"` 才搜工具结果。<Src p="tools/session_search_tool.py" l="330-385" /> 中文这类不靠空格分词的文本另有一张 trigram 索引，但工具消息被排除在外：注释估计 trigram 索引约为原文体积的 2.6 倍，而工具输出占消息字节的约 90%。<Src p="hermes_state_common.py" l="1025-1039" />
+- `scroll` 按数据库中的消息顺序读取锚点和前后各 `window` 行，默认 5，可设为 1 到 20，结果可以包含工具输出。同一会话谱系中，仍在当前上下文里的锚点会被拒绝；压缩移出上下文的旧消息、因压缩结束的父会话和 `/new` 前的会话仍可读取。 <Src p="tools/session_search_tool.py" l="521-548" /> <Src p="tools/session_search_tool.py" l="763-770" />
+- `read` 模式只传 `session_id`，超过 30 条消息时返回最早 20 条和最近 10 条，单条内容也有长度上限。<Src p="tools/session_search_tool.py" l="447-462" />
 
-## 后台复盘能删掉我的记忆吗？
+注意 `window` 数的是**行**，不是对话轮次。你只说一句「找出 pnpm 版本」，库里就可能有四行：用户提问、助手发出工具调用、工具返回、助手作答。一条助手消息发出两个工具调用时，助手只占一行，两个工具返回各占一行。<Src p="hermes_state_common.py" l="531-538" />
 
-不能直接删。它能用的工具默认只有 Skill 相关的几个和两个只读文件工具；`memory` 只在这次**确实是为记忆而复盘**时才给（<Src p="agent/background_review.py" l="1088-1128" />）。拿到了 `memory`，也只有 `add` 直接生效；`patch` 和 `remove` 会被暂存，等用户批准（<Src p="tools/memory_tool.py" l="179-219" />）。
+## Skill：按需加载的做法
 
-<Flow
-  label="后台复盘改记忆的几条路"
-  maxWidth={600}
-  nodes={[
-    { id: 'a', label: '一轮回答送出后', sub: '后台另起一个 Agent' },
-    { id: 'q', label: '为什么复盘？' },
-    { id: 'x', label: '拿不到 memory', kind: 'bad' },
-    { id: 'add', label: '新增一条' },
-    { id: 'w', label: '直接写入', kind: 'end' },
-    { id: 'pr', label: '修改或删除' },
-    { id: 'st', label: '暂存待批', sub: '/memory pending', kind: 'key' },
-    { id: 'ap', label: '用户批准后写入', sub: '/memory approve', kind: 'end' },
-  ]}
-  edges={[
-    { from: 'a', to: 'q' },
-    { from: 'q', to: 'x', label: 'Skill 触发', kind: 'bad' },
-    { from: 'q', to: 'add', label: '记忆触发' },
-    { from: 'q', to: 'pr', label: '记忆触发' },
-    { from: 'add', to: 'w' },
-    { from: 'pr', to: 'st' },
-    { from: 'st', to: 'ap' },
-  ]}
-  caption="没人看着的时候，后台只能往记忆里加东西，改和删都要等人点头。"
-/>
+### 发现与读取
 
-为什么要防？`memory` 工具的说明里有一句「写满了就立即整理」。注释说，如果不设防，无人值守的后台 Agent 会顺着这句话，删掉没人审过的旧条目（<Src p="agent/background_review.py" l="1088-1098" />）。
+一个 Skill 以 `SKILL.md` 为入口，文件头有 `name` 和 `description`。system prompt 里只放一份目录：每个 Skill 的 `load_name`（就是传给 `skill_view` 的 `name`）和一句描述，标成 `[names only]` 的类别连描述也省去。<Src p="agent/prompt_builder.py" l="1309-1372" /> 正文由模型用 `skill_view` 按需打开，传 `file_path` 可读附带文件。<Src p="tools/skills_tool.py" l="592-694" />
 
-为什么是暂存，而不是直接拒绝？函数说明讲得清楚：后台 Agent 自己写的总结从不回传给用户，直接拒绝的话，这次整理的意图就悄无声息地丢了。暂存本身失败时，才退回到拒绝（<Src p="tools/memory_tool.py" l="179-186" />）。批准时还会核对原条目，免得改到一条碰巧含有同一段文字的新条目（<Src p="tools/memory_tool_store.py" l="447-454" />）。
+这就是 Skill 能比记忆「大」的原因：它的常驻成本只有目录里的一行。
 
-几个边界：
+### 前台什么时候写（以及常驻的原始 prompt）
 
-- 用户自己发起的 `/refine` 算有人在场，所有操作照常（<Src p="agent/background_review.py" l="1150-1159" />）。
-- 打开 `memory.write_approval` 后，连新增也要批准（<Src p="website/docs/user-guide/features/memory.md" l="329-362" />）。
-- 改 Skill 的门槛是另一种：后台要改哪个文件，这次就必须先读过那个文件，否则拒绝（<Src p="tools/skill_manager_guards.py" l="55-73" />）。
+前台会话**没有定时器，也不会在对话中途往用户消息里动态塞提醒**（后文会看到，早期动态插提醒污染了 43% 的用户消息，才在提交 `45058b4105` 里被拆掉改成后台复盘）。前台模型全靠**会话启动时一次性写进 system prompt 与工具声明（`tools[]`）里的常驻指引**，在对话过程中自己判断时机直接调用 `memory` 或 `skill_manage`（用户也可以随时用 `/learn` 或直接要求保存）。
 
-两份复盘提示词的语气也不一样。记忆那份是中性的；Skill 那份要求从对话里提炼做法，并特意写明 `Nothing to save.` 不该是默认答案（<Src p="agent/background_review.py" l="370-388" />、<Src p="agent/background_review.py" l="448-518" />）。合起来看，后台的倾向是：**Skill 尽量多写，记忆只增不删。**
+具体落在 system prompt 的三处常驻区块（加上 `memory` 与 `skill_manage` 工具自身的 schema 描述）：
 
-<Infer /> 这会带来一个问题：记忆可能写满后就停在那里。后台只能 `add`，写满之后 `add` 被拒，腾地方要的 `remove` 又得人批。清理只能等前台模型哪次添加被拒时顺手合并，或者用户去处理待批列表。
+- **`stable` 档 · 记忆与分流指引**（<Src p="agent/prompt_builder.py" l="192-230" />，排在最前、每轮不变以保前缀缓存）；
+- **`stable` 档 · `SKILLS_GUIDANCE`**（<Src p="agent/prompt_builder.py" l="257-264" />，其中源码注释 L242–252 还记录了此前写 `"After completing a complex task (5+ tool calls)..."` 在 Anthropic 订阅 OAuth 凭据上触发服务端内容过滤报 400，才被精简成现在这句）；
+- **`volatile` 档 · `## Skills` 清单段**（<Src p="agent/prompt_builder.py" l="1362-1375" />，紧贴在 `<available_skills>` 上方，要求模型在加载的 Skill 漏步骤或命令有误时**结束前直接 `patch`**，在困难或反复试错的任务后主动提议保存）。
 
-## 不用的 Skill 会被删掉吗？
+这三段常驻指引在固定提交 `bf0203a` 里的原文如下：
 
-不会删，只会归档。负责的是一个叫 curator 的维护任务，模块开头写着它的底线：只归档，不删除，归档可以恢复（<Src p="agent/curator.py" l="1-7" />）。
+<CodeTr>
 
-它只管一部分 Skill。后台复盘建的 Skill 标为 `created_by: agent`，归它管；前台用 `skill_manage` 或 `/learn` 建的标为 `created_by: learn`，默认由用户自己管（<Src p="tools/skill_manager_tool.py" l="755-762" />、<Src p="tools/skill_usage.py" l="522-533" />）。用户可以用 `hermes curator adopt` 把一个 Skill 交给它；置顶的和被定时任务引用的跳过（<Src p="website/docs/user-guide/features/curator.md" l="263-276" />）。
+```text title="system prompt 常驻原文 · agent/prompt_builder.py（199–230 / 258–264 / 1373–1375）"
+[1. stable 档 · build_memory_guidance]
+You have persistent memory, carried across sessions and loaded into each new
+session's context; the memory tool's schema defines what belongs there.
+Skills come first: when you learn something while doing a task — a procedure,
+a pitfall, and the user's preferences and corrections for that kind of work —
+record it in the skill you used or built for the task (skill_manage), where it
+loads only when relevant.
+Memory is the narrow exception for facts that apply to EVERY session regardless
+of task (who the user is, environment facts, standing conventions with no task
+home); it has a hard character budget, so when it fills, replace or consolidate
+stale entries rather than skipping the save. Write entries as declarative facts,
+not instructions to yourself: 'User prefers concise responses' ✓ — 'Always
+respond concisely' ✗ (imperative phrasing gets re-read as a directive in later
+sessions and can override the user's current request). A fact stale within a
+week belongs in session history; procedures and workflows belong in skills.
 
-规则是按「最近一次用到」算：
+[2. stable 档 · SKILLS_GUIDANCE]
+When you work out a non-trivial workflow, record it with skill_manage for future reuse.
 
-- 最近一次被使用、查看或修改的时间，记在旁边的 `.usage.json` 里，不写进 `SKILL.md`，免得弄脏用户手写的文件（<Src p="tools/skill_usage.py" l="121-127" />）；
-- 14 天没动，标成 `stale`，仍然在目录里可用；30 天没动，移进 `skills/.archive/`（<Src p="agent/curator.py" l="31-35" />）；
-- 从没用过、又还不到 14 天的 Skill 不动，注释说「没用过只是缺少证据，不代表过时」（<Src p="agent/curator.py" l="248-260" />）；
-- 默认每 168 小时最多跑一次；真正删除只能手动执行 `hermes curator purge`，而且默认禁用（<Src p="hermes_cli/curator.py" l="420-477" />）。
+[3. volatile 档 · ## Skills 清单上方]
+If a skill has issues, fix it with skill_manage(action='patch').
+After difficult/iterative tasks, offer to save as a skill. If a skill you loaded
+was missing steps, had wrong commands, or needed pitfalls you discovered, update
+it before finishing.
+```
 
-**恢复之后会马上又被归档。** 读代码时我注意到，`restore` 把目录移回来、状态改回 `active`，却没有刷新活动时间（<Src p="tools/skill_usage.py" l="586-614" />）。我在固定提交上用一个临时目录试了一遍：把一个 Skill 的活动时间设成 45 天前，跑一次 curator，恢复，再跑一次（[脚本](/files/restore_rearchive.py)）：
+<div slot="tr">
 
-```text title="输出：状态，是否在 skills/ 下，是否在 .archive/ 下"
+```text title="system prompt 常驻译文 · agent/prompt_builder.py（199–230 / 258–264 / 1373–1375）"
+[1. stable 档 · build_memory_guidance]
+你拥有跨会话保存的持久记忆，会在每次新会话启动时载入上下文；什么该写进记忆由 memory 工具的 schema 定义。
+Skill 优先：做某项任务时学到的东西——具体步骤、踩过的坑，以及用户对这类工作的偏好与纠正——记在你为该任务使用或新建的 Skill 里（skill_manage），只在相关时才加载。
+记忆只留给极少数「不管做什么任务、每次会话都成立」的事实（用户是谁、环境事实、不归属某类任务的长期约定）；它有硬字符上限，写满时应替换或合并陈旧条目，而不是跳过保存。条目要写成陈述句，不要写成给自己的命令：「用户偏好简短回答」✓ —「永远简短回答」✗（祈使句在后续会话里会被当成指令重读，可能覆盖用户当下的要求）。一周内就会过时的事实留在会话历史里；步骤和工作流进 Skill。
+
+[2. stable 档 · SKILLS_GUIDANCE]
+当你摸索出一套非平凡的工作流时，用 skill_manage 记下来以便日后复用。
+
+[3. volatile 档 · ## Skills 清单上方]
+如果某个 Skill 有问题，用 skill_manage(action='patch') 修补它。
+经历困难或反复试错的任务后，主动提议保存为 Skill。如果你加载的 Skill 漏了步骤、命令有误，或需要补上你新发现的坑，在任务结束前更新它。
+```
+
+</div>
+</CodeTr>
+
+这些写入默认直接生效。开启 `skills.write_approval` 后，前台和后台写入都先暂存待批。前台用 `skill_manage` 创建的 Skill（包括 `/learn`）记录为 `created_by: learn`，默认由用户管理；后台复盘创建的记录为 `created_by: agent`，进入 curator 的管理范围。 <Src p="website/docs/user-guide/features/skills.md" l="668-684" /> <Src p="tools/skill_manager_tool.py" l="755-762" /> <Src p="tools/skill_usage.py" l="522-533" />
+
+### curator：只归档，不删除
+
+`curator` 是 Skill 库的维护任务，模块开头写着它的底线：**never delete, only archive (recoverable)**。<Src p="agent/curator.py" l="1-7" />
+
+它的运行规则比想象中保守：
+
+- **首次自动检查先记时间。** 没有 `last_run_at` 时先从当前时刻开始计算间隔。手动执行 `hermes curator run` 可以立即运行。 <Src p="agent/curator.py" l="160-176" />
+- **间隔默认 168 小时**；调用方传入空闲时长时，还要求至少空闲 2 小时。<Src p="agent/curator.py" l="31-35" /> <Src p="agent/curator.py" l="1198-1207" />
+- **按管理标记选取 Skill。** 用户可用 `hermes curator adopt <name>` 把原本不受管的本地 Skill 交给 curator；这会写入管理标记，保留原活动时间。内置 Skill 须开启 `curator.prune_builtins` 才可能被归档。置顶和被 cron 引用的 Skill 跳过自动转换。 <Src p="tools/skill_usage.py" l="321-343" /> <Src p="website/docs/user-guide/features/curator.md" l="263-276" /> <Src p="agent/curator.py" l="216-231" />
+- **按活动时间判断。** 活动时间取 `last_used_at`、`last_viewed_at`、`last_patched_at` 中最新的一个，存在旁路文件 `.usage.json` 里，没有记录时退回 `created_at`。遥测放在旁路文件，是为了不污染用户手写的 `SKILL.md`。<Src p="tools/skill_usage.py" l="121-127" />
+
+<FigCurator />
+
+状态转换只有十几行：
+
+<CodeTr>
+
+```python title="agent/curator.py · 248–260" {3,7,10,12}
+# use_count == 0 is absence of evidence, not staleness: never archive a
+# never-used skill younger than stale_after_days.
+if int(row.get("use_count", 0) or 0) == 0 and anchor > stale_cutoff:
+    if current == _u.STATE_STALE:
+        _set(name, _u.STATE_ACTIVE, "reactivated")
+    continue
+if anchor <= archive_cutoff and current != _u.STATE_ARCHIVED:
+    if _archive_as_curator(_u, name):
+        counts["archived"] += 1
+elif anchor <= stale_cutoff and current == _u.STATE_ACTIVE:
+    _set(name, _u.STATE_STALE, "marked_stale")
+elif anchor > stale_cutoff and current == _u.STATE_STALE:
+    _set(name, _u.STATE_ACTIVE, "reactivated")  # used again after going stale
+```
+
+<div slot="tr">
+
+```python title="agent/curator.py · 248–260" {3,7,10,12}
+# use_count == 0 只是缺少证据，不代表过时：从未用过、
+# 且还不到 stale_after_days 的 Skill 永远不归档。
+if int(row.get("use_count", 0) or 0) == 0 and anchor > stale_cutoff:
+    if current == _u.STATE_STALE:
+        _set(name, _u.STATE_ACTIVE, "reactivated")
+    continue
+if anchor <= archive_cutoff and current != _u.STATE_ARCHIVED:
+    if _archive_as_curator(_u, name):
+        counts["archived"] += 1
+elif anchor <= stale_cutoff and current == _u.STATE_ACTIVE:
+    _set(name, _u.STATE_STALE, "marked_stale")
+elif anchor > stale_cutoff and current == _u.STATE_STALE:
+    _set(name, _u.STATE_ACTIVE, "reactivated")  # 变成 stale 之后又被用到了
+```
+
+</div>
+</CodeTr>
+<Src p="agent/curator.py" l="209-261" />
+
+三点值得注意：`active` 超过 30 天可以**直接**归档，不必先经过 `stale`；`stale` 在代码里没有被排除出目录，所以仍然可用；归档条件只看「时间够久、当前不是 archived」，**不看它是不是刚被 restore 回来**。最后这一点会在后面的实验里出问题。
+
+真正的删除只发生在手动执行 `hermes curator purge` 时，而且默认处于禁用状态。<Src p="hermes_cli/curator.py" l="420-477" />
+
+### 整合：默认关闭
+
+`curator.consolidate` 默认关闭。开启并且有候选时，curator 另起一个只带 `skills` 工具集的 Agent，关掉记忆、跳过项目上下文文件。<Src p="agent/curator.py" l="1105-1140" /> 它拿到的是候选列表和使用统计，再按需读正文，**不读用户的对话历史**。提示词要求按**内容**判断重叠而不是按使用次数，倾向于合并成一个类级别的「伞形」Skill，并把归档称为它能做的最具破坏性的操作。<Src p="agent/curator.py" l="296-337" />
+
+对受管 Skill，一次使用或修补会刷新活动时间，推迟 `stale` 或归档。启用整合后，内容重叠的 Skill 还可能被合并；已归档的 Skill 可以用 `restore` 放回活动目录。
+
+## Background Review：把三者串起来
+
+前台模型可能忘了存。Background Review 是兜底：回合结束后另起一个临时 Agent，回看这一段对话，决定往记忆或 Skill 里写什么。
+
+<FigReview />
+
+### 什么时候触发
+
+两种存储用两套计数，单位不同，**判断时机也不同**：
+
+| | 记忆复盘 | Skill 复盘 |
+|---|---|---|
+| 计什么 | 用户轮 | 模型请求（内部步骤） |
+| 默认阈值 | 10（`memory.nudge_interval`） | 10（`skills.creation_nudge_interval`） |
+| 何时累加 | 每来一条用户消息 | 每准备一次模型请求 |
+| **何时决定要不要复盘** | **回合开头** | **回合结尾** |
+| 跨回合 | 累计，不按回合清零 | 累计，不按回合清零 |
+
+出处：<Src p="agent/turn_context.py" l="758-767" /> <Src p="agent/turn_iteration_prep.py" l="165-167" /> <Src p="agent/agent_init.py" l="1386-1390" /> <Src p="agent/turn_context.py" l="600-602" />
+
+用一个例子区分两种单位。你只说了一句「修好测试」：模型先读两个文件（第 1 步），拿到内容后决定跑测试（第 2 步），看到结果后直接作答（第 3 步，没有工具调用也算）。这是 **1 个用户轮、3 个内部步骤**。<Infer />按用户轮数记忆、按步骤数记 Skill，大概是因为值得记的事实通常出现在用户的话里，而值得沉淀的做法通常伴随大量工具操作；代码里没有注释说明这一点。
+
+判断时机的差别要看三段代码才能拼出来。记忆复盘在构建回合上下文时就决定了：
+
+```python title="agent/turn_context.py · 1132"
+should_review_memory = _tick_memory_nudge(agent)
+```
+
+工具执行时，调用 `memory` 或 `skill_manage` 会把各自的计数清零：
+
+```python title="agent/tool_executor.py · 746–749"
+if ref.name == "memory":
+    agent._turns_since_memory = 0
+elif ref.name == "skill_manage":
+    agent._iters_since_skill = 0
+```
+
+而 Skill 复盘要到回合收尾才检查：
+
+<CodeTr>
+
+```python title="agent/turn_finalizer.py · 763–770"
+# Skill trigger is checked NOW — based on how many tool iterations THIS turn used.
+_should_review_skills = (
+    agent._skill_nudge_interval > 0
+    and agent._iters_since_skill >= agent._skill_nudge_interval
+    and "skill_manage" in agent.valid_tool_names
+)
+if _should_review_skills:
+    agent._iters_since_skill = 0
+```
+
+<div slot="tr">
+
+```python title="agent/turn_finalizer.py · 763–770"
+# Skill 触发条件在此刻检查——依据的是本回合用了多少次工具迭代。
+_should_review_skills = (
+    agent._skill_nudge_interval > 0
+    and agent._iters_since_skill >= agent._skill_nudge_interval
+    and "skill_manage" in agent.valid_tool_names
+)
+if _should_review_skills:
+    agent._iters_since_skill = 0
+```
+
+</div>
+</CodeTr>
+
+这里的不对称不只是因为「用户消息在开头就能数清、工具迭代次数要到结尾才数得清」，翻看仓库的早期提交记录还能看到它的直接历史成因：在提交 [`45058b4105`](https://github.com/NousResearch/hermes-agent/commit/45058b410597ff5ff99c2e744e7e626a6e426fe6)（`#2235`，2026-03-20）之前，Hermes 并没有后台复盘，而是把记忆和 Skill 的提醒词全都在回合开头直接拼接到 `user_message` 末尾；提交说明记录在 15 个会话里有 43% 的用户消息被拼进了这类提醒，甚至出现模型先花工具调用去回应提醒、耽误用户正事的情况。重构成回合后后台 fork 时，作者把 Skill 触发顺手搬到了回合收尾，却把回合开头原来的记忆提醒拼接原地替换成了 `_should_review_memory = True`。于是留下了这个不对称：**`skill_manage` 被调用后，后续模型请求在同一回合内继续计数**（例如默认阈值 10，调用后又走满 10 次请求，收尾时仍可触发 Skill 复盘）；而记忆复盘一旦在回合开头达到阈值，本轮之后模型自己调用 `memory` 清零计数也不会撤销这个决定。 <Src p="agent/tool_executor.py" l="746-758" /> <Src p="agent/turn_iteration_prep.py" l="165-167" /> <Src p="agent/turn_finalizer.py" l="763-770" />
+
+最终是否启动还要满足：有最终答复、回合没被中断、调用方没有要求跳过。复盘在**答复送出之后**才运行，注释的说法是不与用户的任务竞争；对 cron 这类非交互式执行直接跳过，因为一次 fork 大约要花 3 万 token。<Src p="agent/turn_finalizer.py" l="778-792" /> 总开关是 `auxiliary.background_review.enabled`。<Src p="agent/background_review.py" l="185-250" />
+
+### fork：为缓存而生的临时 Agent
+
+`build_cache_parity_fork()` 新建的临时 `AIAgent` 有几个刻意的设计：<Src p="agent/background_review.py" l="965-1005" />
+
+- **与父会话共用 `session_id`。** 使用同一模型时，fork 还继承父会话的缓存提示词和工具列表，以便复用前缀；换用其他模型时会构建自己的提示词。 <Src p="agent/background_review.py" l="1003-1018" />
+- **与父会话共用同一个 `MemoryStore` 对象**，所以它写入的记忆和前台写入的是同一份状态。<Src p="agent/background_review.py" l="992" />
+- **持久化完全断开**，不写 `state.db`。注释记录了不这样做的后果：共用 `session_id` 的 fork 会把自己的「复盘指令」写进真实会话，下一轮用户对话会把它当成常驻指令读回来。
+- **记忆和 Skill 的复盘间隔都设为零**，关闭这两种自动触发；复盘最多跑 16 轮。 <Src p="agent/background_review.py" l="173" /> <Src p="agent/background_review.py" l="992-995" />
+- 使用 Hermes 托管的本地 `llama-server` 时，任务进入**空闲队列**，等本机没有进行中的聊天回合、本地模型空闲时才取出，最长等 30 分钟。理由是复盘会占住 GPU，而下一轮用户请求一到又会把它取消，解码成本白付。<Src p="agent/review_idle_queue.py" l="1-42" /> <Src p="agent/review_idle_queue.py" l="126-142" />
+
+### 它看到哪些消息
+
+默认**没有条数上限**：交给 fork 的是回合收尾时当前会话仍保留的全部消息副本，包括还在上下文里的工具调用与结果。已经被压缩掉的消息不会从数据库补回来。
+
+如果在 `auxiliary.background_review` 下指定了**和当前会话不同的**服务商与模型，前缀缓存反正用不上，于是改走 `_digest_history()`：保留最近 24 条原文，更早的折叠成一条 `role="user"` 摘要，旧用户消息每条最多 300 字符、旧助手消息每条最多 200 字符，旧工具调用只留名称。保留窗口的起点不会落在 `role="tool"` 上，必要时向前挪。<Src p="agent/background_review.py" l="269-291" /> <Src p="agent/background_review.py" l="332-362" /> 注释把这个选择说得很干脆：“Routed -> digest (cache cold anyway); same model -> full snapshot (warm cache reads)”。<Src p="agent/background_review.py" l="1184-1193" />
+
+### 它能用哪些工具
+
+默认白名单是 `skills_list`、`skill_view`、`skill_manage`、`read_file`、`search_files`。`memory` 只在这一轮**确实是为记忆而复盘**、并且记忆功能开着时才加入：
+
+<CodeTr>
+
+```python title="agent/background_review.py · 1094–1098"
+# Gate the built-in memory tool on BOTH the profile's memory flags and the trigger that fired
+# (#105921): a skill-nudge review never gets the memory tool, so an unattended fork cannot
+# act on the memory tool's "consolidate now" hint and delete entries no one reviewed.
+memory_on = review_agent._memory_enabled or review_agent._user_profile_enabled
+review_toolsets = ["memory", "skills"] if memory_on and review_memory else ["skills"]
+```
+
+<div slot="tr">
+
+```python title="agent/background_review.py · 1094–1098"
+# 内置 memory 工具要同时满足两个条件才放行：profile 的记忆开关，以及本次的触发原因
+# （#105921）：由 Skill 计数触发的复盘永远拿不到 memory 工具，这样无人值守的 fork
+# 就没法顺着 memory 工具里「立即整理」的提示，删掉没人审阅过的条目。
+memory_on = review_agent._memory_enabled or review_agent._user_profile_enabled
+review_toolsets = ["memory", "skills"] if memory_on and review_memory else ["skills"]
+```
+
+</div>
+</CodeTr>
+<Src p="agent/background_review.py" l="1088-1128" />
+
+默认白名单不含 `terminal`、`write_file`、`patch`，Skill 的修改经过 `skill_manage` 校验。配置 `extra_tools` 可以放行父会话已有的工具。只读工具的作用来自一个实际案例：源码注释记录了某部署两天内约 142 次工具拒绝和约 204 次「先读后写」拒绝；模型读不到 `SKILL.md`，修补也就难以完成。
+
+后台修改已有 Skill 还有一道硬约束：本轮必须读过**这次要改的那个路径**，否则 `skill_manage` 拒绝。<Src p="tools/skill_manager_guards.py" l="55-73" /> <Src p="tools/skill_manager_guards.py" l="211-221" />
+
+### 审批：暂存而不是拒绝
+
+后台复盘的提示词原本只要求模型做 `add`（新增），但 `memory` 工具描述里自带「写满时立即整理（consolidate now）」的指引；为了防止自动运行的 fork 顺着这条指引在无人审阅的情况下删改旧条目（源码注释关联 `#105921`），Hermes 在工具派发白名单之外又加了第二道闸门：自动复盘提交 `patch` 或 `remove` 时不直接改盘，而是返回 `staged: true` 和 `pending_id`，等用户用 `/memory pending` 查看、`/memory approve <id>` 由 CLI 本地命令重放落盘。为什么选择暂存而不是直接拒绝，docstring 讲得最清楚：
+
+<CodeTr>
+
+```python title="tools/memory_tool.py · 179–186"
+def _background_delete_gate(store, action, operations, target="memory", content=None,
+                            old_text=None) -> Optional[str]:
+    """Fail-closed operation gate for unattended background-review forks (#105921): ``add``
+    stays available (it is all any review prompt asks for), while ``patch``/``remove`` —
+    single or inside a batch — are never applied unattended. The op is staged in the pending
+    store instead of merely denied: the fork's own review summary is never published back, so
+    a plain denial would drop the consolidation request with no surfacing path at all. A
+    staging failure fails closed to a plain denial."""
+```
+
+<div slot="tr">
+
+```python title="tools/memory_tool.py · 179–186"
+def _background_delete_gate(store, action, operations, target="memory", content=None,
+                            old_text=None) -> Optional[str]:
+    """面向无人值守后台复盘 fork 的「失败即关闭」操作闸门（#105921）：``add``
+    始终可用（所有复盘提示词要的也只有它），而 ``patch``/``remove``——
+    不论单独提交还是放在批次里——都绝不在无人值守时执行。操作会被暂存到待批区，
+    而不是简单拒绝：fork 自己的复盘总结从不回传，简单拒绝会让这次整理请求
+    无处可见、彻底丢失。暂存本身失败时，退化为普通的拒绝。"""
+```
+
+</div>
+</CodeTr>
+<Src p="tools/memory_tool.py" l="179-219" />
+
+fork 自己写的复盘总结不会进入父会话的对话记录。用户仍可能看到另一种提示：Hermes 根据复盘工具的结果生成操作通知，通过 CLI 或调用方回调显示；网关通知可由 `display.memory_notifications` 调整。批准暂存操作时，还会核对原条目，避免改到碰巧包含同一段 `old_text` 的新条目。 <Src p="agent/background_review.py" l="1211-1216" /> <Src p="agent/background_review.py" l="1261-1284" /> <Src p="website/docs/user-guide/features/memory.md" l="364-387" /> <Src p="tools/memory_tool_store.py" l="447-454" />
+
+三个范围限制：
+
+1. 门槛只覆盖**无人值守**的复盘。用户显式发起的 `/refine` 算有人在场，保留全部操作。<Src p="agent/background_review.py" l="1150-1159" />
+2. `add` 不受限制，除非开启 `memory.write_approval`，那时新增也要批准。<Src p="website/docs/user-guide/features/memory.md" l="329-362" />
+3. Skill 走另一套开关 `skills.write_approval`，用 `/skills diff <id>` 和 `/skills approve <id>` 处理。<Src p="website/docs/user-guide/features/memory.md" l="516-541" />
+
+### 提示词的倾向
+
+两份复盘提示词的语气有意不对称。记忆那份是中性的，按「一个事实只存一处」的规则引导选文件：`USER.md` 写 who the user is，`MEMORY.md` 写 facts about the ENVIRONMENT you operate in。<Src p="agent/background_review.py" l="370-388" /> Skill 那份明显更积极：要求从对话里提炼可复用的技巧和纠正，并特别注明 `Nothing to save.` **不应该是默认答案**。<Src p="agent/background_review.py" l="448-518" /> 结合上面的工具限制，后台的整体倾向很清楚：**Skill 尽量多写，记忆只增不删。**
+
+## 一次写入，何时被谁看到
+
+把前面所有机制放到一条时间线上，跟踪一条事实和一个 Skill：
+
+<Journey />
+
+归纳成一张表：
+
+| 读者 | 记忆文件 | Skill |
+|---|---|---|
+| 发起写入的那次调用 | 工具返回值立刻反映实时状态 | `skill_view` 读到的就是最新文件 |
+| 同一会话的 system prompt | 提示词失效并重建时从磁盘重读 | 重建可更新目录，正文由 `skill_view` 读取 |
+| 同一 profile 的新会话 | 启动时读入 | 启动时出现在目录里，正文按需读 |
+| 同时运行的另一个会话 | 它的记忆快照等自己重建才更新 | 常规会话在下一轮用户消息末尾附带增删通知即可得知（MoA / `codex_app_server` 除外） |
+| 后台复盘的 fork | 与父会话共用同一个存储对象 | 读写同一个目录 |
+
+`invalidate_system_prompt()` 会重新加载记忆文件。上下文压缩和 CLI 的会话切换都能走到这一步，因此不必总等一个全新的会话。 <Src p="agent/system_prompt.py" l="814-832" /> <Src p="agent/conversation_compression.py" l="3096" /> <Src p="hermes_cli/cli_session_switch.py" l="35-38" />
+
+Skill 的可见性不同。为了不改写冻结的 system prompt 前缀，Hermes 在 `agent/turn_context.py` 里留了一条挂在当轮用户消息末尾的增量通知通道，一共承接四类消息：Gateway 通知、插件通知、终端/界面切换提示，以及 **Skill 清单增删通知**（内置的 `MEMORY.md` / `USER.md` 不走这条通道）。<Src p="agent/turn_context.py" l="858-868" /> 每轮开始，常规会话（CLI、TUI、Desktop、Gateway）都会对比启动时冻结的 Skill 清单与当前磁盘上的 Skill，把新增或移除的名称附在本轮用户消息末尾——即便是另一个进程装的新 Skill，当前模型也能在下一轮得知。前提是原提示词里已有非空的 Skill 清单；只有 MoA 和 `codex_app_server` 两种特殊模式会跳过此机制。 <Src p="agent/skills_index_delta.py" l="100-131" /> <Src p="agent/turn_context.py" l="1186" /> <Src p="website/docs/user-guide/features/skills.md" l="38" />
+
+## 作用域：profile、项目与委派
+
+### profile 是存储的边界
+
+记忆按 profile 保存，位置由 `HERMES_HOME` 决定：默认 profile 是 `~/.hermes`，具名 profile 是 `~/.hermes/profiles/<名字>`。<Src p="tools/memory_tool.py" l="38-40" /> <Src p="website/docs/user-guide/profiles.md" l="401-433" /> 同一 profile 的所有会话共享同一对文件，**不按项目、工作目录、用户 ID 或角色分文件**。换工作目录只改变工作位置，换 profile 才换文件。
+
+一个例外：`profile create --clone` 会把 `MEMORY.md` 和 `USER.md` 复制进新 profile，文档的理由是记忆被当作 Agent 身份的一部分，和 `SOUL.md` 一样。<Src p="website/docs/user-guide/profiles.md" l="83" />
+
+历史库也按 profile 划分。`session_search` 默认只查当前 profile 的 `state.db`；显式传 `profile` 时，以**只读**方式打开另一个 profile 的库。<Src p="tools/session_search_tool.py" l="434-444" /> profile 只是存储的边界，**不是沙箱**，文件权限和工具授权另算。
+
+### Skill 的四层查找，与不对称的写入
+
+查找顺序是：受信任的项目目录 → 当前 profile 的 `$HERMES_HOME/skills` → `skills.create_dir` → `skills.external_dirs`，同名时前者覆盖后者。<Src p="agent/skill_utils.py" l="398-420" />
+
+项目层有一道信任门：只有项目根在 `skills.trusted_project_dirs` 里，才会扫描最近 Git 根下的 `.hermes/skills/` 和 `.agents/skills/`。注释的理由很直接：项目里的 Skill 是提示注入的入口，不能因为克隆了一个仓库就自动加载；用户主目录本身也不会被当作项目根，以免点文件仓库被误认。<Src p="agent/skill_utils.py" l="507-596" />
+
+写入却是**不对称**的：
+
+- **新建**写当前 profile；配置了 `skills.create_dir` 时写那个目录。<Src p="tools/skill_manager_tool.py" l="200-208" />
+- **修改**查找目标时排除项目层，所以项目 Skill **从不被改写**。<Src p="agent/skill_utils.py" l="423-426" />
+
+后果是：模型读的是项目版，再用同名 `name` 提交修改，命中的可能是 profile 里的同名副本，而我没有找到任何给模型的提示。
+
+### 委派不会创造新的记忆层
+
+`delegate_task` 起的子 Agent 有自己的会话，和父会话存在同一个数据库里，用 `parent_session_id` 关联。<Src p="tools/delegate_tool.py" l="124-152" /> 它的记忆被**硬编码**关掉（`skip_memory=True`），委派工具表里也屏蔽了 `memory`，注释写的是 “no writes to shared MEMORY.md”。<Src p="tools/delegate_tool.py" l="289-308" /> <Src p="tools/delegate_tool_toolsets.py" l="14-22" />
+
+想让不同角色各有长期记忆，就要为它们分别建 profile、分别运行。开启 `profile_routes` 的委派可以让子 Agent 使用另一个 profile 的环境、凭据和 Skill，但它仍然是子 Agent，记忆限制不变。<Src p="tools/delegate_tool_routes.py" l="111-153" />
+
+## 一个实验：restore 之后会被立刻重新归档
+
+读 curator 的代码时我注意到，`restore_skill()` 会移回目录并恢复 `active` 状态，却没有刷新使用、查看或修补时间。对已经达到归档条件的受管 Skill，下一次自动转换仍会读到原来的活动时间。 <Src p="tools/skill_usage.py" l="586-614" /> <Src p="tools/skill_usage.py" l="647-671" /> <Src p="agent/curator.py" l="227-260" />
+
+我在固定提交上用临时 `HERMES_HOME` 跑了一遍：给 `demo` 设上 curator 的管理标记，把活动时间设为 45 天前，运行一次自动转换，restore，再运行一次。运行[完整脚本](/files/restore_rearchive.py)时，使用已安装 Hermes 依赖的 Python 3.11 或更高版本，把该提交的源码目录作为第一个参数。
+
+```python title="restore_rearchive.py（节选）"
+u.mark_agent_created("demo")
+rec.update(use_count=3, last_used_at=old, last_viewed_at=old, created_at=old)  # 45 天前
+
+print("pass 1:", c.apply_automatic_transitions(), state())
+print("restore:", u.restore_skill("demo"), state())
+print("pass 2:", c.apply_automatic_transitions(), state())
+```
+
+```text title="输出（state, 目录在 skills/ 下, 目录在 .archive/ 下）"
 pass 1:  {'archived': 1, ...} -> ('archived', False, True)
 restore: (True, 'restored to …/skills/demo') -> ('active', True, False)
 pass 2:  {'archived': 1, ...} -> ('archived', False, True)
 ```
 
-恢复后如果用 `skill_view` 读一次，活动时间就会刷新，可以躲过这一劫（<Src p="tools/skill_usage.py" l="123-127" />）。
+**实验中的 `demo` 在恢复后的下一次自动转换中又被归档了。** restore 没有重置活动时间；恢复后若用 `skill_view` 读取，活动时间会刷新。默认的 168 小时从上一次 curator 运行算起，手动运行也可以提前触发检查，因此没有“从恢复之日起再保留一周”的保证。 <Src p="agent/curator.py" l="160-179" /> <Src p="tools/skill_usage.py" l="123-127" />
 
-## 子 Agent 和别的 profile 能看到这些吗？
+## 设计评价
 
-**profile 是存储的边界。** 记忆、会话历史和 Skill 都按 profile 存，默认在 `~/.hermes`，具名 profile 在 `~/.hermes/profiles/<名字>`（<Src p="tools/memory_tool.py" l="38-40" />）。同一个 profile 下的所有会话共用一份记忆，不按项目或工作目录分开：换个目录干活，读的还是同一份 `MEMORY.md`。`session_search` 默认只搜当前 profile，可以只读地查别的 profile（<Src p="tools/session_search_tool.py" l="434-444" />）。用 `--clone` 新建 profile 时会把记忆一起复制过去，文档的理由是记忆算 Agent 身份的一部分（<Src p="website/docs/user-guide/profiles.md" l="83" />）。
+### 做得好的地方
 
-**子 Agent 没有记忆。** `delegate_task` 派出的子 Agent 有自己的会话，和父会话存在同一个数据库里；但它的记忆被写死关掉，`memory` 工具也被屏蔽，注释写的是「不许写共享的 MEMORY.md」（<Src p="tools/delegate_tool.py" l="289-308" />、<Src p="tools/delegate_tool_toolsets.py" l="14-22" />）。想让不同角色各有长期记忆，要给它们分别建 profile、分别运行。
+1. **复用缓存时也有办法传递变化。** 记忆快照和 Skill 目录可以随同一段提示词反复发送，新增 Skill 则在下一轮消息末尾告知模型。同模型的复盘沿用父会话前缀，工具权限在派发时检查。
+2. **默认可逆。** 记忆超限不截断，可疑条目只遮盖不删除，Skill 只归档不删除，后台的删除意图暂存而不是丢弃。出了问题，用户总能看见、总能撤回。
+3. **分工有明确判据。** 「每轮都要注入，所以必须小」这一条，同时决定了记忆和 Skill 的边界、两份提示词的语气，以及后台工具的范围，而不是交给模型凭感觉。
+4. **失败时收紧而不是放开。** 暂存失败就退化为拒绝；由 Skill 计数触发的复盘拿不到 `memory`；项目 Skill 必须显式信任。
 
-## 取舍：Pure Agent 选了什么
+### 值得警惕的地方
 
-| 问题 | Hermes 的做法和代价 | Pure Agent 的选择 |
+以下是我的判断，不是源码事实。
+
+1. **记忆会饱和，而后台无力清理。** 后台复盘只能 `add`；文件写满后，`add` 被拒绝，腾空间所需的 `remove` 和 `patch` 又要人批准。清理只能等前台模型下一次主动添加时被拒、顺手合并，或者用户去处理 `/memory pending`。如果大部分记忆都由后台写入，它很可能长期停在第一次写满时的样子。
+2. **触发时机难以预测。** 两套计数单位不同、决定时机不同，前台写入还会清零计数，很难事先说清一次具体对话会不会触发复盘。这对用户无所谓，对调试和评测却是个麻烦。
+3. **并发会话可能使用不同的记忆快照。** 同一 profile 共享磁盘文件。一方写入记忆后，另一方仍可能按旧 system prompt 回答，直到自己的提示词重建。
+4. **restore 不重置时钟**，见上面的实验。
+5. **同名 Skill 的修改会悄悄落到 profile 副本上。** 项目层和 profile 层同名时，`skill_manage` 改的是 profile 版，模型和用户都可能以为改的是项目版。
+6. **字符上限是一个粗粒度的约束。** 它守住了 prompt 的大小，但不区分条目的价值：一条关键约定和一条可有可无的偏好，占用同样的预算。
+
+## 文档与代码不一致的地方
+
+| 主题 | 官方文档 | 代码实际 |
 |---|---|---|
-| 记忆何时进提示词 | 会话开头冻结；保住缓存，代价是本轮看不到新写的、并发会话看到旧快照 | 一样冻结；注入的索引不超过约 2k token，细节放在链接文件里按需读 |
-| 谁来写记忆 | 前台加默认开启的后台复盘；每次复盘约 3 万 token，什么时候触发很难预先说清 | `memory` 工具默认关闭，需要时打开；后台整理也默认关闭，因为它花的是用户没要求花的 token |
-| 后台能改到什么 | 只增不删，改删待批；写满后可能没人清理 | 每页记忆只有一个写入者；有大小上限、密钥遮盖，每次改动提交到 git，可以回滚 |
-| Skill 正文 | 清单常驻，正文按需读 | 一样：提示词里只放名字和描述 |
-| 谁来写 Skill | 后台复盘积极写，30 天不用就归档 | 不自动写；Skill 的改动要在留出的评测集上变好才采用 |
-| 没存下的怎么找 | `session_search` 按字面检索 | 会话搜索是最底下的一层，记忆要在评测里比它强才算有用 |
+| 会话中途写入的记忆何时进入 prompt | “won't appear in the system prompt until the next session starts” <Src p="website/docs/user-guide/features/memory.md" l="57" /> | 压缩、会话切换和恢复时也会重读 <Src p="agent/system_prompt.py" l="814-832" /> |
+| Agent 新建的 Skill 写到哪里 | “always go to `~/.hermes/skills/`” <Src p="website/docs/user-guide/features/skills.md" l="500" /> | 配置了 `skills.create_dir` 时写那个目录 <Src p="tools/skill_manager_tool.py" l="200-208" /> |
 
-完整的设计讨论见 [DESIGN.md](https://github.com/pixelieee/pure-agent/blob/main/DESIGN.md) 第 4、14、28 节。
+两处差异的后果不同。压缩后，记忆可能比文档说的更早进入 system prompt。查找新建 Skill 时则要先看 `skills.create_dir`：设置后，只查默认目录可能找不到刚创建的文件。
+
+## 仍未弄清的问题
+
+1. **同名 Skill 被改到 profile 副本时，有没有任何提示？** 我在 `_find_skill` 里没有找到，但可能在别处。
+2. **记忆饱和在实际使用中是否常见？** 上面的推演基于代码路径，我没有做长时间的端到端实验，也不清楚上游是否有别的机制，例如在 `/memory pending` 积压时提醒用户。
+
+（补充核对：`profile_routes` 子 Agent 带的 `load_soul_identity=True` 只控制加载目标 profile 的 `SOUL.md`，不经过记忆加载路径，因此不会绕过 `skip_memory=True`。<Src p="agent/system_prompt.py" l="550-556" />）
+
+## 回看开篇的六个问题
+
+**1. 一条事实写进记忆之后，什么时候、被谁看到？**
+刚写完时，当前会话里的模型只能从这次 `memory` 工具的返回结果里知道写成功了；system prompt 在启动时已经锁死（为了复用前缀缓存），不会跟着更新，要等到触发上下文压缩、切换或恢复会话，或者新开一个对话时，才会从磁盘重读新内容。后台复盘和当前会话共用同一份内存里的 `MemoryStore`，能立刻看到；同时开着的另一个会话窗口也一样，除非它自己发生压缩或切换会话，否则会一直沿用启动时的旧快照。
+
+**2. 后台复盘什么时候触发，为什么记忆和 Skill 的触发时机不一样？**
+两者都要等模型正常回复完用户、没被打断后才在后台启动（定时任务 `cron` 这类非交互式执行会直接跳过后台复盘——源码注释称一次复盘大约消耗 3 万 token，而无真人互动的场景收益很低 <Src p="agent/turn_finalizer.py" l="778-786" />）。区别在于计数单位和「决定要不要跑」的时间点：
+- **记忆复盘（默认每 10 条用户消息）**：你每发一条消息，计数就加 1（不管模型后面调多少次工具，一条用户消息只算 1 次）。所以刚收到第 10 条用户消息时，系统就已经确定「这一轮答完后要跑记忆复盘」——就算接下来模型在回复过程中自己调用了 `memory` 工具，也不会取消这次复盘。
+- **Skill 复盘（默认每 10 次模型请求）**：一条用户消息里，模型可能来回调多次工具，每次发给模型的请求都算 1 次。刚收到消息时还不知道这轮一共会调几次，只能等整轮回复结束前再检查总数够不够 10；如果中途模型自己调用了 `skill_manage`，计数会当场清零、从 0 重新数。
+
+**3. 后台 Agent 能改什么、不能改什么，改不了的去了哪里？**
+发给模型的 `tools[]` 工具声明列表与父会话保持一致（为了保住前缀缓存），真正的限制发生在**工具派发阶段的白名单拦截**：
+- **对 Skill**：派发白名单默认只放行只读文件工具（`read_file`、`search_files`）和 Skill 工具（`skills_list`、`skill_view`、`skill_manage`）。如果要修改已有的 Skill，后台复盘必须先在本次运行里用 `skill_view` 或 `read_file` 把对应文件实际读一遍，否则直接拒绝（防止只凭聊天记录里的印象盲改）。
+- **对记忆**：后台复盘的提示词原本只要求它做 `add`（新增），但 `memory` 工具描述里自带「写满时立即整理（consolidate now）」的提示；为了防止自动运行的后台 fork 顺着这条提示删掉没人审阅过的旧条目（源码注释关联 `#105921` <Src p="agent/background_review.py" l="1094-1098" />），Hermes 设了两道闸门：第一，仅由 Skill 计数触发的复盘，派发白名单直接不含 `memory`，只有开启了记忆且触发了记忆复盘（单触发、双触发或用户手动执行 `/refine`）才放行 `memory`；第二，即便放行了 `memory`，自动触发的后台复盘（区别于手动 `/refine`）也**只能直接执行 `add`**，提交的 `patch` 和 `remove` 会被拦截并暂存到 `/memory pending`——之所以「暂存」而不是「直接拒绝」，是因为后台 fork 的总结不会返回给主对话，直接拒绝会让这次整理请求彻底丢失、用户无从得知 <Src p="tools/memory_tool.py" l="179-186" />。等你执行 `/memory approve <id>` 后，由 **CLI 本地命令直接重放写入磁盘**（不再调用前台或后台模型；如果不执行命令，待批记录就一直留在磁盘上不会生效）。
+
+**4. Skill 怎样从创建走到归档，restore 之后为什么可能马上又被归档？**
+后台复盘创建的 Skill（以及你手动托管给 curator 的 Skill）会按 `.usage.json` 记录最近一次活动时间：14 天无活动标成陈旧（`stale`，此时仍在目录里可用），30 天无活动转为归档（`archived`）并移入 `skills/.archive/`，默认不真删。问题在于 `restore` 恢复时只把目录移回原位、把状态改回 `active`，**没有重置最近活动时间**；如果你恢复后没通过 `skill_view` 读取或修补它，下一次定时或手动 curator 检查看到它还是 30 天前的旧时间，就会立刻再次归档。
+
+**5. 同一台机器上的 profile、项目和子 Agent 之间，谁和谁共享这些存储？**
+- **记忆与会话历史按 profile 共享、不分项目**：同一 profile 下切到别的工作目录干活，依然共用同一份 `MEMORY.md` / `USER.md` 和 `state.db`；只有切换 profile 才会换存储。
+- **Skill 按层叠加读取，但 `skill_manage` 永不改动项目目录**：读取时会叠加受信任的项目目录（最近 Git 根下的 `.hermes/skills/`、`.agents/skills/`）和当前 profile 目录（`$HERMES_HOME/skills/`，项目优先）；但通过 `skill_manage` 新建或修改 Skill 时永远跳过项目层（新建只写 `$HERMES_HOME/skills/` 或配置的 `skills.create_dir`，同名修改会落到 profile 副本；前台若按用户要求用普通文件工具直接改仓库里的 `SKILL.md`，则不受 `skill_manage` 限制）。
+- **子 Agent 彻底不能用记忆功能**：所有通过 `delegate_task` 派出的子 Agent 虽然会把对话写进同一个 `state.db`，但记忆子系统被硬编码关闭——**既不注入记忆，也不能调用 `memory` 工具**（哪怕跨 profile 委派，也只带上目标的 `SOUL.md` 身份和 Skill，依然不带记忆）。
+
+**6. 前台会话什么时候自己总结记忆和 Skill，驱动它的原版 prompt 是什么、是常驻还是动态注入？**
+前台**没有定时器，也不在对话中途往用户消息里动态插提醒**（早期插提醒的写法污染了 43% 的用户消息，已在提交 `45058b4105` 中改为回合后后台复盘）。前台全靠模型自己随时决定并调用 `memory` / `skill_manage`（或由用户主动用 `/learn` / 口头要求保存），驱动它的指引在会话启动时一次性写进 **system prompt**（`stable` 档的 `build_memory_guidance` 与 `SKILLS_GUIDANCE`，加上 `volatile` 档 `## Skills` 清单段上方）以及 `tools[]` 工具描述里，**全程常驻、每轮不变**，既能让前台随时记录，又不破坏前缀缓存（三段原文见上文「前台什么时候写」）。 <Src p="agent/prompt_builder.py" l="192-230" /> <Src p="agent/prompt_builder.py" l="257-264" /> <Src p="agent/prompt_builder.py" l="1362-1375" />
+
+## 附录
+
+<details>
+<summary>展开看：配置速查表与源码核对命令（commit `bf0203a`）</summary>
+<div class="d-body">
+
+### 配置速查
+
+| 配置项 | 默认值 | 作用 | 出处 |
+|---|---|---|---|
+| `memory.nudge_interval` | 10 | 记忆复盘的用户轮阈值 | <Src p="agent/agent_init.py" l="1304" /> |
+| `skills.creation_nudge_interval` | 10 | Skill 复盘的模型请求阈值 | <Src p="agent/agent_init.py" l="1386-1390" /> |
+| `memory_char_limit` / `user_char_limit` | 2200 / 1375 | 两个文件的字符上限 | <Src p="tools/memory_tool_store.py" l="186" /> |
+| `auxiliary.background_review.enabled` | 开 | 是否自动启动复盘 | <Src p="agent/background_review.py" l="185-250" /> |
+| `auxiliary.background_review.defer_max_age_s` | 1800 | 本地模型空闲队列的最长等待 | <Src p="agent/review_idle_queue.py" l="26-42" /> |
+| `_digest_history` 窗口 | 24 条 | 换模型复盘时保留的近期原文 | <Src p="agent/background_review.py" l="332" /> |
+| `_REVIEW_MAX_ITERATIONS` | 16 | 单次复盘的最大轮数 | <Src p="agent/background_review.py" l="173" /> |
+| `memory.write_approval` | 关 | 开启后 `add` 也要批准 | <Src p="website/docs/user-guide/features/memory.md" l="329-362" /> |
+| `skills.write_approval` | 关 | 开启后 Skill 修改暂存待批 | <Src p="tools/write_approval.py" l="1-10" /> |
+| `curator.interval_hours` | 168 | 两次运行的最小间隔 | <Src p="agent/curator.py" l="31-35" /> |
+| `curator.min_idle_hours` | 2 | 传入空闲时长时的最小空闲 | <Src p="agent/curator.py" l="1198-1207" /> |
+| `curator.stale_after_days` / `archive_after_days` | 14 / 30 | 转 stale / 归档的天数 | <Src p="agent/curator.py" l="31-35" /> |
+| `curator.consolidate` | 关 | 是否启动整合 Agent | <Src p="agent/curator.py" l="31-35" /> |
+| `skills.trusted_project_dirs` | 空 | 允许加载项目 Skill 的根目录 | <Src p="agent/skill_utils.py" l="563-568" /> |
+
+### 自己核对
+
+文中所有带行号的引用都对应提交 `bf0203a794a07aac3ff764972ab9087baa4e4f4e`，代码摘录逐字复制，只去掉了首行缩进。想核对某一段，可以这样取出来：
+
+```bash title="取出固定提交里的一段源码"
+git show bf0203a794a07aac3ff764972ab9087baa4e4f4e:agent/curator.py | sed -n '248,260p'
+```
+
+</div>
+</details>
+
+### 同系列的五个对照实验
+
+| Agent | 可以核对的问题 |
+|---|---|
+| [Codex CLI](/notes/codex-memory-skills/) | 新回合何时会挑中别的旧线程来提取记忆？ |
+| [Claude Code](/notes/claude-code-memory-skills/) | 首个请求已经读到了索引，哪些主题正文还留在磁盘上？ |
+| [Pi](/notes/pi-memory-skills/) | 切回旧分支，另一条分支的压缩摘要还在请求里吗？ |
+| [OpenCode](/notes/opencode-memory-skills/) | 恢复会话时，当前的 Skill 简介和历史工具结果会出自不同文件吗？ |
+| [DeepSeek Harness](/notes/dsh-memory-skills/) | 历史能被检索、Skill 能热更新，分别是谁在读和写？ |

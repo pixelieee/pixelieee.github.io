@@ -1,0 +1,275 @@
+---
+title: "oh-my-pi: Line-Number Edits, Command Execution and Output Truncation"
+dek: "oh-my-pi has the model copy a file snapshot tag and edit by line number, runs commands in an embedded Rust bash, and keeps the head and tail of long output while writing the full stream to a file."
+summary: "From the can1357/oh-my-pi source and repository docs at commit b03a51c: which tools oh-my-pi gives the model, how it edits files with snapshot tags and line numbers, how it runs commands, and where their output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "can1357/oh-my-pi @ b03a51c"
+tags:
+  - Tools
+  - File editing
+  - Command line
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigOhMyPiTools from '../../components/FigOhMyPiTools.astro';
+
+export const OMP = { repo: 'can1357/oh-my-pi', rev: 'b03a51ce36681edb96f6c5913f11e88fdffc965a' };
+export const PI = { repo: 'earendil-works/pi', rev: 'b7a6be86b39cc89e8b392f8327453f108f08a11b' };
+
+The subject is oh-my-pi (omp) at pinned commit `b03a51c`, read from its source and the `docs/` pages in the repository, and the scope is the built-in tools the model can call. The default edit format, hashline, does not ask the model to repeat the old text; it asks the model to copy a four-hex-digit file snapshot tag and then write operations by line number. <Src {...OMP} p="docs/tools/edit.md" l="49-63" /> An edit that touches a line the model was never shown is rejected. <Src {...OMP} p="docs/tools/edit.md" l="194" /> Commands do not go to the system shell: they run with bash 5.3 semantics in an embedded Rust bash engine and move to the background if still running after 60 seconds. <Src {...OMP} p="docs/tools/bash.md" l="36" /> <Src {...OMP} p="docs/tools/bash.md" l="229" /> Command output keeps the first 20 KiB and a rolling tail within a 50 KiB budget, and the full stream is written to a session file that the model can read again. <Src {...OMP} p="docs/bash-tool-runtime.md" l="288-297" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | 29 built-in tools; essential tools are always functions, and the others become commands inside `bash` when `tools.commands` is on | 15 on by default; `grep`, `todo`, `ask` and `web_search` always stay functions | <Src {...OMP} p="packages/coding-agent/src/tools/tool-commands.ts" l="44-59" /> |
+| Reading files | `read` returns a `[path#TAG]` header and `LINE:TEXT` rows, and records which lines the model saw | 300 lines without a range; lines over 768 bytes are cut | <Src {...OMP} p="docs/tools/read.md" l="129-137" /> |
+| Editing files | Default hashline: copy the snapshot tag, then write `PUT`, `CUT` and other ops by original line number; some models are switched to `replace` | Four-hex-digit tag; `replace` fuzzy threshold 0.95 | <Src {...OMP} p="docs/tools/edit.md" l="67-87" /> |
+| Running commands | Embedded Rust bash engine whose shell state persists across calls; commands past the foreground window move to the background | `timeout` defaults to 300 s, range 1–3,600 s; 60 s foreground window | <Src {...OMP} p="packages/coding-agent/src/tools/tool-timeouts.ts" l="8-31" /> |
+| Output truncation | Head and rolling tail within a budget, with a marker for the middle; on overflow the full stream goes to a file | 50 KiB budget, 20 KiB head; file capped at 16 MiB | <Src {...OMP} p="docs/bash-tool-runtime.md" l="288-297" /> |
+| Search | `grep` and `glob` are native Rust and link ripgrep's libraries; `find` is semantic search scored by a judge model | `grep` shows at most 512 bytes per match line | <Src {...OMP} p="docs/tools/grep.md" l="18-26" /> |
+| Other tools | `eval`, `task`, `lsp`, `ast_edit` and `debug` are on by default; memory and code-hosting tools are off | 14 off by default; 3 hidden tools | <Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="44-81" /> |
+
+## Tool list: non-essential tools become commands inside bash
+
+There are 29 built-in tool names, from `read`, `bash` and `edit` to `learn` and `manage_skill`. <Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="3-34" /> Fifteen are on by default: `read`, `edit`, `write`, `bash`, `grep`, `glob`, `eval`, `task`, `wait`, `todo`, `ask`, `web_search`, `lsp`, `ast_edit` and `debug`. <Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="44-64" /> The semantic search tool `find` is on only when a native judge model is available. <Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="51-55" /> For comparison, pi turns on only four tools by default: `read`, `bash`, `edit` and `write`. <Src {...PI} p="packages/coding-agent/src/core/settings-manager.ts" l="86-87" /> omp's package names (such as `@oh-my-pi/pi-agent-core`) and its `PI_` environment-variable prefix follow pi's naming. <Src {...OMP} p="packages/coding-agent/src/tools/essential-tools.ts" l="1" /> <Infer lang="en" />omp evidently grew out of pi, but most of the tool implementations have been replaced.
+
+The load mode (`ToolLoadMode`) decides in what form a tool reaches the model. Essential tools always appear as function definitions in the request; there are 13 of them, including `read`, `write`, `bash`, `edit`, `glob`, `find`, `eval`, `task` and `wait`. <Src {...OMP} p="packages/coding-agent/src/tools/essential-tools.ts" l="7-21" /> Every other tool is discoverable by default. <Src {...OMP} p="packages/coding-agent/src/tools/essential-tools.ts" l="27-30" /> The `tools.commands` setting defaults to `true`; when it is on and `bash` is active, discoverable tools are mounted as commands inside `bash` instead of appearing as functions. <Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="1439-1442" /> <Src {...OMP} p="docs/custom-tools.md" l="171-172" /> The system prompt lists each command's name and a one-line summary, and the model sees the schema-derived usage only after running `<name> --help`. <Src {...OMP} p="docs/custom-tools.md" l="172" />
+
+Not every discoverable tool is mounted as a command. The code below gives the exceptions.
+
+```ts title="packages/coding-agent/src/tools/tool-commands.ts · TOOL_COMMAND_KEEP_TOP_LEVEL and isMountableAsToolCommand · 44–59, 93–97"
+/**
+ * Discoverable built-ins that stay top-level even when tool commands are
+ * active: `todo` feeds the todo prelude/prewalk machinery, `ask` is the
+ * model's user-interaction affordance, `grep` is the redirect target of the
+ * bash interceptor rules, and `web_search` is invoked directly by most models,
+ * so hiding it behind a shell command makes it unreachable in practice
+ * (issue #5973). `yield` terminates structured subagent runs and must stay
+ * directly callable.
+ */
+export const TOOL_COMMAND_KEEP_TOP_LEVEL: Record<string, true> = {
+	todo: true,
+	yield: true,
+	ask: true,
+	grep: true,
+	web_search: true,
+};
+// ... (omitted: TOOL_COMMAND_TRANSPORT_TOOLS and isToolCommandName)
+export function isMountableAsToolCommand(tool: { name: string; loadMode?: ToolLoadMode }): boolean {
+	if (Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, tool.name) || Object.hasOwn(TOOL_COMMAND_KEEP_TOP_LEVEL, tool.name))
+		return false;
+	return tool.loadMode === "discoverable" && isToolCommandName(tool.name);
+}
+```
+
+This code shows that a tool becomes a command only when three conditions hold: it is discoverable, it is not on the keep list, and its name does not clash with a name the shell reserves. `bash` carries every tool command, so it is never mounted itself. <Src {...OMP} p="packages/coding-agent/src/tools/tool-commands.ts" l="61-67" /> The comment records that `web_search` went practically unused while hidden behind a command and was moved back to the top level (issue #5973). <Infer lang="en" />By this rule, the default-on tools that appear as bash commands are `lsp`, `ast_edit` and `debug`.
+
+The embedded shell parses a mounted command's arguments. <Src {...OMP} p="docs/tools/bash.md" l="77" /> Required top-level scalar fields are positionals in schema order, every field also takes `--flag value`, booleans are `--flag` or `--no-flag`, and `-j` takes a whole JSON object. <Src {...OMP} p="docs/tools/bash.md" l="79-85" /> A usage error exits with 2; a failure of the tool itself exits with 1. <Src {...OMP} p="docs/tools/bash.md" l="87" />
+
+## Reading files: snapshot tag plus line numbers, with seen lines recorded
+
+`read` reads files, directories, URLs, archives and databases. <Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="45" /> In hashline edit mode, a read of a writable local file starts with a `[path#TAG]` header and writes each line as `LINE:TEXT`, for example `[src/foo.ts#0A1B]` and `41:def alpha():`. <Src {...OMP} p="docs/tools/read.md" l="132-136" /> The snapshot tag is a four-hex-digit hash computed from the whole file, not one per line. <Src {...OMP} p="docs/tools/read.md" l="137" /> The read also records the snapshot and the line numbers the model saw in the session's `EditStore`, for later edits to check against. <Src {...OMP} p="docs/tools/read.md" l="117" /> With `:raw`, neither the tag header nor the line numbers are printed. <Src {...OMP} p="docs/tools/read.md" l="135" />
+
+Reads are bounded in three ways. Without a range, `read` returns 300 lines by default, and that value is clamped to between 1 and 3,000. <Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="298-301" /> <Src {...OMP} p="packages/coding-agent/src/tools/read.ts" l="1626-1629" /> The displayed width of each line is bounded by `tools.outputMaxColumns`, 768 bytes by default; reads of the session's spill files are not cut. <Src {...OMP} p="packages/coding-agent/src/tools/read.ts" l="2510-2514" /> <Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="222-225" /> Local files up to 4 MiB are read into memory once for type detection, summaries and snapshots; larger files are streamed line by line. <Src {...OMP} p="docs/tools/read.md" l="116" />
+
+Without a range, `read` may return a structural summary instead of the full file. Summaries are on by default; files under 100 lines, Markdown and `.txt` files stay verbatim. <Src {...OMP} p="docs/tools/read.md" l="124-125" /> A summary keeps selected declarations, replaces omitted spans with `…`, and ends with a footer asking for a re-read of concrete ranges, such as `<path>:5-16,40-80`. <Src {...OMP} p="docs/tools/read.md" l="127" /> A single bounded range gets 1 extra line of context before it and 3 after it. <Src {...OMP} p="docs/tools/read.md" l="131" /> Omitted lines were never shown to the model, so for editing purposes they are unseen and must be re-read first. <Src {...OMP} p="docs/tools/edit.md" l="194" />
+
+Unlike omp, pi's `read` does not number lines, and its `edit` does not use line numbers: the model supplies `oldText` and `newText`. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="18-38" />
+
+## Editing files: copy the snapshot tag, edit by original line number
+
+Hashline is omp's default edit format. `edit` takes a single parameter, `input`, which is a block of text. <Src {...OMP} p="packages/coding-agent/src/edit/schemas.ts" l="39-41" /> The text can hold several sections, each starting with `[path#TAG]`, and the tag must be copied from the latest anchored `read`, `grep` or successful `edit` result. <Src {...OMP} p="docs/tools/edit.md" l="49-63" /> The tag is computed as follows.
+
+```rust title="crates/edit/src/store.rs · file_hash · 87–108"
+/// Compute the four-hex uppercase hashline content tag.
+///
+/// Hashes the text with trailing spaces, tabs, and CRs stripped from every
+/// line. Unchanged runs between stripped spans are fed straight from `text`, so
+/// no normalized copy is built.
+pub fn file_hash(text: &str) -> String {
+	let bytes = text.as_bytes();
+	let mut hasher = Xxh32::new(0);
+	let mut run_start = 0;
+	let mut line_start = 0;
+	for segment in text.split_inclusive('\n') {
+		let line = segment.strip_suffix('\n').unwrap_or(segment);
+		let kept = line.trim_end_matches([' ', '\t', '\r']).len();
+		if kept < line.len() {
+			hasher.update(&bytes[run_start..line_start + kept]);
+			run_start = line_start + line.len();
+		}
+		line_start += segment.len();
+	}
+	hasher.update(&bytes[run_start..]);
+	format!("{:04X}", hasher.digest() & 0xffff)
+}
+```
+
+This code shows that the tag is the low 16 bits of an xxHash32 digest, so it has only 65,536 possible values. Trailing whitespace and CRs are stripped from every line first, so changing only trailing whitespace or line endings does not change the tag. Because 16 bits is short, the store keys versions on a separate 64-bit hash of the whole text; the comment says "the 16-bit tag is too weak to key on". <Src {...OMP} p="crates/edit/src/store.rs" l="212-215" /> The tag therefore only lets the model name a version; it is not used on its own to decide whether two contents are equal.
+
+Under each section come line-number operations. All line numbers refer to the original snapshot, not to the effect of earlier operations in the same call. <Src {...OMP} p="docs/tools/edit.md" l="69" /> The common operations are: <Src {...OMP} p="docs/tools/edit.md" l="71-83" />
+
+| Operation | Effect |
+|---|---|
+| `PUT N.=M:` | Replace lines N to M with the `+` rows that follow |
+| `PUT <N:`, `PUT >N:`, `PUT >$:` | Insert before or after line N, or at the end of the file |
+| `PUT N*:` | Replace the whole syntactic block starting on line N, as resolved by tree-sitter |
+| `CUT N.=M` | Delete and capture into a register; `@name` selects a named register |
+| `REM`, `MV DEST` | Delete the file; write to a new path, then delete the source |
+
+Every body row starts with `+` and holds the final content, never a before-and-after pair as in a unified diff. <Src {...OMP} p="docs/tools/edit.md" l="87" /> To change line 4 to `const value = 2;`, for example, the model writes three lines: `[src/example.ts#1A2B]`, `PUT 4.=4:` and `+const value = 2;`. <Src {...OMP} p="docs/tools/edit.md" l="57-61" /> A block anchor must point at the opening line of the construct, and a single-line node is rejected; replace and cut block forms fail when no block resolves, instead of guessing. <Src {...OMP} p="docs/tools/edit.md" l="91" />
+
+<FigOhMyPiTools lang="en" />
+
+The gold boxes in the figure are the two checks. The first checks the tag: a section with no tag, or with a placeholder such as `#AUTO` or `#????`, is rejected without writing. <Src {...OMP} p="docs/tools/edit.md" l="193" /> When the tag is stale, omp tries to recover along the recorded snapshot chain and applies the edit only when the chain proves a unique, safe result. <Src {...OMP} p="docs/tools/edit.md" l="199" /> The second checks seen lines: `edit.enforceSeenLines` is true by default, and an edit that targets a line `read` or `grep` never displayed is rejected. <Src {...OMP} p="docs/tools/edit.md" l="194" /> The rejection reply carries the file's current tag and the relevant lines, which then count as seen, so the model can resend under the new tag. <Src {...OMP} p="docs/tools/edit.md" l="193" /> <Src {...OMP} p="docs/tools/edit.md" l="197" />
+
+The remaining checks are simpler. A single-section edit that is byte-identical to the original returns a no-change diagnostic without writing, and the third identical no-op in a row is an error. <Src {...OMP} p="docs/tools/edit.md" l="200" /> A multi-section edit is fully parsed and prepared before any write, so syntax, anchor and no-op errors surface before anything lands. <Src {...OMP} p="docs/tools/edit.md" l="188" /> Files recognised as generated are refused by default. <Src {...OMP} p="docs/tools/edit.md" l="201" /> The seen-line check misfires often: issue [#17572](https://github.com/can1357/oh-my-pi/issues/17572) reports that most rejected edits succeed when resent unchanged, each costing an extra turn and a recorded tool error; the issue was still open on 2026-12-10.
+
+The edit format can be changed. The options are `hashline`, `apply_patch`, `patch`, `replace` and `sloppy`, plus `magic` and `none`. <Src {...OMP} p="docs/tools/edit.md" l="26-32" /> The function below decides which one is used.
+
+```ts title="packages/coding-agent/src/utils/edit-mode.ts · resolveEditMode · 23–48"
+export function resolveEditMode(session: EditModeSessionLike): EditModeSetting {
+	const mode = cfgEditMode.get(session.settings);
+	if (mode === "none") return mode;
+
+	const activeModel = session.getActiveModelString?.();
+	const modelVariant = editVariantForModel(session.settings, activeModel);
+	if (modelVariant) return modelVariant;
+	// `PI_EDIT_VARIANT` pins the mode exactly; only settings-derived hashline adapts to the model.
+	if (cfgEditMode.provenance(session.settings) === "env") return mode;
+	if (mode === "hashline" && !$flag("PI_STRICT_EDIT_MODE") && activeModel) {
+		const identity = classifyModel("", activeModel, { lenient: true });
+		if (
+			identity.class === "kimi" ||
+			identity.class === "mimo" ||
+			identity.class === "minimax" ||
+			identity.class === "deepseek" ||
+			identity.class === "stepfun" ||
+			identity.family === "codex-spark" ||
+			(identity.class === "glm" && identity.family === "flash" && identity.revision === "5.3.0") ||
+			(identity.class === "qwen" && identity.revision === "3.8.0")
+		) {
+			return "replace";
+		}
+	}
+	return mode;
+}
+```
+
+This code gives the order: `edit.mode: none` wins, then a per-model `edit.modelVariants` entry, then the `PI_EDIT_VARIANT` environment variable. When hashline comes only from settings or the default, Kimi, MiMo, MiniMax, DeepSeek, StepFun, Codex Spark, GLM 5.3 Flash and Qwen 3.8 are switched to `replace`. Setting `PI_STRICT_EDIT_MODE` turns the switch off. Under one configuration, therefore, changing the model can change both the edit format and the checks it gets.
+
+`replace` mode uses the familiar parameters `path`, `old_string`, `new_string` and an optional `replace_all`. <Src {...OMP} p="packages/coding-agent/src/edit/schemas.ts" l="3-8" /> Matching is exact first, then fuzzy; `edit.fuzzyMatch` is on by default and `edit.fuzzyThreshold` defaults to 0.95. <Src {...OMP} p="packages/coding-agent/src/edit/settings.ts" l="86-102" /> <Src {...OMP} p="crates/edit/src/fuzzy.rs" l="17-18" /> An empty `old_string` is rejected, and the file, the old text and the new text are all normalised to LF before matching. <Src {...OMP} p="crates/edit/src/fuzzy.rs" l="1303-1309" /> More than one occurrence without `replace_all` is an error. <Src {...OMP} p="crates/edit/src/modes/replace.rs" l="49-51" /> `replace_all` uses Rust's literal `str::replace`, so `$` has no special meaning in the replacement. <Src {...OMP} p="crates/edit/src/fuzzy.rs" l="1310-1319" /> By contrast, pi's lenient matching only maps curly quotes, dashes and special spaces to ASCII and computes no similarity. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="77-98" />
+
+The other formats each have a use. `patch` takes `path` and a list of diffs, `apply_patch` takes a whole Codex-style patch, and `sloppy` uses anchors such as `*** Find` and `*** Replace`. <Src {...OMP} p="docs/tools/edit.md" l="144-151" /> `apply_patch` tries four matching passes (exact, trailing whitespace trimmed, both ends trimmed, Unicode punctuation normalised) and never scores similarity; if any context fails to match, not a byte of the patch is written. <Src {...OMP} p="docs/tools/edit.md" l="161-167" /> When the model writes `apply_patch <<'EOF'` in the shell and no such program is on PATH, the call reaches the same tool. <Src {...OMP} p="docs/tools/edit.md" l="28" /> `magic` mode has the model describe the change in words, and an auxiliary model writes the replacements for each file. <Src {...OMP} p="docs/tools/edit.md" l="30-47" /> Files are created or wholly overwritten with `write`. <Src {...OMP} p="docs/tools/edit.md" l="63" />
+
+Every format treats file encoding the same way. Files must be valid UTF-8, or the edit fails with `InvalidUtf8`. <Src {...OMP} p="crates/edit/src/files.rs" l="260-263" /> Before editing, the BOM is stripped, the text is normalised to LF, and the original line ending is recorded. <Src {...OMP} p="crates/edit/src/files.rs" l="265-277" /> The line ending is decided only by whether the first `\n` belongs to a `\r\n`. <Src {...OMP} p="crates/edit/src/text.rs" l="27-36" /> On write, the BOM and the original line ending are restored. <Src {...OMP} p="crates/edit/src/files.rs" l="49-65" /> <Infer lang="en" />A file that mixes CRLF and LF therefore comes out entirely in whichever style its first line used. pi does it differently: text outside the replaced ranges keeps its original bytes and its own line endings. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="15-21" />
+
+## Running commands: embedded bash, backgrounded after 60 seconds
+
+A plain `bash` call does not start the system shell. It runs with bash 5.3 semantics in an embedded bash engine, even when `shellPath` points to PowerShell. <Src {...OMP} p="docs/tools/bash.md" l="36" /> The engine is the Rust crate `omp-shell`. <Src {...OMP} p="crates/shell/Cargo.toml" l="1-3" /> Command names resolve in this order: the engine's own bash builtins, omp's shell tools, in-process utilities, mounted tool commands, and finally PATH. <Src {...OMP} p="docs/tools/bash.md" l="50" /> The in-process utilities replace more than eighty external programs of the same name, including `cat`, `sed`, `grep`, `rg`, `fd`, `find`, `jq` and `rm`. <Src {...OMP} p="docs/tools/bash.md" l="54" /> On Windows, GNU-style invocations are not redirected to incompatible System32 programs of the same name. <Src {...OMP} p="docs/tools/bash.md" l="57" /> pi instead looks for an external shell in the order `shellPath`, Git Bash, system bash. <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="128-135" />
+
+The shell session persists across calls. Variables, functions and shell options set by one call are still in effect in the next. <Src {...OMP} p="docs/bash-tool-runtime.md" l="177" /> Concurrent commands in one session run on separate shells: a busy session hands the next command a copy of its state, and at completion changes such as variables merge back, with the last finisher winning for a name both set. <Src {...OMP} p="docs/bash-tool-runtime.md" l="178" /> If the model runs `export NODE_ENV=test`, for example, the next `npm test` still sees the variable.
+
+`bash` takes `command`, `timeout`, `pty`, `notify`, and `name` and `ready` for supervised services. <Src {...OMP} p="docs/tools/bash.md" l="23-32" /> There is no `env` parameter; every command gets `PI_SESSION_ID`, `PI_SESSION_FILE` and `PI_TOOL_CALL_ID`. <Src {...OMP} p="docs/tools/bash.md" l="34" /> The timeout is in seconds, and the function below bounds it.
+
+```ts title="packages/coding-agent/src/tools/tool-timeouts.ts · TOOL_TIMEOUTS and clampTimeout · 8–31"
+export const TOOL_TIMEOUTS = {
+	bash: { default: 300, min: 1, max: 3600 },
+	eval: { default: 30, min: 1, max: 3600 },
+	// ... (omitted: browser, computer, ssh, fetch, lsp, debug, dsm)
+} as const satisfies Record<string, ToolTimeoutConfig>;
+
+export type ToolWithTimeout = keyof typeof TOOL_TIMEOUTS;
+
+/**
+ * Clamp a timeout (the tool default when omitted) to the tool's range. A positive `maxTimeout`
+ * (`tools.maxTimeout`) caps the resolved value, default included, before `min`/`max` apply.
+ */
+export function clampTimeout(tool: ToolWithTimeout, rawTimeout?: number, maxTimeout?: number): number {
+	const config = TOOL_TIMEOUTS[tool];
+	const timeout = rawTimeout ?? config.default;
+	const capped = maxTimeout !== undefined && maxTimeout > 0 ? Math.min(timeout, maxTimeout) : timeout;
+	return Math.max(config.min, Math.min(config.max, capped));
+}
+```
+
+This code shows that `bash` uses 300 seconds when `timeout` is omitted, and that a given value is first capped by `tools.maxTimeout` and then clamped to between 1 and 3,600 seconds. `timeout: 0` is handled before this function: it means no deadline, unless a positive `tools.maxTimeout` is set, which then becomes the deadline. <Src {...OMP} p="docs/tools/bash.md" l="28" /> The tool description once gave only the 1–3,600 range without mentioning the `tools.maxTimeout` cap ([#21328](https://github.com/can1357/oh-my-pi/issues/21328), closed); the docs at the pin now include it. For comparison, pi's `timeout` is also in seconds but has no default. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="40-43" />
+
+A command without a PTY runs in the foreground first. The foreground window is 60 seconds or 1 second before the deadline, whichever comes first; a command still running then moves to the background and returns a job ID. <Src {...OMP} p="docs/tools/bash.md" l="229" /> The deadline counts from job start, so a backgrounded command has already spent its foreground wait. <Src {...OMP} p="docs/tools/bash.md" l="105" /> The model then inspects status and output with `read proc://<id>` and stops the job with `write proc://<id>/kill`. <Src {...OMP} p="docs/tools/bash.md" l="107" /> On cancellation, POSIX systems first send TERM to the owned process groups, wait at most 1 second, then send KILL. <Src {...OMP} p="docs/bash-tool-runtime.md" l="263" />
+
+A pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal. `pty` defaults to `false`; `true` requires a UI and `PI_NO_PTY` not set to 1. <Src {...OMP} p="docs/tools/bash.md" l="29" /> A program in a PTY can wait on keystrokes; omp decides it is waiting from terminal echo being off, from `/proc/<pid>/syscall` on Linux, or from 2 seconds of silence with the cursor after text. <Src {...OMP} p="docs/tools/bash.md" l="256" />
+
+Without a PTY, each command's environment gets a set of non-interactive defaults, including `PAGER=cat`, `GIT_EDITOR=true`, `TERM=dumb`, `GIT_TERMINAL_PROMPT=0`, `NO_COLOR=1`, `CI=true` and `LANG=C.UTF-8`. <Src {...OMP} p="docs/bash-tool-runtime.md" l="244-252" /> <Infer lang="en" />Their effect is that `git log` does not stop in a pager, `git commit` does not open an editor, and no credential prompt appears. With a PTY these defaults are dropped and `TERM=xterm-256color` is used. <Src {...OMP} p="docs/bash-tool-runtime.md" l="278" />
+
+`bash` also sits behind an interceptor. The default rules block forms that have a dedicated tool: `cat`, `head` and `tail` go to `read`, `grep` and `rg` go to the `grep` tool, `sed -i` goes to `edit`, and redirection into a file goes to `write`. <Src {...OMP} p="packages/coding-agent/src/exec/settings.ts" l="43-55" /> <Src {...OMP} p="docs/tools/bash.md" l="182" /> The docs state that a rule does not apply when its target tool is unavailable, and call the interceptor a "best-effort capability preference" rather than a security boundary. <Src {...OMP} p="docs/tools/bash.md" l="180" />
+
+## Output truncation: the first 20 KiB and a tail within 50 KiB
+
+The output sink (`OutputSink`) is the buffer that collects `bash` output on both the PTY and the pipe path. <Src {...OMP} p="docs/bash-tool-runtime.md" l="286" /> It keeps the text handed to the model within 50 KiB. The head keeps `tools.artifactHeadBytes`, 20 KiB by default and at most half the budget; the rest goes to a rolling tail, with an elision marker in between. <Src {...OMP} p="docs/bash-tool-runtime.md" l="292-293" /> <Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="198-214" /> A head budget of 0 keeps only the tail. <Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="207-209" /> This layer cuts by bytes only and has no line cap. <Src {...OMP} p="docs/bash-tool-runtime.md" l="313" />
+
+Single lines are capped too. A line over `tools.outputMaxColumns` (768 bytes by default) is cut at write time and the rest of it is dropped. <Src {...OMP} p="docs/bash-tool-runtime.md" l="294" /> A 5,000-byte line of minified JSON, for example, shows the model only its first 768 bytes and an ellipsis.
+
+When output exceeds the budget or a line is cut, the full output stream is also written to a spill file (artifact). <Src {...OMP} p="docs/bash-tool-runtime.md" l="296" /> The file is capped at 16 MiB, made of the first 3 MiB and a rolling tail; 0 removes the cap. <Src {...OMP} p="packages/coding-agent/src/tools/streaming-output.ts" l="21-30" /> Spill files live at the session's `local://` root as `<N>.log`. <Src {...OMP} p="packages/coding-agent/src/session/artifacts.ts" l="1-6" /> A truncated result ends with a `[raw output: …:raw]` line giving the spill file's address and the `:raw` selector for a verbatim read. <Src {...OMP} p="packages/coding-agent/src/tools/output-meta-format.ts" l="140-145" /> When the model needs the middle, it can therefore `read` that file, and such reads do not cut line width. <Src {...OMP} p="packages/coding-agent/src/tools/read.ts" l="2510-2514" />
+
+Results of other tools share one threshold. `tools.artifactSpillThreshold` defaults to 50 KB; above it the result is saved as a spill file and only the tail stays inline. <Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="150-158" /> The shared constants are 3,000 lines, 50 KiB, and 512 bytes per match line. <Src {...OMP} p="packages/coding-agent/src/tools/streaming-output.ts" l="12-19" /> For comparison, pi's `bash` keeps only the last 2,000 lines or 50 KB and writes the full output to a temporary file. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="295" /> <Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="11-12" />
+
+## Search: native Rust grep and semantic find
+
+`grep` and `glob` are on by default and both reach the model as functions: `glob` is essential, and `grep` is on the keep-top-level list. <Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="49-50" /> <Src {...OMP} p="packages/coding-agent/src/tools/tool-commands.ts" l="53-59" /> `grep` does not call a ripgrep binary; the search is implemented in Rust in `crates/natives/src/grep.rs`. <Src {...OMP} p="docs/tools/grep.md" l="18-19" /> Patterns go to Rust's `regex` engine first and to PCRE2 for features such as lookaround and backreferences. <Src {...OMP} p="docs/tools/grep.md" l="26" /> Search is case-sensitive and respects `.gitignore` by default. <Src {...OMP} p="docs/tools/grep.md" l="28-29" />
+
+`grep` output uses the same tag format as `read`, so search results can serve directly as the basis of an edit. In hashline mode results start with `[path#TAG]`, matches are written `*LINE:content`, and context lines replace the `*` with a space. <Src {...OMP} p="docs/tools/grep.md" l="38-40" /> One past problem was that after a file changed, `grep` served stale cached content under a new tag ([#5343](https://github.com/can1357/oh-my-pi/issues/5343), closed). Another closed issue was that `glob` and `grep` hung until the tool timeout on very large trees instead of returning partial results ([#13332](https://github.com/can1357/oh-my-pi/issues/13332)).
+
+Several ripgrep libraries are compiled in: `grep-matcher`, `grep-regex`, `grep-searcher` and `ignore`. <Src {...OMP} p="Cargo.toml" l="397-402" /> `grep-searcher` is replaced by a modified copy in the repository that adds a chunk-fed search interface. <Src {...OMP} p="Cargo.toml" l="38-42" /> `rg`, `grep`, `fd` and `find` inside the shell are in-process implementations as well. <Src {...OMP} p="docs/tools/bash.md" l="54" /> The interceptor redirects `grep` and `rg` commands to the `grep` tool, and `find` or `fd` with `-name`-style options to `glob`. <Src {...OMP} p="packages/coding-agent/src/exec/settings.ts" l="51-58" /> pi instead downloads the `rg` and `fd` executables from their release pages. <Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="93-100" />
+
+`find` does not search by file name. It is semantic search: the model describes the code it wants in a sentence and gets back files and line ranges that implement it, each with a relevance score. <Src {...OMP} p="docs/tools/find.md" l="3" /> The search runs lexical pre-ranking, file-name judgments, passage sketches and then full-passage verification. <Src {...OMP} p="docs/tools/find.md" l="19" /> Every judgment is answered by the model in the `judge` role. <Src {...OMP} p="docs/tools/find.md" l="16" />
+
+## Other tools: code execution, subagents and language servers
+
+The other default-on tools cover code execution, subagents and code intelligence. <Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="56-64" /> In detail:
+
+- `eval` runs Python or JavaScript cells with browser, computer-control and binary-analysis helpers, with a 30-second default timeout; <Src {...OMP} p="packages/coding-agent/src/tools/tool-timeouts.ts" l="10" />
+- `task` launches subagents for parallel work, and `wait` waits for background jobs;
+- `lsp` queries language servers with a 20-second default timeout, `ast_edit` rewrites code with AST patterns, and `debug` debugs a running process over DAP; <Src {...OMP} p="packages/coding-agent/src/tools/tool-timeouts.ts" l="15-16" />
+- `todo` keeps a todo list, `ask` asks the user questions in interactive mode only, and `web_search` searches the web.
+
+Fourteen tools are off by default, including `ast_grep`, `github`, `gitlab`, `checkpoint`, `rewind`, and memory tools such as `retain`, `recall`, `reflect`, `memory_edit` and `learn`. <Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="65-78" /> There are also three hidden tools: `yield`, `goal` and `think`. <Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="81" />
+
+Claude Code tool names map onto omp tools. `MultiEdit` and `NotebookEdit` map to `edit`, `WebFetch` and `LS` to `read`, and `TodoWrite` to `todo`; `ExitPlanMode` and `KillShell` have no equivalent. <Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="94-114" /> The legacy name `search` is normalised to `grep`. <Src {...OMP} p="packages/coding-agent/src/tools/builtin-names.ts" l="88-92" />
+
+## Design assessment
+
+### What works well
+
+- **The model does not repeat the old text.** Hashline locates edits by tag and line number, so a single mistyped space cannot break the match, and the tag ensures the line numbers belong to a version the model saw. <Src {...OMP} p="docs/tools/edit.md" l="49-63" /> <Src {...OMP} p="docs/tools/edit.md" l="192" />
+- **Edits stay within lines the model saw.** The seen-line check stops the model from changing lines a summary omitted or that were never displayed. <Src {...OMP} p="docs/tools/edit.md" l="194" />
+- **A failure does not leave half a patch.** Multi-section edits are fully parsed before any write, and `apply_patch` rejects the whole patch if any context fails to match. <Src {...OMP} p="docs/tools/edit.md" l="188" /> <Src {...OMP} p="docs/tools/edit.md" l="161-167" />
+- **The shell behaves the same on every platform.** The embedded engine and in-process utilities do not depend on the system's bash or GNU tools. <Src {...OMP} p="docs/tools/bash.md" l="36" /> <Src {...OMP} p="docs/tools/bash.md" l="54" />
+- **Truncated output can be recovered.** The inline text keeps the head and tail, and the overflow is written to a file whose address appears in the result. <Src {...OMP} p="docs/bash-tool-runtime.md" l="293-296" /> <Src {...OMP} p="packages/coding-agent/src/tools/output-meta-format.ts" l="140-145" />
+- **Long commands keep their progress.** Commands that outlast the foreground window move to the background, where the model can inspect or stop them. <Src {...OMP} p="docs/tools/bash.md" l="229" />
+
+### Costs and risks
+
+- **The seen-line check misfires often.** Most rejected edits succeed when resent unchanged, each costing an extra turn ([#17572](https://github.com/can1357/oh-my-pi/issues/17572), still open on 2026-12-10).
+- **The edit format depends on the model.** Under one configuration, eight model families are switched to `replace` and get different checks. <Src {...OMP} p="packages/coding-agent/src/utils/edit-mode.ts" l="32-45" />
+- **Embedded commands may differ from system tools.** The bundled `jq`, for example, follows jq 1.8.2 behaviour and has its own list of divergences. <Src {...OMP} p="docs/tools/bash.md" l="73" />
+- **The interceptor is not a security boundary.** A rule does not apply when its target tool is disabled. <Src {...OMP} p="docs/tools/bash.md" l="180" />
+- **Mixed line endings are unified.** The line ending is decided from the first newline, and the whole file is written back in that one style. <Src {...OMP} p="crates/edit/src/text.rs" l="27-36" /> <Src {...OMP} p="crates/edit/src/files.rs" l="49-65" />
+- **A multi-file edit can land partly.** If the operating system fails a write midway, the files already written keep their changes. <Src {...OMP} p="docs/tools/edit.md" l="188" />
+- **Tools mounted as commands must be discovered first.** <Infer lang="en" />The model sees only a name and a one-line summary in the system prompt and has to run `--help` to learn the parameters; `web_search` was moved back to the top level for this reason (issue #5973). <Src {...OMP} p="packages/coding-agent/src/tools/tool-commands.ts" l="44-52" />
+
+## Where documentation and implementation disagree
+
+| Topic | Docs | Code |
+|---|---|---|
+| Models switched to `replace` | Lists seven families: "Kimi, MiMo, MiniMax, DeepSeek, StepFun, Codex Spark, and GLM 5.3 Flash" <Src {...OMP} p="docs/tools/edit.md" l="26" /> | Also includes Qwen 3.8: `identity.class === "qwen" && identity.revision === "3.8.0"` <Src {...OMP} p="packages/coding-agent/src/utils/edit-mode.ts" l="42" /> |
+| Which tools become commands | "enabled discoverable tools are mounted as bash tool commands", with exceptions only for explicitly requested and essential tools <Src {...OMP} p="docs/custom-tools.md" l="171" /> | `todo`, `ask`, `grep`, `web_search` and `yield` are on a keep list and always stay functions <Src {...OMP} p="packages/coding-agent/src/tools/tool-commands.ts" l="53-59" /> |
+| Spill-file cap | "default 16 MB: the first 3 MB plus a rolling tail" <Src {...OMP} p="docs/bash-tool-runtime.md" l="296" /> | `16 * 1024 * 1024` and `3 * 1024 * 1024`, i.e. 16 MiB and 3 MiB <Src {...OMP} p="packages/coding-agent/src/tools/streaming-output.ts" l="26-30" /> |
+
+## Open questions
+
+1. **Whether `replace` mode requires a prior read.** `crates/edit/src/modes/replace.rs` and `docs/tools/edit.md` show only hashline's tag and seen-line checks, and no read-before-edit requirement for `replace`; whether the TypeScript side adds one could not be confirmed.
+2. **What happens when two versions share a 16-bit tag.** The store keys versions on a 64-bit hash, but the model submits only the 16-bit tag; neither `crates/edit/src/store.rs` nor `docs/tools/edit.md` says how a snapshot is chosen when two versions' tags collide.

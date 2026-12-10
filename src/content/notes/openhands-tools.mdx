@@ -1,178 +1,354 @@
 ---
-title: "OpenHands 的命令 30 秒没有新输出，为什么不杀掉它？"
-titleEn: "Why Doesn't OpenHands Kill a Command That Goes Quiet for 30 Seconds?"
-dek: "OpenHands 的终端一直开着：命令没动静时，它把控制权交回模型，由模型决定接着等、输入还是中断。"
-summary: "顺着 OpenHands 工具所在的 software-agent-sdk 源码，讲它默认给模型哪些工具、file_editor 改文件时查什么、常驻终端怎么跑命令和截断输出，以及还开着的 issue。"
-summaryEn: "OpenHands keeps one interactive terminal open, so a quiet command hands control back to the model instead of being killed. This walks through its default tools, what file_editor checks, how the terminal runs and truncates commands, and the open issues, from the software-agent-sdk source."
+title: "OpenHands：常驻终端、精确替换与输出截断"
+titleEn: "OpenHands: Persistent Terminal, Exact Replacement and Output Truncation"
+dek: "OpenHands 的命令跑在常驻终端里，两种超时都只交回控制权而不终止进程；改文件要求原文精确且唯一。"
+summary: "依据 OpenHands/software-agent-sdk v1.67.0（提交 fb041e6）的源码，说明 OpenHands 默认给模型哪些工具、file_editor 怎样读写文件、terminal 怎样运行命令，以及输出在哪里被截断。"
+summaryEn: "From the OpenHands/software-agent-sdk source at v1.67.0 (commit fb041e6): which tools OpenHands gives the model by default, how file_editor reads and edits files, how terminal runs commands, and where output is truncated."
 date: "2026-12-10"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "software-agent-sdk @ fb041e6 (v1.67.0) · OpenHands @ 576b3c7"
 tags:
   - 工具
-  - shell
+  - 终端
   - 文件编辑
 ---
 import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
+import FigOpenHandsTools from '../../components/FigOpenHandsTools.astro';
 
 export const OH = { repo: 'OpenHands/OpenHands', rev: '576b3c77e14ec25d8fab94d730cde829976b9d5e' };
 export const SDK = { repo: 'OpenHands/software-agent-sdk', rev: 'fb041e668a8817cf43272ce52bd988932bbd35c9' };
 
-**先说结论：** 因为它的终端是常驻的，可以交互。不给 `timeout` 时，一条命令连续 30 秒没有新输出，工具就先返回，退出码记为 -1，进程接着跑；模型可以发一条空命令继续等，给程序输入内容，或者中断它（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="21-31" />）。小问题是，工具说明里写的是 10 秒，和代码里的 30 秒对不上（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="13" />、<Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="31" />）。
+研究对象是 OpenHands 固定提交 `576b3c7` 所用的后端 agent-server 1.67.0。<Src {...OH} p="config/defaults.json" l="3-10" /> 观察范围是模型可调用的内置工具，代码位于 software-agent-sdk 的 `v1.67.0` 标签（提交 `fb041e6`）。命令跑在一个常驻的交互式终端里：未给 `timeout` 时，连续 30 秒没有新输出就先交回模型；给了 `timeout` 时到点交回，两种情况都不终止进程。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="903-945" /> 改文件用 `file_editor` 的精确替换，`old_str` 必须唯一，找不到时只去掉首尾空白再试一次。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="222-260" /> 命令输出上限 30,000 字符，保留首尾；截断提示所说的完整输出存档，取自已经截断过的文本。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="184-199" />
 
-这篇按下面的顺序讲：
+## 全景
 
-- 工具的代码在哪个仓库；
-- 默认给模型哪些工具；
-- `file_editor` 改文件时查什么；
-- `terminal` 怎么跑命令、输出太长怎么办；
-- 搜索、已知问题，最后是取舍。
-
-## 工具的代码为什么不在 OpenHands 仓库里？
-
-因为 OpenHands 主仓库现在是一个界面。它叫 Agent Canvas，是 TypeScript 写的 Electron 应用，包名 `@openhands/agent-canvas`（<Src {...OH} p="package.json" l="2-3" />）。它把一个 agent server 当后端，这个版本固定用 1.67.0（<Src {...OH} p="config/defaults.json" l="3-10" />），来自 PyPI 上的 `openhands-agent-server` 和 `openhands-tools`（<Src {...OH} p="config/defaults.json" l="35-40" />）。这个界面还能驱动 Claude Code、Codex、Gemini 等第三方 Agent（<Src {...OH} p="README.md" l="9-10" />）。
-
-所以工具在另一个仓库 OpenHands/software-agent-sdk 里。本文读的是它的 `v1.67.0` 标签，对应提交 `fb041e6`，和后端版本一致。下文的源码链接，除了特别说明的，都指向这个提交。
-
-## 默认给模型哪些工具？
-
-SDK 的默认预设给三个工具，浏览器开着时再加一组浏览器工具（<Src {...SDK} p="openhands-tools/openhands/tools/preset/default.py" l="37-68" />）。命令行模式下浏览器会被去掉（<Src {...SDK} p="openhands-tools/openhands/tools/preset/default.py" l="76-84" />）。
-
-| 工具 | 做什么 | 默认 | 出处 |
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
 |---|---|---|---|
-| `terminal` | 跑命令 | 开 | <Src {...SDK} p="openhands-tools/openhands/tools/preset/default.py" l="37-68" /> |
-| `file_editor` | 查看、新建、修改文件 | 开 | 同上 |
-| `task_tracker` | 待办清单，`view` 或 `plan` | 开 | <Src {...SDK} p="openhands-tools/openhands/tools/task_tracker/definition.py" l="63-69" /> |
-| 浏览器工具 | 操作网页 | 浏览器开着时 | <Src {...SDK} p="openhands-tools/openhands/tools/preset/default.py" l="37-68" /> |
-| `finish` | 结束任务 | 总是加 | <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/__init__.py" l="55" /> |
-| `think` | 写下思考 | 要手动开 | <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="167-179" /> |
-| `TaskToolSet` | 委派子 Agent | 要手动开 | <Src {...SDK} p="openhands-tools/openhands/tools/preset/default.py" l="37-68" /> |
+| 工具清单 | 配置不指定工具时，服务端给 `terminal`、`file_editor`、`task_tracker`，浏览器可用时加浏览器工具集，另加 `switch_llm` | 3 个执行工具；`finish` 总是附加 | <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/defaults.py" l="26-64" /> |
+| 读文件 | `file_editor` 的 `view` 命令，输出带行号；目录列出两层 | 输出上限 16,000 字符；文件上限 10 MB | <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="845-879" /> |
+| 改文件 | `str_replace` 精确替换，重叠匹配也计数；另有 `create`、`insert`、`undo_edit` | 唯一匹配；不中时只去首尾空白重试一次 | <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="222-268" /> |
+| 执行命令 | 常驻终端；软超时与硬超时都交回 `-1`，进程继续运行 | 软超时 30 s；轮询间隔 0.02–0.5 s | <Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="30-36" /> |
+| 输出截断 | 会话先截一次，观察对象再截一次并存档 | 30,000 字符，首 14,944、尾 14,943 | <Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="50-118" /> |
+| 搜索 | 默认无搜索工具，经终端运行 `grep` 或 `rg`；规划预设另有 `grep`、`glob` | 可选 `grep` 工具最多返回 100 个文件 | <Src {...SDK} p="openhands-tools/openhands/tools/grep/impl.py" l="32-37" /> |
+| 其他工具 | `task_tracker`、浏览器工具集、`switch_llm`、`finish`；`think` 需手动开启 | `task_tracker` 只有 `view` 与 `plan` 两个命令 | <Src {...SDK} p="openhands-tools/openhands/tools/task_tracker/definition.py" l="60-70" /> |
 
-工具名由类名转成蛇形命名、去掉 `_tool` 得来，比如 `TerminalTool` 变成 `terminal`（<Src {...SDK} p="openhands-sdk/openhands/sdk/tool/tool.py" l="405-408" />）。老名字 `str_replace` 和 `str_replace_editor` 会被映射成 `file_editor`（<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/mixins/fn_call_converter.py" l="643-644" />）。另有一个 planning 预设，多给 `glob` 和 `grep`（<Src {...SDK} p="openhands-tools/openhands/tools/preset/planning.py" l="120-131" />）。
+## 工具清单：未配置时给终端、编辑器与清单
 
-Agent Canvas 这一端，「standard」 模式的配置不发工具列表，交给服务端决定；自定义配置会列出工具名，选了委派工具就强制打开 `task_tracker`（<Src {...OH} p="src/constants/profile-tools.ts" l="38-60" />）。有一条沙箱初始化路径明确发了 `terminal`、`file_editor`、`task_tracker`（<Src {...OH} p="src/api/mars/mars-sandbox-setup.ts" l="66-68" />）。「standard」 模式下服务端到底套用哪个预设，调研没有追到。
+OpenHands 主仓库在固定提交上是一个界面程序。它叫 Agent Canvas，是用 TypeScript 写的 Electron 应用，包名 `@openhands/agent-canvas`。<Src {...OH} p="package.json" l="2-3" /> 它把 agent-server 当作后端，从 PyPI 安装 `openhands-agent-server` 与 `openhands-tools`。<Src {...OH} p="config/defaults.json" l="35-40" /> 这个界面还能驱动 Claude Code、Codex、Gemini 等其他 Agent。<Src {...OH} p="README.md" l="9-10" /> 因此，OpenHands 自身的工具代码不在主仓库，而在 software-agent-sdk 中。
 
-## file_editor 改文件时查什么？
+工具集合由智能体配置（profile）的 `tools` 字段决定。Agent Canvas 在「standard」模式下把该字段存为 `null`，自定义模式下存为所选工具名的列表。<Src {...OH} p="src/constants/profile-tools.ts" l="48-62" /> 服务端把 `null` 解析为标准工具集，即 `terminal`、`file_editor` 与 `task_tracker` 三个执行工具。浏览器可用时再加 `browser_tool_set`，最后加 `switch_llm`。<Src {...SDK} p="openhands-sdk/openhands/sdk/tool/defaults.py" l="26-64" /> 配置解析器在得知运行环境能否启动浏览器之后才做这一步。<Src {...SDK} p="openhands-sdk/openhands/sdk/profiles/resolver.py" l="287-291" /> 自定义配置中选了委派工具时，Agent Canvas 会强制加上 `task_tracker`。<Src {...OH} p="src/constants/profile-tools.ts" l="38-46" />
 
-`file_editor` 是 Anthropic 风格的编辑工具，一个工具带五个命令：`view`、`create`、`str_replace`、`insert`、`undo_edit`（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="26-66" />）。参数是 `command`、`path`、`file_text`、`old_str`、`new_str`、`insert_line`、`view_range`；`insert_line` 表示插在这一行之后，可以填 0（同上）。`create` 不会覆盖已有的文件（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="163" />）。
+| 工具 | 作用 | 出现条件 | 出处 |
+|---|---|---|---|
+| `terminal` | 在常驻终端中运行命令 | 标准工具集 | <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/defaults.py" l="26-30" /> |
+| `file_editor` | 查看、新建、修改文件 | 标准工具集 | 同上 |
+| `task_tracker` | 记录任务清单 | 标准工具集 | 同上 |
+| `browser_tool_set` | 操作网页 | 运行环境能启动浏览器 | <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/defaults.py" l="57-64" /> |
+| `switch_llm` | 切换到另一个已保存的模型配置 | 配置未指定工具 | <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/defaults.py" l="43-54" /> |
+| `finish` | 结束任务 | 总是附加 | <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/__init__.py" l="48-55" /> |
+| `think` | 记录思考 | 需写入 `include_default_tools` | <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="167-179" /> |
 
-`str_replace` 的流程如下（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="198-271" />）：
+工具名由类名推导：类名转成蛇形命名后去掉 `_tool` 后缀，例如 `TerminalTool` 变成 `terminal`。<Src {...SDK} p="openhands-sdk/openhands/sdk/tool/tool.py" l="403-408" /> 模型调用了旧名字时，服务端按一张别名表改写。`bash`、`execute_bash` 等六个名字映射到 `terminal`。`str_replace` 与 `str_replace_editor` 映射到 `file_editor`。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/mixins/fn_call_converter.py" l="633-644" />
 
-<Flow
-  label="file_editor 的 str_replace 怎么处理一次替换"
-  maxWidth={560}
-  nodes={[
-    { id: 'a', label: '收到 old_str 和 new_str' },
-    { id: 'b', label: '精确查找', sub: '重叠的匹配也计数' },
-    { id: 's', label: '去掉 old_str 首尾空白', sub: '只重试一次' },
-    { id: 'm', label: '报错', sub: '列出各处行号', kind: 'bad' },
-    { id: 'c', label: '切片替换', sub: '$ 和反斜杠原样写入', kind: 'key' },
-    { id: 'u', label: '旧内容存进撤销历史' },
-    { id: 'e', label: '返回改动处前后 4 行', kind: 'end' },
-  ]}
-  edges={[
-    { from: 'a', to: 'b' },
-    { from: 'b', to: 's', label: '0 处' },
-    { from: 'b', to: 'm', label: '多处', kind: 'bad' },
-    { from: 'b', to: 'c', label: '1 处' },
-    { from: 's', to: 'c', label: '1 处' },
-    { from: 'c', to: 'u' },
-    { from: 'u', to: 'e' },
-  ]}
-  caption="宽松只有一步：去掉 old_str 首尾的空白。new_str 不动，多处匹配一律报错。"
-/>
+SDK 还带有几套针对特定模型的预设。GPT-5 预设用 `apply_patch` 代替 `file_editor`。<Src {...SDK} p="openhands-tools/openhands/tools/preset/gpt5.py" l="35-57" /> Gemini 预设改用 `read_file`、`write_file`、`edit` 与 `list_directory` 四个文件工具。<Src {...SDK} p="openhands-tools/openhands/tools/preset/gemini.py" l="44-79" /> 在 SDK 与 agent-server 的非测试代码中，未见按模型自动选用这两套预设的调用；它们只出现在示例中。下文只讨论标准工具集。
 
-- **计数包括重叠的匹配。** 这样一个有歧义的 `old_str` 会被拒绝（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="222-232" />、<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="61-73" />）。<Infer /> 比如在 `aaa` 里找 `aa`，算两处，而不是一处。
-- **0 处时只宽松一次。** 拿 `old_str.strip()` 再找一遍，只去首尾空白，`new_str` 不动（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="234-254" />）。
-- **多处就报错。** 报错里列出各处的行号，没有「全部替换」（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="255-260" />）。
-- **替换是切片拼接。** 所以 `new_str` 里的 `$` 和反斜杠都原样写入（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="262-268" />）。省略 `new_str` 就是删除（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="216" />），但有 issue 说实际上省略会被拒（见下文）。
-- **改完能撤销。** 旧内容进撤销历史（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="273-274" />），返回改动处带前后 4 行的片段（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/config.py" l="2" />）。
+## 读文件：view 带行号，上限 16,000 字符
 
-**换行符。** 文件按 Python 的文本模式读，CRLF 在匹配前就变成了 `\n`。写回时，第一行以 CRLF 结尾的文件写回 CRLF；否则用系统默认换行（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="55-58" />、<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="521-523" />）。在 Windows 上，这会把 LF 文件改成 CRLF（[#7236](https://github.com/OpenHands/software-agent-sdk/issues/7236)）。
+读文件没有单独的工具，由 `file_editor` 的 `view` 命令完成。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="26-66" /> 输出格式与 `cat -n` 相同：每行前是 6 位宽的行号和一个制表符。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="866-879" /> `view_range` 用两个从 1 开始的行号指定范围，第二个数写 `-1` 表示读到文件末尾。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="59-66" />
 
-**编码。** 每个文件单独判断：有 UTF-8 BOM 就按 `utf-8-sig`，合法的 UTF-8 就按 UTF-8，其余交给 `charset_normalizer`，再不行依次试 `cp1252`、`latin-1`、`cp1251`（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/encoding.py" l="28" />、<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/encoding.py" l="59-90" />）。如果新文字没法用原编码写出，整个文件改存为 UTF-8。写入是原子的：先写临时文件再改名，保留权限，跟随符号链接（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="499-527" />）。
+输出上限是 16,000 字符，截断发生在加行号之前。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/constants.py" l="1-5" /> <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="860-864" /> 截断函数保留开头和结尾，中间插入一段 250 字符的提示，要求模型先用 `grep -n` 找到行号再按范围读取。<Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="83-118" /> 例如读一个 50,000 字符的文件而不给 `view_range`，模型看到开头和结尾各 7,875 字符。行号在截断之后才加，结尾部分的行号紧接开头部分往下编，不是文件中的真实行号。<Infer />这些行号与文件中的真实行号对不上，模型据此再读时可能读错位置。
 
-**查看文件。** `view` 的输出像 `cat -n`：6 位宽的行号，再接一个 Tab（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="866-879" />）。输出上限 16,000 字符，在加行号之前截（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/constants.py" l="1" />、<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="860-864" />）。文件最大 10 MB（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="88" />、<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="747-757" />）。二进制文件拒绝，除非是图片或者能正常解码成文本（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="759-765" />）。工具说明要求 `old_str` 精确且唯一，建议带 3 到 5 行上下文（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="179-187" />）。
+文件有三条限制。超过 10 MB 的文件被拒绝。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="747-757" /> 被判为二进制的文件被拒绝，但图片和能完整解码为文本的文件除外。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="759-770" /> PNG、JPEG、GIF、WebP 与 BMP 图片以 base64 data URL 的形式返回给模型。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="351-376" /> 对目录使用 `view`，列出两层以内的非隐藏文件。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="329-331" />
 
-## terminal 怎么跑命令？
+## 改文件：精确且唯一，只放宽首尾空白
 
-参数有四个（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="86-114" />）：
+`file_editor` 沿用 Anthropic 的编辑工具接口。一个工具带五个命令：`view`、`create`、`str_replace`、`insert` 与 `undo_edit`。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="26-66" /> 类的注释写明参数由 Anthropic 定义，并给出原实现的链接。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="76-86" /> `create` 不能覆盖已存在的文件。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="163" /> `insert` 把 `new_str` 插在 `insert_line` 之后，该值可以为 0。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="53-58" />
 
-- `command`：要跑的命令；
-- `is_input`：把这段文字或按键发给正在运行的程序，比如 `C-c`、`C-d`、`UP`、`TAB`；
-- `timeout`：单位是秒，可以带小数，可选；
-- `reset`：开一个新会话。
+`str_replace` 进入编辑器前先过一道入口检查。缺少 `old_str` 或 `new_str` 时报参数缺失，两者相同时报错并拒绝修改。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="154-166" /> 通过检查后，替换按下面的代码进行。
 
-**一个终端一直开着。** 在 Unix 上，有 tmux 就用 tmux，没有就自己开一个伪终端；在 Windows 上用 PowerShell（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="306-311" />、<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/factory.py" l="161-175" />）。伪终端（PTY）是让程序以为自己运行在真的终端窗口里。没有 tmux 时，它在 `pty.openpty()` 打开的伪终端上跑 `bash -i`（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/subprocess_terminal.py" l="76-82" />、<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/subprocess_terminal.py" l="160-163" />）。Windows 的 PowerShell 带 `-NoLogo -NoProfile`，走管道，不是伪终端（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/windows_terminal.py" l="237-240" />），工具说明也换成 PowerShell 专用的一份（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="50-61" />）。
+<CodeTr>
 
-**怎么知道命令跑完了？** 靠提示符。PS1 是 shell 每跑完一条命令就打印的那行提示。OpenHands 把它换成一段带 `###PS1JSON###` 标记的 JSON，看到它就说明命令结束了（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="5-13" />）。
+```python title="openhands-tools/openhands/tools/file_editor/editor.py · str_replace · 222–268"
+        occurrences = [
+            (
+                file_content.count("\n", 0, start) + 1,  # line number
+                old_str,  # matched text
+                start,  # start position
+            )
+            for start in _occurrence_starts(file_content, old_str)
+        ]
 
-**命令一直不结束呢？** 这就是标题的答案：
+        if not occurrences:
+            # ...（省略：注释）
+            old_str = old_str.strip()
+            occurrences = [
+                # ...（省略：同上，按去掉首尾空白的 old_str 重新查找）
+            ]
+            if not occurrences:
+                raise ToolError(
+                    f"No replacement was performed, old_str `{old_str}` did not "
+                    f"appear verbatim in {path}."
+                )
+        if len(occurrences) > 1:
+            line_numbers = sorted(set(line for line, _, _ in occurrences))
+            raise ToolError(
+                # ...（省略：报错文字，列出各处行号）
+            )
 
-<Flow
-  label="没给 timeout 时，一条命令没动静会怎样"
-  maxWidth={560}
-  nodes={[
-    { id: 'a', label: '命令在终端里运行' },
-    { id: 'b', label: '30 秒没有新输出', kind: 'key' },
-    { id: 'r', label: '工具先返回', sub: '退出码 -1，进程不杀' },
-    { id: 'w', label: '发空命令', sub: '接着等' },
-    { id: 'i', label: 'is_input 输入', sub: '回答提问、按键' },
-    { id: 'c', label: '发 C-c', sub: '中断它', kind: 'end' },
-  ]}
-  edges={[
-    { from: 'a', to: 'b' },
-    { from: 'b', to: 'r' },
-    { from: 'r', to: 'w' },
-    { from: 'r', to: 'i' },
-    { from: 'r', to: 'c' },
-  ]}
-  caption="超时不等于失败：控制权回到模型手里，命令还在跑。"
-/>
+        replacement_line, matched_text, idx = occurrences[0]
+        new_file_content = (
+            file_content[:idx] + new_str + file_content[idx + len(matched_text) :]
+        )
+```
 
-出处：<Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="21-31" />。<Infer /> 好处是一次 `npm install` 卡在提问上时，模型能看到提问、自己作答，而不是等到超时被杀、从头再来。代价是终端里同时只能有一条命令在前台。工具说明让模型把一直不结束的命令写成 `cmd > log 2>&1 &` 放到后台（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="18-20" />），也让它别用 `set -e`（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="15-16" />）。<Infer /> 在常驻的 shell 里，`set -e` 会让一条失败的命令把整个会话带走。
+<div slot="tr">
 
-**环境变量。** 没设过的话，设 `GIT_PAGER=cat` 和 `PAGER=cat`，另外设 `PS1`、`PS2=""`、`TERM=xterm-256color`（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/subprocess_terminal.py" l="150-158" />）；tmux 那条路设同样的分页器变量（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/tmux_terminal.py" l="267-268" />）。它还用 `set +H` 关掉了历史展开（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/subprocess_terminal.py" l="199-206" />）。<Infer /> 交互式 bash 默认会把 `!` 当成历史命令来展开，`echo "done!"` 这样的命令就可能出错。
+```python title="openhands-tools/openhands/tools/file_editor/editor.py · str_replace · 222–268"
+        occurrences = [
+            (
+                file_content.count("\n", 0, start) + 1,  # 行号
+                old_str,  # 匹配到的文本
+                start,  # 起始位置
+            )
+            for start in _occurrence_starts(file_content, old_str)
+        ]
 
-## 输出太长，留哪一段？
+        if not occurrences:
+            # ...（省略：注释）
+            old_str = old_str.strip()
+            occurrences = [
+                # ...（省略：同上，按去掉首尾空白的 old_str 重新查找）
+            ]
+            if not occurrences:
+                raise ToolError(
+                    f"No replacement was performed, old_str `{old_str}` did not "
+                    f"appear verbatim in {path}."
+                )
+        if len(occurrences) > 1:
+            line_numbers = sorted(set(line for line, _, _ in occurrences))
+            raise ToolError(
+                # ...（省略：报错文字，列出各处行号）
+            )
 
-命令输出上限 30,000 字符（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="18" />）。超出时留开头和结尾，切掉中间（<Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="50-100" />）。完整输出写进会话目录下的 `terminal_output_<sha256 前 8 位>.txt`，截断提示里写明文件路径和从哪一行开始被切掉（<Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="20-47" />、<Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="344" />）。开头和结尾各留多少，调研没有列出。
+        replacement_line, matched_text, idx = occurrences[0]
+        new_file_content = (
+            file_content[:idx] + new_str + file_content[idx + len(matched_text) :]
+        )
+```
 
-tmux 的回滚历史上限是 10,000 行（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="37" />）。
+</div>
+</CodeTr>
 
-## 搜索靠什么？
+这段代码给出了全部的放宽规则：精确查找不中时，只把 `old_str` 去掉首尾空白再找一次，`new_str` 保持原样。查找用 `_occurrence_starts`，每次从上一处的下一个字符继续，所以重叠的出现也计数。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="61-73" /> 例如在 `aaa` 中找 `aa` 算两处，调用因此被拒绝。多处匹配时报错并列出行号，没有「全部替换」选项。替换用字符串切片拼接，所以 `new_str` 中的 `$` 和反斜杠按原样写入。
 
-默认预设没有搜索工具，搜索走 `terminal`，用 `grep`、`find`，装了 `rg` 就用 `rg`。`file_editor` 截断时的提示也让模型用 `grep -n`（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/constants.py" l="5" />）。对目录用 `view`，会列出两层以内的文件（<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="330" />）。
+修改成功后有两项附带行为。修改前的内容存入撤销历史，`undo_edit` 可以恢复。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="270-274" /> 每个文件默认最多保留 5 条历史。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/history.py" l="17-32" /> 返回给模型的是改动处前后各 4 行的片段。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/config.py" l="2" /> 工具说明要求 `old_str` 精确且唯一，并建议带上前后 3 到 5 行上下文。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="179-187" />
 
-planning 预设里的 `grep` 工具优先用系统的 `rg`，命令是 `rg -l -i -e <pattern> --sortr=modified`；没有就退到系统 grep，再退到 Python 实现（<Src {...SDK} p="openhands-tools/openhands/tools/grep/impl.py" l="32-55" />、<Src {...SDK} p="openhands-tools/openhands/tools/grep/impl.py" l="230-242" />）。<Infer /> `-l` 只列文件名，`-i` 不分大小写，所以它更像「哪些文件提到了它」，而不是逐行结果。ripgrep 不随包安装，只在 PATH 里找，找不到就在日志里写一句安装提示（<Src {...SDK} p="openhands-tools/openhands/tools/utils/__init__.py" l="36-59" />）。
+换行符与编码在读写两端处理。文件按 Python 文本模式读入，CRLF 在匹配前已变成 `\n`。写回时，第一行以 CRLF 结尾的文件写回 CRLF，否则 `newline` 为 `None`，即使用操作系统的默认换行符。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="55-58" /> <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="521-523" /> 因此在 Windows 上，LF 文件改过一次就变成 CRLF，issue [#7236](https://github.com/OpenHands/software-agent-sdk/issues/7236) 报告的正是这一点。编码逐个文件检测：带 UTF-8 BOM 用 `utf-8-sig`，合法 UTF-8 用 UTF-8。其余文件交给 `charset_normalizer`，再依次尝试 `cp1252`、`latin-1`、`cp1251`。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/encoding.py" l="28" /> <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/encoding.py" l="59-90" />
 
-## 已知问题有哪些？
+写入是原子的。新内容先写入同目录的临时文件，再改名替换原文件，原文件的权限位保留，经符号链接修改时写到链接目标。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="499-528" /> 新文字无法用检测到的编码表示时，整个文件改存为 UTF-8。例如一个 cp1252 编码的文件，插入一个中文字符后会整体转成 UTF-8，日志中只有一条警告。
 
-都在 OpenHands/software-agent-sdk 上：
+## 执行命令：常驻终端，两种超时都不终止进程
 
-- Windows 上 `file_editor` 和 `apply_patch` 把 LF 改成 CRLF，未关闭（[#7236](https://github.com/OpenHands/software-agent-sdk/issues/7236)）。和上面「用系统默认换行」那条写入路径对得上。
-- `old_str` 和 `new_str` 相同时仍报告「已修改」，Agent 会反复做这个空操作，未关闭（[#6110](https://github.com/OpenHands/software-agent-sdk/issues/6110)）。
-- 文件已经写进去了，编辑器还报告失败，未关闭（[#6493](https://github.com/OpenHands/software-agent-sdk/issues/6493)）。
-- 省略 `new_str` 会被拒，尽管参数定义说它可选，未关闭（[#6600](https://github.com/OpenHands/software-agent-sdk/issues/6600)）。
-- 同一个文件用不同写法的绝对路径，撤销历史会丢，未关闭（[#7232](https://github.com/OpenHands/software-agent-sdk/issues/7232)）。
-- 终端把 `\;` 里的反斜杠写成两个，`find -exec ... {} \;` 在伪终端后端上跑不了，未关闭（[#7342](https://github.com/OpenHands/software-agent-sdk/issues/7342)）。
-- tmux 终端在提示符钩子慢的时候，隔一条命令丢一次输出，已关闭（[#7094](https://github.com/OpenHands/software-agent-sdk/issues/7094)）。
-- Windows 的 PowerShell 终端遇到终止性错误或中断后就再也用不了，已关闭（[#4963](https://github.com/OpenHands/software-agent-sdk/issues/4963)）。
+`terminal` 有四个参数。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="86-114" />
 
-还有开头提到的那处不一致：说明写 10 秒，常量和 `timeout` 参数的说明写 30 秒（<Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="13" />、<Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="106-110" />）。调研在默认路径上没找到改这个值的配置。
+- `command`：要运行的命令；为空字符串时表示续取上一条命令的输出。
+- `is_input`：为真时，把 `command` 当作输入发给正在运行的程序，可以是文字或 `C-c`、`UP`、`TAB` 等按键名。
+- `timeout`：可选，单位为秒，可以带小数。
+- `reset`：丢弃当前会话，新开一个终端。
 
-## 取舍
+常驻会话（persistent session）是指整个对话共用一个 shell 进程，环境变量、虚拟环境与工作目录在命令之间保留。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="9-14" /> 后端按平台选择：Windows 上用 PowerShell，Unix 上有 tmux 就用 tmux，否则用伪终端。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/factory.py" l="161-180" /> 伪终端（PTY）是让程序以为自己连着真实终端的设备；没有 tmux 时，OpenHands 在 `pty.openpty()` 打开的伪终端上运行 `bash -i`。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/subprocess_terminal.py" l="159-163" /> Windows 后端以 `-NoLogo -NoProfile` 启动 PowerShell，经管道通信，不用伪终端。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/windows_terminal.py" l="236-241" />
 
-| 问题 | 它的做法 | 代价 |
+命令是否结束靠提示符判断。OpenHands 把 bash 的提示符 PS1 换成一段带退出码和工作目录的 JSON，前后用 `###PS1JSON###` 与 `###PS1END###` 标记。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="5-13" /> 会话持续轮询屏幕内容，间隔随命令运行时间从 0.02 s 增加到 0.5 s。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="33-36" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="974-976" /> 出现新的提示符，就说明命令已经结束。
+
+<FigOpenHandsTools />
+
+图中金色框是两种超时。它们由下面这段轮询循环中的两项检查触发。
+
+<CodeTr>
+
+```python title="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py · execute · 902–945"
+            # 2) Execution timed out since there's no change in output
+            # for a while (NO_CHANGE_TIMEOUT_SECONDS)
+            # We ignore this if the command is *blocking*
+            time_since_last_change = time.time() - last_change_time
+            is_blocking = action.timeout is not None
+            # ...（省略：调试日志）
+            if (
+                not is_blocking
+                and self.no_change_timeout_seconds is not None
+                and time_since_last_change >= self.no_change_timeout_seconds
+            ):
+                # ...（省略：去掉命令包装）
+                obs = self._handle_nochange_timeout_command(
+                    # ...（省略：参数）
+                )
+                return obs
+
+            # 3) Execution timed out since the command has been running for too long
+            # (hard timeout)
+            # ...（省略：调试日志）
+            if action.timeout is not None:
+                time_since_start = time.time() - start_time
+                if time_since_start >= action.timeout:
+                    # ...（省略：去掉命令包装）
+                    obs = self._handle_hard_timeout_command(
+                        # ...（省略：参数）
+                    )
+                    return obs
+```
+
+<div slot="tr">
+
+```python title="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py · execute · 902–945"
+            # 2) 输出在一段时间内没有变化而超时
+            # （NO_CHANGE_TIMEOUT_SECONDS）
+            # 命令为「阻塞式」时忽略此项
+            time_since_last_change = time.time() - last_change_time
+            is_blocking = action.timeout is not None
+            # ...（省略：调试日志）
+            if (
+                not is_blocking
+                and self.no_change_timeout_seconds is not None
+                and time_since_last_change >= self.no_change_timeout_seconds
+            ):
+                # ...（省略：去掉命令包装）
+                obs = self._handle_nochange_timeout_command(
+                    # ...（省略：参数）
+                )
+                return obs
+
+            # 3) 命令运行时间过长而超时
+            # （硬超时）
+            # ...（省略：调试日志）
+            if action.timeout is not None:
+                time_since_start = time.time() - start_time
+                if time_since_start >= action.timeout:
+                    # ...（省略：去掉命令包装）
+                    obs = self._handle_hard_timeout_command(
+                        # ...（省略：参数）
+                    )
+                    return obs
+```
+
+</div>
+</CodeTr>
+
+这段代码说明两种超时互斥：给了 `timeout` 的命令被视为阻塞式，不再检查「无新输出」，只按总时长判断。软超时（no-change timeout）是指输出连续 `NO_CHANGE_TIMEOUT_SECONDS` 秒没有变化，该常量为 30。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="30-31" /> 两个处理函数都只是组装一段观察结果返回，退出码取默认值 -1，附上「可以发空命令续等、用 `is_input` 交互或发送 `C-c`」的提示，不向进程发送任何信号。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="410-487" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/metadata.py" l="23-25" />
+
+例如 `npm install` 停在一个确认提问上，30 秒后模型拿到提问的文字和退出码 -1。模型可以用 `is_input` 发送 `y`，也可以发送 `C-c` 中断。<Infer />与超时即终止的做法相比，长时间的安装或测试不会因为一次超时而从头再来。代价是进程只在模型主动中断或 `reset` 时停止；工具说明写明 `reset` 会清除正在运行的进程。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="38-42" />
+
+终端同一时间只运行一条前台命令。一次提交多条独立的命令（例如用换行分隔）会被拒绝，并提示改用 `&&` 或 `;` 连接。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="666-680" /> 上一条命令仍在运行时，新的非输入命令不会执行，返回结果中写明「is NOT executed」。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="735-753" /> 工具说明建议把不会自行结束的命令写成 `cmd > log 2>&1 &` 放到后台，并要求不使用 `set -e`。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="15-20" /> <Infer />在常驻 shell 中，`set -e` 会让一条失败的命令结束整个会话。
+
+`timeout` 在托管运行环境中另有上限。环境变量 `OH_RUNTIME_IDLE_TIMEOUT_SECONDS` 设置时，前台命令的 `timeout` 不得超过它的 90%，超过的请求直接被拒绝。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/timeout_policy.py" l="7-8" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/timeout_policy.py" l="75-95" /> 注释说明该变量由托管运行环境注入，本地部署不设置时不限制。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/timeout_policy.py" l="14-19" />
+
+终端启动时设置一组环境变量。伪终端后端在未设置时加上 `GIT_PAGER=cat` 与 `PAGER=cat`，并设置 `PS1`、`PS2=""` 与 `TERM=xterm-256color`。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/subprocess_terminal.py" l="150-158" /> tmux 后端设置同样的两个分页器变量。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/tmux_terminal.py" l="265-268" /> 伪终端后端还用 `set +H` 关闭了历史展开。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/subprocess_terminal.py" l="199-204" /> <Infer />交互式 bash 默认把 `!` 当作历史命令展开，关闭后 `echo "done!"` 这类命令才能原样运行。
+
+## 输出截断：保留首尾，存档文件也已截断
+
+命令输出上限 `MAX_CMD_OUTPUT_SIZE` 为 30,000 字符。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="15-18" /> 截断函数 `maybe_truncate` 保留开头和结尾，中间换成一段提示，开头比结尾多分一个字符。<Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="83-118" /> 提示本身 113 字符，所以 30,000 字符的预算中开头占 14,944、结尾占 14,943。<Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="15-18" /> 给了存档目录时，函数先把传入的全文写成 `terminal_output_<SHA-256 前 8 位>.txt`，再在提示中写明文件路径和截断开始的行号。<Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="20-47" />
+
+终端输出经过两次截断。第一次在终端会话中，命令结束、软超时、硬超时等各条路径都调用 `maybe_truncate`，但不传存档目录。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="395-397" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="440-442" /> 第二次在把观察结果交给模型时，代码如下。
+
+<CodeTr>
+
+```python title="openhands-tools/openhands/tools/terminal/definition.py · TerminalObservation.to_llm_content · 184–199"
+        ret = f"{self.metadata.prefix}{content_text}{self.metadata.suffix}"
+        if self.metadata.working_dir:
+            ret += f"\n[Current working directory: {self.metadata.working_dir}]"
+        if self.metadata.py_interpreter_path:
+            ret += f"\n[Python interpreter: {self.metadata.py_interpreter_path}]"
+        if self.metadata.exit_code != -1:
+            ret += f"\n[Command finished with exit code {self.metadata.exit_code}]"
+
+        # Use enhanced truncation with file saving if working directory is available
+        truncated_text = maybe_truncate(
+            content=ret,
+            truncate_after=MAX_CMD_OUTPUT_SIZE,
+            save_dir=self.full_output_save_dir,
+            tool_prefix="terminal",
+        )
+        llm_content.append(TextContent(text=truncated_text))
+```
+
+<div slot="tr">
+
+```python title="openhands-tools/openhands/tools/terminal/definition.py · TerminalObservation.to_llm_content · 184–199"
+        ret = f"{self.metadata.prefix}{content_text}{self.metadata.suffix}"
+        if self.metadata.working_dir:
+            ret += f"\n[Current working directory: {self.metadata.working_dir}]"
+        if self.metadata.py_interpreter_path:
+            ret += f"\n[Python interpreter: {self.metadata.py_interpreter_path}]"
+        if self.metadata.exit_code != -1:
+            ret += f"\n[Command finished with exit code {self.metadata.exit_code}]"
+
+        # 工作目录可用时，使用带存档的增强截断
+        truncated_text = maybe_truncate(
+            content=ret,
+            truncate_after=MAX_CMD_OUTPUT_SIZE,
+            save_dir=self.full_output_save_dir,
+            tool_prefix="terminal",
+        )
+        llm_content.append(TextContent(text=truncated_text))
+```
+
+</div>
+</CodeTr>
+
+这段代码是终端路径中唯一传入存档目录的地方，而 `content_text` 已经是第一次截断后的文本。超长输出经第一次截断后约为 30,000 字符，加上前缀、结束提示与工作目录后略超上限，于是触发第二次截断与存档。<Infer />按这两处代码，存档文件中是第一次截断后的文本，中间部分已不在其中；而提示仍写着「The complete output has been saved」。存档目录是对话持久化目录下的 `observations`，对话未配置持久化目录时不存档。<Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/state.py" l="567-572" /> 存档目录只在对密钥脱敏的那一步挂到观察结果上。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/impl.py" l="400-421" />
+
+除截断外，还有两处上限。tmux 后端的回滚历史为 10,000 行。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="37" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/tmux_terminal.py" l="296-297" /> 屏幕上找不到提示符标记时，结果附上「退出码无法确定」的说明，退出码同样记为 -1。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="318-329" />
+
+## 搜索：默认经终端，可选 grep 只列文件
+
+标准工具集中没有搜索工具，搜索经 `terminal` 运行 `grep`、`find` 或已安装的 `rg` 完成。`file_editor` 的截断提示也要求模型改用 `grep -n` 查找行号。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/constants.py" l="5" /> 列目录可以用 `view`，范围是两层以内的非隐藏文件。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="329-331" />
+
+规划预设（planning preset）提供 `glob`、`grep` 与一个规划专用的文件编辑器，不含 `terminal`。<Src {...SDK} p="openhands-tools/openhands/tools/preset/planning.py" l="117-133" /> 其中的 `grep` 优先用系统的 `rg`，其次用系统 `grep`，最后退到 Python 实现。<Src {...SDK} p="openhands-tools/openhands/tools/grep/impl.py" l="32-58" /> 用 `rg` 时的命令是 `rg -l -i -e <pattern> --sortr=modified`，结果最多 100 个文件。<Src {...SDK} p="openhands-tools/openhands/tools/grep/impl.py" l="230-245" /> <Src {...SDK} p="openhands-tools/openhands/tools/grep/impl.py" l="37" /> `-l` 只列文件名，`-i` 忽略大小写，所以这个工具回答的是「哪些文件含有该模式」，不返回匹配行。
+
+ripgrep 不随包附带。辅助函数只在 PATH 中查找 `rg`，找不到时在日志中写一条安装建议。<Src {...SDK} p="openhands-tools/openhands/tools/utils/__init__.py" l="36-60" /> 因此，没有安装 ripgrep 的机器上，`grep` 工具与终端中的搜索都只能用系统 `grep`。
+
+## 其他工具：任务清单、浏览器与模型切换
+
+`task_tracker` 是任务清单工具，只有 `view` 与 `plan` 两个命令。`plan` 每次提交完整的 `task_list`，说明要求修改前先 `view`。<Src {...SDK} p="openhands-tools/openhands/tools/task_tracker/definition.py" l="60-70" /> 浏览器工具集只在运行环境能启动浏览器时加入；在 SDK 的默认智能体中，命令行模式会去掉它。<Src {...SDK} p="openhands-tools/openhands/tools/preset/default.py" l="76-84" />
+
+`switch_llm` 让智能体把当前对话切换到另一个已保存的模型配置，参数是配置名与切换理由。<Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/switch_llm.py" l="22-30" /> `finish` 是唯一默认附加的内置工具。<Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/__init__.py" l="48-55" /> 注释说明 `think` 不默认加入，原因是自带推理的模型不需要它，它还会与服务端推理争用 token。<Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/__init__.py" l="48-51" />
+
+Agent Canvas 中有一条沙箱初始化路径直接写定了四个工具。它们是 `terminal`、`file_editor`、`task_tracker` 与 `browser_tool_set`，其中 `terminal` 指定使用伪终端后端。<Src {...OH} p="src/api/mars/mars-sandbox-setup.ts" l="64-70" /> 注释称其为「服务端的默认工具集，终端强制不用 tmux」，与上文标准工具集相比少了 `switch_llm`。
+
+## 设计评价
+
+### 做得好的地方
+
+- **超时不丢失进行中的工作。** 软超时与硬超时都只交回控制权，模型可以续等、输入或中断。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="410-487" />
+- **交互式程序可以驱动。** 常驻终端加上 `is_input`，模型能回答安装程序的提问、向 REPL 输入，或发送方向键与 `C-c`。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="86-114" />
+- **歧义编辑被拒绝。** 重叠的出现也计数，多处匹配时报错并列出行号，不会默默改掉第一处。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="222-260" />
+- **写入不会留下半截文件。** 临时文件加改名的原子写入保留权限，并沿符号链接写到目标文件。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="499-528" />
+- **旧工具名仍可调用。** 别名表把 `bash`、`str_replace_editor` 等旧名字映射到现有工具。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/mixins/fn_call_converter.py" l="633-644" />
+
+### 代价与风险
+
+- **进程不会自动停止。** 两种超时都不终止进程，终端又一次只运行一条前台命令；模型不发 `C-c` 时，后续命令都不会执行。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="735-753" />
+- **退出码 -1 含义不唯一。** 软超时、硬超时和找不到提示符时都返回 -1。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="318-329" />
+- **截断输出的中间部分取不回。** 存档取自已截断的文本，模型按提示去读存档文件也看不到中间。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="184-199" />
+- **换行符与编码可能被改变。** Windows 上 LF 文件写回为 CRLF（[#7236](https://github.com/OpenHands/software-agent-sdk/issues/7236)）；原编码容纳不了新文字时整个文件转为 UTF-8。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="510-523" />
+- **编辑器仍有未关闭的问题。** 文件已写入却报告失败（[#6493](https://github.com/OpenHands/software-agent-sdk/issues/6493)）；同一文件换一种绝对路径写法，撤销历史会丢失（[#7232](https://github.com/OpenHands/software-agent-sdk/issues/7232)）。两者在 2026-12-10 查询时仍未关闭。
+- **伪终端后端会改写反斜杠。** `find -exec ... {} \;` 中的 `\;` 被写成两个反斜杠，命令无法运行（[#7342](https://github.com/OpenHands/software-agent-sdk/issues/7342)），2026-12-10 查询时仍未关闭。
+
+## 文档与实现不一致之处
+
+| 主题 | 说明或注释原文 | 代码实际 |
 |---|---|---|
-| 命令卡住 | 30 秒没输出就交回模型，进程不杀 | 同时只有一条前台命令；说明和代码的秒数不一致 |
-| 交互程序 | 常驻终端，`is_input` 发按键 | 状态会累积，一条坏命令能拖垮会话 |
-| 改文件 | 精确、唯一，只宽松去首尾空白 | 没有全部替换；空操作也报成功 |
-| 换行符 | 看第一行决定是否写回 CRLF | Windows 上 LF 文件会变成 CRLF |
-| 编码 | 逐个文件检测，写不出就改存 UTF-8 | 文件编码可能被悄悄换掉 |
-| 输出太长 | 30,000 字符，留头尾，全文存文件 | 中间要模型自己去文件里找 |
-| 搜索 | 默认交给 shell，`rg` 不随包安装 | 没装 `rg` 的机器只能用 `grep` |
+| 软超时的秒数 | 工具说明：「Commands pause for confirmation after 10 seconds without new output」<Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="13-14" /> | `NO_CHANGE_TIMEOUT_SECONDS = 30`，`timeout` 参数的说明也引用这个值 <Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="30-31" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="106-110" /> |
+| 省略 `new_str` | 参数说明：「Optional parameter of `str_replace` command … (if not given, no string will be added)」<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="47-52" /> | `new_str is None` 时报参数缺失（[#6600](https://github.com/OpenHands/software-agent-sdk/issues/6600)）<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="157-158" /> |
+| 退出码 -1 | `exit_code` 字段说明：「-1 indicates the process hit the soft timeout and is not yet finished」<Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="152-155" /> | 硬超时与退出码无法确定时也是 -1 <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="318-329" /> |
+| 存档的完整输出 | 截断提示：「The complete output has been saved to `{file_path}`」<Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="20-25" /> | 写入存档的是终端会话已截断过的文本 <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="395-397" /> |
 
-和其他 Agent 的工具放在一起比，见 [编程 Agent 的工具横评](/notes/harness-tools)。
+第一处在 Windows 的 PowerShell 说明中同样写作 10 秒。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="59-60" /> agent-server、SDK 与 Agent Canvas 的非测试代码中，未见为 `no_change_timeout_seconds` 传入 30 以外的值。
+
+## 未解决的问题
+
+1. **存档文件是否在其他路径保存了全文。** 结论来自阅读代码，未实际运行；检查过 `terminal/` 下全部 `maybe_truncate` 调用，只有 `to_llm_content` 传入存档目录，也未查到对应的 issue。
+2. **issue #6110 在固定提交上是否仍成立。** 该 issue 报告 `old_str` 与 `new_str` 相同时仍提示修改成功（[#6110](https://github.com/OpenHands/software-agent-sdk/issues/6110)），2026-12-10 仍为打开状态。它的复现直接调用 `str_replace` 方法；经工具入口的调用会被 `__call__` 中的相等检查拒绝。<Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="159-165" /> <Infer />经首尾空白放宽后匹配上的调用，仍可能写回相同内容，源码与测试中未见专门处理。

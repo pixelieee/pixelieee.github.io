@@ -1,154 +1,365 @@
 ---
-title: "Cline 为什么给 GPT 模型换了一个改文件工具？"
-titleEn: "Why Does Cline Give GPT Models a Different File-Editing Tool?"
-dek: "Cline 命令行版的内置工具：默认给哪些、改文件查什么、命令怎么跑、输出太长留哪一段。"
-summary: "Cline 按模型名分配改文件的工具：GPT 和 Codex 模型拿到 Codex 式的补丁工具，匹配很宽松；其他模型拿到逐字替换的 editor，对不上就报错。这篇顺着 Cline CLI 的源码讲它的读、改、跑、搜四类工具。"
-summaryEn: "Cline picks the edit tool by model name: GPT and Codex models get a Codex-style patch tool with loose matching, while every other model gets an exact-match editor that fails when the text is not found. This walks through the Cline CLI's read, edit, shell and search tools from the source."
+title: "Cline CLI：改文件、命令执行与输出截断"
+titleEn: "Cline CLI: File Editing, Command Execution and Output Truncation"
+dek: "Cline 按模型名在两种改文件工具之间切换，命令 30 秒后连同子进程被终止，命令输出经两级截断后模型只看到约 8,000 字符。"
+summary: "依据 cline/cline 固定提交 6e5075d 的源码，说明 Cline 命令行版给模型哪些工具、怎样改文件和运行命令，以及输出在哪两处被截断。"
+summaryEn: "From the cline/cline source at commit 6e5075d: which tools the Cline CLI gives the model, how it edits files and runs commands, and the two places where output is truncated."
 date: "2026-12-10"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "cline/cline @ 6e5075d"
 tags:
   - 工具
   - 文件编辑
-  - shell
+  - 命令行
 ---
 import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
-import Keep from '../../components/fig/Keep.astro';
+import FigClineTools from '../../components/FigClineTools.astro';
 
 export const CL = { repo: 'cline/cline', rev: '6e5075d51d5a4237f11b058e8500a24b58ab5366' };
 
-**先说结论：** 在默认的 act 模式下，只要服务商是 `openai-native`，或者模型 ID 里带 `codex` 或 `gpt`，Cline 就把 `editor` 换成 `apply_patch`（<Src {...CL} p="sdk/packages/core/src/extensions/tools/model-tool-routing.ts" l="60-75" />）。`apply_patch` 用的是 Codex 的补丁格式（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="238-253" />）。<Infer /> 这些模型在训练里写惯了这种补丁，给它们熟悉的格式，出错更少。代价是两套工具的规矩差得很远：一套对不上就报错，另一套尽量改上，改不上的块只给一条警告。
+研究对象是 Cline 命令行版 `@cline/cli` 3.0.76（固定提交 `6e5075d`），范围是它经 SDK 包 `@cline/core` 提供的内置工具。<Src {...CL} p="apps/cli/package.json" l="2-4" /> <Src {...CL} p="apps/cli/package.json" l="100" /> 改文件的工具按模型名切换：act 模式下模型 ID 含 `gpt` 或 `codex` 时使用补丁工具 `apply_patch`，其余模型使用精确替换工具 `editor`。<Src {...CL} p="sdk/packages/core/src/extensions/tools/model-tool-routing.ts" l="60-75" /> 命令默认 30 秒超时，到点后整个进程树被终止，已经收集的输出不交给模型。<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="215-253" /> 命令输出经过两级首尾截断：执行器保留 48,000 字符，构造请求时每个结果再截到 8,000 字符。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="19-20" /> <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="29" />
 
-这篇按这个顺序讲：
+## 全景
 
-- 先回答标题：两套改文件的工具差在哪；
-- 默认给模型哪些工具；
-- 命令怎么跑、输出太长留哪一段；
-- 搜索和读文件的上限，已知的问题，最后是取舍。
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 工具清单 | 九个内置工具按 act、plan、yolo 三种模式启用；act 模式按模型名在 `editor` 与 `apply_patch` 之间切换 | act 模式启用 7 个，yolo 模式只有 4 个 | <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="25-110" /> |
+| 读文件 | `read_files` 一次读多个文件，用行号区间分页 | 每次至多 2,000 行、48,000 字符；单行至多 2,000 字符 | <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="42-49" /> |
+| 改文件 | `editor` 精确替换且须唯一；`apply_patch` 四档匹配，任一块对不上则整份补丁被拒 | 相似度阈值 0.66；`editor` 新旧文字建议不超过 6,000 字符 | <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="347-431" /> |
+| 执行命令 | `run_commands` 一次收多条命令并发执行，经管道运行，模型不能指定超时 | 每条 30,000 ms；超时后终止进程树并丢弃输出 | <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="515-535" /> |
+| 输出截断 | 执行器首尾截断，构造请求时再按字符串首尾截断；内置工具的全文不另行保存 | 48,000 字符，再截到 8,000 字符；读文件结果 50,000 字符 | <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="29-34" /> |
+| 搜索 | `search_codebase` 优先调用系统中的 `rg`，不可用时用 JavaScript 正则扫描 | `rg` 每个文件取 1 处、不分大小写；最多 100 条 | <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="183-185" /> |
+| 其他工具 | 网页抓取、提问、Skill、提交与子 Agent；MCP 工具的超长结果缓存全文 | 缓存共 16 MiB，5 轮未读即清除 | <Src {...CL} p="sdk/packages/core/src/session/services/tool-result-cache.ts" l="5-8" /> |
 
-本文对照的是 `@cline/cli` 3.0.76（<Src {...CL} p="apps/cli/package.json" l="2-4" />）。它依赖共享的 SDK 包 `@cline/core`（<Src {...CL} p="apps/cli/package.json" l="100" />），工具都在 `sdk/packages/core/src/extensions/tools/` 下，不是老 VS Code 插件里那一份。
+## 工具清单：九个内置工具，按模式与模型增减
 
-## 两套改文件的工具差在哪？
+内置工具共有九个：`read_files`、`search_codebase`、`run_commands`、`fetch_web_content`、`apply_patch`、`editor`、`skills`、`ask_question` 与 `submit_and_exit`。<Src {...CL} p="sdk/packages/core/src/extensions/tools/constants.ts" l="12-22" /> 命令行版用 `--plan`、`--yolo`（`-y`）和 `--zen` 选择模式，都不加时为 act。<Src {...CL} p="apps/cli/src/commands/program.ts" l="135" /> SDK 只区分 plan 与 yolo，其余模式（包括 zen）一律按 act 的工具预设处理。<Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="118-128" />
 
-这条换工具的规则，运行时默认就会套用（<Src {...CL} p="sdk/packages/core/src/runtime/orchestration/runtime-builder.ts" l="157-163" />）。
-
-<Flow
-  label="Cline 按模型名分出的两条改文件路径"
-  groups={[{ id: 'g', label: 'GPT / Codex 模型' }, { id: 'o', label: '其他模型' }]}
-  nodes={[
-    { id: 'g1', group: 'g', label: 'apply_patch', sub: '写一份补丁' },
-    { id: 'g2', group: 'g', label: '逐级放宽地找', sub: '精确 → 去空白 → 相似度', kind: 'key' },
-    { id: 'g3', group: 'g', label: '找不到的块跳过', sub: '只给一条警告', kind: 'bad' },
-    { id: 'o1', group: 'o', label: 'editor', sub: '给出原文和新文字' },
-    { id: 'o2', group: 'o', label: '逐字查找，必须唯一', kind: 'key' },
-    { id: 'o3', group: 'o', label: '0 处或多处就报错', kind: 'end' },
-  ]}
-  edges={[
-    { from: 'g1', to: 'g2' }, { from: 'g2', to: 'g3', label: '没对上', kind: 'bad' },
-    { from: 'o1', to: 'o2' }, { from: 'o2', to: 'o3', label: '没对上' },
-  ]}
-  caption="同一个 Cline，一套宁可报错，一套尽量改上。"
-/>
-
-**`editor`：逐字匹配，必须唯一。** 参数是 `path`、`old_text`、`new_text`、`insert_line`（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="198-233" />）。注意不是常见的 `old_string`、`new_string`。说明里要求新旧文字都不超过 6,000 字符（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="10" />）。一个工具管三件事（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="230-267" />）：
-
-- 给了 `insert_line`，就在那一行插入；
-- 文件不存在，就用 `new_text` 新建；
-- 文件存在却没给 `old_text`，报错，并告诉模型怎么改正。
-
-替换时逐字查找：0 处报“text not found”，多处报“multiple occurrences”；没有全部替换的选项，也没有宽松匹配（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="162-183" />）。新文字通过函数传给替换，`$&`、`$1` 这类符号原样写入（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="185-187" />）。
-
-换行符先看文件：只要出现过一次 `\r\n` 就当作 CRLF 文件，新旧文字都先转成 CRLF 再匹配（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="169-173" />、<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/line-endings.ts" l="31-37" />）。新建文件在 Windows 上用 CRLF，除非内容里已经有 `\r`（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/line-endings.ts" l="3-18" />）。读写都按 UTF-8，没看到对 BOM 的处理（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="221-228" />）。
-
-相对路径必须落在当前目录里，绝对路径原样接受（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="42-65" />）。<Infer /> 也就是说，写成绝对路径就能改到当前目录以外的文件。改完返回一段 diff，每行带 `-N:` 或 `+N:` 行号，最多 200 行（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="77-139" />）。
-
-**`apply_patch`：逐级放宽，找不到就跳过。** 只有一个参数 `input`，内容是 `*** Begin Patch` 开头、`*** End Patch` 结尾的补丁（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="238-253" />）。找原文时分四级：先精确匹配，再忽略行尾空白，再忽略两端空白，最后按编辑距离算相似度，到 0.66 就算对上（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="347-430" />）。比较之前，还会把弯引号、各种破折号、不换行空格换成普通 ASCII 字符（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="58-82" />）。
-
-最要紧的一条：**一个块找不到对应位置，就跳过它，只记一条警告，不算失败**（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="237-248" />）。<Infer /> 一份补丁改三处，两处成功、一处跳过，文件就处在“改了一半”的状态；模型要是没细看警告，会以为全改好了。相似度 0.66 也不算高，两段只有三分之二相近的代码，可能被当成同一处改掉。
-
-补丁按 LF 处理，写回时恢复文件原来的换行符（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="247-277" />）。
-
-## 默认给模型哪些工具？
-
-内置工具一共九个：`read_files`、`search_codebase`、`run_commands`、`fetch_web_content`、`apply_patch`、`editor`、`skills`、`ask_question`、`submit_and_exit`（<Src {...CL} p="sdk/packages/core/src/extensions/tools/constants.ts" l="12-22" />）。打开哪些看模式。命令行认 `--plan`、`--yolo`（`-y`）和 `--zen` 几个开关，不加就是 act；SDK 只区分 plan、yolo 和 act 三种（<Src {...CL} p="apps/cli/src/commands/program.ts" l="135" />、<Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="118-128" />）。
-
-| 模式 | 打开的工具 |
-|---|---|
-| act（默认） | 读、搜索、跑命令、抓网页、`editor`、Skill、提问，加上子 Agent 和团队工具（<Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="25-37" />） |
-| plan | 同上，但没有 `editor`；会改文件的命令被拦下（<Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="39-57" />） |
-| yolo | 只有 `read_files`、`run_commands`、`editor`、`submit_and_exit`（<Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="94-110" />） |
-
-yolo 模式不只是“全部自动批准”，它的工具也少了：没有搜索、抓网页、提问和子 Agent（<Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="94-110" />）。
-
-**大多数工具一次收一批。** `read_files` 收一组文件和行范围（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="44-63" />），`search_codebase` 收一组查询（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="111-115" />），`run_commands` 收一组命令（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="149-157" />），`fetch_web_content` 收一组网址和各自的问题（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="181-193" />）。
-
-**参数解析很宽容。** 只给一个字符串、把 `path` 写成 `file_path` 或 `filePath`、把命令写成 `cmd`，都能被认出来（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="70-106" />、<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="163-176" />）。
-
-其他几个：`ask_question` 要给 2 到 5 个选项（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="270-284" />）；`submit_and_exit` 收一段总结和一个“是否验证过”（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="286-298" />）；开子 Agent 用 `spawn_agent`（<Src {...CL} p="sdk/packages/core/src/extensions/tools/team/spawn-agent-tool.ts" l="121" />），另有 `team_spawn_teammate`、`team_run_task`、`team_send_message` 等一组团队工具（<Src {...CL} p="sdk/packages/core/src/extensions/tools/team/team-tools.ts" l="305" />、<Src {...CL} p="sdk/packages/core/src/extensions/tools/team/team-tools.ts" l="497" />）。
-
-## 命令怎么跑？
-
-`run_commands` 的参数是一组命令字符串；写成 `command` 加 `args` 的结构，就不经过 shell 直接执行（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="127-176" />、<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="1158-1165" />）。模型没有超时参数可填（<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="127-176" />）。
-
-**同一次调用里的命令同时跑。** 它们用 `Promise.all` 一起启动（<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="194-196" />）。<Infer /> 模型要是把 `npm install` 和 `npm test` 放进同一次调用，测试会在依赖装完之前开跑。
-
-**超时 30 秒。** 每条命令默认 30,000 毫秒，整个工具调用的上限是它的两倍（<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="515-533" />、<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="394-398" />）。
-
-**管道，不用伪终端。** 伪终端（PTY）是让程序以为自己运行在真的终端窗口里。Cline 用三个普通管道启动进程，环境变量是用户原有的加上配置里的额外项（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="733-742" />）。写完可选的输入后 stdin 就关掉，交互式程序没法操作（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="1116" />）。执行器不设分页器相关的变量（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="733-742" />）。工具说明只是要求命令不能交互，并用 `--no-pager` 这类参数（<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="421-423" />）。
-
-**后台命令。** 说明让模型把耗时长的命令放到后台，输出重定向到临时文件（<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="490" />）。shell 已经退出、后台子进程还占着管道时，等 1 秒就结束这次调用，并附一句说明（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="1049-1095" />）。宿主程序也可以让命令“边跑边继续”：命令脱离出去，输出写进临时日志 `cline-command-*/output.log`，最多 10 MB，保留 24 小时（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="39-45" />、<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/run-command-execution-controller.ts" l="8-43" />）。
-
-**Windows 上用 PowerShell。** Unix 上用 `/bin/bash`，Windows 上用 `powershell`（<Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="11-13" />）。脚本经 UTF-8 的 stdin 送进去，命令行里只剩 ASCII；控制台编码设成 UTF-8；出错就停；嵌套的 `powershell -Command` 会被拆开，避免 `$` 被展开两次（<Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="338-407" />）。工具说明也按当前 shell 改写，包括 PowerShell 的引号写法（<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="443-491" />）。
-
-## 输出太长，留哪一段？
-
-所有上限都按字符算（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="1-52" />）。命令输出超过 48,000 字符时，去掉中间，开头、结尾各留一半，并提示模型用 grep、head、tail 缩小范围（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="19-40" />）。跑的过程中，只攒开头和一段滚动的结尾，内存不会涨（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="453-506" />）。
-
-<Keep
-  legend={['模型看到的', '丢掉的，没有存文件']}
-  rows={[
-    { name: 'run_commands', head: 0.5, tail: 0.5, note: '超过 48,000 字符时：开头、结尾各留一半，中间丢掉' },
-  ]}
-  caption="普通命令被去掉的中间部分不存任何地方，想看只能重跑。"
-/>
-
-被去掉的中间不会存下来；只有前面说的“边跑边继续”的命令，才有日志文件（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="855-890" />）。
-
-## 搜索和读文件有什么限制？
-
-**搜索只给每个文件的第一处。** `search_codebase` 收正则。系统里有 `rg` 就用它，参数是 `rg --json --context=N --max-count=1 -i`（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="140-160" />、<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="183-185" />）。也就是说，搜索不分大小写，每个文件只返回第一处匹配。<Infer /> 想找一个函数的所有调用，同一个文件里的第二处、第三处都看不到。
-
-没有 `rg` 时，退回用 JavaScript 正则扫一遍按扩展名和目录过滤过的文件（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="400-425" />）。命令行版不带 ripgrep，只有 VS Code 版有下载 ripgrep 的脚本（<Src {...CL} p="apps/vscode/package.json" l="356" />）。默认工具里没有列文件或 glob 的工具，列文件走 `run_commands`（<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="422" />）。搜索默认最多 100 条结果（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="338" />），每个查询的结果超过 48,000 字符也去掉中间（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="51-52" />）。
-
-**读文件** 一次最多 2,000 行，每行最多 2,000 字符，超出的标 `[line truncated]`，整段不超过 48,000 字符（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="42-49" />、<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="138-154" />）。文件不能超过 10 MB，默认带行号（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="57-61" />），每行形如 `  12 | text`（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="165-173" />）。模型支持图片时，gif、png、jpg、webp 会作为图片返回（<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="239-266" />）。
-
-## 已经有人踩过哪些坑？
-
-以下 issue 的状态截至 2026-12-09：
-
-- **不知道系统，换行符写错了**（[#13504](https://github.com/cline/cline/issues/13504)，已关闭）。修法就是上面“Windows 上新建文件用 CRLF”那条规则。
-- **嵌套的 `powershell -Command` 让 `$` 展开两次，`run_commands` 像卡死了一样**（[#13284](https://github.com/cline/cline/issues/13284)，已关闭）。修法是拆开嵌套的那层。
-- **后台控制台命令写死了 30 秒超时**（[#13246](https://github.com/cline/cline/issues/13246)，未关闭）。
-- **CLI 3.0.2 配 GPT-5.5 时，模型给 `run_commands` 传了一个不支持的 `timeout` 字段**（[#10743](https://github.com/cline/cline/issues/10743)，未关闭）。<Infer /> 这和工具不给超时参数有关：模型习惯写，工具不收。
-- **Windows PowerShell 上引号被弄乱，`rmdir /s /q` 对着整个盘符的根目录执行了**（[#14864](https://github.com/cline/cline/issues/14864)，未关闭）。
-- **迁到 SDK 以后，plan 模式不再遵守编辑权限**（[#13140](https://github.com/cline/cline/issues/13140)，未关闭）。
-
-## 取舍
-
-<Infer /> 把上面的做法和它的代价并排放：
-
-| 问题 | 它的做法 | 代价 |
+| 模式 | 启用的工具 | 出处 |
 |---|---|---|
-| 用哪种改法 | 按模型名分：GPT 和 Codex 用补丁，其他用替换 | 两套规矩，同一件事在不同模型下结果不同 |
-| 补丁对不上 | 四级放宽匹配，找不到的块跳过 | 文件可能只改了一半，只剩一条警告 |
-| 替换对不上 | 逐字、唯一，没有全部替换 | 改十处同样的文字要调十次 |
-| 批量调用 | 读、搜、跑命令都收数组，命令并发跑 | 有先后依赖的命令放在一起会出错 |
-| 超时 | 固定 30 秒，模型不能改 | 装依赖、跑测试这类长命令得自己放后台 |
-| 长输出 | 4.8 万字符，头尾各半 | 中间部分直接丢掉，只能重跑 |
-| 搜索 | 系统 `rg`，每个文件只要一处，不分大小写 | 找全部调用要改用 `run_commands` 自己搜 |
-| Windows | PowerShell，脚本走 UTF-8 stdin | 模型熟悉的 Unix 命令要换写法，引号仍出过事 |
+| act（默认） | 读、搜索、命令、网页抓取、`editor`、Skill、提问，另有子 Agent 与团队工具 | <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="25-37" /> |
+| plan | 与 act 相同但没有 `editor`；改文件的 shell 命令由钩子拦下 | <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="39-57" /> |
+| yolo | 只有 `read_files`、`run_commands`、`editor` 与 `submit_and_exit` | <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="94-110" /> |
 
-和其他 Agent 的对照，见[工具横评](/notes/harness-tools)。
+yolo 模式不只是免去确认，工具集合也随之缩小。这一模式下没有搜索、网页抓取、提问和子 Agent，模型只能经 `run_commands` 搜索代码。<Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="94-110" /> 与 act 不同，yolo 启用 `submit_and_exit`，供无人值守的运行以一段总结结束任务。
+
+工具路由规则（tool routing rule / `ToolRoutingRule`）是按服务商和模型 ID 启用或关闭工具的规则。运行时在未另行配置时使用下面两条默认规则。<Src {...CL} p="sdk/packages/core/src/runtime/orchestration/runtime-builder.ts" l="157-163" />
+
+```ts title="sdk/packages/core/src/extensions/tools/model-tool-routing.ts · DEFAULT_MODEL_TOOL_ROUTING_RULES · 60–75"
+export const DEFAULT_MODEL_TOOL_ROUTING_RULES: ToolRoutingRule[] = [
+	{
+		name: "openai-native-use-apply-patch",
+		mode: "act",
+		providerIdIncludes: ["openai-native"],
+		enableTools: ["apply_patch"],
+		disableTools: ["editor"],
+	},
+	{
+		name: "codex-and-gpt-use-apply-patch",
+		mode: "act",
+		modelIdIncludes: ["codex", "gpt"],
+		enableTools: ["apply_patch"],
+		disableTools: ["editor"],
+	},
+];
+```
+
+这段代码说明，换用补丁工具的条件只有服务商名和模型 ID 两项。匹配方式是转成小写后判断子串，所以经其他服务商调用的 `openai/gpt-oss-120b` 同样拿到 `apply_patch`。<Src {...CL} p="sdk/packages/core/src/extensions/tools/model-tool-routing.ts" l="77-102" /> 两条规则都限定 `mode: "act"`，规则模式与当前模式不符时不生效。因此在 yolo 模式下，GPT 模型使用的仍是 `editor`。
+
+多数工具一次接收一批输入。`read_files` 接收一组文件与行号区间，`search_codebase` 接收一组正则，`run_commands` 接收一组命令。<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="44-63" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="111-157" /> 参数解析也很宽松：只给一个字符串、把 `path` 写成 `file_path` 或 `filePath`、把命令写成 `cmd`，都会被规整成标准形式。<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="70-106" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="163-176" />
+
+## 读文件：每次至多 2,000 行，按行号分页
+
+`read_files` 的参数是 `files` 数组，每项包含 `path` 与可选的 `start_line`、`end_line`。<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="44-63" /> 每次读取至多返回 2,000 行，单行超过 2,000 字符的部分被截去并标注 `[line truncated]`，整段不超过 48,000 字符。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="42-49" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="138-154" /> 每行默认带行号，格式为 `  12 | text`。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="165-173" />
+
+没有读完时，结果末尾附一行提示，写明已读的行号区间与总行数，并要求用 `start_line`、`end_line` 续读。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="184-192" /> 不指定区间时最多扫描 50,000 行，超出后总行数写成 `50000+ lines` 这样的近似值。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="94-99" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="130-133" /> 例如读一个 3,000 行的日志，第一次拿到第 1 到 2,000 行和续读提示，第二次从第 2,001 行读起。
+
+文件大小有两道上限。图片不能超过 10,000,000 字节，而且只有模型支持图像输入时才返回图片内容。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="57-61" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="248-256" /> 其他文件按行流式读取，超过 100,000,000 字节时报错，并建议改用 `sed`、`grep`、`head` 或 `tail`。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="63" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="271-275" /> 每个文件的读取限时 10 秒，整个工具调用限时 20 秒。<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="268-283" />
+
+## 改文件：按模型名分为精确替换与补丁
+
+### `editor`：精确替换，必须唯一
+
+`editor` 的参数是 `path`、`old_text`、`new_text` 与 `insert_line`，一个工具承担替换、新建和插入三种操作。<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="198-233" /> 给出 `insert_line` 时在该行之前插入；文件不存在时用 `new_text` 新建；文件存在却没有 `old_text` 时报错，并说明如何改正。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="230-267" /> 参数说明建议新旧文字都不超过 6,000 字符，但执行器不强制这一限制。<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="208-220" /> 替换本身由下面的函数完成。
+
+<CodeTr>
+
+```ts title="sdk/packages/core/src/extensions/tools/executors/editor.ts · replaceInFile · 169–188"
+	const content = await fs.readFile(filePath, encoding);
+	const eol = detectLineEnding(content);
+	const normalizedOldStr = normalizeLineEndings(oldStr, eol);
+	const normalizedNewStr = normalizeLineEndings(newStr ?? "", eol);
+	const occurrences = countOccurrences(content, normalizedOldStr);
+
+	if (occurrences === 0) {
+		throw new Error(`No replacement performed: text not found in ${filePath}.`);
+	}
+
+	if (occurrences > 1) {
+		throw new Error(
+			`No replacement performed: multiple occurrences of text found in ${filePath}.`,
+		);
+	}
+
+	// Replacer function so "$"-sequences in new_text ($&, $', $`, $$, $n)
+	// are inserted literally instead of being expanded by String.replace.
+	const updated = content.replace(normalizedOldStr, () => normalizedNewStr);
+	await fs.writeFile(filePath, updated, { encoding });
+```
+
+<div slot="tr">
+
+```ts title="sdk/packages/core/src/extensions/tools/executors/editor.ts · replaceInFile · 169–188"
+	const content = await fs.readFile(filePath, encoding);
+	const eol = detectLineEnding(content);
+	const normalizedOldStr = normalizeLineEndings(oldStr, eol);
+	const normalizedNewStr = normalizeLineEndings(newStr ?? "", eol);
+	const occurrences = countOccurrences(content, normalizedOldStr);
+
+	if (occurrences === 0) {
+		throw new Error(`No replacement performed: text not found in ${filePath}.`);
+	}
+
+	if (occurrences > 1) {
+		throw new Error(
+			`No replacement performed: multiple occurrences of text found in ${filePath}.`,
+		);
+	}
+
+	// 用替换函数，使 new_text 中的 "$" 序列（$&、$'、$`、$$、$n）
+	// 原样插入，而不被 String.replace 展开。
+	const updated = content.replace(normalizedOldStr, () => normalizedNewStr);
+	await fs.writeFile(filePath, updated, { encoding });
+```
+
+</div>
+</CodeTr>
+
+这段代码说明 `editor` 只有一档匹配：先把新旧文字的换行符统一成文件的换行符，再按原文计数。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/line-endings.ts" l="31-37" /> 计数为 0 或大于 1 都直接报错，没有「全部替换」选项，也没有放宽匹配。文件中任意位置出现过 `\r\n` 即被视为 CRLF 文件，所以模型写出的 LF 文字也能匹配 CRLF 文件。替换函数的写法则保证 `new_text` 里的 `$&`、`$1` 等序列原样写入。
+
+新建文件在 Windows 上使用 CRLF，除非内容本身已含 `\r`；这条规则对应 issue [#13504](https://github.com/cline/cline/issues/13504)。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/line-endings.ts" l="3-18" /> 读写都按 UTF-8，源码中未见对字节序标记的处理。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="221-228" /> 相对路径必须落在工作目录内，绝对路径则原样接受。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="42-65" /> 修改成功后返回一段差异，每行带 `-N:` 或 `+N:` 行号，删除行与新增行合计至多 200 行。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="77-139" />
+
+### `apply_patch`：四档匹配，一块不中则整份拒绝
+
+`apply_patch` 只有一个参数 `input`，内容是以 `*** Begin Patch` 开始、`*** End Patch` 结束的补丁。<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="238-253" /> 缺少这两行标记时，执行器去掉开头和结尾以 `%%bash`、`apply_patch`、`EOF` 或三个反引号开头的行，再补上标记。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="79-140" /> 比较之前，文件与补丁两侧都先做规范化：转成 NFC，把破折号、弯引号、书名号式引号和不换行空格换成 ASCII 字符，并去掉引号前的反斜杠。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="58-83" />
+
+定位上下文时依次尝试四档：原样比较、忽略行尾空白、忽略首尾空白，最后按编辑距离计算相似度。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="347-431" /> 相似度等于「较长字符串的长度减去编辑距离」除以较长字符串的长度。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="312-320" /> 第四档的代码如下。
+
+```ts title="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts · findContext 内的 findCore · 404–418"
+		const similarityThreshold = 0.66;
+		for (let i = startIdx; i < lines.length; i++) {
+			const segment = canonicalize(
+				lines.slice(i, i + context.length).join("\n"),
+			);
+			const similarity = calculateSimilarity(segment, canonicalContext);
+			if (similarity >= similarityThreshold) {
+				return [i, 1000, similarity];
+			}
+			if (similarity > bestSimilarity) {
+				bestSimilarity = similarity;
+			}
+		}
+
+		return [-1, 0, bestSimilarity];
+```
+
+这段代码从搜索起点往后扫描，返回第一个相似度达到 0.66 的位置，而不是相似度最高的位置。以 100 字符的上下文为例，至多 34 处字符差异仍算匹配。返回值中的 1000 是模糊度（fuzz），四档依次记为 0、1、100、1000。成功的结果末尾会写明 `Patch applied with fuzz factor N`，模型可以据此判断是否用到了相似度匹配。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="415-424" />
+
+四档都找不到时，解析器为该块记一条警告并跳过。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="237-248" /> 但执行器不接受带警告的结果，见下面的函数。
+
+```ts title="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts · computePatchChanges · 379–394"
+	const { encoding = "utf-8", restrictToCwd = true } = options;
+	const normalizedInput = normalizePatchInput(patchText);
+	const loaded = await loadFiles(
+		normalizedInput.lines,
+		cwd,
+		encoding,
+		restrictToCwd,
+	);
+	const parser = new PatchParser(normalizedInput.lines, loaded.files);
+	const { patch, fuzz } = parser.parse();
+	if (patch.warnings && patch.warnings.length > 0) {
+		throw new DiffError(formatSkippedHunkFailure(patch.warnings));
+	}
+
+	return { changes: patchToChanges(patch, loaded), fuzz };
+}
+```
+
+这段代码在写盘之前检查警告：只要有一块被跳过，整份补丁就以错误返回，错误中列出每个未匹配块的编号与上下文。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="297-314" /> 写文件发生在这一步之后，所以补丁被拒时没有文件被修改。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="404-413" /> 例如一份补丁改三处、其中一处对不上，三处都不会写入。
+
+增、删、改名各有规则。`Add File` 遇到已存在的文件时报错，不覆盖。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="273-277" /> 带 `Move to` 的更新先写目标路径，再删除原文件。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="346-355" /> 补丁按 LF 计算，写回时恢复每个文件原有的换行符。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="247-277" /> <Infer />多文件补丁在写盘阶段逐个文件写入，若中途写入失败，已写的文件不会回滚。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="316-366" />
+
+## 执行命令：同批并发，30 秒后终止整个进程树
+
+`run_commands` 的参数是一组命令字符串，参数说明要求每条不超过 12,000 字符；模型无法指定超时。<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="127-157" /> 写成 `{command, args}` 结构时，命令不经 shell，直接作为可执行文件启动。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="1152-1164" /> 同一次调用中的命令由 `Promise.all` 同时启动。<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="194-196" /> 工具说明因此要求只把相互独立的命令放进同一次调用。<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="484-490" /> <Infer />模型若把 `npm install` 与 `npm test` 放在一起，测试会在依赖装完之前开始。
+
+<FigClineTools />
+
+图中上排是调用方向，下排是返回方向，虚线是超时路径，金色框是决定模型所见内容的那一次截断。超时由两处计时共同实现：工具层每条命令默认 30,000 ms，整个工具调用的上限是它的两倍。<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="515-535" /> 命令行版的源码（`apps/cli/src`）中未见修改 `bashTimeoutMs` 的代码。超时后返回给模型的内容由下面的代码决定。
+
+```ts title="sdk/packages/core/src/extensions/tools/definitions.ts · 每条命令的执行 · 216–226、235–252"
+					const output = await withTimeout(
+						executor(command, cwd, commandContext),
+						timeoutMs,
+						`Command timed out after ${timeoutMs}ms`,
+					);
+					return {
+						query,
+						result: output,
+						success: true,
+					};
+				} catch (error) {
+					// ...（省略：超时的遥测上报）
+					if (
+						error instanceof CommandExitError ||
+						error instanceof CommandTerminationError
+					) {
+						return {
+							query,
+							result: error.output,
+							error: error.message,
+							success: false,
+						};
+					}
+					const msg = formatError(error);
+					return {
+						query,
+						result: "",
+						error: `Command failed: ${msg}`,
+						success: false,
+					};
+```
+
+这段代码说明非零退出码会连同输出一起返回，超时则不会。`withTimeout` 抛出的 `TimeoutError` 不属于前两类错误，于是落入最后一个分支，`result` 为空字符串。<Src {...CL} p="sdk/packages/core/src/extensions/tools/helpers.ts" l="39-60" /> 模型只看到 `Command failed: Command timed out after 30000ms`，此前已经打印的构建或测试输出全部丢弃。
+
+与此同时，执行器自己的计时器也是 30,000 ms，到点后终止整个进程树。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="1133-1143" /> 在 Unix 上，子进程以独立进程组启动，超时时对整个进程组发送 `SIGKILL`；在 Windows 上，执行器调用 `taskkill /T /F`，5 秒内未结束则直接终止子进程。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="773-817" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="837-843" /> 这一固定超时对应仍未关闭的 issue [#13246](https://github.com/cline/cline/issues/13246)。
+
+伪终端（PTY）是让程序以为自己连着真实终端的设备。Cline 不使用伪终端，而是用三个普通管道启动进程，环境变量为当前进程的全部变量加上配置中的附加项。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="733-742" /> 写完可选的输入后，标准输入立即关闭，因此交互式程序无法操作。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="1116" /> 在 `bash.ts` 中未见设置 `PAGER` 一类的环境变量；工具说明只要求命令不交互，并使用 `--no-pager` 等参数。<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="421-423" />
+
+命令有两种方式脱离 30 秒的限制。第一种由模型完成：工具说明要求把耗时长的命令放到后台，并把输出重定向到临时文件。<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="490" /> shell 退出而后台子进程仍占用管道时，执行器等待 1 秒后结束本次调用，并附一行说明。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="1049-1095" /> 第二种由宿主程序发起：它可以让仍在运行的命令脱离工具调用，计时器随之清除。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/run-command-execution-controller.ts" l="8-43" /> 脱离后的输出写入临时日志 `cline-command-*/output.log`，至多 10 MB，保留 24 小时。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="39-45" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="850-897" />
+
+Unix 上默认用 `/bin/bash -c` 运行命令，Windows 上默认用 `powershell`。<Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="11-13" /> <Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="409-419" /> PowerShell 的调用带 `-NoProfile` 与 `-NonInteractive`，脚本经 UTF-8 编码的标准输入送入，命令行本身只含 ASCII 字符。<Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="365-407" /> 脚本在 `$ErrorActionPreference='Stop'` 下运行，遇到第一个错误即停止。嵌套的 `powershell -Command` 会被逐层拆开，以免 `$` 被展开两次，这对应 issue [#13284](https://github.com/cline/cline/issues/13284)。<Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="338-364" />
+
+## 输出截断：两级截断后只剩 8,000 字符
+
+第一级截断在执行器中。stdout 与 stderr 各有一个收集器，保留开头一半，另一半滚动保存最新的结尾，所以内存占用有上限。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="453-506" /> 命令结束时，合并后的输出再交给下面的函数。
+
+```ts title="sdk/packages/core/src/extensions/tools/executors/output-limits.ts · truncateCommandOutput · 20–40"
+export const MAX_COMMAND_OUTPUT_CHARS = 48_000;
+
+export function truncateCommandOutput(
+	text: string,
+	options: { maxChars?: number; totalChars?: number } = {},
+): string {
+	const maxChars = options.maxChars ?? MAX_COMMAND_OUTPUT_CHARS;
+	const totalChars = options.totalChars ?? text.length;
+	if (text.length <= maxChars && totalChars <= maxChars) {
+		return text;
+	}
+
+	const headLimit = Math.ceil(maxChars / 2);
+	const tailLimit = Math.max(1, maxChars - headLimit);
+	return (
+		`${text.slice(0, headLimit)}\n` +
+		`[... output truncated: ${totalChars} chars total. ` +
+		"Refine the command (grep, head, tail) to view the elided middle ...]\n" +
+		text.slice(-tailLimit)
+	);
+}
+```
+
+这段代码按字符计数，保留开头和结尾各 24,000 字符，并在两段之间插入一行提示，写明原始总长度和缩小范围的办法。搜索结果用同样的写法，每个查询也是 48,000 字符。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="509-521" />
+
+第二级截断发生在构造请求时。消息构造器（message builder / `MessageBuilder`）是每次请求前把会话记录转换成请求消息的组件。<Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="1306-1320" /> 它的默认上限如下。
+
+<CodeTr>
+
+```ts title="sdk/packages/core/src/session/services/message-builder.ts · 默认上限 · 29–34"
+export const DEFAULT_MAX_TOOL_RESULT_CHARS = 8_000;
+// File content (user attachments and read-tool results) gets a looser cap:
+// the read tools already bound a window at ~48k characters and tell the
+// model exactly which lines it received, so the tool-result cap would cut
+// a window the model was just told it has in full.
+export const DEFAULT_MAX_FILE_CONTENT_CHARS = 50_000;
+```
+
+<div slot="tr">
+
+```ts title="sdk/packages/core/src/session/services/message-builder.ts · 默认上限 · 29–34"
+export const DEFAULT_MAX_TOOL_RESULT_CHARS = 8_000;
+// 文件内容（用户附件与读文件工具的结果）使用较宽的上限：
+// 读文件工具已把窗口限制在约 48k 字符，并告诉模型
+// 它收到了哪些行，若再套用工具结果上限，就会截断
+// 一个刚刚告诉模型已完整给出的窗口。
+export const DEFAULT_MAX_FILE_CONTENT_CHARS = 50_000;
+```
+
+</div>
+</CodeTr>
+
+这段代码给出两档上限：读文件结果 50,000 字符，其余工具结果 8,000 字符。<Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="173-181" /> 截断对每个工具结果默认开启；对 `run_commands` 这类结构化结果，逐个截断其中的字符串字段，即每条命令的输出。<Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="318-324" /> <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="1154-1191" /> 截断保留首尾，减去标记 `...[truncated N chars]...` 的长度后两边平分。<Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="1619-1641" /> 上限可以用环境变量 `CLINE_MESSAGE_BUILDER_MAX_TOOL_RESULT_CHARS` 修改。<Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="48-52" />
+
+两级叠加的结果可以用一个例子说明。一条命令输出 100,000 字符，执行器先留下首尾各 24,000 字符和中间的提示行。构造请求时，这段约 48,000 字符的文字再被截到首尾各约 3,980 字符。执行器插入的提示行位于第 24,000 字符附近，落在第二次被删去的部分里，模型只看到 `...[truncated N chars]...`。会话记录中保存的是约 48,000 字符的版本，但内置工具没有回读入口，被删去的部分只能重新运行命令获取（见下文「其他工具」）。
+
+## 搜索：优先系统 rg，每个文件只取一处
+
+`search_codebase` 接收一组正则。执行器先运行 `rg --version` 判断系统中是否有 ripgrep，结果在进程内缓存。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="138-172" /> 命令行版不附带 ripgrep：`apps/cli/package.json` 中没有相关依赖，只有 VS Code 版有下载 ripgrep 的脚本。<Src {...CL} p="apps/vscode/package.json" l="356" /> 有 `rg` 时，调用参数如下，单次至多等待 5,000 ms。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="174-192" />
+
+```ts title="sdk/packages/core/src/extensions/tools/executors/search.ts · searchWithRipgrep · 183–185"
+		const child = spawn(
+			"rg",
+			["--json", `--context=${contextLines}`, "--max-count=1", "-i", query],
+```
+
+这段代码中的 `--max-count=1` 使每个文件只返回第一处匹配，`-i` 使匹配不分大小写。默认带前后各 2 行上下文，结果至多 100 条。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="332-341" /> <Infer />查找一个函数的全部调用时，同一文件里的第二处及以后的调用不会出现在结果中。
+
+没有 `rg`、或者 `rg` 超时返回空结果时，执行器改用 JavaScript 正则扫描文件索引，并按扩展名和排除目录过滤。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="357-425" /> 这条路径使用 `gim` 标志，逐行返回每一处匹配，不受「每文件一处」的限制。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="434-470" /> 因此，同一个查询在装有和未装 `rg` 的机器上返回不同数量的结果。默认工具中没有列目录或 glob 工具，列文件要经 `run_commands` 完成。<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="421-423" />
+
+## 其他工具：MCP 超长结果可经缓存回读
+
+工具结果缓存（tool result cache / `ToolResultCache`）是会话内存中保存超长工具结果全文的区域。只有声明 `resultPolicy: "cache-oversized"` 的工具使用它，例如 MCP 工具；内置的读、搜、命令工具都没有声明。<Src {...CL} p="sdk/packages/core/src/extensions/mcp/tools.ts" l="29-31" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="1205-1222" /> 结果超过 8,000 字符时，模型收到截断后的文字和一个 `cline://cache/…` 地址，并被告知只有 `read_files` 能读取它。<Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="279-298" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/file-read.ts" l="218-230" /> 缓存总量为 16 MiB，满时先清除最早的条目，连续 5 轮未被读取的条目也会被清除。<Src {...CL} p="sdk/packages/core/src/session/services/tool-result-cache.ts" l="5-8" /> <Src {...CL} p="sdk/packages/core/src/session/services/tool-result-cache.ts" l="75-84" />
+
+其余工具的行为比较简单：
+
+- `fetch_web_content` 接收一组网址与各自的问题，默认限时 30 秒、响应至多 5,000,000 字节；返回页面的前 50,000 字符，末尾附上 `Prompt: …` 一行。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/web-fetch.ts" l="101-108" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/web-fetch.ts" l="227-244" />
+- `ask_question` 要求给出 2 到 5 个选项；`submit_and_exit` 接收至少 10 字符的总结和一个「是否已验证」的布尔值。<Src {...CL} p="sdk/packages/core/src/extensions/tools/schemas.ts" l="270-298" />
+- 子 Agent 由 `spawn_agent` 创建，另有 `team_spawn_teammate`、`team_run_task`、`team_send_message` 等团队工具。<Src {...CL} p="sdk/packages/core/src/extensions/tools/team/spawn-agent-tool.ts" l="121" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/team/team-tools.ts" l="305" />
+- 命令行版的交互模式在 plan 模式下额外提供 `switch_to_act_mode`，调用后结束当前运行，在重建的 act 会话中继续。<Src {...CL} p="apps/cli/src/runtime/interactive/mode.ts" l="31-62" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **补丁要么整份生效，要么不改动。** 任一块未匹配时整份补丁被拒，写盘发生在检查之后。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="387-393" /> 模糊匹配生效时，结果中写明模糊度。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="415-424" />
+- **精确替换处理了换行符和 `$`。** 新旧文字先统一成文件的换行符，替换函数不展开 `$` 序列。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/editor.ts" l="169-187" />
+- **超时清理整个进程树。** Unix 上终止整个进程组，Windows 上用 `taskkill /T`，后台子进程不会残留。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="773-817" />
+- **收集输出时内存有上限。** 首段固定、尾段滚动，输出再长也只占约 48,000 字符的内存。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="453-506" />
+- **PowerShell 调用避开了代码页问题。** 脚本经 UTF-8 标准输入送入，嵌套的 `-Command` 被拆开。<Src {...CL} p="sdk/packages/shared/src/parse/shell.ts" l="338-407" />
+
+### 代价与风险
+
+- **两套编辑语义随模型名切换。** 同一任务换用 ID 含 `gpt` 的模型后，匹配规则从「唯一精确匹配」变为四档放宽匹配。<Src {...CL} p="sdk/packages/core/src/extensions/tools/model-tool-routing.ts" l="60-102" />
+- **相似度匹配取第一处。** 第四档返回第一个达到 0.66 的位置，相近的重复代码可能被改错位置。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch-parser.ts" l="404-412" />
+- **超时丢弃已有输出。** 30 秒固定且模型不能调整，超时结果的 `result` 为空。<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="246-252" /> 有用户报告 GPT-5.5 给 `run_commands` 传入不支持的 `timeout` 字段（[#10743](https://github.com/cline/cline/issues/10743)，未关闭）。
+- **模型看到的命令输出远少于说明所写。** 每条命令的输出最终约 8,000 字符，执行器的提示行在第二级截断中丢失，内置工具也没有回读入口。<Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="29" />
+- **搜索结果依赖运行环境。** 有无系统 `rg` 决定每个文件返回一处还是全部匹配。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/search.ts" l="183-185" />
+- **绝对路径不受工作目录限制。** `editor` 与 `apply_patch` 都原样接受绝对路径。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/apply-patch.ts" l="59-77" /> <Infer />模型写出绝对路径即可修改项目以外的文件。
+- **Windows 与 plan 模式仍有未关闭的问题。** PowerShell 引号错乱曾使 `rmdir /s /q` 作用于盘符根目录（[#14864](https://github.com/cline/cline/issues/14864)）；迁移到 SDK 后 plan 模式不遵守编辑权限（[#13140](https://github.com/cline/cline/issues/13140)）。两者在 2026-12-10 查询时仍未关闭。
+
+## 文档与实现不一致之处
+
+| 主题 | 说明或注释原文 | 代码实际 |
+|---|---|---|
+| 命令输出上限 | `run_commands` 说明：「Output beyond ~48k characters is middle-truncated」<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="489" /> | 构造请求时，每条命令的输出截到 8,000 字符 <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="318-324" /> |
+| 搜索输出上限 | `search_codebase` 说明：「Output beyond ~48k characters per query is middle-truncated」<Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="373-377" /> | 同上，非读文件工具的结果一律按 8,000 字符截断 <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="1123-1128" /> |
+| 截断提示能否保留 | `output-limits.ts` 注释：「keeping the notices at the edges means the recovery guidance survives that cut too」<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="10-16" /> | 命令与搜索的提示行插在首尾两段之间，第二级截断保留首尾各约 3,980 字符，提示行被删去 <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="32-39" /> |
+
+## 未解决的问题
+
+1. **命令行版能否让命令「边运行边继续」。** 执行器与运行时宿主实现了脱离机制，但在 `apps/cli/src` 中检索 `proceedWhileRunning` 与 `proceed`，未见触发入口。<Src {...CL} p="sdk/packages/core/src/runtime/host/local-runtime-host.ts" l="1456-1462" />
+2. **工具说明为何仍写 48,000 字符。** `output-limits.ts` 的注释承认请求构造阶段对命令与搜索输出的上限更紧，但 `definitions.ts` 与 `message-builder.ts` 中都未见解释说明文字为何不随之修改。<Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="10-16" />

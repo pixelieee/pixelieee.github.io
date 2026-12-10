@@ -1,0 +1,205 @@
+---
+title: "Goose: File Reading, Command Execution and Output Truncation"
+dek: "Goose has no file-reading tool, so text is read through the shell; once output passes 2,000 lines or 50,000 bytes, the model sees only the last 50 lines and the path of a file holding the rest."
+summary: "From the aaif-goose/goose source at commit 20a5a9e: which tools Goose's built-in developer extension gives the model, how it edits files by exact replacement, how it runs commands, and where long output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "goose @ 20a5a9e"
+tags:
+  - Tools
+  - Shell
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigGooseTools from '../../components/FigGooseTools.astro';
+
+export const GOOSE = { repo: 'aaif-goose/goose', rev: '20a5a9ec57934db486aca430753877676585a998' };
+
+The subject is the Rust source of Goose at pinned commit `20a5a9e`, and the scope is the coding tools that the built-in `developer` extension gives the model, plus the other platform extensions that are on by default. `developer` has five tools, `write`, `edit`, `shell`, `tree` and `read_image`, and none of them reads plain text, so the model reads files with shell commands such as `cat`. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="109-189" /> `edit` accepts only an exact, unique match; on failure it returns hints and never applies a fuzzy replacement. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="129-176" /> Commands time out after 300 seconds by default, and a timeout kills the whole process tree. <Src {...GOOSE} p="crates/goose/src/config/extensions.rs" l="10" /> When output passes 2,000 lines or 50,000 bytes, the model gets only the last 50 lines; the full text goes to one of eight reused temporary files, and the model is told its path. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="1004-1029" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | The built-in `developer` extension provides five tools with unprefixed names | `write`, `edit`, `shell`, `tree`, `read_image` | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="177-188" /> |
+| Reading files | No tool for plain text; the prompt asks for `cat` or `sed`; images go through `read_image` | Text reads are bounded by the shell output caps; images up to 20 MiB | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="176-180" /> |
+| Editing files | `edit` replaces `before` with `after` exactly; `write` writes whole files | The match must be unique; failures include a 20-line preview | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="129-176" /> |
+| Running commands | A new process per call, over pipes; a timeout kills the whole process tree | 300 s by default; `bash` on Unix, `cmd` on Windows | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="491-497" /> |
+| Output truncation | Past the limit, only the last 50 lines are returned and the full text goes to a reused file | 2,000 lines or 50,000 bytes; preview at most 10,000 bytes; 8 file slots | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="164-177" /> |
+| Search | No search tool; the prompt asks for `rg` in the shell; `tree` lists directories with line counts | `rg` is not bundled; `tree` defaults to depth 2 | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="59-73" /> |
+| Other tools | `analyze`, `load`, `delegate` and the extension-manager tools are on by default; code mode is off | Code mode adds 3 tools | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="158-175" /> |
+
+## Tool list: five coding tools, none for reading files
+
+A platform extension (`PlatformExtensionDef`) is an extension compiled into the Goose process that offers tools through the MCP interface. The coding tools come from the `developer` extension, which is on by default and sets `unprefixed_tools` to `true`, so its tool names carry no extension prefix. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="177-188" /> The model therefore sees `shell`, not `developer__shell`. The separate `goose-mcp` developer server of older versions no longer exists at this commit; `crates/goose-mcp/src` holds only five servers: autovisualiser, computercontroller, memory, peekaboo and tutorial.
+
+The five `developer` tools are:
+
+| Tool | Purpose | Parameters | Source |
+|---|---|---|---|
+| `write` | Creates or overwrites a whole file, creating parent directories | `path`, `content` | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="111-122" /> |
+| `edit` | Finds and replaces text | `path`, `before`, `after` | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="10-21" /> |
+| `shell` | Runs one command in the current directory | `command`, `timeout_secs` | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="194-201" /> |
+| `tree` | Lists a directory tree with the line count of each file | `path`, `depth` | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/tree.rs" l="11-20" /> |
+| `read_image` | Reads a local or http(s) image, optionally cropped | `source`, `crop` | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/image.rs" l="22-30" /> |
+
+The Rust code defines no tool named `text_editor` or `str_replace`. The name `text_editor` survives only in a doc-comment example in the hooks module, a rendering function name in the CLI and tests for the Ollama format. <Src {...GOOSE} p="crates/goose/src/hooks/mod.rs" l="12" /> <Src {...GOOSE} p="crates/goose-cli/src/session/output.rs" l="888" />
+
+## Reading files: no dedicated tool, the shell does it
+
+Goose has no tool for reading plain text. The `read_image` description says it reads images only and adds "To read text files, use the shell tool (for example, cat or type)". <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="176-180" /> On Unix the extension prompt asks the model to "use cat or sed to gather the context you need"; on Windows it names `type` or `Get-Content` instead. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="43-75" /> Reading therefore has no limit of its own, and how much the model reads is decided entirely by the `shell` truncation described below.
+
+The direct consequence is that only the end of a long file is visible. For example, if the model runs `cat` on a 3,000-line file, the output exceeds 2,000 lines and the model receives only lines 2,951 to 3,000. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="1004-1029" /> The byte limit applies as well: a 1,000-line file with 60-byte lines is about 60,000 bytes, over 50,000, so it too is cut to its last 50 lines. To see the beginning, the model has to read in parts with `head` or `sed -n '1,200p'`, and the truncation notice suggests such commands. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="954-977" />
+
+Images are read with `read_image`. The `source` parameter is a local path or an http(s) URL, and `crop` gives a rectangle in pixels for zooming into part of the image. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/image.rs" l="22-30" /> A single image may be at most 20 MiB; larger ones fail with "image is too large". <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/image.rs" l="14" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/image.rs" l="281-291" />
+
+## Editing files: exact and unique, with hints on failure
+
+Two tools change files. `write` writes the whole file from `content`, creates parent directories when needed, and reports "Created" or "Wrote" with a line count. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="41-76" /> The `edit` description reads "The before text must match exactly and uniquely. Use empty after text to delete". <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="123-127" /> The replacement logic sits in one function.
+
+```rust title="crates/goose/src/agents/platform_extensions/developer/edit.rs · string_replace · 129–152"
+fn string_replace(content: &str, before: &str, after: &str) -> Result<String, String> {
+    let matches: Vec<_> = content.match_indices(before).collect();
+
+    match matches.len() {
+        0 => {
+            let suggestion = find_similar_context(content, before);
+            let mut msg = "No match found for the specified text.".to_string();
+            if let Some(hint) = suggestion {
+                msg.push_str(&format!("\n\nDid you mean:\n```\n{}\n```", hint));
+            }
+            let preview = build_file_preview(content, NO_MATCH_PREVIEW_LINES);
+            msg.push_str(&format!("\n\nFile preview:\n```\n{}\n```", preview));
+            Err(msg)
+        }
+        1 => {
+            if before == after {
+                return Err(
+                    "No change made: the replacement text is identical to the matched text."
+                        .to_string(),
+                );
+            }
+            Ok(content.replacen(before, after, 1))
+        }
+        n => {
+            // ... (omitted: lists the line numbers and context of the first two matches)
+```
+
+This code shows that there is only one way to match: an exact byte-for-byte search with `match_indices`, with no chain of looser fallbacks. With no match, the error carries two hints. One is "Did you mean", which searches the file for the first line of `before` as a substring and, if found, shows it with two lines on each side; the other is a numbered preview of the first 20 lines of the file. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="208-242" /> Both are for the model to read and are never applied automatically. Identical `before` and `after` are rejected as a no-op; the replacement uses `str::replacen`, which is literal, so `$` has no special meaning.
+
+With several matches, the error lists the first two with their line numbers and one line of context, and gives only a count for the rest, for example "...and 3 more". <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="152-174" /> `edit` has no replace-all parameter, so to change several occurrences of the same text the model must widen the context and call it once per occurrence.
+
+File content is not normalized in any way. `edit` reads with `fs::read_to_string`, which accepts only UTF-8, and writes the result back as is. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="83-120" /> A file in a non-UTF-8 encoding such as GBK therefore fails at the read step. <Infer lang="en" />In a CRLF file, `before` must also contain `\r\n` to match. Line numbers appear only in the failure preview, right-aligned as `{:>4}: `. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="228-235" /> Because files are read with `cat`, normal reads carry no line numbers, and the model rarely copies a line-number prefix into `before`.
+
+## Running commands: a new process per call, timeouts kill the tree
+
+`shell` takes `command` and an optional `timeout_secs` in seconds. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="194-201" /> Without `timeout_secs`, Goose first reads the `GOOSE_DEFAULT_EXTENSION_TIMEOUT` setting and otherwise uses `DEFAULT_EXTENSION_TIMEOUT`, which is 300 seconds. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="491-497" /> <Src {...GOOSE} p="crates/goose/src/config/base.rs" l="1463" /> A timeout of 0 sets no deadline, so the command can run indefinitely. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="508-510" />
+
+<FigGooseTools lang="en" />
+
+The top row is the call direction and the bottom row the return direction; the gold boxes are the two points that decide how much output the model sees. Every call starts a new process with standard output and standard error on pipes, standard input set to `/dev/null`, and no pseudo-terminal. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="529-531" /> A pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal. Programs that wait for input therefore read end-of-file at once, and a `cd` or `export` from an earlier call does not carry over.
+
+Shell selection differs between Unix and Windows. On Unix, Goose uses `GOOSE_SHELL` if set, otherwise `bash` from PATH, otherwise `sh`, and runs `<shell> -c <command>`. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="145-162" /> The comment explains why `$SHELL` is ignored: models often write heredocs, `$VAR` and `2>&1`, which non-POSIX shells such as fish, csh and nu reject or misread. On Windows the default without `GOOSE_SHELL` is `cmd`, not PowerShell. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="100-110" /> Flags are chosen from the executable name: PowerShell gets `-NoProfile -NonInteractive -Command`, `cmd` gets `/C`, and other shells get `-c`. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="625-686" />
+
+`cmd` brings its own restriction. Given a multi-line command, `cmd.exe` runs only the first line and exits with code 0, so under `cmd` Goose rejects any command that contains a line break and suggests chaining with `&` or setting `GOOSE_SHELL=powershell`. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="280-288" /> The tool description names the active shell and, under `cmd`, adds this single-line rule. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="135-152" /> The check fires on any line break, so a command with just one leading or trailing newline is also rejected; see issue [#12538](https://github.com/aaif-goose/goose/issues/12538).
+
+On timeout or cancellation, Goose kills the whole process tree, not just the shell. On Unix each call gets a new process group, and termination sends `SIGKILL` to the whole group. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell_process.rs" l="51-92" /> On Windows it uses a Job Object configured to kill every process in it when the handle closes. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell_process.rs" l="94-125" /> A timed-out result ends with "Command timed out after N seconds" and is marked as an error. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="338-346" />
+
+After the command exits, Goose waits only 500 ms more to collect remaining output. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="575-599" /> A child sent to the background with `&` that still holds the pipes therefore cannot hang the call, and the result notes that the output may be incomplete. Goose has no tool for managing background processes, so the model cannot fetch such a process's later output. Child processes get `AGENT=goose`, `GOOSE_TERMINAL=1` and `AGENT_SESSION_ID`; `PAGER` and `GIT_EDITOR` are not set. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="706-715" /> In Flatpak builds, commands run on the host through `flatpak-spawn`. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="688-704" />
+
+## Output truncation: the last 50 lines, the rest in a reused file
+
+Output is first collected in memory. The capture buffer (`CaptureBuffer`) holds 10 MiB by default; the `GOOSE_SHELL_CAPTURE_LIMIT_BYTES` environment variable changes this, with a floor of 1 KiB. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="476-482" /> The buffer first fills half its limit as the head; later output goes into a rolling tail, and past the limit the oldest tail records are dropped and their bytes counted. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="452-473" /> When anything is dropped, the result adds a note that "bytes of output were not captured". <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="348-353" />
+
+The text handed to the model is standard output and standard error interleaved in arrival order, with `[... output omitted ...]` between head and tail when bytes were dropped. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="754-802" /> The merged text then goes through the function below, which decides whether to truncate.
+
+```rust title="crates/goose/src/agents/platform_extensions/developer/shell.rs · preview_output · 1004–1029"
+fn preview_output(full_output: &str) -> (String, Option<String>) {
+    let lines: Vec<&str> = full_output.split('\n').collect();
+    let total_lines = lines.len();
+    let total_bytes = full_output.len();
+
+    let exceeded_lines = total_lines > OUTPUT_LIMIT_LINES;
+    let exceeded_bytes = total_bytes > OUTPUT_LIMIT_BYTES;
+
+    if !exceeded_lines && !exceeded_bytes {
+        return (full_output.to_string(), None);
+    }
+
+    let preview_start = total_lines.saturating_sub(OUTPUT_PREVIEW_LINES);
+    let preview = truncate_preview_bytes(lines[preview_start..].join("\n"));
+
+    let reason = if exceeded_lines {
+        format!("Output exceeded {OUTPUT_LIMIT_LINES} line limit ({total_lines} lines total).")
+    } else {
+        format!(
+            "Output exceeded {} byte limit ({total_bytes} bytes total).",
+            OUTPUT_LIMIT_BYTES
+        )
+    };
+
+    (preview, Some(reason))
+}
+```
+
+This code shows that truncation keeps only the end. The four constants are 2,000 lines, 50,000 bytes, 50 lines and 10,000 bytes. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="164-167" /> If either the line count or the byte count is over its limit, the model sees only the last 50 lines; `truncate_preview_bytes` then keeps those 50 lines within 10,000 bytes, counting back from the end. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="1031-1044" /> Its comment says the second cap targets lines without newlines, such as progress bars redrawn with `\r`, minified code and base64. The head does not appear in the text the model sees.
+
+On truncation, the full text is written to a file in a private temporary directory. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="238-244" /> The files are named `output-0` to `output-7`, and the slot is the call number modulo 8. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="325-335" /> The result ends with a notice that gives the reason, the file path and "Read it with shell commands like `head`, `tail`, or `sed -n '100,200p'` up to 2000 lines at a time". <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="954-977" /> The counter advances on every `shell` call, truncated or not, so if the ninth call is truncated it overwrites the file saved by the first. <Infer lang="en" />A model that goes back to an old path after eight more calls may read another command's output.
+
+In the structured result, `stdout` and `stderr` each get the same preview separately, alongside fields such as `exit_code`, `timed_out` and `capture_dropped_bytes`. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="203-227" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="312-324" /> The model-format conversion code in `crates/oi-kit-provider-types/src/formats/` has no code that reads `structured_content`. <Infer lang="en" />The model therefore most likely reads the merged text, and the structured fields serve the UI and hooks. While a command runs, Goose also pushes output to the UI in notifications batched every 150 ms, up to 256 KiB per call; this does not enter the model's context. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell_output_streaming.rs" l="8-12" />
+
+## Search: left to the system's rg and to tree
+
+Goose has no dedicated text-search or file-matching tool. On Unix the prompt says "prefer rg which correctly respects gitignored content"; on Windows it names `findstr` or `Select-String`. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="43-75" /> The release does not bundle ripgrep, so the model uses whatever `rg` is installed. On machines without `rg` the prompt still recommends it; see issue [#13206](https://github.com/aaif-goose/goose/issues/13206).
+
+`tree` covers the step of locating files. It lists the directory tree with each file's line count, respects `.gitignore` while walking, and lists cloud-storage placeholders that are not downloaded by size without reading them. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="161-175" /> The default depth is 2. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/tree.rs" l="11-20" /> The prompt asks the model to use `tree` first to learn the structure and file sizes, then read. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="67-70" /> <Infer lang="en" />Since long output keeps only its end, checking line counts before choosing which part to read reduces truncated reads.
+
+## Other tools: mostly from platform extensions on by default
+
+Besides `developer`, the platform extensions that are on by default and visible to the model are Analyze, Summon, Extension Manager, Apps and Top Of Mind; Scheduler is on by default but marked hidden (`hidden: true`). <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="37-202" /> Three of them bear directly on coding:
+
+| Extension | Tools | Default | Source |
+|---|---|---|---|
+| Analyze | `analyze`: directory overviews, functions and classes in a file, and symbol call graphs through tree-sitter | On | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/analyze/mod.rs" l="215-217" /> |
+| Summon | `load` loads knowledge sources; `delegate` hands a task to a sub-agent | On | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="463-465" /> |
+| Extension Manager | `search_available_extensions`, `manage_extensions`, `list_resources`, `read_resource` | On | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/ext_manager.rs" l="65-68" /> |
+
+tree-sitter is a library that parses source code into syntax trees. The `tree-sitter` build feature that `analyze` needs is among the CLI's default features. <Src {...GOOSE} p="crates/goose-cli/Cargo.toml" l="101-120" /> The Todo, Chat Recall and Summarize extensions are off by default. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="56-100" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="145-156" />
+
+Code mode (`code_execution`) is an extension in which the model writes JavaScript and the code calls the other tools; its description promises "saving tokens", and it is off by default. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="158-175" /> When enabled it provides three tools: `list_functions`, `get_function_details` and `execute_javascript`. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/code_execution.rs" l="247-251" />
+
+## Design assessment
+
+### What works well
+
+- **Edits do not silently land in the wrong place.** `edit` accepts only an exact, unique match, and the "Did you mean" hint and 20-line preview on failure are advisory only. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="129-176" />
+- **Timeouts clean up the whole process tree.** The Unix process group and the Windows Job Object both cover children spawned by the command. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell_process.rs" l="51-125" />
+- **Memory use is bounded.** The capture buffer defaults to 10 MiB, keeps head and tail, and tells the model how many bytes it dropped. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="452-482" />
+- **Truncated output can be read again by path.** The result gives the path of the full-text file and commands for reading it in parts, adapted to the platform. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="954-977" />
+- **Shell choice is predictable.** Goose does not follow the user's `$SHELL`, so non-POSIX shells such as fish cannot misread the model's commands. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="145-162" />
+
+### Costs and risks
+
+- **Long files show only their end.** With no read tool, `cat` on a file over 2,000 lines or 50,000 bytes shows the model only the last 50 lines, and a further call is needed to read in parts. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="1004-1029" />
+- **Saved full output gets overwritten.** The eight file slots are reused by call number; if the ninth call is truncated, it overwrites the file saved by the first. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="325-335" />
+- **Encoding and line endings are strict.** `edit` reads only UTF-8, does not handle CRLF, and has no replace-all parameter. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="83-120" />
+- **Windows defaults to `cmd`.** Every multi-line command is rejected, so the multi-line scripts models tend to write must be rewritten, or `GOOSE_SHELL` changed ([#12538](https://github.com/aaif-goose/goose/issues/12538)). <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="280-288" />
+- **There is no sandbox boundary.** The shell and tool subprocesses have no OS-level sandbox yet ([#12805](https://github.com/aaif-goose/goose/issues/12805)).
+- **Write-related issues remain open.** `write` is reported to claim success on failure ([#14021](https://github.com/aaif-goose/goose/issues/14021)), and file-write approval does not bind to the path `write` actually writes ([#13941](https://github.com/aaif-goose/goose/issues/13941)); both were open when checked on 2026-12-10.
+
+## Where documentation and implementation disagree
+
+| Topic | Description or comment | What the code does |
+|---|---|---|
+| `shell` output limit | Tool description: "The output of each stream is limited to up to 2000 lines" <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="144-150" /> | The text the model sees is the two streams merged; past 2,000 lines or 50,000 bytes only the last 50 lines remain <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="1004-1029" /> |
+| Timeout parameter | Parameter comment: "Maximum time in seconds to allow the command to run before it is killed" <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="197-198" /> | A value of 0 sets no deadline, so the command is never killed for time <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="508-510" /> |
+| Follow-up read commands on Windows | Truncation notice: "PowerShell commands like `Get-Content -TotalCount 200`" <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="957-959" /> | The default Windows shell is `cmd`, which has no `Get-Content` <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="108-110" /> |
+| hooks matcher example | The doc-comment example's `matcher` includes `developer__text_editor` <Src {...GOOSE} p="crates/goose/src/hooks/mod.rs" l="12" /> | The `developer` extension has no `text_editor` tool <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/mod.rs" l="109-189" /> |
+
+## Open questions
+
+1. **What triggers issue #14021.** The issue reports that `write` claims success on failure, but at the pinned commit `file_write_with_cwd` returns an error result when `fs::write` fails. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/edit.rs" l="62-75" /> No path in `developer/edit.rs` or `developer/mod.rs` explains the behavior.
+2. **Whether issue #12464 is fixed.** The issue says the shell buffers unlimited output in memory before truncating ([#12464](https://github.com/aaif-goose/goose/issues/12464)). The pinned commit has a 10 MiB capture limit that appears to address it, but the issue was still open on 2026-12-10, and the shallow clone does not show the fixing commit.
+3. **Whether the model receives the structured result.** Across all crates, `structured_content` appears only in the ACP server, hooks and extension internals; the model-format conversion code in `crates/oi-kit-provider-types/src/formats/` does not read it. The source does not say whether any other path hands it to the model.

@@ -1,189 +1,199 @@
 ---
-title: "Hermes 的任务看板，怎么保证每张卡有人干完、又不会被两个 Agent 同时改？"
-titleEn: "How Does Hermes' Task Board Make Sure Every Card Gets Finished, and by Only One Agent at a Time?"
-dek: "Hermes 用一张存在 SQLite 里的看板给多个 Agent 派活；这篇顺着一张卡的一生，看它怎么处理没交差、接口出错、进程死掉和重复写入。"
-summary: "顺着 hermes-agent 的源码走一遍 Hermes Kanban：卡片怎么被派发、审查打回怎么回到原来的实现者、worker 没交差或接口出错时怎么办、进程死掉后怎么收回，以及哪些进程不许改卡片。"
-summaryEn: "A walk through Hermes Kanban in the hermes-agent source, following one card: how it is dispatched, how review sends it back to the original implementer, what happens when a worker stops without handing off or hits an API error, how dead workers are detected, and which processes may not touch the card."
+title: "Hermes Kanban：建在 SQLite 上的多 Profile 调度、同卡审查与崩溃恢复内核"
+titleEn: "Hermes Kanban: An SQLite Multi-Profile Dispatch, Same-Card Review, and Crash-Recovery Kernel"
+dek: "把多 Agent 协作做成一张可恢复的 SQLite 看板：租约与进程指纹防幽灵进程，附件暂存接住同卡审查，轻推与原地重试兜住半途退出。"
+summary: "对照 hermes-agent @ 0d5fdd6 源码，拆解 Hermes Kanban 的 8 列状态机、跨 profile 派发与密钥清洗、同卡审查交接、停机轻推与原地重试，以及防止并发双写的隔离边界。"
+summaryEn: "Trace Hermes Kanban at hermes-agent @ 0d5fdd6 across its 8-column state machine, cross-profile dispatch and secret scrubbing, same-card review handoff, stop-nudge and in-place retry, and write-isolation guards."
 date: "2026-12-07"
-updated: "2026-12-10"
+updated: "2026-12-07"
 topic: "Agent 工程"
 status: "published"
 pinned: "hermes-agent @ 0d5fdd6"
 tags:
   - 多 Agent
-  - 看板
-  - 崩溃恢复
+  - Kanban
+  - 调度恢复
+  - Worktree
 ---
 import Src from '../../components/Src.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
+import FigHermesKanban from '../../components/FigHermesKanban.astro';
 
-export const HER = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
+export const hermes = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
 
-**先说结论：** 靠两样东西。「有人干完」靠调度器：它定时派活，worker 没交差就催，接口出错就原地重试，进程死了就收回重派。「只有一个在改」靠租约：worker 认领卡片时拿到一把会过期的锁，调度器用心跳和进程指纹判断它是否还活着；没有这把锁的进程，一律不许改卡片。
+**一句话结论：** Hermes Kanban 把多 profile 协作做成建在 SQLite WAL 上的调度恢复内核，用租约指纹防幽灵进程、用附件暂存护同卡审查、用轻推与重试兜住协议违约。
 
-这篇顺着一张卡往下走：
+很多多 Agent 方案停留在「主会话调子代理工具，等文本返回」这一层；一旦进入 `coder` 写完提交审查、`reviewer` 打回修改、或者进程半夜崩溃重跑的长周期协作，纯内存子代理立刻失去状态。Hermes Agent 在 `hermes-agent @ 0d5fdd6` 里用一整套建在 SQLite 上的 Kanban 子系统回答了这类问题。
 
-- 卡片要经过哪几列，谁来移动它；
-- 调度器怎么派活；
-- 审查打回时，卡片怎么回到原来的实现者手里；
-- worker 没交差、接口出错时怎么办；
-- worker 死了还是卡住了，怎么分辨；
-- 哪些进程不许改卡片。
+读完这篇，你应该能回答五个问题：
 
-先解释两个词。**worker** 是调度器为一张卡拉起来的 Agent 进程，干完这张卡就退出。**租约**是 worker 认领卡片时拿到的一把锁，带有过期时间；worker 要定期发心跳续期，过期了调度器就可以把卡收回。
+1. 一张任务卡怎样从 `ready` 走到 `running`、拉起对应 profile 的 worker，并且避免不同 profile 互相泄露密钥？
+2. `coder` 提交审查、`reviewer` 退回修改时，同一张卡怎样保证**退回给原来的实现者**，且交付文件不被临时工作区清理掉？
+3. worker 不调任何看板终态工具就想用纯文本结束，或者遇到模型接口报错时，Hermes 怎样避免「静默退出」和「整段上下文白干」？
+4. worker 进程崩溃、卡死或机器重启后，调度器怎样区分「真死了」「卡死但进程还在」「操作系统复用了旧 PID」三种情况？
+5. 为什么子代理、定时任务以及人工 CLI `--resume` 都会被严格挡在看板卡片写权限之外？
 
-## 一张卡要经过哪几列？谁来移动它？
+## 先建地图：三入口、七张表与八列工作流
 
-看板有 8 列：`triage`（待分诊）、`todo`（待办）、`scheduled`（定时）、`ready`（就绪）、`running`（运行中）、`blocked`（阻塞）、`review`（待审）、`done`（完成），另外还有一个不算列的归档状态。其中三列不能在界面上手动拖进去：`scheduled` 需要指定唤醒时间，`review` 需要指定审查者，`running` 只有调度器能放（<Src {...HER} p="hermes_cli/kanban_workflow.py" l="110-142" />）。
+先看全貌。Hermes Kanban 在 UI、CLI 和工具层提供三个入口（Dashboard 插件、`hermes kanban` 命令、15 个进程内 `kanban_*` 工具），背后共用同一座 SQLite 数据库。核心状态落在这七张表里：`tasks`（卡片、租约、PID 与失败计数）、`task_links`（父子依赖边）、`task_comments`（评论记录）、`task_events`（状态迁移与交接溯源事件）、`task_runs`（每次运行记录）、`task_attachments`（持久化附件）和 `kanban_notify_subs`（通知订阅）。<Src {...hermes} p="hermes_cli/kanban_db.py" l="777-815" /> <Src {...hermes} p="hermes_cli/kanban_db.py" l="880-957" />
 
-<Flow
-  label="一张卡在看板上的主要路线"
-  maxWidth={600}
-  nodes={[
-    { id: 'todo', label: '待办 todo' },
-    { id: 'ready', label: '就绪 ready' },
-    { id: 'run', label: '运行中 running', sub: '只有调度器能放进来', kind: 'key' },
-    { id: 'review', label: '待审 review' },
-    { id: 'blocked', label: '阻塞 blocked', kind: 'bad' },
-    { id: 'done', label: '完成 done', kind: 'end' },
-  ]}
-  edges={[
-    { from: 'todo', to: 'ready' },
-    { from: 'ready', to: 'run', label: '认领' },
-    { from: 'run', to: 'review', label: '交审' },
-    { from: 'review', to: 'run', label: '审查者认领' },
-    { from: 'run', to: 'ready', label: '打回' },
-    { from: 'run', to: 'blocked', label: '卡住', kind: 'bad' },
-    { from: 'run', to: 'done', label: '完成' },
-  ]}
-  caption="所有进出「运行中」的路都经过调度器或 worker 自己，人不能直接把卡拖进去。"
-/>
+<FigHermesKanban />
 
-卡片不会无限重试。同一张卡连续失败 2 次，调度器就把它停在 `blocked` 并写明原因，防止一张坏卡反复拉起 worker（<Src {...HER} p="hermes_cli/kanban_db_dispatch.py" l="35-37" />）。如果同一个原因导致的「阻塞→解除→再阻塞」超过 2 次，卡片会被送回 `triage`，等人重新看（<Src {...HER} p="hermes_cli/kanban_db.py" l="113-115" />）。
+工作流状态集中在 `kanban_workflow.py` 单点定义，共 **8 个看板列**，外加位于工作流之外的过滤态 `archived`（归档）。值得注意的是，并非所有列都允许人工拖放：<Src {...hermes} p="hermes_cli/kanban_workflow.py" l="110-142" />
 
-这些状态，连同依赖关系、评论、每次状态变化的事件、每次运行的记录和附件，都存在同一个 SQLite 数据库里（<Src {...HER} p="hermes_cli/kanban_db.py" l="777-815" />）。后面讲的所有判断，都靠读写这个库。
-
-## 调度器怎么派活？
-
-调度器默认每 60 秒巡检一次，最短 1 秒，源码注释说更短就是给自己挖坑。没有配置「最多同时运行几张卡」时，它按机器的内存算一个默认上限，免得小机器同时拉起太多 worker、内存不够开始频繁换页（<Src {...HER} p="gateway/kanban_watchers_dispatcher.py" l="46-72" />）。
-
-每次巡检先抢一把数据库级的锁，抢不到就跳过这一轮，所以几个调度器同时在跑也不会重复派同一张卡。回收、认领、派发都在锁里完成；通知订阅者的钩子放到锁释放以后，免得一个慢的订阅者拖住别的调度器（<Src {...HER} p="hermes_cli/kanban_db_dispatch.py" l="2020-2035" />）。
-
-拉起 worker 时有一处容易漏的安全问题。Hermes 里一个 **profile** 是一套独立的配置和密钥，比如 `coder` 和 `reviewer`。如果调度器跑在 profile A 下，卡片却派给了 profile B，直接继承环境变量，B 的 worker 就会拿到 A 的 `OPENAI_API_KEY`。所以只要 worker 是替另一个 profile 干活，调度器就先清掉宿主的密钥，再去掉上一轮对话留下的路由变量，最后写入这张卡需要的几项：`HERMES_HOME`、`HERMES_KANBAN_TASK`、工作目录，以及 `HERMES_SESSION_SOURCE=kanban`，让普通聊天列表把这些会话过滤掉，不会每次重试都多一行（<Src {...HER} p="hermes_cli/kanban_db_dispatch.py" l="2695-2760" />）。
-
-每张卡有自己的工作区：临时目录、独立的 git worktree，或者一个已有目录（<Src {...HER} p="hermes_cli/kanban_db.py" l="116" />）。调度器无人值守地执行 `git worktree add` 时，会关掉仓库自带的钩子、`core.fsmonitor` 和 smudge 过滤器，因为这些都能在建目录时执行仓库里的代码。卡片结束后，只有在没有未完成的子任务、也没有别的任务共用这个目录时，才清理工作区（<Src {...HER} p="hermes_cli/kanban_db_workspace.py" l="29-73" />）。
-
-## 审查打回时，卡片怎么回到原来的实现者手里？
-
-Hermes 让同一张卡在实现者和审查者之间来回流转，而不是每轮新建一张。
-
-**交审时，先把交付文件存好。** `coder` 调用 `kanban_request_review` 交审。这里有个时间差：审查者最后点「完成」时，临时工作区会被清理。如果交付物只是工作区里的一个路径，审查一结束文件就没了。所以交审时，Hermes 先把声明的交付文件、以及摘要里提到的文件，复制进这张卡专属的附件目录。任何一个文件存不下来，整个交审操作回滚：卡片留在 `running`，不留下半截附件，worker 可以直接重试（<Src {...HER} p="hermes_cli/kanban_db.py" l="3259-3295" />）。交审事件里会记下实现者和审查者是谁（同上）。
-
-**打回时，从事件记录里找回实现者。** 审查者调用 `kanban_request_changes` 打回，Hermes 会依次检查（<Src {...HER} p="hermes_cli/kanban_db.py" l="3408-3452" />）：
-
-1. 卡片正在运行，而且这次运行是从 `review` 列认领的，防止实现者自己误调打回；
-2. 找到最近一次交审事件，取出里面记的实现者，把卡片指派回去；
-3. 失败计数**不清零**。源码注释说，被打回一次不代表之前的问题已经解决，只有真正完成才清零。
-
-## worker 没交差就想结束，怎么办？
-
-worker 必须用一个「交差」工具结束这张卡：完成、阻塞、定时、交审、打回，共 5 个。有些模型会用一句话描述下一步，比如「我已经写好了」，然后不调任何工具就结束。对调度器来说，这是一次「进程正常退出、卡片却还在运行中」的违规。
-
-Hermes 的做法是：worker 准备结束时，检查整段对话里有没有调过这 5 个工具之一。一次都没有，就不让它退出，而是追加一条系统消息：纯文本回复不算交差，现在就把交付物写完，然后调用相应的工具。最多催 2 次（<Src {...HER} p="agent/kanban_stop.py" l="22-30" />、<Src {...HER} p="agent/kanban_stop.py" l="51-98" />）。
-
-交审和打回也必须算「交差」。源码注释解释了原因：否则刚交审的 `coder` 会被催着去调「完成」，把一张还在等审查的卡直接关掉（<Src {...HER} p="agent/kanban_stop.py" l="17-21" />）。
-
-## 做到一半接口出错，前面的上下文要扔掉吗？
-
-以前要扔掉。worker 遇到模型接口报错就结束了，进程正常退出却没交差，调度器记一次违规，从头拉起一个新 worker，前面积累的整段对话全部作废（<Src {...HER} p="agent/kanban_turn_recovery.py" l="1-15" />）。
-
-现在改成**原地重试**：同一个进程、同一段对话，最多重试 3 次，分别等 15、45、90 秒（<Src {...HER} p="agent/kanban_turn_recovery.py" l="55-60" />）。但不是什么错误都重试（<Src {...HER} p="agent/kanban_turn_recovery.py" l="16-39" />）：
-
-- 只有被明确判定为「可重试」的失败才重试；
-- 限流和账单问题不在原地硬撞，交回调度器，默认冷却 5 分钟再派（<Src {...HER} p="hermes_cli/kanban_db_dispatch.py" l="74-78" />）；
-- 用户主动中断的、或者已经因为轮数用完被结算的，不再重试；
-- **每次重试前，先证明租约还在自己手里。** 派发时写入的数据库路径、运行编号、认领锁三项必须完全对上，租约也不能过期。缺一项就不重试。否则可能出现：旧 worker 在等待重试时，卡片已经被收回并派给了新 worker，旧的一醒来，两个 worker 同时在改。
-
-<Flow
-  label="worker 回合出错后，要不要原地重试"
-  maxWidth={600}
-  nodes={[
-    { id: 'a', label: '这一轮出错了' },
-    { id: 'b', label: '限流或账单问题？' },
-    { id: 'c', label: '交回调度器', sub: '冷却 5 分钟再派' },
-    { id: 'd', label: '可重试，且没被中断？' },
-    { id: 'f', label: '租约还在自己手里？' },
-    { id: 'g', label: '原地重试', sub: '等 15 / 45 / 90 秒', kind: 'key' },
-    { id: 'e', label: '报错退出，如实记账', kind: 'bad' },
-  ]}
-  edges={[
-    { from: 'a', to: 'b' },
-    { from: 'b', to: 'c', label: '是' },
-    { from: 'b', to: 'd', label: '否' },
-    { from: 'd', to: 'f', label: '是' },
-    { from: 'd', to: 'e', label: '否', kind: 'bad' },
-    { from: 'f', to: 'g', label: '是' },
-    { from: 'f', to: 'e', label: '否', kind: 'bad' },
-  ]}
-  caption="能保住上下文就保住，但前提是确认没有别的 worker 接手。"
-/>
-
-调度器这边还有一道防重复派发的检查：如果这张卡 1 小时内有过成功的运行，或者 24 小时内的评论里出现过 GitHub PR 链接，就不再拉起新 worker。错误信息里出现配额、鉴权一类的词，直接把卡片转为阻塞，因为马上重试也没用。这里有过一个真实的坑：早先匹配鉴权错误用的是 `auth` 开头的任意单词，结果把进度说明里的 「author」、「authoritative」 也当成了鉴权失败，健康的卡片被永久停在阻塞里；现在改成了一份明确的词表（<Src {...HER} p="hermes_cli/kanban_db_dispatch.py" l="55-84" />）。
-
-## worker 是死了还是卡住了，调度器怎么分辨？
-
-调度器用三个时间（<Src {...HER} p="hermes_cli/kanban_db.py" l="278-294" />）：
-
-- **租约 15 分钟。** worker 要靠心跳续期，过期了进入检查。
-- **心跳最长 60 分钟。** 就算进程还在，只要 60 分钟没有心跳，就当它卡在死循环里，强制收回。正常调用模型接口时心跳会自动刷新，真在干活的 worker 不会被误判。
-- **宽限 2 分钟。** 本机的 worker 已经被要求退出、但还没真正退出时，等 120 秒再收回，免得同时出现两个副本。
-
-还有一个更隐蔽的问题：**进程号会被复用**。worker 死掉后，操作系统可能很快把同一个进程号分给一个无关的进程，尤其是机器重启以后。只看「这个进程号还在不在」，就会把无关进程当成 worker。
-
-Hermes 在拉起 worker 时记下一个指纹：开机时间加进程启动时间（<Src {...HER} p="hermes_cli/kanban_db.py" l="806-812" />）。判断 worker 是否还活着时，先看进程号在不在（已退出、只等回收的僵尸进程算不在），再比对指纹。进程号在、指纹不同，说明号被复用了，原来的 worker 早就没了（<Src {...HER} p="hermes_cli/kanban_owner_recovery.py" l="99-123" />）。
-
-<Flow
-  label="调度器怎么判断一个 worker 还活着"
-  maxWidth={560}
-  nodes={[
-    { id: 'a', label: '检查一张运行中的卡' },
-    { id: 'b', label: '进程号还在？' },
-    { id: 'c', label: '启动指纹一致？' },
-    { id: 'd', label: '60 分钟内有心跳？' },
-    { id: 'ok', label: '还在干活，不动它', kind: 'end' },
-    { id: 'r', label: '收回卡片，重新派', kind: 'key' },
-  ]}
-  edges={[
-    { from: 'a', to: 'b' },
-    { from: 'b', to: 'r', label: '不在' },
-    { from: 'b', to: 'c', label: '在' },
-    { from: 'c', to: 'r', label: '号被复用' },
-    { from: 'c', to: 'd', label: '一致' },
-    { from: 'd', to: 'ok', label: '有' },
-    { from: 'd', to: 'r', label: '卡住了' },
-  ]}
-  caption="三道检查分别对付三种情况：进程死了、进程号被别人占了、进程活着但不干活。"
-/>
-
-## 哪些进程不许改卡片？为什么？
-
-规则是：只有调度器亲手拉起、手里有租约的 worker，才能改它自己那张卡。下面几种进程都被挡在外面。
-
-**从 worker 继承了环境变量的进程。** worker 里用 `delegate_task` 派出的子 Agent、或者 worker 触发的定时任务，会继承 `HERMES_KANBAN_TASK` 这个环境变量，看起来像是这张卡的主人。Hermes 会识别「继承了、但不是调度器直接派的」，拒绝它们修改这张卡，并提示它们把发现写进自己的输出，或者新建一张卡（<Src {...HER} p="tools/kanban_tools.py" l="251-260" />）。
-
-**想改别的卡的 worker。** 一个 worker 只能改自己的卡。注释里举的情况是：模型被提示注入，往工具参数里填了别的卡的 ID，如果不拦，就会破坏同级甚至其他租户的运行（<Src {...HER} p="tools/kanban_tools.py" l="262-275" />）。同理，查看全板的 `kanban_list` 和解除阻塞的 `kanban_unblock` 只给编排者用，普通 worker 看不到这两个工具（<Src {...HER} p="tools/kanban_tools.py" l="1311-1336" />）。
-
-**人工恢复的会话。** 你可能想用 `hermes --resume` 打开某个 worker 的会话，接着手动干。Hermes 会拒绝以可写方式恢复它，命令行、聊天里的 `/resume`、桌面端都一样。原因是：恢复出来的进程没有租约，也不发心跳，看板不知道它在改文件；这时候如果有人解除了卡片的阻塞，调度器会再派一个 worker 进同一个工作区，两边同时写（<Src {...HER} p="hermes_cli/kanban_resume_guard.py" l="1-43" />）。
-
-## 取舍：Pure Agent 选了什么
-
-<Infer /> Hermes 的看板是为"无人值守、可能跑一整夜"的场景设计的，租约、心跳、指纹、重试，每一样都在补一个真实出过的问题。Pure Agent 的核心只做进程内的子 Agent，看板这一层留给外围。
-
-| 问题 | Hermes 看板的代价 | Pure Agent 的选择 |
+| 列键名 | 允许界面拖放（`drag_target`） | 谁来推动与核心职责 |
 |---|---|---|
-| 交接状态存在哪 | 存在 SQLite，崩溃后能恢复，但要维护租约、心跳、指纹一整套 | 可选的 `Mailbox` 和 `board`，先只放内存 |
-| 结果怎么回来 | 靠 worker 主动调交差工具，不调就得催 | 任务结束本身就是一条消息，进入父 Agent 的输入队列；另有 `task_output`、`task_stop`、`wait` |
-| 并行改代码 | 每张卡一个工作区，要管创建和清理 | 每个 Agent 可选 `workspace: inherit` 或 `worktree` |
+| `triage` / `todo` | 是 | 待分诊与待办池；重复同原因阻塞超过 2 次（`BLOCK_RECURRENCE_LIMIT`）后自动退回 `triage` <Src {...hermes} p="hermes_cli/kanban_db.py" l="113-115" /> |
+| `scheduled` | **否** | 需要明确唤醒时间，只能通过带时间参数的动作进入 |
+| `ready` | 是 | 就绪队列；调度器每个 tick 从这里挑出父依赖已满足且有指派人（或配置了 `default_assignee`）的卡片 |
+| `running` | **否（内核独占）** | 仅调度器认领加租约后进入，禁止手工把卡片拖进运行态 |
+| `blocked` | 是 | 卡在依赖、需人工输入、能力缺失或连续失败熔断（默认 `DEFAULT_FAILURE_LIMIT = 2`） |
+| `review` | **否** | 需要指定或溯源 `reviewer` 身份，由 `kanban_request_review` 触发 |
+| `done` | 是 | 终态；完成时重置 `consecutive_failures`，并在确认无活跃子任务与共享方后清理受管工作区 |
 
-完整讨论见 [DESIGN.md](https://github.com/pixelieee/pure-agent/blob/main/DESIGN.md) 第 10、13 节，横向对比见[几个子 Agent 一起干活，最容易在哪儿出事？](/notes/harness-multi-agent/)。
+一句话总结：**把状态机、依赖边、交接事件和运行租约全部收进同一座 SQLite，看板才从展示界面升级成调度内核。**
+
+---
+
+## 派发与租约：从巡检认领到跨 Profile 隔离拉起
+
+假设你在看板里建了一张指派给 `coder` profile 的任务卡并放到 `ready`。谁在什么时候把 worker 拉起来？
+
+### 1. 排他锁巡检与按内存推导并发上限
+
+网关侧的嵌入式调度器在 `_resolve_dispatcher_settings` 里读取配置：默认每 **60 秒**巡检一次（硬下限 **1 秒**，源码注释直白写着更短容易把自己打死）。如果用户没有显式配置 `kanban.max_in_progress`，调度器不会放任无限并发，而是调用 `resolve_max_in_progress` 按宿主物理内存推导出默认并行上限，防止小内存主机被并发 worker 拖入 swap 抖动。<Src {...hermes} p="gateway/kanban_watchers_dispatcher.py" l="46-72" />
+
+每个巡检周期调用 `dispatch_once`：先抢占数据库级排他 tick 锁（抢不到则直接返回 `skipped_locked=True` 跳过本轮），在锁内完成回收、认领、派发以及周期性 SQLite `PASSIVE` WAL 检查点；锁释放之后才触发 tick 观察者钩子，防止慢订阅者拖死兄弟调度器。<Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2020-2035" />
+
+### 2. 跨 Profile 拉起时的密钥清洗与环境钉死
+
+真正拉起 worker 进程的是 `_default_spawn`（启动 `python -m hermes_cli.kanban_worker_client`）。这里藏着一条容易踩坑的安全边界：如果调度器运行在主 profile A 下，而卡片指派给另一个 profile B，直接继承环境变量会把 A 的 `OPENAI_API_KEY` 和系统级令牌泄露给 B！
+
+源码在 `_default_spawn` 里专门按 `_is_routed_home(profile_home)` 判断是否跨 profile 路由：只要为另一个 profile 执行任务，就先在目标 profile 作用域内调用 `build_subprocess_env(scrub_secrets=...)` 清洗宿主密钥，再经 `worker_client_env` 仅保留宿主基础通道、剔除上一轮网关对话残留的路由变量（`_VAR_MAP`），最后显式钉死 `HERMES_HOME`、`HERMES_KANBAN_TASK`、`HERMES_KANBAN_WORKSPACE`、`HERMES_SESSION_SOURCE="kanban"` 与 `TERMINAL_CWD`。<Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2695-2760" />
+
+其中 `HERMES_SESSION_SOURCE="kanban"` 专供会话列表界面过滤，避免每次 worker 尝试都在用户的普通聊天侧边栏里刷出一堆记录；钉死 `TERMINAL_CWD` 则是为了确保文件工具的相对路径落进任务工作区，而不是误写进网关进程自己的当前目录。
+
+---
+
+## 同卡审查与交接：文件怎么传、打回怎么找人
+
+以「`coder` 实现功能 → `reviewer` 审查打回 → `coder` 修改再交审 → `reviewer` 批准完成」这条日常研发闭环为例，Hermes 选择让**同一张卡片**流转两个角色，而不是每次建新卡。
+
+### 1. 提交审查：先做持久化附件暂存，失败整笔回滚
+
+当 `coder` 调 `kanban_request_review(summary=..., artifacts=[...])` 时，数据库层 `request_review` 必须先解决一个生命周期陷阱：**受管临时工作区（`scratch`）会在 `reviewer` 最终点击完成时被清理掉**。如果此时只传一个相对路径，审查完成或工作区清理后，交付产物就会凭空消失。
+
+因此 `request_review` 会先对摘要和元数据做脱敏，把显式声明的 `artifacts` 与摘要正文中提到的文件合并，在事务内把它们暂存（stage）进任务专属的持久化附件目录；如果任一声明产物无法保存，直接抛出 `ArtifactPreservationError` 并回滚整笔事务——卡片留在 `running` 状态、不留半截孤儿文件，worker 可直接重试。<Src {...hermes} p="hermes_cli/kanban_db.py" l="3259-3295" />
+
+同时，它在 `review_requested` 事件载荷里记录当时的 `implementer`（实现者）和目标 `reviewer`，且拒绝在没有 `expected_run_id`（worker 身份证明）或 `force=True`（人工强制覆盖）的情况下清除活租约。<Src {...hermes} p="hermes_cli/kanban_db.py" l="3305-3312" />
+
+### 2. 退回修改：按事件溯源回原实现者，不洗白失败计数
+
+`reviewer` 被调度器从 `review` 列认领并进入 `running` 后，如果发现问题并调用 `kanban_request_changes(reason=...)`，`request_changes` 会严格检查四件事：<Src {...hermes} p="hermes_cli/kanban_db.py" l="3408-3452" />
+
+1. 卡片当前必须是 `running`，且 `expected_run_id` 与当前运行号一致；
+2. 当前运行记录的最新 `claimed` 事件中 `source_status` 必须是 `"review"`（防止普通实现者误调审查退回接口）；
+3. 回溯该卡片最新一条 `review_requested` 事件，取出里面的 `implementer` 字段，把 `assignee` 精准改回原实现者；
+4. 重新核对父任务依赖决定落地状态（通常回到 `ready`），并且**刻意保留 `consecutive_failures` 计数不清零**——源码注释写得很清楚：一次审查退回不代表历史故障已经解除，只有 `complete_task` 成功关单才能清零失败计数器。
+
+### 3. 15 个看板工具的分层可见性
+
+Worker 与编排器能看到的工具并非同一张清单。`tools/kanban_tools.py` 一共注册了 **15 个 `kanban_*` 工具**，并把其中 2 个划进 `_ORCHESTRATOR_TOOLS`（`kanban_list` 与 `kanban_unblock`），对普通任务 worker 隐藏，防止单个 worker 越权去扫描全板或私自解锁别人的卡片：<Src {...hermes} p="tools/kanban_tools.py" l="1311-1336" />
+
+| 分类 | 工具清单 | 谁能调用 / 边界约束 |
+|---|---|---|
+| **终态交接（5 个）** | `kanban_complete`、`kanban_block`、`kanban_schedule`、`kanban_request_review`、`kanban_request_changes` | 调度器拉起的任务 worker；调用其中任一工具才算合法交权 |
+| **过程协作（8 个）** | `kanban_show`、`kanban_heartbeat`、`kanban_comment`、`kanban_attach`、`kanban_attach_url`、`kanban_attachments`、`kanban_create`、`kanban_link` | 任务 worker 与编排器均可按需使用；`kanban_link` 禁止建环或自环 |
+| **全局编排（2 个）** | `kanban_list`、`kanban_unblock` | 仅编排器模式可见（`_ORCHESTRATOR_TOOLS`），对普通任务 worker 隐藏 |
+
+---
+
+## 停机轻推与原地重试：兜住「模型说完了但没关单」和「半路接口抖动」
+
+真实跑无人值守 worker 时，最烦人的两类故障根本不是代码 bug，而是：**模型用纯文本说了一句「我已经写好了」就直接结束回合**，以及**干了 20 分钟活后模型接口突然超时**。
+
+### 1. 停机轻推（Stop Nudge）：纯文本不算终态
+
+在 `agent/kanban_stop.py` 中，Hermes 把上述 5 个终态工具收进 `_TERMINAL_KANBAN_TOOLS`。<Src {...hermes} p="agent/kanban_stop.py" l="22-28" /> 当调度器拥有的 worker 回合准备结束时，`build_kanban_stop_nudge` 检查整段对话历史是否调用过这 5 个工具之一；如果一次都没调，循环不会让进程退出，而是注入一条合成系统提示——明确告知模型「纯文本回复不是看板终态，现在立刻补齐交付并调用终态工具」，最多轻推 **`_DEFAULT_MAX_ATTEMPTS = 2` 次**。<Src {...hermes} p="agent/kanban_stop.py" l="51-98" />
+
+源码注释还点出一个很细的防误伤设计：`kanban_request_review` 和 `kanban_request_changes` 必须都在 `_TERMINAL_KANBAN_TOOLS` 里，否则会错误催促刚交审的 `coder` 去调 `kanban_complete` 把待审卡片直接关掉。
+
+### 2. 原地回合恢复（In-Place Turn Recovery）：保住上下文，但先证明租约没过期
+
+以前只要模型接口抖一下，单次 CLI 进程退出码为 `0` 且没调终态工具，调度器就会记一次「协议违约」并冷启动新 worker，把前面攒了半小时的上下文全部扔掉。现在 `agent/kanban_turn_recovery.py` 改为**原地重试**：在同一个进程、同一份对话历史里最多重试 **`DEFAULT_MAX_RECOVERY_ATTEMPTS = 3` 次**，退避间隔固定为 **`15 秒 / 45 秒 / 90 秒`**。<Src {...hermes} p="agent/kanban_turn_recovery.py" l="1-15" /> <Src {...hermes} p="agent/kanban_turn_recovery.py" l="55-60" />
+
+但原地重试并不是无条件瞎重跑，源码立了四道硬门禁：<Src {...hermes} p="agent/kanban_turn_recovery.py" l="16-39" /> <Src {...hermes} p="agent/kanban_turn_recovery.py" l="68-78" />
+
+1. **必须显式判为可重试失败**：只有错误分类器标记 `retryable` 的 `failed` 回合才允许原地恢复；不完整输出（`partial`）不走这里。
+2. **限流与账单错误交回调度器冷却**：`rate_limit`、`billing`、`upstream_rate_limit` 被列入 `_NON_RECOVERABLE_REASONS`，进程以专用退出码 **`75`** 退出，交给调度器执行冷却（默认 `DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300` 秒，即 5 分钟），避免原地死磕配额墙。<Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="74-78" />
+3. **显式中断与预算耗尽绝不复活**：`interrupted=True` 或已写入 `max_iterations_reached` 终态结算的回合禁止重进模型。
+4. **每次重试前 fail-closed 核验活租约**：必须同时核对派发时钉死的 `HERMES_KANBAN_DB`、`HERMES_KANBAN_RUN_ID`、`HERMES_KANBAN_CLAIM_LOCK` 以及数据库里的 `claim_expires` 尚未过期；缺任一项或租约已被回收，立刻放弃重试，杜绝「僵尸 worker 复活后和接班 worker 双写」。
+
+另外，调度器还有一套防重生熔断（respawn guard）：若 1 小时内已有成功运行记录（`_RESPAWN_GUARD_SUCCESS_WINDOW = 3600` 秒）或 24 小时内评论里已出现 GitHub PR 链接（`_RESPAWN_GUARD_PR_WINDOW = 86400` 秒），阻止重复拉起；并且把识别鉴权/配额错误的正则 `_RESPAWN_BLOCKER_RE` 改成了精确词表，注释特别记录了历史踩坑（`#117009`）——早期宽松的 `auth\w*` 曾误把进度说明里的 `"author"` / `"authoritative"` 当成鉴权失败，把健康卡片永久打进 `blocked`。<Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="55-84" />
+
+---
+
+## 崩溃恢复与四道隔离防线
+
+当进程真被 `SIGKILL` 杀掉、宿主机断电重启，或者卡死在死循环里时，看板怎样安全把卡片收回来？
+
+### 1. 三档超时参数与进程启动指纹
+
+Hermes 在数据库层用三个时间阈值把进程异常分得极细：<Src {...hermes} p="hermes_cli/kanban_db.py" l="278-294" />
+
+- **认领租约（`DEFAULT_CLAIM_TTL_SECONDS = 900` 秒，15 分钟）**：worker 需通过心跳续租；超时后进入过期检查。
+- **活进程心跳上限（`DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 3600` 秒，60 分钟）**：即使 OS 显示进程 PID 还活着，只要 `last_heartbeat_at` 超过 60 分钟没动静（正常流式输出会自动刷新心跳），仍判定为逻辑卡死并强制回收。
+- **回收宽限期（`RECLAIM_DEFER_GRACE_SECONDS = 120` 秒，2 分钟）**：若本机 worker 正在退出或卡在不可中断 `D` 状态等待 `SIGKILL`，推迟 120 秒再回收，防止过早拉起第二个副本。
+
+更关键的是**防 PID 复用误判**。系统重启或高并发场景下，旧进程死掉后操作系统很快会把同一个 PID 分给无关进程。Hermes 在派发时把 `<boot/instantiation epoch>|<start time>` 写进 `tasks.worker_started_at` 字段，回收模块 `kanban_owner_recovery.py` 每次判活都先过 zombie 感知的 `_pid_alive`，再核对 `worker_birth(psutil.Process(pid))` 启动指纹：指纹不一致说明原进程早已死亡、PID 已被复用，绝不误判为存活，也绝不误杀无关进程。<Src {...hermes} p="hermes_cli/kanban_db.py" l="806-812" /> <Src {...hermes} p="hermes_cli/kanban_owner_recovery.py" l="99-123" />
+
+### 2. 工作区隔离与恶意仓库防御
+
+每张卡片的 `workspace_kind` 支持 `scratch`（受管临时目录）、`worktree`（独立 Git 工作树）和 `dir`（既有目录）三种模式。<Src {...hermes} p="hermes_cli/kanban_db.py" l="116" /> 在 `kanban_db_workspace.py` 中，有三处非常扎实的工程细节：<Src {...hermes} p="hermes_cli/kanban_db_workspace.py" l="29-73" />
+
+- **关闭 Git 钩子防无人值守代码执行**：调度器自动运行 `git worktree add` 时强制套用 `noninteractive_repo_git_env`（修复 `GHSA-7x36-8jrh-v4pw`），禁用仓库自带的 hooks、`core.fsmonitor` 与 smudge 过滤器，避免克隆或建 worktree 时被恶意仓库执行任意代码。
+- **Unicode NFC 路径归一化**：通过 `_path_key` 统一转成 NFC，修掉 macOS 文件系统返回 NFD 分解字符（如带变音符的路径）导致 `git rev-parse` 与数据库路径对不上的隐蔽 bug。
+- **清理前引用计数检查**：任务进入终态后，只有在确认不存在未结束的子任务（`_ACTIVE_CHILDREN_SQL`）且没有其他活跃任务共享该路径时，才会清理受管 `scratch` 或 `worktree`。
+
+### 3. 继承权限拦截与人工 `--resume` 写式禁入
+
+最后两道防线专治「多写手无意踩进同一张卡」：
+
+- **子代理与定时任务禁改父卡片**：在 `tools/kanban_tools.py` 里，`delegate_task` 启动的进程内子代理或 worker 触发的 cron 会继承父进程的 `HERMES_KANBAN_TASK` 环境变量。`_reject_inherited_task_mutation` 识别出「继承了环境变量但并非调度器直接拥有该任务（`not owned_kanban_task()`）」时，直接拒绝其修改或关闭父任务卡。<Src {...hermes} p="tools/kanban_tools.py" l="251-275" />
+- **人工 `--resume` 拒绝写式接管看板会话**：`hermes_cli/kanban_resume_guard.py` 统一把守交互式 CLI `--resume`、聊天内 `/resume` 与桌面/TUI 会话恢复入口。只要数据库标记该会话属于 `kanban` 溯源且当前进程没有调度器颁发的 `HERMES_KANBAN_TASK` 所有权，一律拒绝以可写模式恢复——因为人工恢复的进程手里没有 `HERMES_KANBAN_CLAIM_LOCK` 也没有心跳，看板无法感知它正在改文件，一旦卡片被解锁就会立刻派发第二个并发写手踩进同一工作区。<Src {...hermes} p="hermes_cli/kanban_resume_guard.py" l="1-43" />
+
+---
+
+## 回看开篇的几个问题
+
+**1. 一张任务卡怎样从 `ready` 走到 `running`、拉起对应 profile 的 worker，并且避免不同 profile 互相泄露密钥？**
+
+**调度器在排他 tick 锁下认领卡片、加 15 分钟租约，再按目标 profile 清洗宿主密钥后拉起独立子进程。** 巡检默认每 60 秒运行一次并按物理内存推导默认并发上限；只要任务指派给不同 profile，`_default_spawn` 会通过 `build_subprocess_env(scrub_secrets=...)` 和 `worker_client_env` 清除宿主密钥与上轮网关路由变量，再显式注入 `HERMES_HOME`、`HERMES_KANBAN_TASK`、`HERMES_SESSION_SOURCE="kanban"` 与 `TERMINAL_CWD`。
+
+**2. `coder` 提交审查、`reviewer` 退回修改时，同一张卡怎样保证退回给原来的实现者，且交付文件不被临时工作区清理掉？**
+
+**`request_review` 先把声明与文中引用的交付产物拷贝进持久化附件区再切状态，`request_changes` 从事件表回溯原实现者。** 附件暂存失败会触发 `ArtifactPreservationError` 整笔回滚，确保工作区日后被审查完成流程清理时不会丢产物；退回修改时校验当前运行确实从 `review` 认领，读取最新 `review_requested` 事件里的 `implementer` 字段重新指派，并保留 `consecutive_failures` 不清零。
+
+**3. worker 不调任何看板终态工具就想用纯文本结束，或者遇到模型接口报错时，Hermes 怎样避免静默退出和上下文白干？**
+
+**分别用「停机轻推」和「带活租约核验的原地重试」兜底。** 未调用 5 个终态工具之一就想结束回合时，`agent/kanban_stop.py` 最多注入 2 次系统轻推；遇到可重试的接口错误时，`agent/kanban_turn_recovery.py` 保留当前上下文原地重试最多 3 次（15 / 45 / 90 秒），且每次重试前强制核验 DB、Run ID、Claim Lock 与未过期租约，而限流与账单错误则以退出码 `75` 交由调度器进入 5 分钟冷却。
+
+**4. worker 进程崩溃、卡死或机器重启后，调度器怎样区分真死、活僵死和 PID 复用？**
+
+**靠 15 分钟租约 + 60 分钟心跳硬上限 + 启动指纹三者联合判定。** 即使 PID 仍在运行，心跳停摆超过 60 分钟会被判为逻辑僵死回收；核验进程存活时同时检查 zombie 感知 `_pid_alive` 与 `worker_birth` 启动指纹，确保重启后操作系统复用的 PID 不会被误认或误杀；对处于退出宽限中的本机进程推迟 120 秒回收以防重复拉起。
+
+**5. 为什么子代理、定时任务以及人工 CLI `--resume` 都会被严格挡在看板卡片写权限之外？**
+
+**为了守住「一张运行中的卡和工作区同一时刻只有一个受调度器监管的写手」。** 进程内 `delegate_task` 子代理与 cron 虽继承 `HERMES_KANBAN_TASK` 但不拥有任务权，`_reject_inherited_task_mutation` 阻止其越权改卡；人工 `--resume` 则缺乏 `HERMES_KANBAN_CLAIM_LOCK` 与心跳上报，放行写式恢复会造成调度器盲区下的并发双写踩踏。
+
+<details>
+<summary>附录：固定到提交的 Hermes Kanban 源码入口（hermes-agent @ 0d5fdd6）</summary>
+<div class="d-body">
+
+- **工作流与状态机**：8 列定义与手工迁移矩阵 <Src {...hermes} p="hermes_cli/kanban_workflow.py" l="110-142" />；阻塞类型与重试阈值 <Src {...hermes} p="hermes_cli/kanban_db.py" l="110-118" />；7 张核心表结构 <Src {...hermes} p="hermes_cli/kanban_db.py" l="777-815" /> <Src {...hermes} p="hermes_cli/kanban_db.py" l="880-957" />。
+- **派发与跨 Profile 隔离**：网关调度参数与内存并发上限 <Src {...hermes} p="gateway/kanban_watchers_dispatcher.py" l="46-72" />；排他 tick 锁与 WAL 检查点 <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2020-2035" />；跨 profile 密钥清洗与环境钉死 <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2695-2760" />；防重生熔断与正则修复 <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="35-84" />。
+- **同卡审查与 15 个工具**：附件暂存与 `request_review` <Src {...hermes} p="hermes_cli/kanban_db.py" l="3259-3312" />；溯源退回与 `request_changes` <Src {...hermes} p="hermes_cli/kanban_db.py" l="3408-3452" />；15 个工具注册与编排器分级 <Src {...hermes} p="tools/kanban_tools.py" l="1311-1336" />；继承卡片禁改护栏 <Src {...hermes} p="tools/kanban_tools.py" l="251-275" />。
+- **停机轻推、原地恢复与进程指纹**：停机轻推 <Src {...hermes} p="agent/kanban_stop.py" l="22-98" />；原地重试与活租约核验 <Src {...hermes} p="agent/kanban_turn_recovery.py" l="1-78" />；租约/心跳/宽限常量 <Src {...hermes} p="hermes_cli/kanban_db.py" l="278-294" />；PID 启动指纹与存活判定 <Src {...hermes} p="hermes_cli/kanban_owner_recovery.py" l="99-150" />；worktree 防钩子与 NFC 归一化 <Src {...hermes} p="hermes_cli/kanban_db_workspace.py" l="29-73" />；人工 `--resume` 禁入守卫 <Src {...hermes} p="hermes_cli/kanban_resume_guard.py" l="1-43" />。
+
+</div>
+</details>

@@ -1,0 +1,237 @@
+---
+title: "Hermes Agent: Fuzzy Matching, Command Timeouts and Output Truncation"
+dek: "Hermes's patch tries ten matching passes, the last two by similarity alone; a command that times out is killed, and long output keeps its first 40% and last 60% while the full text goes to a file."
+summary: "From the NousResearch/hermes-agent source at commit 2944df7: which tools Hermes Agent gives the model, how patch loosens its matching step by step, how terminal runs commands, and where output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "hermes-agent @ 2944df7"
+tags:
+  - Tools
+  - File editing
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigHermesTools from '../../components/FigHermesTools.astro';
+
+export const HER = { repo: 'NousResearch/hermes-agent', rev: '2944df72c96f488e57f2c8a95f94c4f5516d5111' };
+
+The subject is the Python source of Hermes Agent at pinned commit `2944df7`, and the scope is the built-in tools the model can call. Reading, writing, editing and searching files each have a dedicated tool, and the tool descriptions tell the model not to use `cat`, `sed` or `grep` in the shell. <Src {...HER} p="tools/file_tools.py" l="1282-1325" /> <Src {...HER} p="tools/file_tools.py" l="1401-1403" /> The `patch` tool tries 10 matching passes in turn, and the last two compare similarity only: with a single candidate, matching first and last lines plus a middle similarity of 0.50 are enough for a replacement. <Src {...HER} p="tools/fuzzy_match.py" l="253-322" /> Command timeouts are in seconds, 180 by default, and the process is killed when the time runs out; a command that asks for more than 600 seconds runs in the background instead. <Src {...HER} p="tools/terminal_tool.py" l="1771-1775" /> Output over 50,000 characters keeps its first 40% and last 60%, and the full output is written to a file whose path is handed to the model. <Src {...HER} p="tools/terminal_tool_result.py" l="188-211" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | The CLI and all messaging platforms share the core list `_HERMES_CORE_TOOLS`; some tools are further filtered by a `check_fn` | 4 file tools and 2 command tools; 8 toolsets off by default on new installs | <Src {...HER} p="tools/toolsets.py" l="28-59" /> |
+| Reading files | `read_file` returns `LINE_NUM\|CONTENT` and gives a `next_offset` when the budget runs out | At most 2,000 lines and about 100,000 characters per call; lines over 2,000 characters are cut | <Src {...HER} p="tools/file_tools.py" l="55-71" /> |
+| Editing files | `patch` tries 10 matching passes; `write_file` replaces the whole file and requires a prior full read | Similarity thresholds 0.50, 0.70 and 0.80 | <Src {...HER} p="tools/fuzzy_match.py" l="311-326" /> |
+| Running commands | `terminal` spawns a fresh `bash -c` each time and keeps env vars and cwd through a session snapshot; a timeout kills the process | 180 s by default, 600 s foreground maximum; longer requests become background processes | <Src {...HER} p="tools/terminal_tool.py" l="1759-1806" /> |
+| Output truncation | Cut to first 40% and last 60% at capture and again on return; the full output goes to a spill file | 50,000 characters; spill files hold at most 5,000,000 characters and are kept 7 days | <Src {...HER} p="terminal_backends/environment_output.py" l="42-48" /> |
+| Search | `search_files` searches both contents and file names, using the bundled ripgrep on the host | `limit` defaults to 50; ripgrep 15.2.0 | <Src {...HER} p="tools/file_operations_search.py" l="574-622" /> |
+| Other tools | Three bridge tools retrieve deferred tools with BM25; `execute_code` runs Python that calls tools | A single result over 100,000 characters is stored in a file, 50,000 for MCP tools | <Src {...HER} p="tools/results.py" l="58-65" /> |
+
+## Tool list: one shared core list, dedicated file tools
+
+The core tool list (`_HERMES_CORE_TOOLS`) is a single list of tool names shared by the CLI and every messaging platform. <Src {...HER} p="tools/toolsets.py" l="28-59" /> By purpose, it falls into these groups:
+
+| Purpose | Tools |
+|---|---|
+| Files | `read_file`, `write_file`, `patch`, `search_files` |
+| Commands | `terminal`, `process_manage` |
+| Web and browser | `web_search`, `web_extract`, `browser_exec`, `browser_cdp`, `browser_dialog`, `browser_vault` |
+| Skills and memory | `skills_list`, `skill_view`, `skill_manage`, `memory`, `session_search` |
+| Other | `execute_code`, `delegate_task`, `cronjob_manage`, `todo_list`, `clarify`, `vision_analyze`, `image_generate`, `text_to_speech`, `computer_use`, `manage_connections` and a set of `kanban_*` tools |
+
+The `hermes-cli` toolset used by the CLI is built from this list and described as "all default tools plus cronjob management". <Src {...HER} p="tools/toolsets.py" l="215" /> Not every listed tool reaches the request. Kanban, Home Assistant and `computer_use` must also pass their own `check_fn`. <Src {...HER} p="tools/toolsets.py" l="28-32" /> Eight toolsets, including `spotify`, `discord`, `video` and `kanban`, are off by default on new installs and must be enabled by hand. <Src {...HER} p="tools/toolsets.py" l="728-731" />
+
+The four file tools belong to the `file` toolset, and each registers a `max_result_size_chars` of 100,000. <Src {...HER} p="tools/file_tools.py" l="1501-1524" /> Each description names the shell commands it replaces. For example, `read_file` says "instead of cat/head/tail/ls" and `patch` says "instead of sed/awk". <Src {...HER} p="tools/file_tools.py" l="1282-1325" /> Unlike Codex CLI, Hermes routes file work through dedicated tools and uses the shell mainly to run programs.
+
+## Reading files: a line limit and a character limit
+
+`read_file` takes `path`, `offset` and `limit`, and returns lines in the format `LINE_NUM|CONTENT`. <Src {...HER} p="tools/file_tools.py" l="1280-1291" /> `limit` defaults to 2,000 lines, and 2,000 is also its maximum. <Src {...HER} p="tools/file_tools.py" l="1288" /> <Src {...HER} p="tools/file_operations_common.py" l="304" /> A negative `offset` reads the last N lines; when `path` is a directory, the tool lists each entry's type and size. The same description says Office documents, PDF, EPUB and SQLite are extracted to text, and images must go through `vision_analyze`.
+
+On top of the line count there is a character budget (`file_read_max_chars`), 100,000 characters by default. <Src {...HER} p="tools/file_tools.py" l="55-71" /> A source comment puts this at about 25,000 to 35,000 tokens. When the budget runs out, the content is cut at the last complete line and a `next_offset` is returned for the model to continue from. A line longer than 2,000 characters is cut and marked `... [truncated]`. <Src {...HER} p="tools/results.py" l="163-165" /> <Src {...HER} p="tools/file_operations.py" l="525-532" />
+
+The general result persistence does not apply to `read_file`. Oversized tool results are stored in files (see "Other tools"), but the threshold for `read_file` is pinned to infinity. <Src {...HER} p="tools/results.py" l="54-55" /> The comment says this prevents a loop of persisting, reading and persisting again.
+
+## Editing files: ten passes from strict to loose, the last two by similarity
+
+`patch` is a find-and-replace tool. Its parameters are `path`, `old_string`, `new_string` and an optional `replace_all`, which defaults to `false`. <Src {...HER} p="tools/file_tools.py" l="1312-1355" /> To find the original text, `fuzzy_find_and_replace` tries the matching passes in the order below and stops at the first one that finds a match.
+
+```python title="tools/fuzzy_match.py · STRATEGIES · 311–326"
+# Ordered chain: precise strategies first, similarity-based last.
+STRATEGIES: list[tuple[str, Callable[[str, str], list[Span]]]] = [
+    ("exact", _strategy_exact),
+    ("line_trimmed", _strategy_line_trimmed),
+    ("whitespace_normalized", _strategy_whitespace_normalized),
+    ("indentation_flexible", _strategy_indentation_flexible),
+    ("escape_normalized", _strategy_escape_normalized),
+    ("trimmed_boundary", _strategy_trimmed_boundary),
+    ("unicode_normalized", _strategy_unicode_normalized),
+    ("whitespace_collapsed", _strategy_whitespace_collapsed),
+    ("block_anchor", _strategy_block_anchor),
+    ("context_aware", _strategy_context_aware)]
+
+# Matches from these only *approximately* resemble old_string — fine for one
+# unique replacement, never safe under replace_all.
+SIMILARITY_STRATEGIES = frozenset({"block_anchor", "context_aware"})
+```
+
+This code splits the 10 passes into two tiers. The first 8 form the precise tier: an exact comparison, then comparisons after trimming line ends, collapsing whitespace, ignoring indentation, and normalizing escapes and Unicode characters. The last 2 form the similarity tier, whose matches only need to resemble `old_string` "approximately"; the comment itself admits they are not safe under `replace_all`.
+
+The similarity tier has these thresholds. `block_anchor` requires the first and last lines to match and scores the middle with `SequenceMatcher`: 0.50 is enough with a single candidate, 0.70 is needed with several. <Src {...HER} p="tools/fuzzy_match.py" l="253-281" /> The comment says looser thresholds (0.10 and 0.30) once matched unrelated blocks. `context_aware` requires the first line, the last line and every non-blank line to score at least 0.80. <Src {...HER} p="tools/fuzzy_match.py" l="284-308" /> For example, suppose the model writes a five-line `old_string` from memory whose first and last lines match the file while only half of the middle three lines agree. If the file holds only that one candidate, those five lines are replaced.
+
+<FigHermesTools lang="en" />
+
+The gold box is the similarity tier. Line-number prefixes from `read_file` output get separate handling, shown below.
+
+```python title="tools/fuzzy_match.py · fuzzy_find_and_replace · 421–430"
+# A raw precise match wins (the file may really hold `N|` text). Otherwise a read_file
+# gutter paste, a single numbered line included, is stripped BEFORE any similarity
+# strategy sees it: a `41|` prefix barely moves per-line similarity, so context_aware
+# would accept the raw paste and write the prefixes into the file.
+result = _run_strategy_chain(content, old_string, new_string, replace_all, _PRECISE_STRATEGIES)
+stripped = None if result else _gutter_stripped_old(content, old_string)
+if result is None and stripped is not None:
+    result = _gutter_recovery(content, *stripped, new_string, replace_all, correction_notes)
+elif result is None:
+    result = _run_strategy_chain(content, old_string, new_string, replace_all, _SIMILARITY_TIER)
+```
+
+This code shows that an `old_string` carrying line-number prefixes never reaches the similarity tier. When the precise tier finds nothing, Hermes checks whether `old_string` carries `N|` prefixes and the file itself does not. <Src {...HER} p="tools/fuzzy_match.py" l="527-535" /> If so, it strips the prefixes and retries with the precise tier only; the comment on `_gutter_recovery` says a similarity match on a guessed anchor is exactly how an edit lands on the wrong region. <Src {...HER} p="tools/fuzzy_match.py" l="538-558" /> Only an `old_string` without prefixes moves on to the similarity tier after the precise tier fails.
+
+A match then goes through three checks. <Src {...HER} p="tools/fuzzy_match.py" l="439-477" />
+
+1. **Uniqueness.** Several matches without `replace_all` are an error that lists each location.
+2. **No bulk replacement on similarity matches.** When the similarity tier finds several matches, the edit is refused even with `replace_all`.
+3. **Escape drift.** A non-`exact` match checks whether `new_string` carries escapes the file does not have, such as a literal `\n` standing in for a real line break.
+
+Empty strings, whitespace-only strings and identical old and new strings are rejected before any matching. <Src {...HER} p="tools/fuzzy_match.py" l="395-419" /> When matching fails, Hermes first checks whether the edit has already been applied; if the file already holds the target text, it returns success without writing. <Src {...HER} p="tools/file_operations.py" l="1609-1621" /> Otherwise the error carries a "Did you mean?" hint with the closest snippet in the file.
+
+The replacement is spliced in by position from end to start, without `re.sub`, so `$` and `\1` in `new_string` have no special meaning. <Src {...HER} p="tools/fuzzy_match.py" l="774-797" /> On a non-exact match, `new_string` is re-indented to the matched region's indentation. On a `unicode_normalized` match, the untouched parts keep the file's own dashes and curly quotes. <Src {...HER} p="tools/fuzzy_match.py" l="751-772" />
+
+Encoding and line endings are preserved. `patch_replace` reads the raw bytes and decodes them with `surrogateescape`, so bytes that are not valid UTF-8 are written back unchanged. <Src {...HER} p="tools/file_operations.py" l="1651-1680" /> Matching runs on BOM-stripped content, and the result is normalized to the file's own line ending. A single CRLF in the first 4 KB makes the whole file count as CRLF. <Src {...HER} p="tools/file_operations_common.py" l="255-261" />
+
+When the model belongs to the OpenAI or Codex family, `patch` gains an extra `patch` parameter. It accepts the V4A format used by OpenAI's `apply_patch`, that is, a patch starting with `*** Begin Patch`. <Src {...HER} p="tools/file_tools.py" l="1358-1392" /> The decision rests on the provider name, or on an aggregator, on the model-name prefix such as `gpt-`, `o3` or `codex`. <Src {...HER} p="tools/file_tools.py" l="1370-1392" /> The comment says hiding the parameter from other models saves about 148 tokens per call, while the handler accepts both shapes from any model. <Src {...HER} p="tools/file_tools.py" l="1312-1319" />
+
+Whole-file writes use `write_file`, with `path` and `content`. <Src {...HER} p="tools/file_tools.py" l="1294-1310" /> Before overwriting an existing file, the current task must have read or written it in full, and the file must not have changed on disk since; otherwise the write is refused. <Src {...HER} p="tools/file_tools_write_guards.py" l="582-600" /> This check applies to `write_file` only; `patch` has no read-first requirement. <Src {...HER} p="tools/file_tools_write_guards.py" l="1-11" /> When the original file had CRLF or a BOM, `write_file` restores them. <Src {...HER} p="tools/file_operations.py" l="1574-1579" />
+
+## Running commands: a fresh bash per call, killed at the timeout
+
+`terminal` takes `command`, `background`, `timeout`, `workdir`, `pty`, `notify`, `heartbeat` and `persist_on_release`. <Src {...HER} p="tools/terminal_tool.py" l="1759-1806" /> Of these, `pty`, `notify`, `heartbeat` and `persist_on_release` only apply with `background=true`, and `pty` works only on the local backend. `timeout` is in seconds and defaults to 180. <Src {...HER} p="tools/terminal_tool.py" l="969" /> The foreground maximum defaults to 600 seconds and can be changed with the `TERMINAL_MAX_FOREGROUND_TIMEOUT` environment variable. <Src {...HER} p="tools/terminal_tool.py" l="78" />
+
+When the model asks for a timeout above the foreground maximum, the command is not refused; it becomes a tracked background process that notifies the model when it finishes. <Src {...HER} p="tools/terminal_tool.py" l="1379-1380" /> A foreground command still running at its deadline is killed.
+
+```python title="terminal_backends/environment.py · _wait_for_process · 565–572"
+if time.monotonic() > deadline:
+    trace.timed_out()
+    _kill_and_join()
+    rendered = output.render(suffix=f"\n[Command timed out after {timeout}s]")
+    if output.total_chars == 0:
+        rendered = rendered.lstrip()
+    # The flag tells Hermes' own deadline apart from a command's own ``exit 124``.
+    return {**self._finalize_wait_result(output, rendered, 124), "hermes_timed_out": True}
+```
+
+This code shows that on a timeout Hermes kills the process first, then returns the output so far with a `[Command timed out after 180s]` line and exit code 124. On POSIX the whole process group is killed: TERM first, then KILL after a wait. <Src {...HER} p="terminal_backends/local.py" l="1288-1297" /> Unlike Codex CLI and Claude Code, a foreground command does not keep running after its timeout. The one exception is a new user message arriving mid-command: the process is then handed to the background instead of being killed. <Src {...HER} p="terminal_backends/environment.py" l="505-510" />
+
+Every command runs in a fresh `bash -c` process. A session snapshot is the set of environment variables, functions and aliases recorded at initialization and re-sourced before each command. <Src {...HER} p="terminal_backends/environment.py" l="1-8" /> The working directory is passed through a temp file on the local backend and through markers in stdout on remote backends. Exported variables are also written back to the snapshot by default, so an `export` still holds in the next command; with `TERMINAL_LOCAL_PERSISTENT=false` they are not written back. <Src {...HER} p="terminal_backends/environment.py" l="268-276" /> <Src {...HER} p="tools/terminal_tool.py" l="977-981" />
+
+The local backend starts `bash [-l] -c <command>` with `subprocess.Popen` and merges stderr into stdout. <Src {...HER} p="terminal_backends/local.py" l="1625-1639" /> Without input data, stdin is `/dev/null`; the process starts in a new session and so has its own process group. Foreground commands do not run under a pseudo-terminal, and a program waiting for input reads end-of-file at once.
+
+Interactive programs run in the background. Background jobs are managed by `process_manage`, with the actions `poll`, `log`, `wait`, `write`, `submit`, `close`, `kill` and `handoff`. <Src {...HER} p="tools/process_manage_tool.py" l="10-26" /> `submit` appends Enter after the input, while `write` sends raw bytes only. A pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal. Background PTYs use `ptyprocess` on Unix and `winpty` on Windows, sized 30 rows by 120 columns. <Src {...HER} p="terminal_backends/process_registry.py" l="750-765" /> Because `git log` would open a pager inside a PTY, `GIT_PAGER` and `PAGER` default to `cat`.
+
+Windows needs the bash from Git for Windows. <Src {...HER} p="terminal_backends/local.py" l="702-714" /> Hermes sets `MSYS_NO_PATHCONV=1` and `MSYS2_ARG_CONV_EXCL=*` by default so Git Bash does not rewrite arguments such as `/FO` into paths. <Src {...HER} p="terminal_backends/local.py" l="903-917" /> Git Bash can cut the text after `-c` at about 8,186 characters, so commands over 8,000 characters are first written to a temporary script. <Src {...HER} p="terminal_backends/local.py" l="1621-1624" />
+
+Provider API keys and gateway settings are on a blocklist and are not passed to local child processes, for example `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. <Src {...HER} p="terminal_backends/local_env_policy.py" l="38-50" /> Commands need not run on the local machine either: the built-in backends are `local`, `docker`, `modal`, `daytona`, `vercel_sandbox`, `ssh` and `device`. <Src {...HER} p="terminal_backends/backends.py" l="286-288" />
+
+## Output truncation: first 40%, last 60%, full text to a file
+
+The command output limit comes from the `tool_output.max_bytes` setting, 50,000 by default. <Src {...HER} p="tools/results.py" l="163" /> The setting is named in bytes, but the truncation function counts characters, and the trailing comment maps it to `MAX_OUTPUT_CHARS`. Truncation happens in two places with the same ratio.
+
+The first is at capture. The bounded collector (`_BoundedOutputCollector`) keeps only the first 40% and the last 60% of the output, so a verbose child process cannot exhaust memory. <Src {...HER} p="terminal_backends/environment_output.py" l="42-48" /> Once it starts dropping the middle, the full stream is also written to a spill file under `$HERMES_HOME/cache/terminal-output`. <Src {...HER} p="terminal_backends/environment_output.py" l="354-361" /> A spill file holds at most 5,000,000 characters, and files older than 7 days are pruned when the next one is created. This applies only to foreground `terminal` calls; other internal callers, such as `patch` reading a file, keep the full output so that truncation cannot corrupt data. <Src {...HER} p="terminal_backends/environment.py" l="521-523" />
+
+The second is on return, done by the function below. <Src {...HER} p="tools/terminal_tool_result.py" l="169-172" />
+
+```python title="tools/results.py · head_tail_split and truncate_head_tail · 219–243"
+HEAD_RATIO = 0.4
+# ...(omitted: definition of truncation_notice)
+def head_tail_split(budget: int) -> tuple[int, int]:
+    """``(head, tail)`` character budgets for ``budget`` total."""
+    head = int(budget * HEAD_RATIO)
+    return head, budget - head
+
+
+def truncate_head_tail(text: str, max_chars: int, *, label: str = "OUTPUT") -> str:
+    """``text`` unchanged when it fits ``max_chars``; otherwise head + notice + tail (the kept
+    text is exactly ``max_chars`` long, the notice rides on top)."""
+    if len(text) <= max_chars:
+        return text
+    # A cut through a registered secret leaves a fragment no later exact-value scrub matches.
+    text = redact_exact_values(text)
+    if len(text) <= max_chars:
+        return text
+    head, tail = head_tail_split(max_chars)
+    omitted = len(text) - head - tail
+    return text[:head] + truncation_notice(omitted, len(text), label=label) + text[-tail:]
+```
+
+This code keeps the first 20,000 and the last 30,000 characters under the 50,000-character budget, and replaces the middle with a line giving the omitted and total character counts. Registered secret values are scrubbed before the cut, so that a secret is not split into fragments the scrub rules no longer recognize. After the cut, Hermes strips ANSI escape codes and redacts credentials according to the command type. <Src {...HER} p="tools/terminal_tool_result.py" l="245-260" />
+
+The spill file's path goes into the result as the `full_output_path` field, together with a note. <Src {...HER} p="tools/terminal_tool_result.py" l="188-211" /> The note tells the model to search the file with `search_files` or page it with `read_file` instead of rerunning the command. Before the result is built, the spill file itself goes through the same credential redaction; if redaction fails, the file is deleted and no path is given. The `terminal` description also tells the model not to pipe through `head` or `tail` just to shorten output. <Src {...HER} p="tools/terminal_tool.py" l="183-185" />
+
+## Search: a dedicated tool that calls the bundled, pinned rg
+
+`search_files` handles both content search and file-name search, and its description tells the model to use it instead of `grep`, `rg`, `find` and `ls`. <Src {...HER} p="tools/file_tools.py" l="1401-1418" /> Its main parameters are:
+
+- `target`: `content` searches contents, `files` searches file names;
+- `limit` defaults to 50, and `offset` pages through results;
+- `output_mode`: `content`, `files_only` or `count`;
+- `order`: for file-name search, `modified` sorts newest first, at the cost of possibly walking the whole tree.
+
+Search runs on ripgrep and falls back to `find` and `grep` when it is missing. <Src {...HER} p="tools/file_operations_search.py" l="574-622" /> For host searches, Hermes uses its own bundled ripgrep rather than the first `rg` on PATH; the comment's reason is that the user's own tools come first on PATH. The bundled version is 15.2.0, and each platform's download URL and SHA-256 digest are recorded in the package-manager lock file. <Src {...HER} p="pm/lock.json" l="719-731" />
+
+## Other tools: tool search and Python orchestration
+
+Tool search is a mechanism that takes some tool definitions out of the request and lets the model retrieve them on demand. MCP tools, plugin tools and a few core tools can sit behind three bridge tools: `tool_search`, `tool_describe` and `tool_call`. <Src {...HER} p="tools/deferral.py" l="1-15" /> Retrieval uses BM25, a ranking method that scores documents by how often the query terms appear in them. Core tools are never deferred unless named in the `defer` setting, and `tool_call` validates arguments against the target tool's schema before dispatch.
+
+`execute_code` lets the model write a piece of Python that calls Hermes tools over RPC, and only the script's stdout returns to the model. <Src {...HER} p="tools/code_execution_tool.py" l="1-11" /> The source calls this "Programmatic Tool Calling", meant to collapse a multi-step tool chain into one inference turn. The local backend keeps one Python kernel per conversation, and remote backends need Python 3 in the environment.
+
+Tool results also face a general budget that applies to every tool. A single result over 100,000 characters is stored in full under `$HERMES_HOME/cache/spillover`, and the model gets a 1,500-character preview and the file path. <Src {...HER} p="tools/results.py" l="58-65" /> <Src {...HER} p="tools/results.py" l="982-1011" /> MCP tools have a lower threshold, 50,000 characters by default, and all tool results in one turn share a budget of 200,000 characters. For models with a smaller context window, these two numbers shrink to 15% and 30% of the window, with floors of 8,000 and 16,000 characters. <Src {...HER} p="tools/results.py" l="126-133" />
+
+## Design assessment
+
+### What works well
+
+- **Line-number prefixes never reach the similarity tier.** An `old_string` with `N|` prefixes is retried with the precise tier only, so the prefixes are not written into the file and a guessed anchor does not land in the wrong place. <Src {...HER} p="tools/fuzzy_match.py" l="421-430" />
+- **No bulk replacement on similarity matches.** When the similarity tier finds several matches, `replace_all` is refused, so an approximate match changes at most one place. <Src {...HER} p="tools/fuzzy_match.py" l="439-477" />
+- **Truncated output can be recovered.** The full output goes to a spill file, the result carries its path, and the model is told to page through it instead of rerunning the command. <Src {...HER} p="tools/terminal_tool_result.py" l="188-211" />
+- **Encoding and line endings are preserved.** `surrogateescape` decoding keeps non-UTF-8 bytes, and CRLF and BOM are restored on write. <Src {...HER} p="tools/file_operations.py" l="1651-1680" />
+- **Timed-out commands leave no stray processes.** A timeout kills the whole process group, and the descendants are recorded before the first signal. <Src {...HER} p="terminal_backends/local.py" l="1288-1297" />
+- **Child processes do not get model keys.** Provider API keys are on a blocklist and are not passed to local commands. <Src {...HER} p="terminal_backends/local_env_policy.py" l="38-50" />
+
+### Costs and risks
+
+- **Similarity matching can edit the wrong place.** A single candidate needs only 0.50 similarity in the middle, so a misremembered `old_string` can replace a nearby similar block ([#54572](https://github.com/NousResearch/hermes-agent/issues/54572)). <Src {...HER} p="tools/fuzzy_match.py" l="269-270" />
+- **`replace_all` can corrupt a file.** Only `exact` removes overlapping matches; the other line-window passes return every accepted window. <Src {...HER} p="tools/fuzzy_match.py" l="54-59" /> <Src {...HER} p="tools/fuzzy_match.py" l="177-178" /> <Infer lang="en" />Precise-tier passes such as `line_trimmed` can therefore still splice overlapping spans under `replace_all`, which matches what [#92132](https://github.com/NousResearch/hermes-agent/issues/92132) describes.
+- **Matching is slow on large files.** `context_aware` computes a `SequenceMatcher` score for the first line of every line window in the file, and `fuzzy_match.py` has no time limit; a user reported `patch` hanging for more than 4 minutes on a large file ([#20173](https://github.com/NousResearch/hermes-agent/issues/20173)).
+- **`patch` does not require a prior read.** The read-before-write check applies to `write_file` only, so the model can edit a file it never read, from memory. <Src {...HER} p="tools/file_tools_write_guards.py" l="1-11" />
+- **A foreground timeout kills the command.** If the timeout for a build or test is set too short, the finished part cannot be reused and the command must be rerun with a longer timeout. <Src {...HER} p="terminal_backends/environment.py" l="565-572" />
+- **File tools have timed out before.** A user reported `read_file`, `write_file` and `search_files` intermittently timing out at 420 seconds while the same search with `rg` in the shell took 0.06 seconds ([#68033](https://github.com/NousResearch/hermes-agent/issues/68033), closed).
+
+The issue states above were checked on 2026-12-10: the first three were still open.
+
+## Where docs and code disagree
+
+| Topic | Description or comment | What the code does |
+|---|---|---|
+| Number of passes | `patch` description: "Uses fuzzy matching (9 strategies)" <Src {...HER} p="tools/file_tools.py" l="1321-1325" /> | `STRATEGIES` lists 10; the docstrings of `block_anchor` and `context_aware` call them "Strategy 8" and "Strategy 9", yet they sit 9th and 10th in the list <Src {...HER} p="tools/fuzzy_match.py" l="253-322" /> |
+| What `indentation_flexible` does | Docstring: "Strategy 4: ignore leading indentation entirely" <Src {...HER} p="tools/fuzzy_match.py" l="182-184" /> | It strips only leading whitespace, while `line_trimmed`, which runs before it, strips both ends; anything it could match, pass 2 has already matched ([#14781](https://github.com/NousResearch/hermes-agent/issues/14781)) |
+| Unit of the output limit | Setting `tool_output.max_bytes`, constant `DEFAULT_MAX_BYTES` <Src {...HER} p="tools/results.py" l="163" /> | The trailing comment says `terminal_tool.MAX_OUTPUT_CHARS`, and `truncate_head_tail` counts characters with `len(text)` <Src {...HER} p="tools/results.py" l="232-243" /> |
+
+## Open questions
+
+1. **The basis for the 0.50 and 0.70 thresholds.** The comment in `fuzzy_match.py` says only that 0.10 and 0.30 matched unrelated blocks; it gives no test data for choosing 0.50 and 0.70, and none appears elsewhere under `tools/`.
+2. **Whether #92132 is fixed at the pin.** `_window_spans` does not remove overlapping windows, and no separate deduplication before `_apply_replacements` was found in `fuzzy_match.py` or `file_operations.py`; the issue was still open on 2026-12-10.
+3. **Why `patch` has no read-first rule.** The docstring of `file_tools_write_guards.py` says only that the check is limited to `write_file`; it does not say why `patch` is exempt.

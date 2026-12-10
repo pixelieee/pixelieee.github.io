@@ -1,0 +1,247 @@
+---
+title: "OpenHands: Persistent Terminal, Exact Replacement and Output Truncation"
+dek: "OpenHands runs commands in a persistent terminal where neither timeout kills the process, and edits files only when the original text matches exactly and uniquely."
+summary: "From the OpenHands/software-agent-sdk source at v1.67.0 (commit fb041e6): which tools OpenHands gives the model by default, how file_editor reads and edits files, how terminal runs commands, and where output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "software-agent-sdk @ fb041e6 (v1.67.0) · OpenHands @ 576b3c7"
+tags:
+  - Tools
+  - Terminal
+  - File editing
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigOpenHandsTools from '../../components/FigOpenHandsTools.astro';
+
+export const OH = { repo: 'OpenHands/OpenHands', rev: '576b3c77e14ec25d8fab94d730cde829976b9d5e' };
+export const SDK = { repo: 'OpenHands/software-agent-sdk', rev: 'fb041e668a8817cf43272ce52bd988932bbd35c9' };
+
+The subject is agent-server 1.67.0, the back end used by OpenHands at pinned commit `576b3c7`. <Src {...OH} p="config/defaults.json" l="3-10" /> The scope is the built-in tools the model can call, whose code lives in software-agent-sdk at tag `v1.67.0` (commit `fb041e6`). Commands run in a persistent interactive terminal: without a `timeout`, 30 seconds of no new output hand control back to the model; with one, control comes back when it expires; in neither case is the process killed. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="903-945" /> Files are edited by exact replacement in `file_editor`; `old_str` must be unique, and when it is not found the only retry strips its leading and trailing whitespace. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="222-260" /> Command output is capped at 30,000 characters with head and tail kept, and the "complete output" file named in the truncation notice is written from text that has already been cut. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="184-199" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | With no tools configured, the server gives `terminal`, `file_editor` and `task_tracker`, the browser tool set when a browser can run, and `switch_llm` | 3 execution tools; `finish` is always attached | <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/defaults.py" l="26-64" /> |
+| Reading files | The `view` command of `file_editor`, with line numbers; directories are listed two levels deep | Output capped at 16,000 characters; files up to 10 MB | <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="845-879" /> |
+| Editing files | `str_replace` exact replacement, counting overlapping matches; also `create`, `insert`, `undo_edit` | Must match once; one retry with surrounding whitespace stripped | <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="222-268" /> |
+| Running commands | Persistent terminal; soft and hard timeouts both return `-1` and leave the process running | Soft timeout 30 s; polling every 0.02–0.5 s | <Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="30-36" /> |
+| Output truncation | The session cuts once, the observation cuts again and saves a file | 30,000 characters: 14,944 head, 14,943 tail | <Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="50-118" /> |
+| Search | No search tool by default; `grep` or `rg` through the terminal; the planning preset adds `grep` and `glob` | The optional `grep` tool returns at most 100 files | <Src {...SDK} p="openhands-tools/openhands/tools/grep/impl.py" l="32-37" /> |
+| Other tools | `task_tracker`, the browser tool set, `switch_llm`, `finish`; `think` is opt-in | `task_tracker` has only `view` and `plan` | <Src {...SDK} p="openhands-tools/openhands/tools/task_tracker/definition.py" l="60-70" /> |
+
+## Tool list: terminal, editor and task list when nothing is configured
+
+At the pinned commit the main OpenHands repository is a user interface. It is called Agent Canvas, an Electron application written in TypeScript, package `@openhands/agent-canvas`. <Src {...OH} p="package.json" l="2-3" /> It uses agent-server as its back end and installs `openhands-agent-server` and `openhands-tools` from PyPI. <Src {...OH} p="config/defaults.json" l="35-40" /> The same interface can also drive other agents such as Claude Code, Codex and Gemini. <Src {...OH} p="README.md" l="9-10" /> OpenHands's own tool code therefore lives in software-agent-sdk, not in the main repository.
+
+The tool set is decided by the `tools` field of an agent profile. In "standard" mode Agent Canvas stores that field as `null`; in custom mode it stores the list of selected tool names. <Src {...OH} p="src/constants/profile-tools.ts" l="48-62" /> The server resolves `null` to the standard set, namely the three execution tools `terminal`, `file_editor` and `task_tracker`. It adds `browser_tool_set` when a browser is available, and `switch_llm` last. <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/defaults.py" l="26-64" /> The profile resolver takes this step only once it knows whether the runtime can start a browser. <Src {...SDK} p="openhands-sdk/openhands/sdk/profiles/resolver.py" l="287-291" /> When a custom profile selects a delegation tool, Agent Canvas forces `task_tracker` on. <Src {...OH} p="src/constants/profile-tools.ts" l="38-46" />
+
+| Tool | Purpose | When it appears | Source |
+|---|---|---|---|
+| `terminal` | Runs commands in the persistent terminal | Standard set | <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/defaults.py" l="26-30" /> |
+| `file_editor` | Views, creates and edits files | Standard set | Same |
+| `task_tracker` | Keeps a task list | Standard set | Same |
+| `browser_tool_set` | Drives web pages | The runtime can start a browser | <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/defaults.py" l="57-64" /> |
+| `switch_llm` | Switches to another saved model profile | The profile names no tools | <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/defaults.py" l="43-54" /> |
+| `finish` | Ends the task | Always attached | <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/__init__.py" l="48-55" /> |
+| `think` | Records reasoning | Must be listed in `include_default_tools` | <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="167-179" /> |
+
+Tool names are derived from class names: the class name is converted to snake case and the `_tool` suffix is removed, so `TerminalTool` becomes `terminal`. <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/tool.py" l="403-408" /> When the model calls an old name, the server rewrites it through an alias table. Six names, including `bash` and `execute_bash`, map to `terminal`. `str_replace` and `str_replace_editor` map to `file_editor`. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/mixins/fn_call_converter.py" l="633-644" />
+
+The SDK also ships presets for particular models. The GPT-5 preset replaces `file_editor` with `apply_patch`. <Src {...SDK} p="openhands-tools/openhands/tools/preset/gpt5.py" l="35-57" /> The Gemini preset uses four file tools instead: `read_file`, `write_file`, `edit` and `list_directory`. <Src {...SDK} p="openhands-tools/openhands/tools/preset/gemini.py" l="44-79" /> The non-test code of the SDK and agent-server never selects either preset by model; they appear only in examples. The rest of this note covers the standard set.
+
+## Reading files: view adds line numbers and stops at 16,000 characters
+
+There is no separate read tool; reading is the `view` command of `file_editor`. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="26-66" /> The output looks like `cat -n`: each line starts with a six-wide line number and a tab. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="866-879" /> `view_range` takes two 1-based line numbers, and `-1` as the second means "to the end of the file". <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="59-66" />
+
+Output is capped at 16,000 characters, and the cut happens before line numbers are added. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/constants.py" l="1-5" /> <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="860-864" /> The truncation function keeps the head and the tail and puts a 250-character notice in the middle, telling the model to find line numbers with `grep -n` and read by range. <Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="83-118" /> For example, viewing a 50,000-character file without `view_range` shows the first and last 7,875 characters. Because numbering happens after the cut, the tail's line numbers simply continue from the head and are not the file's real line numbers. <Infer lang="en" />A model that reads again by those numbers may land in the wrong place.
+
+Files face three limits. Files over 10 MB are refused. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="747-757" /> Files classified as binary are refused, except images and files that decode cleanly as text. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="759-770" /> PNG, JPEG, GIF, WebP and BMP images come back to the model as a base64 data URL. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="351-376" /> `view` on a directory lists non-hidden files up to two levels deep. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="329-331" />
+
+## Editing files: exact and unique, with only surrounding whitespace relaxed
+
+`file_editor` keeps Anthropic's editing-tool interface. One tool carries five commands: `view`, `create`, `str_replace`, `insert` and `undo_edit`. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="26-66" /> The class comment says the parameters are defined by Anthropic and links the original implementation. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="76-86" /> `create` cannot overwrite an existing file. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="163" /> `insert` puts `new_str` after line `insert_line`, which may be 0. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="53-58" />
+
+`str_replace` passes an entry check before it reaches the editor. A missing `old_str` or `new_str` is reported as a missing parameter, and identical values are rejected without editing. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="154-166" /> After the check, the replacement runs as follows.
+
+```python title="openhands-tools/openhands/tools/file_editor/editor.py · str_replace · 222–268"
+        occurrences = [
+            (
+                file_content.count("\n", 0, start) + 1,  # line number
+                old_str,  # matched text
+                start,  # start position
+            )
+            for start in _occurrence_starts(file_content, old_str)
+        ]
+
+        if not occurrences:
+            # ... (omitted: comment)
+            old_str = old_str.strip()
+            occurrences = [
+                # ... (omitted: same as above, searching with the stripped old_str)
+            ]
+            if not occurrences:
+                raise ToolError(
+                    f"No replacement was performed, old_str `{old_str}` did not "
+                    f"appear verbatim in {path}."
+                )
+        if len(occurrences) > 1:
+            line_numbers = sorted(set(line for line, _, _ in occurrences))
+            raise ToolError(
+                # ... (omitted: error text listing the line numbers)
+            )
+
+        replacement_line, matched_text, idx = occurrences[0]
+        new_file_content = (
+            file_content[:idx] + new_str + file_content[idx + len(matched_text) :]
+        )
+```
+
+This code shows every relaxation there is: when the exact search fails, `old_str` is stripped of surrounding whitespace and searched once more, and `new_str` is left alone. The search uses `_occurrence_starts`, which restarts one character after each hit, so overlapping occurrences count. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="61-73" /> Searching for `aa` in `aaa` therefore finds two, and the call is refused. Multiple matches produce an error that lists their line numbers; there is no replace-all option. The replacement is string slicing, so `$` and backslashes in `new_str` are written literally.
+
+A successful edit has two side effects. The previous content goes into an undo history that `undo_edit` can restore. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="270-274" /> Each file keeps at most 5 history entries by default. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/history.py" l="17-32" /> The model gets back a snippet with 4 lines of context on each side of the change. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/config.py" l="2" /> The tool description demands an exact, unique `old_str` and recommends 3 to 5 lines of context. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="179-187" />
+
+Line endings and encodings are handled at both ends. Files are read in Python text mode, so CRLF has already become `\n` before matching. On write, a file whose first line ends in CRLF is written back with CRLF; otherwise `newline` is `None`, which means the operating system's default. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="55-58" /> <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="521-523" /> On Windows an LF file therefore becomes CRLF after one edit, which is what issue [#7236](https://github.com/OpenHands/software-agent-sdk/issues/7236) reports. The encoding is detected per file: a UTF-8 BOM gives `utf-8-sig`, valid UTF-8 stays UTF-8. Other files go to `charset_normalizer`, then to `cp1252`, `latin-1` and `cp1251` in turn. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/encoding.py" l="28" /> <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/encoding.py" l="59-90" />
+
+Writes are atomic. The new content goes to a temporary file in the same directory, which is then renamed over the original; permission bits are kept, and an edit through a symlink writes to its target. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="499-528" /> If the new text cannot be represented in the detected encoding, the whole file is rewritten as UTF-8. Inserting one Chinese character into a cp1252 file, for example, converts the whole file to UTF-8, with only a warning in the log.
+
+## Running commands: a persistent terminal where neither timeout kills the process
+
+`terminal` takes four parameters. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="86-114" />
+
+- `command`: the command to run; an empty string fetches more output from the previous command.
+- `is_input`: when true, `command` is sent as input to the running program, either text or key names such as `C-c`, `UP` and `TAB`.
+- `timeout`: optional, in seconds, fractions allowed.
+- `reset`: discards the current session and opens a new terminal.
+
+A persistent session means that the whole conversation shares one shell process, so environment variables, virtual environments and the working directory carry over between commands. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="9-14" /> The back end depends on the platform: PowerShell on Windows; on Unix, tmux if it is installed and a pseudo-terminal otherwise. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/factory.py" l="161-180" /> A pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal; without tmux, OpenHands runs `bash -i` on a PTY opened with `pty.openpty()`. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/subprocess_terminal.py" l="159-163" /> The Windows back end starts PowerShell with `-NoLogo -NoProfile` and talks to it over pipes, not a PTY. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/windows_terminal.py" l="236-241" />
+
+Completion is detected through the prompt. OpenHands replaces bash's PS1 prompt with a JSON block carrying the exit code and working directory, framed by `###PS1JSON###` and `###PS1END###`. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="5-13" /> The session keeps polling the screen, with an interval that grows from 0.02 s to 0.5 s as the command runs longer. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="33-36" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="974-976" /> A new prompt means the command has finished.
+
+<FigOpenHandsTools lang="en" />
+
+The gold boxes are the two timeouts. Two checks in the polling loop below trigger them.
+
+```python title="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py · execute · 902–945"
+            # 2) Execution timed out since there's no change in output
+            # for a while (NO_CHANGE_TIMEOUT_SECONDS)
+            # We ignore this if the command is *blocking*
+            time_since_last_change = time.time() - last_change_time
+            is_blocking = action.timeout is not None
+            # ... (omitted: debug logging)
+            if (
+                not is_blocking
+                and self.no_change_timeout_seconds is not None
+                and time_since_last_change >= self.no_change_timeout_seconds
+            ):
+                # ... (omitted: stripping the command wrapper)
+                obs = self._handle_nochange_timeout_command(
+                    # ... (omitted: arguments)
+                )
+                return obs
+
+            # 3) Execution timed out since the command has been running for too long
+            # (hard timeout)
+            # ... (omitted: debug logging)
+            if action.timeout is not None:
+                time_since_start = time.time() - start_time
+                if time_since_start >= action.timeout:
+                    # ... (omitted: stripping the command wrapper)
+                    obs = self._handle_hard_timeout_command(
+                        # ... (omitted: arguments)
+                    )
+                    return obs
+```
+
+This code shows that the two timeouts are mutually exclusive: a command with a `timeout` counts as blocking, so only its total running time is checked, not the absence of output. The soft (no-change) timeout fires when output has not changed for `NO_CHANGE_TIMEOUT_SECONDS`, which is 30. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="30-31" /> Both handlers only assemble and return an observation, with the default exit code -1 and a hint that the model may send an empty command to keep waiting, use `is_input`, or send `C-c`; neither sends any signal to the process. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="410-487" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/metadata.py" l="23-25" />
+
+Suppose `npm install` stops at a confirmation prompt. After 30 seconds the model receives the prompt text and exit code -1, and it can send `y` through `is_input` or interrupt with `C-c`. <Infer lang="en" />Compared with killing on timeout, a long installation or test run is not thrown away by a single timeout. The cost is that the process stops only when the model interrupts it or calls `reset`; the tool description states that `reset` clears running processes. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="38-42" />
+
+The terminal runs one foreground command at a time. Submitting several independent commands at once, for example separated by newlines, is refused with a hint to join them with `&&` or `;`. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="666-680" /> While the previous command is still running, a new non-input command is not run, and the result says it "is NOT executed". <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="735-753" /> The tool description suggests putting never-ending commands in the background as `cmd > log 2>&1 &`, and forbids `set -e`. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="15-20" /> <Infer lang="en" />In a persistent shell, `set -e` would let one failing command end the whole session.
+
+In managed runtimes `timeout` has a further cap. When the environment variable `OH_RUNTIME_IDLE_TIMEOUT_SECONDS` is set, a foreground `timeout` may not exceed 90% of it, and larger requests are refused outright. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/timeout_policy.py" l="7-8" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/timeout_policy.py" l="75-95" /> The comment says the managed runtime injects this variable, and local deployments that leave it unset have no cap. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/timeout_policy.py" l="14-19" />
+
+The terminal sets a group of environment variables at start-up. The PTY back end adds `GIT_PAGER=cat` and `PAGER=cat` when unset, and sets `PS1`, `PS2=""` and `TERM=xterm-256color`. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/subprocess_terminal.py" l="150-158" /> The tmux back end sets the same two pager variables. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/tmux_terminal.py" l="265-268" /> The PTY back end also turns off history expansion with `set +H`. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/subprocess_terminal.py" l="199-204" /> <Infer lang="en" />Interactive bash expands `!` as a history reference by default, so a command like `echo "done!"` runs as written only with expansion off.
+
+## Output truncation: head and tail kept, and the saved file is already cut
+
+Command output is capped by `MAX_CMD_OUTPUT_SIZE` at 30,000 characters. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="15-18" /> The truncation function `maybe_truncate` keeps the head and the tail and replaces the middle with a notice, giving the head one extra character. <Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="83-118" /> The notice itself is 113 characters, so a 30,000-character budget splits into a 14,944-character head and a 14,943-character tail. <Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="15-18" /> When given a save directory, the function first writes the text it received to `terminal_output_<first 8 hex digits of SHA-256>.txt`, then names that path and the line where the cut starts in the notice. <Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="20-47" />
+
+Terminal output is cut twice. The first cut happens in the terminal session: the completed, soft-timeout and hard-timeout paths all call `maybe_truncate`, but without a save directory. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="395-397" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="440-442" /> The second cut happens when the observation is handed to the model, in this code.
+
+```python title="openhands-tools/openhands/tools/terminal/definition.py · TerminalObservation.to_llm_content · 184–199"
+        ret = f"{self.metadata.prefix}{content_text}{self.metadata.suffix}"
+        if self.metadata.working_dir:
+            ret += f"\n[Current working directory: {self.metadata.working_dir}]"
+        if self.metadata.py_interpreter_path:
+            ret += f"\n[Python interpreter: {self.metadata.py_interpreter_path}]"
+        if self.metadata.exit_code != -1:
+            ret += f"\n[Command finished with exit code {self.metadata.exit_code}]"
+
+        # Use enhanced truncation with file saving if working directory is available
+        truncated_text = maybe_truncate(
+            content=ret,
+            truncate_after=MAX_CMD_OUTPUT_SIZE,
+            save_dir=self.full_output_save_dir,
+            tool_prefix="terminal",
+        )
+        llm_content.append(TextContent(text=truncated_text))
+```
+
+This code is the only place that passes a save directory, and `content_text` is already the result of the first cut. After that cut the body is about 30,000 characters; the prefix, the completion message and the working-directory line push `ret` slightly over the cap, which triggers the second cut and the save. <Infer lang="en" />By these two pieces of code, the saved file holds the once-cut text without its middle, while the notice still says "The complete output has been saved". The save directory is `observations` under the conversation's persistence directory, and nothing is saved when the conversation has none. <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/state.py" l="567-572" /> The directory is attached to the observation only in the step that masks secrets. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/impl.py" l="400-421" />
+
+Two more limits apply. The tmux back end keeps 10,000 lines of scrollback. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="37" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/tmux_terminal.py" l="296-297" /> When no prompt marker can be found on screen, the result says the exit code could not be determined, and the exit code is again -1. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="318-329" />
+
+## Search: through the terminal by default, and the optional grep lists files only
+
+The standard set has no search tool; searching means running `grep`, `find` or an installed `rg` in `terminal`. The `file_editor` truncation notice likewise tells the model to find line numbers with `grep -n`. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/utils/constants.py" l="5" /> Directories can be listed with `view`, which covers non-hidden files up to two levels deep. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="329-331" />
+
+The planning preset provides `glob`, `grep` and a planning-only file editor, without `terminal`. <Src {...SDK} p="openhands-tools/openhands/tools/preset/planning.py" l="117-133" /> Its `grep` prefers the system `rg`, then the system `grep`, and finally a Python implementation. <Src {...SDK} p="openhands-tools/openhands/tools/grep/impl.py" l="32-58" /> With `rg` the command is `rg -l -i -e <pattern> --sortr=modified`, and results stop at 100 files. <Src {...SDK} p="openhands-tools/openhands/tools/grep/impl.py" l="230-245" /> <Src {...SDK} p="openhands-tools/openhands/tools/grep/impl.py" l="37" /> `-l` lists file names only and `-i` ignores case, so the tool answers "which files contain the pattern" and returns no matching lines.
+
+ripgrep is not bundled. The helper only looks for `rg` on PATH and logs an installation hint when it is missing. <Src {...SDK} p="openhands-tools/openhands/tools/utils/__init__.py" l="36-60" /> On a machine without ripgrep, both the `grep` tool and terminal searches fall back to the system `grep`.
+
+## Other tools: task list, browser and model switching
+
+`task_tracker` keeps a task list and has only two commands, `view` and `plan`. `plan` submits the full `task_list` each time, and the description asks for a `view` before any change. <Src {...SDK} p="openhands-tools/openhands/tools/task_tracker/definition.py" l="60-70" /> The browser tool set is added only when the runtime can start a browser; the SDK's default agent drops it in CLI mode. <Src {...SDK} p="openhands-tools/openhands/tools/preset/default.py" l="76-84" />
+
+`switch_llm` lets the agent move the conversation to another saved model profile; its parameters are the profile name and a reason. <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/switch_llm.py" l="22-30" /> `finish` is the only built-in tool attached by default. <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/__init__.py" l="48-55" /> The comment explains that `think` is left out because models with native reasoning do not need it and it competes with provider-side reasoning for tokens. <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/__init__.py" l="48-51" />
+
+One sandbox set-up path in Agent Canvas hard-codes four tools. They are `terminal`, `file_editor`, `task_tracker` and `browser_tool_set`, with `terminal` pinned to the PTY back end. <Src {...OH} p="src/api/mars/mars-sandbox-setup.ts" l="64-70" /> The comment calls it "the server's default tool set, with the terminal forced off tmux"; compared with the standard set above, it lacks `switch_llm`.
+
+## Design assessment
+
+### What works well
+
+- **A timeout does not lose work in progress.** Soft and hard timeouts only hand back control, and the model can wait, type or interrupt. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="410-487" />
+- **Interactive programs can be driven.** The persistent terminal plus `is_input` lets the model answer an installer's prompt, type into a REPL, or send arrow keys and `C-c`. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="86-114" />
+- **Ambiguous edits are refused.** Overlapping occurrences count, and multiple matches produce an error with line numbers instead of a silent edit of the first one. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="222-260" />
+- **Writes never leave a half-written file.** The temporary-file-and-rename write keeps permissions and follows symlinks to their targets. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="499-528" />
+- **Old tool names still work.** The alias table maps `bash`, `str_replace_editor` and other old names to the current tools. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/mixins/fn_call_converter.py" l="633-644" />
+
+### Costs and risks
+
+- **Processes never stop on their own.** Neither timeout kills the process and the terminal runs one foreground command at a time; until the model sends `C-c`, later commands do not run. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="735-753" />
+- **Exit code -1 is ambiguous.** Soft timeouts, hard timeouts and a missing prompt all return -1. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="318-329" />
+- **The middle of cut output cannot be recovered.** The saved file is written from already-cut text, so reading it as the notice suggests does not show the middle. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="184-199" />
+- **Line endings and encodings can change.** On Windows LF files are written back as CRLF ([#7236](https://github.com/OpenHands/software-agent-sdk/issues/7236)); when the original encoding cannot hold the new text, the whole file becomes UTF-8. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="510-523" />
+- **The editor has open issues.** It reports failure after the file has been written ([#6493](https://github.com/OpenHands/software-agent-sdk/issues/6493)), and undo history is lost when the same file is reached through a differently written absolute path ([#7232](https://github.com/OpenHands/software-agent-sdk/issues/7232)). Both were open when checked on 2026-12-10.
+- **The PTY back end rewrites backslashes.** The `\;` in `find -exec ... {} \;` is written with two backslashes and the command fails ([#7342](https://github.com/OpenHands/software-agent-sdk/issues/7342)); still open on 2026-12-10.
+
+## Where documentation and implementation disagree
+
+| Topic | Description or comment | What the code does |
+|---|---|---|
+| Soft-timeout seconds | Tool description: "Commands pause for confirmation after 10 seconds without new output" <Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="13-14" /> | `NO_CHANGE_TIMEOUT_SECONDS = 30`, and the `timeout` parameter description uses that value <Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="30-31" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="106-110" /> |
+| Omitting `new_str` | Parameter description: "Optional parameter of `str_replace` command … (if not given, no string will be added)" <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/definition.py" l="47-52" /> | `new_str is None` is reported as a missing parameter ([#6600](https://github.com/OpenHands/software-agent-sdk/issues/6600)) <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="157-158" /> |
+| Exit code -1 | `exit_code` field description: "-1 indicates the process hit the soft timeout and is not yet finished" <Src {...SDK} p="openhands-tools/openhands/tools/terminal/definition.py" l="152-155" /> | Hard timeouts and undeterminable exit codes are also -1 <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="318-329" /> |
+| The saved "complete output" | Truncation notice: "The complete output has been saved to `{file_path}`" <Src {...SDK} p="openhands-sdk/openhands/sdk/utils/truncate.py" l="20-25" /> | The file receives text the terminal session has already cut <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="395-397" /> |
+
+The first row also says 10 seconds in the Windows PowerShell description. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/descriptions.py" l="59-60" /> The non-test code of agent-server, the SDK and Agent Canvas never passes a value other than 30 for `no_change_timeout_seconds`.
+
+## Open questions
+
+1. **Whether another path saves the full output.** The conclusion comes from reading the code, not from running it; every `maybe_truncate` call under `terminal/` was checked, only `to_llm_content` passes a save directory, and no matching issue was found.
+2. **Whether issue #6110 still holds at the pin.** The issue reports a success message when `old_str` equals `new_str` ([#6110](https://github.com/OpenHands/software-agent-sdk/issues/6110)) and was still open on 2026-12-10. Its reproduction calls the `str_replace` method directly; calls through the tool entry point are rejected by the equality check in `__call__`. <Src {...SDK} p="openhands-tools/openhands/tools/file_editor/editor.py" l="159-165" /> <Infer lang="en" />A call that matches only after whitespace stripping could still write back identical content; neither the source nor the tests handle that case explicitly.

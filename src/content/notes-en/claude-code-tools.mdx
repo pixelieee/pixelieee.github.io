@@ -1,0 +1,218 @@
+---
+title: "Claude Code: Editing, Command Timeouts and Output Truncation"
+dek: "In Claude Code a foreground command that hits its timeout moves to the background and keeps running, and command output is truncated differently for valid and failed results."
+summary: "From the official docs and the tool type definitions in npm package 2.1.337: how Claude Code's built-in tools read and edit files, run commands, and truncate output."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "npm @anthropic-ai/claude-code@2.1.337 · docs fetched 2026-12-10"
+tags:
+  - Tools
+  - Command line
+  - File editing
+---
+import Infer from '../../components/Infer.astro';
+import FigClaudeCodeTools from '../../components/FigClaudeCodeTools.astro';
+
+The subject is Claude Code 2.1.337, a closed-source product that ships only as a binary. The sources are the official docs (fetched 2026-12-10) and the tool type definitions in `sdk-tools.d.ts` from the npm package, and the scope is the built-in tools the model can call ([sdk-tools.d.ts](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)). A foreground command that reaches its timeout is not stopped but moved to the background, unless it starts with `sleep` ([tools reference](https://code.claude.com/docs/en/tools-reference#foreground-commands-that-move-to-the-background)). Command output is first written to a working file: past about 30,000 characters a valid result reaches the model as a file path, and past about 10,000 characters a failure reaches it only as a head-and-tail excerpt ([output limits](https://code.claude.com/docs/en/tools-reference#output-limits)). Edits are exact string replacements that require the file to have been read and `old_string` to occur exactly once ([Edit section](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior)).
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | The docs table lists every tool name; `Glob` and `Grep` are absent by default on macOS, Linux and WSL | 54 tool names (2026-12-10) | [tools reference](https://code.claude.com/docs/en/tools-reference) |
+| Reading files | `Read` returns contents with line numbers and pages large files with `offset` and `limit` | At most 25,000 tokens per call; whole-file reads capped at 256 KB | [large files](https://code.claude.com/docs/en/tools-reference#large-files) |
+| Editing files | `Edit` does exact replacement, read before edit, `old_string` must be unique | `replace_all` defaults to `false` | [Edit section](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior) |
+| Running commands | A new process per command; foreground commands move to the background at their timeout | 2 minutes by default, 10 minutes max in the foreground; background limits only in unattended sessions | [timeouts](https://code.claude.com/docs/en/tools-reference#timeout-and-output-limits) |
+| Output truncation | Output goes to a working file first, then to the model by valid or failed result | About 30,000 characters for valid results, about 10,000 for failures; the file is cut past 64 MiB | [output limits](https://code.claude.com/docs/en/tools-reference#output-limits) |
+| Search | `Grep` and `Glob` on Windows; on Unix-like platforms, embedded `bfs` and `ugrep` through the shell | `Grep` `head_limit` defaults to 250; `Glob` returns at most 100 files | [Glob section](https://code.claude.com/docs/en/tools-reference#glob-tool-behavior) |
+| Other tools | MCP tools are deferred by default; Code Mode is an experiment that is off by default | `auto` turns tool search on at 10% of the context window | [environment variables](https://code.claude.com/docs/en/env-vars) |
+
+## Tool list: search tools are absent on Unix by default
+
+On 2026-12-10 the tools reference table lists 54 tool names, from `Agent` and `Bash` to `Workflow` and `Write` ([tools reference](https://code.claude.com/docs/en/tools-reference)). The only readable tool file in the npm package is `sdk-tools.d.ts`, whose `ToolInputSchemas` union lists each tool's input type, such as `BashInput`, `FileEditInput` and `MonitorInput` ([sdk-tools.d.ts lines 8–56](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)). The package contains no tool implementation: `bin/claude.exe` is a 500-byte placeholder, and the real program comes from per-platform optional dependencies ([package.json](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/package.json)). What follows therefore covers only behavior that the docs or the type definitions state.
+
+Whether the tools for reading, writing and running commands are present by default depends on the platform, the model or a setting:
+
+| Tool | Default | Source |
+|---|---|---|
+| `Read`, `Write`, `Edit`, `NotebookEdit` | No platform or model condition in the table | [tools reference](https://code.claude.com/docs/en/tools-reference) |
+| `Glob`, `Grep` | Present on Windows; absent on macOS, Linux and WSL | [Glob section](https://code.claude.com/docs/en/tools-reference#glob-tool-behavior) |
+| `PowerShell` | Enabled automatically on Windows without Git Bash; opt-in on Linux, macOS and WSL | [PowerShell section](https://code.claude.com/docs/en/tools-reference#powershell-tool) |
+| `TaskCreate` and the other three task tools | Provided by default only on Opus 4.7, Sonnet 4.6, Haiku 4.5 and earlier models; `TodoWrite` is off by default | [task tool availability](https://code.claude.com/docs/en/tools-reference#task-tool-availability) |
+| `TaskOutput` | Removed in v2.1.277; `Read` reads a background task's output file instead | [tools reference](https://code.claude.com/docs/en/tools-reference) |
+| `REPL` | Available only when Code Mode is on | [tools reference](https://code.claude.com/docs/en/tools-reference) |
+
+The row with the largest effect is `Glob` and `Grep`. On macOS, Linux and WSL the model has no dedicated search tool by default and runs `find` and `grep` through `Bash` instead ([Glob section](https://code.claude.com/docs/en/tools-reference#glob-tool-behavior)). The search section below describes how.
+
+## Reading files: 25,000 tokens per call, paging beyond that
+
+`Read` takes `file_path`, `offset`, `limit`, `pages` and `allow_large` ([sdk-tools.d.ts lines 878–899](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)). It returns file contents with line numbers and reads files only, not directories ([Read section](https://code.claude.com/docs/en/tools-reference#read-tool-behavior)). One call returns at most 25,000 tokens by default, which `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS` can change ([large files](https://code.claude.com/docs/en/tools-reference#large-files)).
+
+When a file exceeds the default limits, there are three outcomes ([large files](https://code.claude.com/docs/en/tools-reference#large-files)):
+
+- a whole file over the token limit: the first page comes back with a `PARTIAL view` notice saying how much was read and how to continue;
+- a whole file over 256 KB, or a paged read still over the token limit: an error asks for a partial read or for `Grep` instead;
+- from v2.1.296, `allow_large: true`: the read is sized against the room left in the context window, not against the two default limits above.
+
+Non-text files have their own rules ([Read section](https://code.claude.com/docs/en/tools-reference#read-tool-behavior)). PNG, JPEG, GIF and WebP files come back as images, and images over 128 MB are refused. PDFs longer than 10 pages are read in page ranges with `pages`, at most 20 pages at a time. A Jupyter notebook whose cells exceed 256 KB returns an error, and files with extensions treated as binary, such as `.xlsx` or `.zip`, are refused.
+
+## Editing files: exact replacement, read before edit
+
+The parameters of `Edit` are defined as follows.
+
+```ts title="sdk-tools.d.ts · FileEditInput · 860–877"
+export interface FileEditInput {
+  /**
+   * The absolute path to the file to modify
+   */
+  file_path: string;
+  /**
+   * The text to replace
+   */
+  old_string: string;
+  /**
+   * The text to replace it with (must be different from old_string)
+   */
+  new_string: string;
+  /**
+   * Replace all occurrences of old_string (default false)
+   */
+  replace_all?: boolean;
+}
+```
+
+This code shows that `Edit` locates changes by text alone and accepts neither line numbers nor a patch format. The docs describe it as "The Edit tool performs exact string replacement" ([Edit section](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior)). `replace_all` defaults to `false`, so one call changes one place by default.
+
+An edit must pass three checks ([Edit section](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior)):
+
+1. **Read before edit.** The file must have been read in the current conversation, and a read cut short with a `PARTIAL view` notice does not count. Opus 4.6, Haiku 4.5 and older models always require the read; newer models may edit an unread file when reading it would not prompt and the `Read` tool is available.
+2. **Exact match.** `old_string` must appear in the file exactly as written; one character of whitespace or indentation is enough to miss.
+3. **Uniqueness.** When `old_string` occurs more than once, the model either adds more context or sets `replace_all: true`.
+
+Viewing a file through Bash also satisfies the read requirement ([Edit section](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior)). The accepted commands include `cat`, `nl`, `head`, `tail`, `sed -n 'X,Yp'`, `grep` and `rg`, each run on one file with no pipes or redirects. If the command printed none of the file, as with a search that matches nothing, the read is still required. A file changed on disk after the last read can still be edited when `old_string` matches the current content exactly and uniquely and reading the file would not prompt.
+
+Encoding is a hard requirement. `Edit`, `Write` and `NotebookEdit` refuse a file that is neither valid UTF-8 nor marked with a UTF-16LE byte-order mark, such as Windows-1252 or Shift-JIS text ([non-UTF-8 files](https://code.claude.com/docs/en/tools-reference#non-utf-8-files)). The error tells the model to use a shell command that keeps the encoding, or to ask the user about converting the file to UTF-8.
+
+Whole-file writes use `Write`, which takes `file_path` and `content` ([sdk-tools.d.ts lines 900–909](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)). Whether an existing file must be read before it is overwritten follows the same rules as `Edit`; new files are exempt, and Jupyter notebooks and partially read files require the read on every model ([Write section](https://code.claude.com/docs/en/tools-reference#write-tool-behavior)). `NotebookEdit` edits notebooks cell by cell, with `edit_mode` set to `replace`, `insert` or `delete` ([sdk-tools.d.ts lines 1007–1028](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)).
+
+Three details are not documented. `Read` output carries line numbers, but the docs do not say what `Edit` does when the model copies a line-number prefix into `old_string`. Nor do they say whether CRLF line endings are kept or whether `$` in `new_string` has any special meaning. Line-ending handling has failed several times, as the costs and risks section below shows.
+
+## Running commands: a timeout moves the command to the background
+
+`Bash` has five parameters: `command`, `timeout`, `description`, `run_in_background` and `dangerouslyDisableSandbox`.
+
+```ts title="sdk-tools.d.ts · BashInput · 810–818, 835–843"
+export interface BashInput {
+  /**
+   * The command to execute
+   */
+  command: string;
+  /**
+   * Optional timeout in milliseconds (max 600000 for a foreground command)
+   */
+  timeout?: number;
+  // ... (omitted: guidance on writing the description parameter)
+  /**
+   * Set to true to run this command in the background. With it, `timeout` limits how long the command may run in the background before it is stopped (default 1800000 ms, max 7200000 ms).
+   */
+  run_in_background?: boolean;
+  /**
+   * Set this to true to dangerously override sandbox mode and run commands without sandboxing.
+   */
+  dangerouslyDisableSandbox?: boolean;
+}
+```
+
+This code shows that the unit of `timeout` appears only in its description; the name alone does not say milliseconds. The same parameter means different things in the foreground and the background: a wait limit in one, a runtime limit in the other. The background description does not fully match the docs, as the section on disagreements shows.
+
+Two environment variables control foreground timeouts ([timeouts](https://code.claude.com/docs/en/tools-reference#timeout-and-output-limits)). `BASH_DEFAULT_TIMEOUT_MS` is the default when the model passes no `timeout`, two minutes out of the box. `BASH_MAX_TIMEOUT_MS` caps what the model may request; the effective ceiling is the larger of the two, ten minutes out of the box ([environment variables](https://code.claude.com/docs/en/env-vars)).
+
+When a foreground command reaches its timeout without finishing, Claude Code moves it to the background instead of stopping it, unless the command starts with `sleep` ([moving to the background](https://code.claude.com/docs/en/tools-reference#foreground-commands-that-move-to-the-background)). The result says the command did not finish within its timeout and was moved, and gives the task ID and the path of its output file (same section). With `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` or in bare mode, a command that reaches its timeout is stopped instead (same section). <Infer lang="en" />The benefit is that a build or test run half done is not wasted when the model sets the timeout too short.
+
+<FigClaudeCodeTools lang="en" />
+
+Whether a backgrounded command then has a time limit depends on the kind of session ([background time limit](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands)). In unattended sessions, such as `-p` runs, Agent SDK applications, CI jobs and cloud sessions, background commands have a limit. A command started in the background gets 30 minutes by default and 2 hours at most; a command moved there at its timeout gets 30 minutes from the move. A local session used interactively in a terminal, the desktop app or the VS Code extension has no limit on background commands.
+
+The docs say "The Bash tool runs each command in a separate process" ([Bash section](https://code.claude.com/docs/en/tools-reference#bash-tool-behavior)). Most state from one command therefore does not reach the next ([what persists](https://code.claude.com/docs/en/tools-reference#what-persists-between-commands)):
+
+- `cd` carries over only from a foreground command that exits 0 and ends inside the project or an additional working directory;
+- environment variables do not persist, so an `export` is gone in the next command;
+- aliases, functions and shell options from `~/.bashrc` or `~/.zshrc` are captured and applied to every command.
+
+For example, if the model runs `export NODE_ENV=test`, the next `npm test` does not see the variable; it has to be written as `NODE_ENV=test npm test`. To keep variables across commands, `CLAUDE_ENV_FILE` can point to a script that Claude Code runs in the same shell process before each command ([environment variables](https://code.claude.com/docs/en/env-vars)).
+
+Child processes can tell where they came from. Child processes of the Bash and PowerShell tools get `CLAUDECODE=1` and `CLAUDE_CODE_CHILD_SESSION=1` ([environment variables](https://code.claude.com/docs/en/env-vars)). `CLAUDE_CODE_SHELL` accepts only a bash or zsh path, and any other value is ignored in favor of auto-detection; `CLAUDE_CODE_SHELL_PREFIX` wraps every command (same page). On Linux and WSL, `CLAUDE_CODE_TOOL_MEMORY_LIMIT` puts one shared cgroup memory cap on Bash, PowerShell and Monitor commands ([memory limit](https://code.claude.com/docs/en/tools-reference#memory-limit-on-linux-and-wsl)). A cgroup is the Linux mechanism for limiting the resources a group of processes may use.
+
+Windows has two paths. `Bash` runs through Git Bash, whose location `CLAUDE_CODE_GIT_BASH_PATH` can set ([environment variables](https://code.claude.com/docs/en/env-vars)). The `PowerShell` tool prefers `pwsh.exe` and falls back to `powershell.exe`; it does not load PowerShell profiles and has no sandboxing on Windows ([PowerShell section](https://code.claude.com/docs/en/tools-reference#powershell-tool)). In PowerShell, a child process waiting on standard input receives end-of-file instead of hanging ([Windows encoding](https://code.claude.com/docs/en/tools-reference#windows-encoding-and-exit-codes)).
+
+No tool writes to a running command's standard input. To follow a long command's output, the model uses `Monitor`, which runs a command in the background and sends each line of standard output to the model as an event ([Monitor section](https://code.claude.com/docs/en/tools-reference#monitor-tool)). Its `timeout_ms` defaults to 300,000, and values above 1,800,000 are capped at 1,800,000 ([sdk-tools.d.ts lines 2977–2989](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)). The docs do not say whether commands run in a pseudo-terminal or through pipes.
+
+## Output truncation: valid results get a file, failures only an excerpt
+
+While a command runs, its output streams into a working file, and a command whose output passes 5 GB is killed ([output limits](https://code.claude.com/docs/en/tools-reference#output-limits)). When it finishes, Claude Code reads the output back from that file, and what the model receives depends on whether the result counts as valid or failed (same section):
+
+| Result | What the model receives |
+|---|---|
+| Valid | Inline up to about 30,000 characters; beyond that, a file path and a preview of up to 2,000 characters from the start, with the file cut past 64 MiB |
+| Failure | Inline up to about 10,000 characters; beyond that, a head-and-tail excerpt of that size taken from the read-back window, with no file path |
+
+The exit code decides which is which. Exit code 1 counts as valid only for a set of commands: `grep`, `rg`, `egrep`, `fgrep`, `find`, `diff`, `test`, `[`, plus `git diff` and `git grep` ([output limits](https://code.claude.com/docs/en/tools-reference#output-limits)). Any other command that exits 1 is a failure, for example `pgrep` when it finds no process. So when `pgrep` output is long, the model sees only the head-and-tail excerpt.
+
+`BASH_MAX_OUTPUT_LENGTH` sets the read-back window: 30,000 characters by default, 150,000 at most ([environment variables](https://code.claude.com/docs/en/env-vars)). Raising it widens the read-back but not the inline ceilings; the failure excerpt is also cut from this window ([output limits](https://code.claude.com/docs/en/tools-reference#output-limits)). To change how much of a valid result arrives inline, the `bashOutputMaxChars` setting goes up to 128,000 characters, and once it is set `BASH_MAX_OUTPUT_LENGTH` is ignored (same section).
+
+<Infer lang="en" />The two results are probably treated differently because a successful command usually needs only a quick check and the file is there for details, while a failure's error tends to sit at the start or end, so an excerpt saves a read. The design depends on the model actually reading the file. A user reported that after output was truncated the model fabricated content instead of reading the file ([#36596](https://github.com/anthropics/claude-code/issues/36596), closed).
+
+MCP tool output has its own limit. `MAX_MCP_OUTPUT_TOKENS` defaults to 25,000 tokens, a warning appears above 10,000 tokens, and text results over 50,000 characters are saved to a file ([environment variables](https://code.claude.com/docs/en/env-vars)).
+
+## Search: on Unix, embedded tools through the shell by default
+
+On macOS, Linux and WSL, `Glob` and `Grep` are not in the default tool set, and the model runs `find` and `grep` through `Bash` ([Glob section](https://code.claude.com/docs/en/tools-reference#glob-tool-behavior)). In Claude Code's shell these commands run embedded versions of `bfs` and `ugrep`, and the searches reach hooks and permission rules as `Bash` calls (same section). The two tools come back when `--tools` or `--allowedTools` names them, when the session has no `Bash`, or in Code Mode (same section).
+
+`Grep` is built on ripgrep, uses ripgrep's regex syntax, respects `.gitignore`, and returns only matching file paths by default ([Grep section](https://code.claude.com/docs/en/tools-reference#grep-tool-behavior)). Its `head_limit` defaults to 250, and 0 means no limit ([sdk-tools.d.ts lines 920–981](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)). `USE_BUILTIN_RIPGREP=0` switches to the system `rg` instead of the one bundled with Claude Code ([environment variables](https://code.claude.com/docs/en/env-vars)). The bundled ripgrep version is not published.
+
+`Glob` results are sorted by modification time and capped at 100 files, with a truncation flag when the cap is hit ([Glob results](https://code.claude.com/docs/en/tools-reference#glob-patterns-and-results)). Unlike `Grep`, `Glob` ignores `.gitignore` by default and respects it only with `CLAUDE_CODE_GLOB_NO_IGNORE=false` (same section).
+
+## Other tools: MCP tools are deferred by default
+
+Deferred loading means a tool's definition is left out of the request until the model searches for it. With `ENABLE_TOOL_SEARCH` unset or `true`, MCP tools are deferred and the model loads them with `ToolSearch` ([environment variables](https://code.claude.com/docs/en/env-vars)). With `auto`, tool search turns on once definitions reach 10% of the context window; with `false`, every tool loads up front (same page). A user reported that with `ENABLE_TOOL_SEARCH=true`, `Grep` and `Glob` disappear from the tool list entirely ([#52121](https://github.com/anthropics/claude-code/issues/52121), open).
+
+Code Mode is an experiment, off by default, in which the model writes JavaScript that calls tools ([Code Mode docs](https://code.claude.com/docs/en/code-mode)). It requires v2.1.323 or later and `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` (same page). The code runs shell commands with `$` and edits files with `edit(...)`, and the `REPL` tool executes it (same page). Code in the foreground stops after 10 minutes; in the background it can run for up to 2 hours (same page).
+
+## Design assessment
+
+### What works well
+
+- **A timeout does not throw away finished work.** A foreground command that times out moves to the background, and the model can read the result later ([moving to the background](https://code.claude.com/docs/en/tools-reference#foreground-commands-that-move-to-the-background)).
+- **The full output of a valid result stays in a file.** Past the inline ceiling the model gets a file path it can read or search ([output limits](https://code.claude.com/docs/en/tools-reference#output-limits)).
+- **Edits are checked before they apply.** Read-before-edit, exact match and uniqueness keep the model from editing content it has not seen; a file changed after the read is matched against its current content ([Edit section](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior)).
+- **Exit code 1 from common searches is not a failure.** `grep`, `rg`, `git diff` and similar commands that exit 1 are still valid results, so their output is not reduced to an excerpt ([output limits](https://code.claude.com/docs/en/tools-reference#output-limits)).
+- **Child processes can identify their origin.** Scripts can check `CLAUDECODE` and `CLAUDE_CODE_CHILD_SESSION` to tell whether Claude Code started them ([environment variables](https://code.claude.com/docs/en/env-vars)).
+
+### Costs and risks
+
+- **It relies on the model reading the file.** After truncation the model may fabricate content instead of reading the file ([#36596](https://github.com/anthropics/claude-code/issues/36596)).
+- **The middle of a failure's output is lost.** Failures get only a head-and-tail excerpt with no file path, and commands such as `pgrep` and `jq -e` that use 1 for "no result" fall into this group ([output limits](https://code.claude.com/docs/en/tools-reference#output-limits)).
+- **Exact matching is sensitive to line endings and punctuation.** `Edit` once reported CRLF files as "unexpectedly modified" ([#13456](https://github.com/anthropics/claude-code/issues/13456)) and once turned CRLF into LF on unrelated lines ([#62713](https://github.com/anthropics/claude-code/issues/62713)). The model also writes full-width CJK punctuation as half-width, so the match fails ([#52482](https://github.com/anthropics/claude-code/issues/52482)); all three are closed.
+- **Background commands in interactive sessions have no time limit.** Local interactive sessions do not limit how long background commands run ([background time limit](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands)). <Infer lang="en" />A forgotten dev server or watcher keeps holding resources.
+- **The PowerShell tool has open problems.** On Windows PowerShell 5.1 a UTF-8 BOM is put before anything piped to a native command ([#112467](https://github.com/anthropics/claude-code/issues/112467)), and a user reports a constant wait of about 112 to 115 seconds before every command ([#100269](https://github.com/anthropics/claude-code/issues/100269)). Both were open on 2026-12-10.
+- **Behavior cannot be checked against source.** The program ships as a binary, so behavior the docs do not state cannot be verified from outside.
+
+## Where documentation and implementation disagree
+
+Claude Code does not publish its source, so the table uses the type definitions in the npm package to stand for the implementation.
+
+| Topic | Docs | Type definitions |
+|---|---|---|
+| Time limit for background commands | A local interactive session "has no time limit on background commands" ([background time limit](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands)) | The `run_in_background` description: `timeout` "limits how long the command may run in the background before it is stopped", default 1800000 ms, max 7200000 ms, with no mention of session type ([sdk-tools.d.ts lines 835–838](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)) |
+| Ceiling of the foreground timeout | The effective ceiling is the larger of `BASH_MAX_TIMEOUT_MS` and `BASH_DEFAULT_TIMEOUT_MS`, adjustable by environment variable ([environment variables](https://code.claude.com/docs/en/env-vars)) | The `timeout` description fixes it at "max 600000 for a foreground command" ([sdk-tools.d.ts lines 815–818](https://unpkg.com/@anthropic-ai/claude-code@2.1.337/sdk-tools.d.ts)) |
+
+## Open questions
+
+None of the following is answered in the tools reference, the environment variables page, the Code Mode page or `sdk-tools.d.ts`:
+
+1. **Whether commands run in a pseudo-terminal or through pipes.** The docs say only that in PowerShell a child waiting on standard input receives end-of-file.
+2. **How `Edit` handles line-number prefixes, CRLF and `$`.** `Read` output carries line numbers, but the docs do not describe what happens when `old_string` includes a line-number prefix.
+3. **How the failure excerpt splits between head and tail.** The docs give only its total size, about 10,000 characters.
+4. **The version of the bundled ripgrep.** The environment variables page only mentions switching to the system `rg`.
