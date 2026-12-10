@@ -1,10 +1,11 @@
 ---
-title: "Alma 的 Edit 匹配到好几处时，改的是哪一处？"
-titleEn: "When Alma's Edit Matches Several Places, Which One Does It Change?"
-dek: "Alma 的工具名照搬 Claude Code，但 Edit 不要求唯一：匹配到几处，就改第一处。"
-summary: "Alma 不开源。本文读的是它公开发布的 0.4.2167 服务端包，讲 Edit 怎么匹配、Bash 怎么把长命令自动转到后台、输出留哪一段，以及哪些地方和其他版本可能不同。"
-summaryEn: "Alma is closed source. From its public 0.4.2167 server build: Edit replaces the first match without requiring uniqueness, Bash moves long commands to the background after 60 seconds, and long output keeps 30% head and 70% tail."
+title: "Alma：编辑匹配、命令转后台与输出截断"
+titleEn: "Alma: Edit Matching, Backgrounded Commands and Output Truncation"
+dek: "Alma 的 Edit 逐层放宽匹配但不要求唯一，多处命中时只改第一处；没给超时的命令 60 秒后转入后台，长输出保留开头 30% 与结尾 70%。"
+summary: "Alma 不开源。依据其公开发布的 0.4.2167 服务端包，说明 Alma 有哪些工具、Edit 怎样匹配原文、Bash 怎样把长命令转入后台，以及输出怎样截断。"
+summaryEn: "Alma is closed source. From its public 0.4.2167 server build: which tools Alma has, how Edit matches text, how Bash moves long commands to the background, and how output is truncated."
 date: "2026-12-10"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "alma-releases v0.4.2167 · alma-server-0.4.2167-linux-x64 的 lib/server.mjs"
@@ -12,115 +13,190 @@ tags:
   - 工具
   - 文件编辑
 ---
+import Src from '../../components/Src.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
-import Keep from '../../components/fig/Keep.astro';
+import FigAlmaTools from '../../components/FigAlmaTools.astro';
 
-**先说结论：** 改第一处，而且不报错。没有 `replace_all` 时，`old_string` 就算在文件里出现好几次，Alma 也只换掉第一次出现的那处（[server.mjs L8998](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。Alma 的工具名和参数照搬了 Claude Code，但这一条和 Claude Code 不同：Claude Code 要求原文在文件里只出现一次，除非设了 `replace_all`（[Claude Code 文档](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior)）。
+export const EVAL = { repo: 'frontier-harness-eval/eval', rev: '84a29789534af5b316df642be279c23c84caa2e4' };
 
-这篇按下面的顺序讲：
+Alma 是 yetone 开发的桌面与服务端 Agent 应用，源码不公开，研究对象是 [alma-releases v0.4.2167](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) 中服务端包的 `lib/server.mjs`（2026-12-10 下载）。排行榜评测的是 0.4.212，来自一份不公开的源码包，两者未作比对。<Src {...EVAL} p="suites/baseten-eval.json" l="526-609" /> `Edit` 依次尝试精确、统一换行和按行模糊三层匹配，命中多处时只替换第一处，不报错（[server.mjs L8998–9013](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。`Bash` 未给 `timeout` 的命令运行满 60 秒即转入后台（[server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。stdout 与 stderr 各自最多 30,000 字符，超出时保留开头 30% 与结尾 70%（[server.mjs L8446](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
 
-- 本文读的是什么；
-- 默认有哪些工具；
-- `Edit` 怎么匹配；
-- `Bash` 怎么跑命令、输出留哪一段；
-- 搜索和读文件，最后是取舍。
+## 全景
 
-## 本文读的是什么？
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 工具清单 | 工具名与参数沿用 Claude Code，另有 `EditHashline` 等 | 另有适配层，把其他 Agent 的工具名映射过来 | [server.mjs L7448–7478](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 读文件 | `Read` 按 1 起始的行号分页，不加行号 | 默认 2,000 行或 51,200 字节 | [server.mjs L8987–8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 改文件 | 精确 → 统一换行 → 按行模糊，命中后只改第一处 | 找不到时返回 0 处修改和文件开头 400 字符 | [server.mjs L8998–9013](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 执行命令 | 登录 shell 加管道，stdin 立即关闭；未给超时 60 秒后转入后台 | 默认截止 120,000 ms，上限 600,000 ms | [server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 输出截断 | stdout、stderr 分别保留开头 30% 与结尾 70% | 每路 30,000 字符；后台缓冲 200,000 字符 | [server.mjs L8446](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 搜索 | `Grep` 调用 PATH 中的 `rg`，`Glob` 用内置的 glob 库 | `Glob` 默认 200 条，上限 2,000 | [server.mjs L8979–8980](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 其他工具 | 子任务、网页、Skill、工具搜索；Go 服务端可接管文件与命令工具 | `ALMA_GO_NATIVE_TOOLS=0` 关闭 Go 实现 | [server.mjs L6168](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
 
-Alma 是 yetone 做的桌面和服务端 Agent 应用，源码不公开。公开的只有 [alma-releases](https://github.com/yetone/alma-releases) 里的二进制发布包。
+## 工具清单：沿用 Claude Code 的名字与参数
 
-本文读的是官方发布的 [alma-server-0.4.2167-linux-x64.tar.gz](https://github.com/yetone/alma-releases/releases/download/v0.4.2167/alma-server-0.4.2167-linux-x64.tar.gz)（[v0.4.2167](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。包里的 `lib/server.mjs` 是一个压缩过的 Node 程序，15.6 MB、14,806 行。下文的「L 数字」都是这个文件里的行号；压缩后的行很长，所以同时写出了代码里的标识符，方便查找。包只解压了，没有运行。
+Alma 公开发布的只有 [alma-releases](https://github.com/yetone/alma-releases) 中的安装包与服务端包。服务端包的 `lib/server.mjs` 是压缩过的 Node 程序，共 14,806 行；下文的行号均指这个文件，并附上代码中的标识符以便查找。包只解压阅读，没有运行。
 
-**版本要说清楚：** 本文读的是 0.4.2167。排行榜评测的是 0.4.212，用的是一份不公开的源码包（[baseten-eval.json#L526-L609](https://github.com/frontier-harness-eval/eval/blob/84a29789534af5b316df642be279c23c84caa2e4/suites/baseten-eval.json#L526-L609)）。两个版本的工具行为可能不同，下文的细节不一定适用于 0.4.2167 以外的版本。
+注册的工具名大多与 Claude Code 相同，参数名也一致。
 
-## 默认有哪些工具？
-
-注册的工具名几乎就是 Claude Code 那一套：`Read`、`Write`、`Edit`、`Grep`、`Glob`、`Bash`、`BashOutput`、`KillShell`、`Task`、`TaskOutput`、`WebFetch`、`WebSearch`、`Skill`、`SlashCommand`、`ToolSearch`、`AskUserQuestion`，另有 `EditHashline`、`AttemptCompletion` 和浏览器、图表、演示文稿类工具（[server.mjs L8991、L8998、L9028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。还有一层适配，把 Codex、pi、Cursor、Antigravity 等的工具名映射到 `Edit`、`Bash`、`Grep` 上（[server.mjs L7448 一带](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
-
-Alma 还有一个 Go 写的服务端。用它时，文件、搜索和命令类工具交给 Go 去跑，除非设了 `ALMA_GO_NATIVE_TOOLS=0`（[server.mjs L6168、L14033](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。评测里的 `alma run` 开了哪些工具、走的是 Node 还是 Go，调研没有核实。
-
-## Edit 怎么匹配？
-
-参数是 `file_path`、`old_string`、`new_string`、`replace_all`（[server.mjs L8998](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。说明里要求「Always inspect the file with Read first」，但代码只检查文件存不存在，不检查是否读过（[server.mjs L8979 `DEe`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。同一个文件的编辑排队进行，一次只改一个（[server.mjs L8998 `LEe`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
-
-匹配一层层放宽（[server.mjs L8998 `tMa`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）：
-
-<Flow
-  label="Alma 的 Edit 怎么找原文"
-  maxWidth={560}
-  nodes={[
-    { id: 'a', label: '精确查找' },
-    { id: 'b', label: '换行统一成 LF 再找' },
-    { id: 'c', label: '按行模糊查找', sub: '去行尾空白 · 去全部空白 · 还原转义' },
-    { id: 'z', label: '返回 0 处修改', sub: '附文件开头 400 字符', kind: 'bad' },
-    { id: 'f', label: '替换第一处', sub: '不查是否唯一', kind: 'key' },
-    { id: 'e', label: '按原换行符写回', kind: 'end' },
-  ]}
-  edges={[
-    { from: 'a', to: 'f', label: '找到' },
-    { from: 'a', to: 'b', label: '没有' },
-    { from: 'b', to: 'f', label: '找到' },
-    { from: 'b', to: 'c', label: '没有' },
-    { from: 'c', to: 'f', label: '找到' },
-    { from: 'c', to: 'z', label: '没有', kind: 'bad' },
-    { from: 'f', to: 'e' },
-  ]}
-  caption="每一层都可能命中多处，Alma 都只改第一处。"
-/>
-
-- **不查唯一。** 没有 `replace_all` 时只换第一处（[server.mjs L8998](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。<Infer /> 举个例子：文件里有两处 `return null;`，模型想改第二处，只给了这一行，Alma 会悄悄改掉第一处，并报告成功。
-- **模糊查找按行做。** 依次试：原样、去行尾空白、去掉所有空白、还原 `\n` `\t` `\"` 转义、还原转义后再去空白。命中后，用 `new_string` 的各行替换那一段，每行的行尾空白被去掉，再按文件原来的换行符写回；文件里只要有一处 `\r\n`，就按 CRLF（同上）。
-- **`$` 原样写入。** 替换用 `slice` 和 `split().join()`，不用 `String.replace`（同上）。
-- **换行和编码。** `new_string` 会转成文件的换行符；文件按 UTF-8 读（同上）。
-- **找不到不算出错。** 返回 `replacements: 0`、`changed: false`，附上文件开头 400 个字符，不抛异常（同上）。
-
-`EditHashline` 是另一种编辑方式：按 `Read` 输出里的 `LINE#ID` 标签定位，支持 `replace`、`append`、`prepend`，标签过期就拒绝（[server.mjs L8998](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。只有开了 hashline 模式，`Read` 才输出这些标签（[server.mjs L8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。`Write` 整个覆盖文件，默认自动建上级目录（[server.mjs L9028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
-
-## Bash 怎么跑命令？
-
-参数是 `command`、`description`（必填）、`timeout`（毫秒，最多 600,000）、`run_in_background`（[server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
-
-**长命令会被自动转到后台。** 不给 `timeout` 时，截止时间是 120 秒，但跑满 60 秒就转成后台命令，模型再用 `BashOutput` 等结果；给了 `timeout` 就一直在前台，超时返回 `timedOut: true`（同上）。到时间先发 SIGTERM，5 秒后 SIGKILL；超时的退出码是 124，卡住或中止是 125（[server.mjs L8442](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
-
-**90 秒没输出就杀掉。** 理由写的是「可能在等交互输入」；给了 `timeout` 时不启用（同上）。进程走管道，没有伪终端，stdin 立刻关闭，所以交互程序跑不了（同上）。
-
-**用哪个 shell？** Unix 上用 `$SHELL`（要是认识的 shell），否则 `/bin/bash`，再否则 `/bin/sh`，带 `-l -c` 以登录 shell 运行。Windows 上有 bash 就用 bash，否则 PowerShell，优先 `pwsh` 7（[server.mjs L5028 `Um`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。登录配置卡住的话，之后的命令去掉 `-l`（[server.mjs L8442](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。环境里加了 `CI=1`、`DEBIAN_FRONTEND=noninteractive` 和几个 `ALMA_*` 编号，输出先遮掉密钥（[server.mjs L8441、L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
-
-后台命令返回 `bash_id`，用 `BashOutput` 读，默认等 30,000 毫秒、最多 60,000；用 `KillShell` 停（[server.mjs L9028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。后台缓冲只留最后 200,000 字符（[server.mjs L8446](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。命令还可能被一个内置的 `rtk` 包装改写，但评测时是否启用，调研没有确定（[server.mjs L8384 `kui`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
-
-工具说明让模型用 `Write`、`Edit` 改文件，不要用 `sed` 或 heredoc，这样改动能出现在对话的 diff 里（[server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
-
-## 输出太长，留哪一段？
-
-stdout 和 stderr 各自最多 30,000 字符，超出时留开头 30%、结尾 70%，中间换成一句说明：删了多少字符、多少行，建议用 grep、head、tail 重跑（[server.mjs L8446 `z1e`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
-
-<Keep
-  rows={[
-    { name: 'Alma', head: 0.3, tail: 0.7, note: '每一路 30,000 字符：开头 30%，结尾 70%，中间换成一句说明' },
-  ]}
-  legend={['模型看到的', '换成说明的']}
-  caption="开头和结尾都留，偏重结尾。想看中间，提示让模型换个命令重跑。"
-/>
-
-## 搜索和读文件有什么限制？
-
-`Grep` 调用 PATH 里的 `rg`，包里不带 ripgrep；远程 SSH 工作区退回 `grep`（[server.mjs L8980](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。有个怪处：`head_limit` 被传成 `rg -m`，那是每个文件的匹配上限，不是总条数上限（同上）。`Glob` 默认最多 200 条，上限 2000，不跟随符号链接（[server.mjs L8979](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
-
-`Read` 默认最多 2000 行或 50 KB，先到哪个算哪个；不加行号，除非开了 hashline 模式；截断时提示「用 offset=N 继续」（[server.mjs L8987、L8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
-
-已知问题无从引用：alma-releases 把 bug 报告引到 Discord，没有公开的 issue 可查（[alma-releases](https://github.com/yetone/alma-releases)）。
-
-## 取舍
-
-| 问题 | 它的做法 | 代价 |
+| 类别 | 工具 | 出处 |
 |---|---|---|
-| 多处匹配 | 改第一处，不报错 | 可能悄悄改错位置 |
-| 匹配不上 | 统一换行，再按行模糊找 | 新文字的行尾空白被去掉 |
-| 找不到 | 返回 0 处修改，不抛错 | 模型要自己看出没改成 |
-| 长命令 | 60 秒自动转后台 | 模型要记得用 `BashOutput` 回来取结果 |
-| 交互程序 | 管道，90 秒没输出就杀 | 会提问的程序跑不了 |
-| 输出太长 | 30,000 字符，开头 30%、结尾 70% | 中间要换个命令重跑才看得到 |
-| 版本 | 读的是公开的 0.4.2167 | 评测用的 0.4.212 不公开，可能不同 |
+| 文件 | `Read`、`Write`、`Edit`、`EditHashline` | [server.mjs L8993、L9014、L9028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 搜索 | `Grep`、`Glob` | [server.mjs L8979、L8982](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 命令 | `Bash`、`BashOutput`、`KillShell` | [server.mjs L8506、L9030](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 子任务 | `Task`、`TaskOutput` | [server.mjs L8972、L8978](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 网页 | `WebFetch`、`WebSearch` | [server.mjs L9360、L9464](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 其他 | `Skill`、`SlashCommand`、`ToolSearch`、`AttemptCompletion`、`AskUserQuestion` | [server.mjs L9065、L9143](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
 
-和其他 Agent 的工具放在一起比，见 [编程 Agent 的工具横评](/notes/harness-tools)。
+工具名适配层（tool name adapter）是把其他 Agent 的工具调用改写成 Alma 工具调用的代码。例如 `multiedit` 被改写为多次编辑，`list_dir` 被改写为运行 `ls` 的 `Bash`（[server.mjs L7470、L7478](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。<Infer />这一层可能用于导入其他 Agent 的对话记录，用途在代码中没有说明。另有用户报告，自动选择工具的模式可能让一个对话里没有任何文件工具（[#544](https://github.com/yetone/alma-releases/issues/544)，已关闭）。
+
+## 读文件：默认 2,000 行或 50 KB
+
+`Read` 的 `offset` 从 1 开始计行，`limit` 默认 2,000 行（[server.mjs L8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。分页函数 `Abi` 按行切分，累计超过 51,200 字节就停，先到哪个上限算哪个（[server.mjs L8987](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。没读完时，末尾提示「Use offset=N to continue.」（[server.mjs L8990](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。单行超过 50 KB 时不返回内容，而是提示改用 `Bash` 按字节读取。
+
+输出默认不带行号。只有开启 hashline 模式时，`Read` 才给每行加上 `LINE#ID` 标签，供 `EditHashline` 定位（[server.mjs L8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。图片按图片读取，长边缩到 1,600 像素，大小上限约 320 KB（[server.mjs L8990–8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。非 UTF-8 文件的读写曾有用户提出需求（[#74](https://github.com/yetone/alma-releases/issues/74)，已关闭）。
+
+## 改文件：逐层放宽匹配，只改第一处
+
+`Edit` 的参数是 `file_path`、`old_string`、`new_string` 与 `replace_all`（[server.mjs L8998](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。`old_string` 至少 1 个字符，`new_string` 默认为空，`replace_all` 也接受字符串 `"true"` 与 `"1"`。工具说明要求先用 `Read` 查看文件，但执行时只检查目标是文件（[server.mjs L8979 `DEe`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。同一路径的编辑由 `LEe` 加锁排队，一次只改一个。
+
+<FigAlmaTools />
+
+图中是 `Bash` 的两条路径，见下一节。`Edit` 的匹配分三层，下面的代码是精确命中之后的替换部分。
+
+```js title="lib/server.mjs · Edit.execute · L8998–9013（节选，加了换行）"
+execute:async({file_path:t,old_string:e,new_string:n="",replace_all:r=!1})=>{
+  let i=_h(t);
+  return LEe(i,async()=>{
+    await DEe(i);
+    let s=await BEe(i),
+        o=s.split(e).length-1,
+        a=e,c=!1;
+    if(o===0&&(a=IN(e),o=IN(s).split(a).length-1,c=o>0),o===0){
+      …
+    }
+    let u=c?a:e,
+        d=c?IN(s):s,
+        p=s.includes(`\r\n`)?`\r\n`:`\n`,
+        h=c?IN(n):Sbi(n,p),
+        m=d.indexOf(u),
+        g=d.slice(0,m).split(`\n`).length,
+        y,A=1;
+    r?(y=d.split(u).join(h),A=o,m=h?y.indexOf(h):m)
+     :y=`${d.slice(0,m)}${h}${d.slice(m+u.length)}`,
+    c&&p===`\r\n`&&(y=y.replace(/\n/g,`\r\n`)),
+    await bB(i,y);
+```
+
+这段代码保留原有标识符，只加了换行与缩进，省略号处是按行模糊匹配，模板字符串中的换行写成了 `\n`。`o` 是 `old_string` 出现的次数，为 0 时改用 `IN` 把 CRLF、CR 统一成 LF 再数一次。随后 `m=d.indexOf(u)` 取第一处位置，没有 `replace_all` 时只替换这一处，没有检查 `o` 是否等于 1。替换用 `slice` 拼接或 `split().join()`，所以 `new_string` 中的 `$&` 原样写入。
+
+<Infer />例如文件中有两处 `return null;`，模型想改第二处却只给了这一行，Alma 会改掉第一处并报告成功。
+
+统一换行后仍找不到时，进入按行模糊匹配 `tMa`（[server.mjs L8999–9008](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。它依次尝试五种逐行比较方式：
+
+1. 原样比较；
+2. 去掉行尾空白；
+3. 去掉全部空白；
+4. 还原 `\n`、`\t`、`\"` 等转义；
+5. 还原转义后再去掉全部空白。
+
+模糊命中后，用 `new_string` 的各行替换那一段，每行的行尾空白被删去（[server.mjs L9003–9004](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。文件中只要有一处 `\r\n`，写回时全文按 CRLF。仍找不到时不抛错，返回 `replacements: 0`、`changed: false` 和文件开头 400 个字符（[server.mjs L9000](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+另外两个工具也能改文件。`EditHashline` 按 `Read` 输出的 `LINE#ID` 标签定位，支持 `replace`、`append`、`prepend`，标签过期即拒绝（[server.mjs L9014–9028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。`Write` 覆盖整个文件，默认自动创建上级目录（[server.mjs L9028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+## 执行命令：60 秒未结束即转入后台
+
+`Bash` 的参数是 `command`、必填的 `description`、`timeout` 与 `run_in_background`；`timeout` 以毫秒计，上限 600,000（[server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。工具说明要求改文件用 `Write`、`Edit`，不要用 `sed` 或 heredoc，以便改动出现在对话的 diff 中。命令经 `Ipi` 启动，三路标准流都是管道，stdin 随即关闭（[server.mjs L8442](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。伪终端（PTY）是让程序以为自己连着真实终端的设备，这条路径没有使用。
+
+前台命令按是否给出 `timeout` 分成两条路径。
+
+| | 未给 `timeout` | 给了 `timeout` |
+|---|---|---|
+| 截止时间 | 120,000 ms | 所给的值，最多 600,000 ms |
+| 60 秒仍在运行 | 自动转入后台，返回 `bash_id` | 留在前台 |
+| 到达截止时间 | 转入后台时撤销截止时间 | SIGTERM，5 秒后 SIGKILL，`timedOut: true` |
+
+两个常量是 `uhi=6e4` 与 `e_a=12e4`，调用 `Ipi` 时传入 `autoPromoteMs` 与 `dropTimeoutOnPromote:!0`（[server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。<Infer />按参数名推断，自动转入后台的命令不再有截止时间。转入后台时返回的提示要求模型用 `BashOutput` 等待，并说明命令仍在运行。`Ipi` 中超时的退出码是 124，停滞或中止是 125（[server.mjs L8442–8443](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+`Ipi` 还有一道停滞检查：每 10 秒检查一次，90 秒没有新输出就终止进程，理由写作可能在等交互输入（[server.mjs L8442–8443](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。`Bash` 给了 `timeout` 时传入 `disableStallGuard`，关闭这道检查。<Infer />不给时 60 秒就转入后台，因此在 `Bash` 工具路径上，这道检查几乎不会触发。
+
+Unix 上的 shell 取 `$SHELL`，前提是它属于 bash、zsh、dash 等已知 shell；否则依次找几处 `/bin/bash`，最后用 `/bin/sh`（[server.mjs L5028 `zjr`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。命令以 `-l -c` 在登录 shell 中运行，登录配置卡住时，之后的命令去掉 `-l`。Windows 上找得到 bash 就用 bash，否则用 PowerShell 的 `-Command`（[server.mjs L5028 `Um`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。环境中加入 `CI=1`、`DEBIAN_FRONTEND=noninteractive` 与若干 `ALMA_*` 编号，输出先遮去密钥（[server.mjs L8441、L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+后台命令用 `BashOutput` 读取，默认等到进程结束，等待时间默认 30,000 ms、上限 60,000 ms（[server.mjs L9028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。`KillShell` 停止后台命令。命令执行前还可能被内置的 `rtk` 改写，评测时是否启用未能确认（[server.mjs L8384 `kui`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+公开的 issue 中有几条与命令执行有关，2026-12-10 查询时均已关闭。
+
+- Windows PowerShell 5.1 下中文输出乱码（[#573](https://github.com/yetone/alma-releases/issues/573)）；
+- Unix 上只能继承登录 shell，声明 bash 实际运行 fish（[#319](https://github.com/yetone/alma-releases/issues/319)）；
+- 后台命令结束后没有完成通知，要主动调用 `BashOutput`（[#530](https://github.com/yetone/alma-releases/issues/530)）；
+- 从 Microsoft Store 安装的 pwsh 7 检测不到（[#242](https://github.com/yetone/alma-releases/issues/242)）。
+
+## 输出截断：保留开头 30% 与结尾 70%
+
+前台命令结束后，stdout 与 stderr 分别经过 `z1e` 截断（[server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+```js title="lib/server.mjs · z1e · L8446–8451（加了换行）"
+function z1e(t,e=3e4){
+  if(t.length<=e)return{text:t,elided:0};
+  let n=Math.floor(e*.3),r=e-n,
+      i=t.slice(0,n),
+      s=t.slice(t.length-r),
+      o=t.length-n-r,
+      a=t.slice(n,t.length-r).split(`\n`).length-1,
+      c=`\n\n... [${o} characters (${a} lines) elided from the middle of this output — only the first ${n} and last ${r} characters are shown. Re-run with grep/head/tail/sed, or redirect to a file and Read the part you need, if the middle matters.] ...\n\n`;
+  return{text:`${i}${c}${s}`,elided:o}
+}
+```
+
+这段代码的上限是 30,000 字符，超出时保留开头 9,000 与结尾 21,000 字符。中间换成一句说明，写明删去的字符数与行数，并建议用 grep、head、tail 重跑或重定向到文件。结果中的 `stdoutComplete`、`stderrComplete` 标明是否有删减。两路分别计算，模型最多看到约 60,000 字符的命令输出。
+
+后台命令的缓冲只留最后 200,000 字符，更早的部分被丢弃（[server.mjs L8446 `Hre`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。`BashOutput` 返回时同样经过 `z1e`；缓冲溢出过时，开头再加一句说明，告知之前的输出无法恢复（[server.mjs L9030](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。删去的中间部分不写入文件。
+
+## 搜索：依赖 PATH 中的 rg
+
+`Grep` 调用 PATH 中的 `rg`，包内不带 ripgrep；找不到时报「ripgrep (rg) is not installed or not available in PATH.」（[server.mjs L8980](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。参数包括 `glob`、`type`、`-i`、`-A`、`-B`、`-C`、`multiline` 与 `offset`，`output_mode` 默认 `files_with_matches`（[server.mjs L8979](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。`head_limit` 被传成 `rg -m`，即每个文件的匹配上限，而不是总条数上限。远程 SSH 工作区改用 `grep`。
+
+`Glob` 用内置的 glob 库，包含隐藏文件，不跟随符号链接（[server.mjs L8979](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。结果默认最多 200 条，上限 2,000。
+
+两条相关 issue 已修复：路径指向单个文件时 `Grep` 匹配恒为空（[#873](https://github.com/yetone/alma-releases/issues/873)），以及 Windows 上 PATH 中的 `rg.bat` 导致误报未安装（[#874](https://github.com/yetone/alma-releases/issues/874)）。0.4.2167 中，单文件路径已拆成目录与文件名两部分传给 `rg`（[server.mjs L8980](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+## 其他工具：子任务、网页与 Go 实现
+
+`Task` 启动子任务，`TaskOutput` 读取其结果；`WebFetch`、`WebSearch` 访问网页（[server.mjs L8972、L9464](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。`ToolSearch` 让模型按需查找未加载的工具，`AttemptCompletion` 用于结束任务（[server.mjs L9143](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。另有浏览器、图表与演示文稿类工具，不在本栏范围内。
+
+Alma 还有一个用 Go 写的服务端。使用它时，`Read`、`Edit`、`Grep`、`Bash` 等文件与命令工具交给 Go 执行，设置 `ALMA_GO_NATIVE_TOOLS=0` 可以关闭（[server.mjs L6168、L14033](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。上文描述的是 Node 实现，Go 实现的行为未作考察。
+
+问题反馈有公开渠道。alma-releases 的 README 推荐到 Discord 报告 bug 和提需求，理由是回复最快。但仓库开放了 issue，2026-12-10 查询时有 36 个未关闭的 issue（[alma-releases issues](https://github.com/yetone/alma-releases/issues)）。上文引用的工具相关 issue 都来自这里。
+
+## 设计评价
+
+### 做得好的地方
+
+- **长命令不阻塞对话。** 未给超时的命令 60 秒后转入后台，模型可以先做别的事（[server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **截断兼顾首尾。** 开头 30% 保留命令回显与早期报错，结尾 70% 保留最终结果（[server.mjs L8446](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **截断说明给出补救办法。** 说明写明删去多少，并建议用 grep、head、tail 重跑。
+- **换行符保持一致。** `new_string` 转成文件原有的换行符，模糊命中后按 CRLF 或 LF 写回（[server.mjs L9004–9013](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **替换文字原样写入。** 不用 `String.replace`，`$&` 等不会被展开。
+
+### 代价与风险
+
+- **不检查唯一性。** 多处命中时改第一处并报告成功，可能改错位置（[server.mjs L9011](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **找不到不算失败。** 返回 `changed: false` 而不是错误，模型要自己发现没有改成（[server.mjs L9000](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **模糊命中改写空白。** 新文字每行的行尾空白被删去，<Infer />Markdown 的行尾两空格换行会丢失。
+- **转入后台要模型记得取回。** 结果要靠 `BashOutput`，曾有用户报告没有完成通知（[#530](https://github.com/yetone/alma-releases/issues/530)）。
+- **交互程序无法运行。** stdin 立即关闭，没有伪终端（[server.mjs L8442](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **评测版本不公开。** 评测的 0.4.212 无法获得，上文细节不一定适用。<Src {...EVAL} p="suites/baseten-eval.json" l="526-609" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或说明 | 代码实际 |
+|---|---|---|
+| 是否先读后改 | `Edit` 说明：「Always inspect the file with Read first.」（[server.mjs L8998](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)） | 执行时只用 `DEe` 检查目标是文件，不检查是否读过（[server.mjs L8979](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)） |
+| `Read` 的 `limit` 上限 | 参数约束允许最大 10,000 行（[server.mjs L8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)） | `Abi` 用 `Math.min(n,2e3)` 限制为 2,000 行；说明文字写的也是 2,000（[server.mjs L8987](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)） |
+| 问题反馈渠道 | README 推荐到 Discord 报告 bug（[alma-releases](https://github.com/yetone/alma-releases)） | 仓库开放 issue，2026-12-10 有 36 个未关闭（[issues](https://github.com/yetone/alma-releases/issues)） |
+
+## 未解决的问题
+
+1. **评测版本的工具行为。** 0.4.212 的源码包不公开，无法确认 `Edit` 与 `Bash` 的行为与 0.4.2167 是否一致。<Src {...EVAL} p="suites/baseten-eval.json" l="526-609" />
+2. **评测走的是 Node 还是 Go 实现。** `alma run` 是否启动 Go 服务端，从 `server.mjs` 中无法确定（[server.mjs L6168](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+3. **`rtk` 改写是否启用。** 包内 `resources/rtk` 只有 `.version` 文件，没有可执行程序，评测环境是否另装 `rtk` 未知（[#589](https://github.com/yetone/alma-releases/issues/589)）。

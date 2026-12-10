@@ -1,0 +1,195 @@
+---
+title: "mini-SWE-agent: One Tool, Timeouts and Truncation"
+dek: "mini-SWE-agent gives the model a single bash tool, fixes the command timeout in configuration, and keeps only the first and last 5,000 characters of long output."
+summary: "From the SWE-agent/mini-swe-agent source at commit 04d809c: with a single bash tool, what reads and edits files, runs commands, truncates output and ends the task."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "mini-swe-agent @ 04d809c"
+tags:
+  - Tools
+  - Shell
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigMiniSweAgentTools from '../../components/FigMiniSweAgentTools.astro';
+
+export const MINI = { repo: 'SWE-agent/mini-swe-agent', rev: '04d809ceab9df28f9adaed044884180159172930' };
+
+The subject is mini-SWE-agent 2.4.6 at pinned commit `04d809c`, and the scope is the tools the model can call. <Src {...MINI} p="src/minisweagent/__init__.py" l="11" /> The model has one tool, `bash`, and uses it to read files, edit files, search and end the task. <Src {...MINI} p="src/minisweagent/models/utils/actions_toolcall.py" l="11-27" /> Each command runs in a new child process with a 30-second local default timeout; on timeout the whole process group is killed on POSIX, but only the shell process on Windows. <Src {...MINI} p="src/minisweagent/environments/local.py" l="72-92" /> Output under 10,000 characters is returned as is; longer output is cut to its first and last 5,000 characters, and the middle survives only in the run trajectory. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="112-128" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | Only `bash` is registered, with one parameter, `command`; the task ends when a fixed marker line is printed | 1 tool; exits after 3 format errors in a row | <Src {...MINI} p="src/minisweagent/models/utils/actions_toolcall.py" l="11-27" /> |
+| Reading files | No read tool; the prompt suggests `nl -ba` with `sed -n` | Bounded by the 10,000-character output limit | <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="89-94" /> |
+| Editing files | No edit tool; the prompt teaches heredocs and `sed -i` | No uniqueness, line-ending or encoding checks | <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="57-87" /> |
+| Running commands | One `Popen(shell=True)` child per command, output through pipes | 30 s locally, 60 s in the SWE-bench config; the model cannot change it | <Src {...MINI} p="src/minisweagent/environments/local.py" l="13-16" /> |
+| Output truncation | The observation template cuts by character count, keeping head and tail | Under 10,000 characters as is; otherwise 5,000 at each end | <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="112-128" /> |
+| Search | No search tool and no bundled programs | Whatever `grep`, `find` and so on the environment has | <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="13" /> |
+| Other tools | None found; the `mini` command asks the user to confirm each batch by default | $3 cost limit, no step limit | <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="101-103" /> |
+
+## Tool list: only bash, and a marker line ends the task
+
+The only tool mini-SWE-agent registers for the model is `bash`. It has one required string parameter, `command`, and no timeout, working-directory or background parameter.
+
+```python title="src/minisweagent/models/utils/actions_toolcall.py · BASH_TOOL · 11–27"
+BASH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "bash",
+        "description": "Execute a bash command",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "The bash command to execute",
+                }
+            },
+            "required": ["command"],
+        },
+    },
+}
+```
+
+This code is the whole tool definition the model sees. Every model back end passes just this tool: the LiteLLM back end sends `tools=[BASH_TOOL]`, and the OpenRouter back end does the same. <Src {...MINI} p="src/minisweagent/models/litellm_model.py" l="64-71" /> <Src {...MINI} p="src/minisweagent/models/openrouter_model.py" l="72" /> The README says the special tools SWE-agent once relied on are "not needed at all" with current models. <Src {...MINI} p="README.md" l="38-40" />
+
+A format error (`FormatError`) is the exception raised when a model reply cannot be parsed; its message is sent back to the model as the next message. A reply with no tool call, a tool name other than `bash`, arguments that are not valid JSON, or a missing `command` are all format errors. <Src {...MINI} p="src/minisweagent/models/utils/actions_toolcall.py" l="39-76" /> After 3 format errors in a row, the agent exits with `RepeatedFormatError`. <Src {...MINI} p="src/minisweagent/agents/default.py" l="32-33" /> <Src {...MINI} p="src/minisweagent/agents/default.py" l="100-114" /> When one reply contains several tool calls, they run one after another. <Src {...MINI} p="src/minisweagent/agents/default.py" l="154-157" />
+
+Models without native tool calling can use the text mode. The model writes its command in a code block tagged `mswea_bash_command`, and a regular expression extracts it. <Src {...MINI} p="src/minisweagent/config/mini_textbased.yaml" l="12" /> Text mode requires exactly one such block per reply; more or fewer is a format error. <Src {...MINI} p="src/minisweagent/models/utils/actions_text.py" l="15-27" />
+
+Ending the task is not a tool either. The submission marker (`COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`) is a fixed line of text that the model prints with `echo` to signal completion. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="18-19" /> The environment checks the first line of the output after stripping leading whitespace: if it equals the marker and the return code is 0, the task ends and the remaining lines become the submission. <Src {...MINI} p="src/minisweagent/environments/local.py" l="45-56" /> This is why the SWE-bench config tells the model to run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt`, which submits the patch together with the marker. <Src {...MINI} p="src/minisweagent/config/benchmarks/swebench.yaml" l="101" />
+
+The `mini` command loads `mini.yaml` by default, and `MSWEA_MINI_CONFIG_PATH` swaps in another config. <Src {...MINI} p="src/minisweagent/run/mini.py" l="22" /> The prompts, environment variables and truncation rules below all come from this default config.
+
+## Reading files: no dedicated tool, reads go through the shell
+
+mini-SWE-agent has no read tool; the model reads files with shell commands. The default prompt's example is `nl -ba filename.py | sed -n '10,20p'`, which shows lines 10 to 20 with line numbers. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="89-94" /> The prompt also asks the model to find and read the relevant files first, without prescribing a command. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="13" />
+
+There is no separate read limit; reads are bounded only by the observation template's truncation below. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="112-128" /> For example, reading a 30,000-character file with `cat` shows the model only the first and last 5,000 characters. <Infer lang="en" />The model therefore has to page through large files itself with `sed -n` or `head`.
+
+## Editing files: left to sed and heredocs, with no checks
+
+mini-SWE-agent has no edit tool; shell commands create and change files. The default prompt teaches `cat <<'EOF' > newfile.py` for new files and `sed -i 's/old_string/new_string/g'` for replacements. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="57-87" /> On macOS the prompt switches to asking for `sed -i ''`. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="69-73" />
+
+The checks an edit tool usually performs are here whatever `sed` and the shell happen to do. <Infer lang="en" />By `sed`'s usual behavior, a missing pattern leaves the file unchanged with return code 0, and a pattern that occurs several times is replaced everywhere when `g` is set. Line endings, encodings and special characters such as `$` depend on shell quoting and `sed` escaping rules. The source contains no code that checks file contents before or after a write; the places checked were `environments/` and `agents/default.py`.
+
+<Infer lang="en" />The benefit is that the model uses commands that are common in its training data and needs no new tool format. The cost is that a wrong edit raises no error, and the model can only check its work by running `nl` or `git diff` again.
+
+## Running commands: one process per command, timeout fixed by config
+
+Each command runs in a new child process, and no state carries from one command to the next. The default prompt says: "Directory or environment variable changes are not persistent". <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="39-40" /> If the model runs `cd src` and then `ls`, the `ls` still runs in the original directory; it has to write `cd src && ls`.
+
+<FigMiniSweAgentTools lang="en" />
+
+The top row is the call direction, the bottom row the return direction, and the gold boxes are the submission check and the cut. The local environment runs commands with this function.
+
+```python title="src/minisweagent/environments/local.py · _run · 72–92"
+def _run(command: str, cwd: str, env: dict[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
+    """Like subprocess.run, but kills the whole process group on timeout so no children are orphaned."""
+    process = subprocess.Popen(
+        command,
+        shell=True,
+        text=True,
+        cwd=cwd,
+        env=env,
+        encoding="utf-8",
+        errors="replace",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=os.name == "posix",
+    )
+    try:
+        stdout, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL) if os.name == "posix" else process.kill()
+        stdout, _ = process.communicate()
+        raise subprocess.TimeoutExpired(command, timeout, output=stdout)
+    return subprocess.CompletedProcess(command, process.returncode, stdout=stdout)
+```
+
+This code shows four things. First, stderr is merged into stdout and decoded as UTF-8, with undecodable bytes replaced. Second, `stdin` is not set, so by Python's rules the child inherits the mini process's standard input; no pseudo-terminal is created either. Third, on POSIX the command starts in a new session, and on timeout `os.killpg` sends SIGKILL to the whole process group. Fourth, on Windows only `process.kill()` is called, which stops just the shell process.
+
+The timeout comes from the environment config, and the model cannot change it per call. The local environment's `timeout` defaults to 30 seconds, and the SWE-bench config raises it to 60. <Src {...MINI} p="src/minisweagent/environments/local.py" l="13-16" /> <Src {...MINI} p="src/minisweagent/config/benchmarks/swebench.yaml" l="117" /> On timeout, the partial output is kept, the return code becomes -1, and an `exception_info` string is added. <Src {...MINI} p="src/minisweagent/environments/local.py" l="28-41" /> A test run longer than 30 seconds therefore gives the model the output up to the timeout and -1.
+
+Background processes have no dedicated support. `communicate()` returns only when the pipe closes, <Infer lang="en" />so a background child that keeps stdout open holds the call until the timeout. Windows is worse: a user reports that timeouts leave orphaned children and that calls can hang ([#1000](https://github.com/SWE-agent/mini-swe-agent/issues/1000), open when checked on 2026-12-10). An older version leaked a file descriptor and lost partial output when `os.killpg` raised `ProcessLookupError` ([#893](https://github.com/SWE-agent/mini-swe-agent/issues/893), closed).
+
+The default config sets five environment variables for the child, on top of the mini process's own environment. They are `PAGER=cat`, `MANPAGER=cat`, `LESS=-R`, `PIP_PROGRESS_BAR=off` and `TQDM_DISABLE=1`. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="104-110" /> <Src {...MINI} p="src/minisweagent/environments/local.py" l="29" /> <Infer lang="en" />The first two keep `git log` and `man` out of a pager, and the last two turn off progress bars, which cuts control characters from the output.
+
+The Docker environment is just as stateless. Each command is a separate `docker exec -w <dir> -e K=V <container> bash -lc <command>`, and the interpreter defaults to `bash -lc`. <Src {...MINI} p="src/minisweagent/environments/docker.py" l="101-119" /> <Src {...MINI} p="src/minisweagent/environments/docker.py" l="38" /> `forward_env` copies host environment variables into the container. <Src {...MINI} p="src/minisweagent/environments/docker.py" l="21-25" /> After a timeout in the Docker environment, the command keeps running in the container ([#1069](https://github.com/SWE-agent/mini-swe-agent/issues/1069)), and process groups and containers are left behind ([#1007](https://github.com/SWE-agent/mini-swe-agent/issues/1007)); both were open on 2026-12-10.
+
+The tool is called `bash`, but the local environment does not necessarily run bash. It starts commands with `shell=True`; <Infer lang="en" />by Python's rules that is `/bin/sh` on POSIX and `cmd.exe` on Windows. <Src {...MINI} p="src/minisweagent/environments/local.py" l="74-76" /> The prompt fills in the operating system name and version, so the model can tell which system it is on. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="51-53" />
+
+## Output truncation: the template cuts by characters, 5,000 at each end
+
+Truncation lives in the config's observation template, not in Python code. The observation template (`observation_template`) is the Jinja template that renders a command result into the next message.
+
+```yaml title="src/minisweagent/config/mini.yaml · model.observation_template · 112–128"
+  observation_template: |
+    {%- if output.output | length < 10000 -%}
+    {
+      "returncode": {{ output.returncode }},
+      "output": {{ output.output | tojson }}
+      {%- if output.exception_info %}, "exception_info": {{ output.exception_info | tojson }}{% endif %}
+    }
+    {%- else -%}
+    {
+      "returncode": {{ output.returncode }},
+      "output_head": {{ output.output[:5000] | tojson }},
+      "output_tail": {{ output.output[-5000:] | tojson }},
+      "elided_chars": {{ output.output | length - 10000 }},
+      "warning": "Output too long."
+      {%- if output.exception_info %}, "exception_info": {{ output.exception_info | tojson }}{% endif %}
+    }
+    {%- endif -%}
+```
+
+This code measures length in Python characters, not tokens or bytes. Output under 10,000 characters is returned whole; otherwise the model gets the first 5,000 and last 5,000 characters plus the number of omitted characters, `elided_chars`. A 25,000-character build log, for example, shows the model its beginning, its end and `"elided_chars": 15000`. Because stderr is already merged into stdout, both share this one budget.
+
+The omitted middle is not written to any file the model can read. The full output is kept only in the message's `extra.raw_output` field and saved with the run trajectory. <Src {...MINI} p="src/minisweagent/models/utils/actions_toolcall.py" l="95-104" /> <Src {...MINI} p="src/minisweagent/agents/default.py" l="182-190" /> <Infer lang="en" />When the model needs the middle, it can only rerun the command and narrow the output with `sed -n` or `grep`.
+
+## Search: whatever commands the environment has
+
+mini-SWE-agent has no search tool and bundles no programs such as ripgrep. The model runs whatever `grep`, `find` or `rg` the environment provides through `bash`. The default prompt only asks it to find and read the relevant files first. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="13" /> Search capability therefore varies with the environment: the same task has different commands available in an image with `rg` and in one with only `grep`.
+
+## Other tools: none found; run limits come from config
+
+No tool other than `bash` was found. The places checked were `models/utils/actions_toolcall.py`, `models/utils/actions_text.py` and the request code of each back end under `models/`. <Src {...MINI} p="src/minisweagent/models/litellm_model.py" l="64-71" /> There are no tools for web access, plan tracking or sub-agents.
+
+Run limits are not tools, but they cap how many tool calls happen. The default config sets `step_limit` to 0, meaning unlimited, and `cost_limit` to $3. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="101-103" /> Both are checked before every model request, along with a wall-clock limit that is off by default. <Src {...MINI} p="src/minisweagent/agents/default.py" l="130-147" />
+
+The `mini` command uses the interactive agent by default, in confirm mode (`mode: confirm`). <Src {...MINI} p="src/minisweagent/run/mini.py" l="101" /> <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="103" /> In this mode the user presses Enter to approve each batch of commands before it runs, except commands matching a whitelist regex. <Src {...MINI} p="src/minisweagent/agents/interactive.py" l="162-180" /> On the command line, human confirmation thus takes over part of the checking an edit tool would otherwise do.
+
+## Design assessment
+
+### What works well
+
+- **A tiny tool definition.** The model needs to learn one parameter, and models without tool calling can run in text mode. <Src {...MINI} p="src/minisweagent/models/utils/actions_toolcall.py" l="11-27" /> <Src {...MINI} p="src/minisweagent/config/mini_textbased.yaml" l="12" />
+- **No hidden state between commands.** Each command gets a new process, so commands in a trajectory can be replayed one by one. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="39-40" />
+- **The whole process group dies on timeout on POSIX.** A new session plus `os.killpg` keeps children spawned by a test run from lingering. <Src {...MINI} p="src/minisweagent/environments/local.py" l="84-91" />
+- **Truncation is easy to change.** It lives in a YAML template, so changing the threshold or keeping only the tail needs no code change. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="112-128" />
+- **Full output stays in the trajectory.** Truncation affects only what the model sees; later analysis can still read `raw_output`. <Src {...MINI} p="src/minisweagent/models/utils/actions_toolcall.py" l="95-104" />
+
+### Costs and risks
+
+- **Edits are unchecked.** Uniqueness, missing matches, line endings and encodings go unchecked, and a wrong edit raises no error. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="57-87" />
+- **The timeout cannot be adjusted.** The model cannot ask for more time for a long build, and anything over 30 seconds returns partial output and -1. <Src {...MINI} p="src/minisweagent/environments/local.py" l="13-16" />
+- **Incomplete cleanup on Windows.** A timeout stops only the shell process, and children may survive ([#1000](https://github.com/SWE-agent/mini-swe-agent/issues/1000)). <Src {...MINI} p="src/minisweagent/environments/local.py" l="89" />
+- **Docker commands survive a timeout.** Only the host's `docker exec` client is stopped ([#1069](https://github.com/SWE-agent/mini-swe-agent/issues/1069), [#1007](https://github.com/SWE-agent/mini-swe-agent/issues/1007)). <Src {...MINI} p="src/minisweagent/environments/docker.py" l="113-124" />
+- **The middle of long output is lost.** Past 10,000 characters, the middle reaches no file the model can read. <Src {...MINI} p="src/minisweagent/config/mini.yaml" l="112-128" />
+- **Submission depends on output format.** The marker must be the first line; when other output precedes it, the Docker environment misses it ([#1007](https://github.com/SWE-agent/mini-swe-agent/issues/1007)). <Src {...MINI} p="src/minisweagent/environments/local.py" l="45-56" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or comment | What the code does |
+|---|---|---|
+| Process cleanup on timeout | `_run` docstring: "kills the whole process group on timeout so no children are orphaned" <Src {...MINI} p="src/minisweagent/environments/local.py" l="73" /> | On non-POSIX systems it calls `process.kill()`, which stops only the shell process <Src {...MINI} p="src/minisweagent/environments/local.py" l="89" /> |
+| How the local environment runs commands | `environments/README.md`: "`local.py` - Execute code with `subprocess.run`" <Src {...MINI} p="src/minisweagent/environments/README.md" l="3" /> | `_run` uses `subprocess.Popen` and `communicate()` <Src {...MINI} p="src/minisweagent/environments/local.py" l="74-92" /> |
+
+## Open questions
+
+1. **What inherited stdin does to interactive commands.** `_run` does not set `stdin`, so the child inherits the mini process's standard input. <Src {...MINI} p="src/minisweagent/environments/local.py" l="74-85" /> Whether a command waiting for input reads from the terminal in confirm mode or waits until the timeout is not documented in `environments/` or `agents/interactive.py`, and no test covers it.
+2. **What happens when the model provider stalls mid-stream.** A user reports that the agent hangs when a tool-call stream stalls partway ([#874](https://github.com/SWE-agent/mini-swe-agent/issues/874), open on 2026-12-10). The OpenRouter back end sets a 60-second timeout on its HTTP request, <Src {...MINI} p="src/minisweagent/models/openrouter_model.py" l="78" /> but the LiteLLM back end's `litellm.completion` call passes no timeout. <Src {...MINI} p="src/minisweagent/models/litellm_model.py" l="64-71" />

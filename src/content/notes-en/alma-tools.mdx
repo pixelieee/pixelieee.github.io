@@ -1,0 +1,200 @@
+---
+title: "Alma: Edit Matching, Backgrounded Commands and Output Truncation"
+dek: "Alma's Edit relaxes its matching in stages but never requires uniqueness, so with several hits it changes the first; commands without a timeout move to the background after 60 seconds, and long output keeps 30% head and 70% tail."
+summary: "Alma is closed source. From its public 0.4.2167 server build: which tools Alma has, how Edit matches text, how Bash moves long commands to the background, and how output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "alma-releases v0.4.2167 · lib/server.mjs from alma-server-0.4.2167-linux-x64"
+tags:
+  - Tools
+  - File editing
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigAlmaTools from '../../components/FigAlmaTools.astro';
+
+export const EVAL = { repo: 'frontier-harness-eval/eval', rev: '84a29789534af5b316df642be279c23c84caa2e4' };
+
+Alma is a desktop and server agent application by yetone whose source is not public; the subject is `lib/server.mjs` from the server package in [alma-releases v0.4.2167](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167), downloaded on 2026-12-10. The leaderboard evaluated 0.4.212 from a private source tarball, and the two were not compared. <Src {...EVAL} p="suites/baseten-eval.json" l="526-609" /> `Edit` tries exact, line-ending-normalized and line-by-line fuzzy matching in turn, and with several hits it replaces the first without an error ([server.mjs L8998–9013](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). A `Bash` command given no `timeout` moves to the background after 60 seconds ([server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). stdout and stderr are each capped at 30,000 characters, keeping the first 30% and the last 70% ([server.mjs L8446](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | Tool names and parameters follow Claude Code, plus `EditHashline` and others | An adapter layer maps other agents' tool names onto Alma's | [server.mjs L7448–7478](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Reading files | `Read` pages by 1-based line numbers, without line numbers in the output | 2,000 lines or 51,200 bytes by default | [server.mjs L8987–8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Editing files | Exact → normalized line endings → line fuzzy; a hit changes only the first place | No match returns 0 replacements and the first 400 characters | [server.mjs L8998–9013](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Running commands | Login shell with pipes, stdin closed at once; no timeout means backgrounding at 60 s | 120,000 ms default deadline, 600,000 ms cap | [server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Output truncation | stdout and stderr each keep 30% head and 70% tail | 30,000 characters per stream; 200,000-character background buffer | [server.mjs L8446](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Search | `Grep` calls `rg` from PATH; `Glob` uses a bundled glob library | `Glob` 200 results by default, 2,000 max | [server.mjs L8979–8980](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Other tools | Sub-tasks, web, skills, tool search; a Go server can take over file and command tools | `ALMA_GO_NATIVE_TOOLS=0` turns the Go implementation off | [server.mjs L6168](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+
+## Tool list: Claude Code's names and parameters
+
+Alma publishes only installers and server packages in [alma-releases](https://github.com/yetone/alma-releases). The server package's `lib/server.mjs` is a minified Node program of 14,806 lines; line numbers below refer to this file, with code identifiers added to make them searchable. The package was unpacked and read, not run.
+
+Most registered tool names match Claude Code's, and so do their parameter names.
+
+| Group | Tools | Source |
+|---|---|---|
+| Files | `Read`, `Write`, `Edit`, `EditHashline` | [server.mjs L8993, L9014, L9028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Search | `Grep`, `Glob` | [server.mjs L8979, L8982](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Commands | `Bash`, `BashOutput`, `KillShell` | [server.mjs L8506, L9030](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Sub-tasks | `Task`, `TaskOutput` | [server.mjs L8972, L8978](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Web | `WebFetch`, `WebSearch` | [server.mjs L9360, L9464](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Other | `Skill`, `SlashCommand`, `ToolSearch`, `AttemptCompletion`, `AskUserQuestion` | [server.mjs L9065, L9143](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+
+A tool name adapter is code that rewrites another agent's tool calls into Alma tool calls. For example, `multiedit` becomes several edits and `list_dir` becomes a `Bash` call running `ls` ([server.mjs L7470, L7478](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). <Infer lang="en" />The layer may serve to import other agents' conversations; the code does not say. A user also reported that the automatic tool-selection mode could leave a thread with no file tools at all ([#544](https://github.com/yetone/alma-releases/issues/544), closed).
+
+## Reading files: 2,000 lines or 50 KB by default
+
+`Read` counts `offset` from line 1, and `limit` defaults to 2,000 lines ([server.mjs L8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). The paging function `Abi` splits by line and stops once the total passes 51,200 bytes, whichever limit comes first ([server.mjs L8987](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). When the file is not finished, the output ends with "Use offset=N to continue." ([server.mjs L8990](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). A single line over 50 KB returns no content, only a hint to read it by byte range through `Bash`.
+
+Output carries no line numbers by default. Only in hashline mode does `Read` tag each line with `LINE#ID` for `EditHashline` to target ([server.mjs L8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Images are read as images, scaled to 1,600 pixels on the long side with a cap of about 320 KB ([server.mjs L8990–8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). A user once requested proper reading and writing of non-UTF-8 files ([#74](https://github.com/yetone/alma-releases/issues/74), closed).
+
+## Editing files: staged relaxed matching, and only the first hit changes
+
+`Edit` takes `file_path`, `old_string`, `new_string` and `replace_all` ([server.mjs L8998](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). `old_string` needs at least 1 character, `new_string` defaults to empty, and `replace_all` also accepts the strings `"true"` and `"1"`. The description asks the model to inspect the file with `Read` first, but execution only checks that the target is a file ([server.mjs L8979 `DEe`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Edits to one path are serialized by the lock `LEe`.
+
+<FigAlmaTools lang="en" />
+
+The figure shows the two `Bash` paths covered in the next section. `Edit` matches in three stages, and the code below is the replacement after a hit.
+
+```js title="lib/server.mjs · Edit.execute · L8998–9013 (excerpt, line breaks added)"
+execute:async({file_path:t,old_string:e,new_string:n="",replace_all:r=!1})=>{
+  let i=_h(t);
+  return LEe(i,async()=>{
+    await DEe(i);
+    let s=await BEe(i),
+        o=s.split(e).length-1,
+        a=e,c=!1;
+    if(o===0&&(a=IN(e),o=IN(s).split(a).length-1,c=o>0),o===0){
+      …
+    }
+    let u=c?a:e,
+        d=c?IN(s):s,
+        p=s.includes(`\r\n`)?`\r\n`:`\n`,
+        h=c?IN(n):Sbi(n,p),
+        m=d.indexOf(u),
+        g=d.slice(0,m).split(`\n`).length,
+        y,A=1;
+    r?(y=d.split(u).join(h),A=o,m=h?y.indexOf(h):m)
+     :y=`${d.slice(0,m)}${h}${d.slice(m+u.length)}`,
+    c&&p===`\r\n`&&(y=y.replace(/\n/g,`\r\n`)),
+    await bB(i,y);
+```
+
+This code keeps the original identifiers and only adds line breaks and indentation; the ellipsis stands for the line fuzzy matching, and newlines inside template literals are written as `\n`. `o` counts occurrences of `old_string`; when it is 0, `IN` normalizes CRLF and CR to LF and the count is taken again. Then `m=d.indexOf(u)` takes the first position, and without `replace_all` only that one is replaced, with no check that `o` equals 1. Replacement uses `slice` concatenation or `split().join()`, so `$&` in `new_string` is written as is.
+
+<Infer lang="en" />If a file has two `return null;` lines and the model means the second but gives only that line, Alma changes the first and reports success.
+
+When normalized line endings still find nothing, line fuzzy matching `tMa` takes over ([server.mjs L8999–9008](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). It tries five line comparisons in turn:
+
+1. as is;
+2. with trailing whitespace removed;
+3. with all whitespace removed;
+4. with escapes such as `\n`, `\t` and `\"` unescaped;
+5. unescaped and with all whitespace removed.
+
+On a fuzzy hit, the block is replaced with the lines of `new_string`, each stripped of trailing whitespace ([server.mjs L9003–9004](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). If the file contains any `\r\n`, the whole file is written back with CRLF. With still no match, nothing is thrown; the result is `replacements: 0`, `changed: false` and the first 400 characters of the file ([server.mjs L9000](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+Two other tools also change files. `EditHashline` targets lines by the `LINE#ID` tags from `Read`, supports `replace`, `append` and `prepend`, and rejects stale tags ([server.mjs L9014–9028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). `Write` overwrites a whole file and creates parent directories by default ([server.mjs L9028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+## Running commands: still running at 60 seconds means background
+
+`Bash` takes `command`, a required `description`, `timeout` and `run_in_background`; `timeout` is in milliseconds with a 600,000 cap ([server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Its description tells the model to change files with `Write` and `Edit` rather than `sed` or heredocs, so changes show up in the thread's diff. Commands start in `Ipi` with pipes for all three streams, and stdin is closed at once ([server.mjs L8442](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). A pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal, and this path uses none.
+
+Foreground commands take one of two paths depending on whether `timeout` is given.
+
+| | No `timeout` | `timeout` given |
+|---|---|---|
+| Deadline | 120,000 ms | the value given, at most 600,000 ms |
+| Still running at 60 s | moved to the background, returns `bash_id` | stays in the foreground |
+| Deadline reached | deadline dropped when backgrounded | SIGTERM, SIGKILL 5 s later, `timedOut: true` |
+
+The two constants are `uhi=6e4` and `e_a=12e4`, and `Ipi` is called with `autoPromoteMs` and `dropTimeoutOnPromote:!0` ([server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). <Infer lang="en" />Going by the option name, an auto-backgrounded command has no deadline left. The notice returned on backgrounding tells the model the command is still running and to wait with `BashOutput`. In `Ipi`, a timeout exits with code 124 and a stall or abort with 125 ([server.mjs L8442–8443](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+`Ipi` also has a stall guard: every 10 seconds it checks, and after 90 seconds without new output it kills the process, citing a likely wait for interactive input ([server.mjs L8442–8443](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). When `Bash` is given a `timeout`, it passes `disableStallGuard` and turns the guard off. <Infer lang="en" />Without one, the command is backgrounded at 60 seconds, so on the `Bash` tool path the guard should almost never fire.
+
+On Unix the shell is `$SHELL` if it is a known shell such as bash, zsh or dash; otherwise several `/bin/bash` locations are tried, then `/bin/sh` ([server.mjs L5028 `zjr`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Commands run in a login shell with `-l -c`, and if the login profile hangs, later commands drop `-l`. On Windows, bash is used if found, otherwise PowerShell with `-Command` ([server.mjs L5028 `Um`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). The environment gets `CI=1`, `DEBIAN_FRONTEND=noninteractive` and several `ALMA_*` ids, and output is redacted for secrets ([server.mjs L8441, L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+Background commands are read with `BashOutput`, which by default waits for the process to finish, for 30,000 ms by default and 60,000 ms at most ([server.mjs L9028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). `KillShell` stops a background command. Commands may also be rewritten by a built-in `rtk` wrapper before running; whether it was active in the evaluation could not be confirmed ([server.mjs L8384 `kui`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+Several public issues concern command execution, all closed when checked on 2026-12-10.
+
+- Chinese output was garbled under Windows PowerShell 5.1 ([#573](https://github.com/yetone/alma-releases/issues/573));
+- on Unix the tool could only inherit the login shell, so a declared bash actually ran fish ([#319](https://github.com/yetone/alma-releases/issues/319));
+- background commands gave no completion notice, so the model had to call `BashOutput` ([#530](https://github.com/yetone/alma-releases/issues/530));
+- pwsh 7 installed from the Microsoft Store was not detected ([#242](https://github.com/yetone/alma-releases/issues/242)).
+
+## Output truncation: 30% head and 70% tail
+
+When a foreground command finishes, stdout and stderr each pass through `z1e` ([server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+```js title="lib/server.mjs · z1e · L8446–8451 (line breaks added)"
+function z1e(t,e=3e4){
+  if(t.length<=e)return{text:t,elided:0};
+  let n=Math.floor(e*.3),r=e-n,
+      i=t.slice(0,n),
+      s=t.slice(t.length-r),
+      o=t.length-n-r,
+      a=t.slice(n,t.length-r).split(`\n`).length-1,
+      c=`\n\n... [${o} characters (${a} lines) elided from the middle of this output — only the first ${n} and last ${r} characters are shown. Re-run with grep/head/tail/sed, or redirect to a file and Read the part you need, if the middle matters.] ...\n\n`;
+  return{text:`${i}${c}${s}`,elided:o}
+}
+```
+
+This code caps each stream at 30,000 characters and, when over, keeps the first 9,000 and the last 21,000. The middle becomes one notice giving the characters and lines removed and suggesting a rerun with grep, head or tail, or a redirect to a file. The result's `stdoutComplete` and `stderrComplete` say whether anything was removed. The streams are budgeted separately, so the model sees at most about 60,000 characters of command output.
+
+Background buffers keep only the last 200,000 characters and drop anything earlier ([server.mjs L8446 `Hre`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). `BashOutput` also passes its output through `z1e`; if the buffer has overflowed, a notice at the start says the earlier output cannot be recovered ([server.mjs L9030](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). The removed middle is not written to any file.
+
+## Search: rg from PATH
+
+`Grep` calls `rg` from PATH and ships no ripgrep; without it the error is "ripgrep (rg) is not installed or not available in PATH." ([server.mjs L8980](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Parameters include `glob`, `type`, `-i`, `-A`, `-B`, `-C`, `multiline` and `offset`, and `output_mode` defaults to `files_with_matches` ([server.mjs L8979](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). `head_limit` is passed as `rg -m`, which limits matches per file rather than in total. Remote SSH workspaces fall back to `grep`.
+
+`Glob` uses a bundled glob library, includes hidden files and does not follow symbolic links ([server.mjs L8979](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). It returns at most 200 results by default and 2,000 at most.
+
+Two related issues have been fixed: `Grep` returned no matches when the path pointed to a single file ([#873](https://github.com/yetone/alma-releases/issues/873)), and an `rg.bat` on the Windows PATH was misreported as ripgrep missing ([#874](https://github.com/yetone/alma-releases/issues/874)). In 0.4.2167, a single-file path is split into directory and file name before it reaches `rg` ([server.mjs L8980](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+## Other tools: sub-tasks, the web and a Go implementation
+
+`Task` starts a sub-task and `TaskOutput` reads its result; `WebFetch` and `WebSearch` reach the web ([server.mjs L8972, L9464](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). `ToolSearch` lets the model find tools that are not loaded, and `AttemptCompletion` ends a task ([server.mjs L9143](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Browser, chart and slide tools also exist and are outside the scope of this column.
+
+Alma also has a server written in Go. With it, file and command tools such as `Read`, `Edit`, `Grep` and `Bash` are handed to Go, unless `ALMA_GO_NATIVE_TOOLS=0` is set ([server.mjs L6168, L14033](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Everything above describes the Node implementation; the Go implementation was not examined.
+
+Bug reports have a public channel. The alma-releases README sends bug reports and feature requests to Discord, where replies are quickest. The repository nonetheless has issues enabled, with 36 open issues when checked on 2026-12-10 ([alma-releases issues](https://github.com/yetone/alma-releases/issues)), and every tool issue cited here comes from it.
+
+## Design assessment
+
+### What works well
+
+- **Long commands do not block the conversation.** A command with no timeout is backgrounded at 60 seconds, so the model can do other work ([server.mjs L8506](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **Truncation keeps both ends.** The first 30% keeps the command echo and early errors, and the last 70% keeps the final result ([server.mjs L8446](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **The truncation notice says how to recover.** It gives the amount removed and suggests rerunning with grep, head or tail.
+- **Line endings stay consistent.** `new_string` is converted to the file's line endings, and fuzzy hits are written back as CRLF or LF ([server.mjs L9004–9013](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **Replacement text is literal.** `String.replace` is avoided, so `$&` and the like are not expanded.
+
+### Costs and risks
+
+- **No uniqueness check.** With several hits the first changes and success is reported, so the wrong place can be edited ([server.mjs L9011](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **A miss is not a failure.** The result is `changed: false` rather than an error, and the model has to notice that nothing changed ([server.mjs L9000](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **Fuzzy hits rewrite whitespace.** Trailing whitespace is stripped from every line of the new text; <Infer lang="en" />Markdown's two-space line breaks are lost.
+- **Backgrounded commands must be collected.** Results need `BashOutput`, and a user reported that no completion notice arrived ([#530](https://github.com/yetone/alma-releases/issues/530)).
+- **Interactive programs cannot run.** stdin is closed at once and there is no PTY ([server.mjs L8442](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **The evaluated version is not public.** 0.4.212 cannot be obtained, so the details above may not apply to it. <Src {...EVAL} p="suites/baseten-eval.json" l="526-609" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or description | What the code does |
+|---|---|---|
+| Read before editing | `Edit` description: "Always inspect the file with Read first." ([server.mjs L8998](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) | Execution only checks with `DEe` that the target is a file, not whether it was read ([server.mjs L8979](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) |
+| `Read`'s `limit` cap | The parameter schema allows up to 10,000 lines ([server.mjs L8991](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) | `Abi` clamps with `Math.min(n,2e3)` to 2,000 lines, which the description text also states ([server.mjs L8987](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) |
+| Where to report bugs | The README sends bug reports to Discord ([alma-releases](https://github.com/yetone/alma-releases)) | The repository has issues enabled, with 36 open on 2026-12-10 ([issues](https://github.com/yetone/alma-releases/issues)) |
+
+## Open questions
+
+1. **How the evaluated version's tools behave.** The 0.4.212 source tarball is private, so whether its `Edit` and `Bash` match 0.4.2167 cannot be confirmed. <Src {...EVAL} p="suites/baseten-eval.json" l="526-609" />
+2. **Whether the evaluation ran the Node or the Go tools.** Whether `alma run` starts the Go server cannot be determined from `server.mjs` ([server.mjs L6168](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+3. **Whether the `rtk` rewrite was active.** The package's `resources/rtk` holds only a `.version` file and no executable, so whether the evaluation environment had `rtk` installed is unknown ([#589](https://github.com/yetone/alma-releases/issues/589)).

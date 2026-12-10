@@ -1,0 +1,218 @@
+---
+title: "Maka: Edit Matching, Background Commands and Output Truncation"
+dek: "Maka's Edit allows three relaxed matching strategies, but each must hit exactly one place; command output keeps only its tail, and the cut part is not saved."
+summary: "From the M4n5ter/maka-agent source at commit b2b1b27: which tools Maka gives the model, how Edit keeps relaxed matches unique, how Bash separates foreground and background commands, and how output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "maka-agent @ b2b1b27"
+tags:
+  - Tools
+  - File editing
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigMakaTools from '../../components/FigMakaTools.astro';
+
+export const MAKA = { repo: 'M4n5ter/maka-agent', rev: 'b2b1b279e93d33776497def10e522665c05f0c66' };
+export const EVAL = { repo: 'frontier-harness-eval/eval', rev: '84a29789534af5b316df642be279c23c84caa2e4' };
+
+The subject is Maka's source in M4n5ter/maka-agent at pinned commit `b2b1b27`, and the scope is the built-in tools the model can call; the npm package the leaderboard runs, `maka-agent@0.2.2-dev.92.20261019`, was not compared with that commit line by line. <Src {...EVAL} p="suites/baseten-eval.json" l="317-338" /> `Edit` tries an exact match first, then three relaxed strategies in turn, and each strategy must hit exactly one place or the edit fails. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="107-135" /> Foreground `Bash` commands default to 120,000 ms with a 10-minute cap; background commands have no default limit and a 24-hour cap, and only they can use a pseudo-terminal. <Src {...MAKA} p="packages/runtime/src/shell-run-contract.ts" l="16-24" /> Foreground stdout and stderr each keep their last 2,000 lines or 50 KB, and the cut part is not written to any file. <Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="12-19" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | The product catalog lists core tools under Claude Code's names; browser and multi-agent tools load on demand | 32 tool names in the core catalog | <Src {...MAKA} p="packages/core/src/tool-catalog.ts" l="79-114" /> |
+| Reading files | `Read` reads by line offset and returns raw text without line numbers | Without `offset` and `limit` the whole file comes back, with no default cap | <Src {...MAKA} p="packages/runtime/src/filesystem-worker/operations.ts" l="100-130" /> |
+| Editing files | `Edit`: exact match plus three relaxations, each requiring uniqueness; `apply_patch` as well | Relaxing needs ≥ 5 trimmed characters and a file ≤ 1,000,000 characters and ≤ 50,000 lines | <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="53-139" /> |
+| Running commands | `Bash`: pipes in the foreground, an optional PTY in the background, bounded by the session sandbox | Foreground 120,000 ms default, 600,000 ms cap; background 24 h cap; 64 live runs, 8 PTYs | <Src {...MAKA} p="packages/runtime/src/shell-run-contract.ts" l="16-26" /> |
+| Output truncation | Secrets redacted, then stdout and stderr each keep their tail; nothing spills to disk | 2,000 lines or 50 KB each | <Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="548-551" /> |
+| Search | Dedicated `Glob` and `Grep`; `Grep` calls the system `rg` | `Glob` 200 files; `Grep` 50 per file, 200 total, 120 s | <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="505-573" /> |
+| Other tools | `ArchiveRead` restores archived old results; web, question and sub-agent tools are in the catalog | Old results over about 2,048 tokens can be archived | <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="54" /> |
+
+## Tool list: Claude Code's names, trimmed to what the executor supports
+
+Under the comment "Core file / shell", Maka's product catalog lists 11 file and command tools, followed by the product's other always-on tools, for 32 tool names in all. <Src {...MAKA} p="packages/core/src/tool-catalog.ts" l="79-114" /> Among them, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `WebFetch` and `AskUserQuestion` share their names with Claude Code's tools. Maka is an open-source local desktop assistant, and the repository is published under Apache-2.0 ([M4n5ter/maka-agent](https://github.com/M4n5ter/maka-agent), checked 2026-12-10).
+
+| Category | Tools |
+|---|---|
+| Files | `Read`, `ArchiveRead`, `Write`, `Edit`, `apply_patch`, `FormatJson` |
+| Search | `Glob`, `Grep` |
+| Commands | `Bash`, `WriteStdin`, `StopBackgroundTask` |
+| Web | `WebFetch`, `WebSearch` |
+| Sub-agents and tasks | `ExploreAgent`, `ScheduledTask`, five `Goal*` tools, four `task_*` tools |
+| Other | `AskUserQuestion`, `request_sandbox_boundary`, `Skill`, `SkillSearch`, two `memory_*` tools, two settings tools |
+
+Beyond the catalog there are several deferred tool groups (surfaces). A surface is a set of tools loaded on demand: the browser, `computer_use` and `rive` surfaces exist only on desktop, while the `agent` surface (such as `agent_spawn` and `agent_list`) exists on every host. <Src {...MAKA} p="packages/core/src/tool-catalog.ts" l="137-196" />
+
+Which tools the runtime actually registers depends on what the executor can do. `apply_patch` is added only when the executor supports patches, and `StopBackgroundTask` and `WriteStdin` only when background tasks and PTY controls are provided. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="296-300" /> <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="393" /> `Edit` can be removed with `includeEdit: false`. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="575" /> The runtime host wires background tasks, PTY controls and image snapshots into these tools. <Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="386-394" />
+
+The leaderboard runs tasks with `maka run ... --yolo`. <Src {...EVAL} p="suites/baseten-eval.json" l="317-338" /> `--yolo` sets the permission mode to `bypass` and the execution boundary to `bypass`. <Src {...MAKA} p="packages/cli/src/run-command-core.ts" l="320-328" /> <Infer lang="en" />The CLI depends on `@maka/runtime-host`, so it presumably assembles tools through the same layer as the desktop app. <Src {...MAKA} p="packages/cli/package.json" l="20-28" />
+
+## Reading files: no cap on whole-file reads, and no line numbers
+
+`Read` takes the file parameters `path`, `offset` and `limit`, where `offset` is a zero-based line number. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="177-202" /> A second parameter set holds only `ref`, for reading runtime resources such as the output of a background command. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="203-207" /> The two sets are mutually exclusive, and a request that gives both a file path and a resource ref is rejected.
+
+Without `offset` and `limit`, `Read` returns the whole file, with no default line or byte cap. <Src {...MAKA} p="packages/runtime/src/filesystem-worker/operations.ts" l="123-124" /> With them, it splits on `\n` and returns a slice, without line numbers. <Src {...MAKA} p="packages/runtime/src/filesystem-worker/operations.ts" l="125-129" /> Files are read as UTF-8. <Infer lang="en" />Without line numbers, the model will not copy line-number prefixes into `old_string`; the cost is that a 2 MB log enters the context whole until the archiving described below replaces it.
+
+Images are handled separately. Supported image formats are read as images and stored as snapshots, and the model receives an image reference rather than base64 text. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="372-383" />
+
+## Editing files: three relaxed matches, each required to be unique
+
+`Edit` takes `path`, `old_string` and `new_string`; there is no `replace_all`. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="418-431" /> Its description says that when an exact match fails, limited whitespace, indentation and escaping drift is tolerated, but only when the match is unambiguous. The logic lives in `computeEditedSource`, which first counts exact occurrences: exactly one is replaced, more than one is an error. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="76-84" /> An empty `old_string`, or one identical to `new_string`, is rejected outright. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="69-74" />
+
+<FigMakaTools lang="en" />
+
+The gold boxes are the pre-relaxation checks and the uniqueness check. After an exact match fails, the three relaxed strategies are tried in turn.
+
+```ts title="packages/runtime/src/edit-replace.ts · computeEditedSource · 107–135"
+  // Fuzzy strategies, increasing tolerance. Each returns FULL-span candidates
+  // structurally equivalent to old_string; the loop below requires exactly one.
+  const strategies: Array<[EditMatchStrategy, (content: string, find: string) => string[]]> = [
+    ['line-trimmed', lineTrimmedSpans],
+    ['whitespace', whitespaceNormalizedSpans],
+    ['escape', escapeNormalizedSpans],
+  ];
+
+  for (const [name, finder] of strategies) {
+    const spans = dedupeInContent(source, finder(source, oldString));
+    if (spans.length === 0) continue;
+    if (spans.length > 1) {
+      throw new Error(
+        `old_string matched ${spans.length} different ${name} candidates in ${where}; provide more exact context to disambiguate`,
+      );
+    }
+    const span = spans[0];
+    if (source.indexOf(span) !== source.lastIndexOf(span)) {
+      throw new Error(
+        `old_string matched a ${name} span that occurs more than once in ${where}; provide more exact context to disambiguate`,
+      );
+    }
+    if (isDisproportionate(span, oldString)) {
+      throw new Error(
+        `Refusing ${name} match in ${where}: the matched span is much larger than old_string. Re-read the file and pass the exact text to replace.`,
+      );
+    }
+    return finish(source, span, newString, name);
+  }
+```
+
+This code applies three checks to each strategy. First, after de-duplication there must be exactly one candidate span. Second, that span may occur only once in the file. Third, the span must not be much larger than `old_string`. Only when all three pass is the text replaced; the loop moves to the next strategy only when the current one finds no candidate, and an ambiguous result is an error that stops the search.
+
+The three strategies work as follows. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="182-269" />
+
+1. `line-trimmed` compares line by line after trimming each line, for wrong indentation;
+2. `whitespace` collapses runs of whitespace into one space before comparing, and a single-line `old_string` is compared only with single lines;
+3. `escape` unescapes `\n`, `\t`, quotes, backslashes, `\$` and similar before comparing, for a model that wrote a newline as a literal `\n`.
+
+Three checks come before any relaxation, and failing any of them leaves only the exact match. An `old_string` under 5 characters after trimming, a file containing a NUL byte, or a file over 1,000,000 characters or 50,000 lines all produce an error. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="88-105" /> The span check rejects a hit whose line count reaches the larger of `old_string`'s line count plus 3 or twice that count, or a multi-line hit whose length exceeds the larger of the original plus 500 characters or four times it. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="271-277" /> The header comment says the strategies are adapted from opencode's `edit.ts`, and that similarity-scored strategies were deliberately left out to keep edits from landing in the wrong place. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="21-28" />
+
+The replacement itself is literal. It uses slice-and-join rather than `String.replace`, so `$&` and `$1` in `new_string` are written as is. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="156-157" /> The relaxed strategies only locate the span and never re-indent `new_string`. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="12-15" /> The edit result reports the strategy that matched, `matchedVia`, the start and end lines, and a unified diff. <Src {...MAKA} p="packages/runtime/src/filesystem-executor.ts" l="321-347" />
+
+Line endings get no special handling. `edit-replace.ts` has no CRLF conversion, and files are read and written as UTF-8. <Src {...MAKA} p="packages/runtime/src/workspace-executor.ts" l="258-277" /> <Infer lang="en" />`line-trimmed` calls `trim()` before comparing, which removes a trailing `\r`, so an LF `old_string` against a CRLF file is hit by the first relaxed strategy. `new_string` is then inserted as is, with LF, and the file ends up with mixed line endings.
+
+Two other tools also change files. `Write` writes a whole file from `path` and `content` and returns a diff. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="394-417" /> `apply_patch` is an OpenAI provider tool, a tool whose definition is supplied by the provider, and its text input is parsed as a Codex V4A patch. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="302-323" /> `FormatJson` rewrites a JSON file in place with two-space indentation. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="462-504" />
+
+## Running commands: pipes in the foreground, a PTY only in the background
+
+`Bash` takes `command`, `timeout_ms`, `run_in_background` and `pty`, plus `required_boundary` for requesting sandbox authority. <Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="197-250" /> Validation enforces two rules: a foreground `timeout_ms` may not exceed 600,000, and `pty=true` requires `run_in_background=true`. <Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="207-227" />
+
+| | Foreground | Background |
+|---|---|---|
+| Default timeout | 120,000 ms | none |
+| Maximum | 600,000 ms (10 minutes) | 24 hours |
+| I/O | pipes | a PTY when `pty=true` |
+
+The values in the table come from one set of constants. <Src {...MAKA} p="packages/runtime/src/shell-run-contract.ts" l="16-26" />
+
+```ts title="packages/runtime/src/shell-run-contract.ts · constants · 16–26"
+export const DEFAULT_BASH_TIMEOUT_MS = 120_000;
+export const MAX_FOREGROUND_BASH_TIMEOUT_MS = 10 * 60 * 1_000;
+export const MAX_WRITE_STDIN_INPUT_BYTES = 64 * 1024;
+export const MAX_WRITE_STDIN_ACTIONS = 64;
+export const MIN_PTY_COLS = 2;
+export const MAX_PTY_COLS = 240;
+export const MIN_PTY_ROWS = 1;
+export const MAX_PTY_ROWS = 100;
+export const MAX_SHELL_RUN_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_MAX_LIVE_SHELL_RUNS = 64;
+export const DEFAULT_MAX_LIVE_PTY_RUNS = 8;
+```
+
+This code gives every limit on command execution. One `WriteStdin` call writes at most 64 KiB and 64 actions; a PTY is at most 240 columns by 100 rows; at most 64 commands run at once, of which at most 8 are PTYs.
+
+A pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal. Maka allows it only for background commands, implements it with `node-pty`, and sets `TERM=xterm-256color` and `COLORTERM=truecolor`. <Src {...MAKA} p="packages/runtime/package.json" l="149" /> <Src {...MAKA} p="packages/runtime/src/pty-process-driver.ts" l="30" /> A background command returns a `maka://runtime/background-tasks/...` ref. <Src {...MAKA} p="packages/runtime/src/shell-run-contract.ts" l="31" /> The model reads its output with `Read`, writes to it with `WriteStdin`, and stops it with `StopBackgroundTask`. <Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="234-236" /> No pager variables such as `PAGER` appear in the runtime sources.
+
+On POSIX systems commands run under `/bin/sh`, not bash. <Src {...MAKA} p="packages/runtime/src/shell-detect.ts" l="33-35" /> On Windows Maka looks for `pwsh.exe`, then Windows PowerShell 5.1, then `cmd.exe`. <Src {...MAKA} p="packages/runtime/src/shell-detect.ts" l="36-48" /> PowerShell's `-Command` collapses a native command's exit code to 0 or 1, so Maka appends code that re-raises `$LASTEXITCODE`. <Src {...MAKA} p="packages/runtime/src/shell-detect.ts" l="82-99" /> <Infer lang="en" />On distributions where `/bin/sh` is not bash, bash syntax such as `[[ ... ]]` and `source` may fail.
+
+Commands run inside the session's sandbox boundary by default. The model can declare extra file or network authority for a command with `required_boundary`, whose description says "Do not infer it from command text". <Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="238-247" /> Without command-run management (`shellRuns`), Maka falls back to a simpler `Bash` that takes only `command`, `timeout_ms` and `required_boundary`. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="269-296" /> The simpler variant has the same 120,000 ms default and 600,000 ms cap. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="596-626" /> When a managed profile requires a sandbox that the machine cannot enforce, the simpler variant refuses to run rather than falling back to no sandbox. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="627-642" />
+
+## Output truncation: only the tail survives, and nothing spills to disk
+
+When a foreground command finishes, its result is first redacted for secrets, then stdout and stderr are truncated separately.
+
+```ts title="packages/runtime/src/shell-tools.ts · shapeTerminalResult · 543–551"
+export function shapeTerminalResult(input: {
+  cwd: string;
+  command: string;
+  result: ForegroundBashResult | BoundedShellResult;
+}): TerminalToolResult {
+  const stdout = redactSecrets(input.result.stdout);
+  const stderr = redactSecrets(input.result.stderr);
+  const stdoutView = truncateToolOutput(stdout, { direction: 'tail' });
+  const stderrView = truncateToolOutput(stderr, { direction: 'tail' });
+```
+
+This code sets `direction: 'tail'` for both streams, which keeps the end. The truncation function's default budget is 2,000 lines or 50 KB, whichever comes first. <Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="45-46" /> A source comment gives the reason for keeping the tail: in shell logs the failing summary is usually last. <Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="27-31" /> The two streams are budgeted separately, so the model sees at most about 100 KB of command output.
+
+The cut part is not saved. The module comment says it owns no spill file, and the truncation marker only tells the model how to recover. <Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="12-19" /> The recovery hint reads "If the command is safe to re-run, redirect its output to a file", and adds that the model should not rerun a command whose side effects would repeat. <Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="53-56" /> If a database migration prints 5,000 lines, for example, the model sees only the last 2,000, and the first 3,000 cannot be recovered.
+
+Background commands and old results go elsewhere. A background command's output stays in a runtime resource, which the model reads with `Read` and the ref. <Src {...MAKA} p="packages/runtime/src/shell-run-contract.ts" l="31" /> Older tool results in the conversation whose estimated size exceeds 2,048 tokens can be replaced with archive placeholders. <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="24" /> <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="54" />
+
+## Search: dedicated Glob and Grep, bring your own rg
+
+`Glob` lists files matching a pattern, at most 200 of them. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="505-536" /> It calls `glob` from Node.js's `fs/promises`, collects results in walk order, and stops at 200. <Src {...MAKA} p="packages/runtime/src/workspace-executor.ts" l="321-329" /> The tool description says matching is case-insensitive, but the call passes no case option; see "Where documentation and implementation disagree".
+
+`Grep` searches file contents with a regex and takes `pattern` plus optional `path` and `glob`. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="538-573" /> It returns at most 50 matches per file and 200 in total, with a 120-second timeout. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="73-76" /> Locally it runs `rg -n --no-heading --max-count=50` with a 5 MB output buffer, and returns no matches when `rg` exits with 1. <Src {...MAKA} p="packages/runtime/src/workspace-executor.ts" l="331-347" />
+
+ripgrep is not installed with Maka. The sandboxed filesystem worker looks for `rg` on `PATH` and in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`. <Src {...MAKA} p="packages/runtime/src/filesystem-worker/launch-spec.ts" l="222-233" /> In the Windows sandbox preview, `Grep` is unavailable because the container cannot start further child processes; the comment says only `Glob` and `Read` remain. <Src {...MAKA} p="packages/runtime/src/filesystem-worker/operations.ts" l="279-301" />
+
+## Other tools: archive reads, web and sub-agents are in the catalog
+
+`ArchiveRead` restores old tool results that were replaced with placeholders, working with the archiving described above. <Src {...MAKA} p="packages/core/src/tool-catalog.ts" l="84" /> The catalog's always-on tools also include `WebFetch`, `WebSearch`, `AskUserQuestion`, `ExploreAgent`, and tools for tasks, goals and memory. <Src {...MAKA} p="packages/core/src/tool-catalog.ts" l="93-114" /> `request_sandbox_boundary` lets the model ask the user to widen the sandbox, the counterpart of `Bash`'s `required_boundary` parameter. <Src {...MAKA} p="packages/core/src/tool-catalog.ts" l="95" />
+
+Multi-agent and browser tools are not in the initial list; they belong to deferred surfaces. The `agent` surface includes `agent_spawn`, `agent_list`, `agent_output` and others and can load on any host, while the browser and `computer_use` surfaces exist only on desktop. <Src {...MAKA} p="packages/core/src/tool-catalog.ts" l="137-196" /> How these surfaces load and run is outside the scope of this column.
+
+## Design assessment
+
+### What works well
+
+- **Relaxed matching does not guess.** Each strategy requires a unique candidate that occurs once with a reasonable span, or it fails. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="115-135" />
+- **Relaxation has a threshold.** A short `old_string`, an oversized file or a file that looks binary allows only an exact match. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="88-105" />
+- **Replacement text is written verbatim.** `String.replace` is avoided, so `$&` and the like are not expanded, and the result names the strategy and lines that matched. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="143-158" />
+- **Foreground and background are separate.** Programs that need a terminal or later input run in a background PTY, then take input through `WriteStdin` and give output through `Read`. <Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="221-236" />
+- **The recovery hint respects side effects.** The truncation marker suggests rerunning only when that is safe. <Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="53-56" />
+- **Secrets are redacted before truncation.** stdout, stderr and the command text all pass through `redactSecrets`. <Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="548-555" />
+
+### Costs and risks
+
+- **No `replace_all`.** Changing the same text in several places takes one edit per place, each with longer context. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="427-431" />
+- **CRLF files can end up with mixed line endings.** The edit path ignores line endings, <Infer lang="en" />so an LF `new_string` is inserted into a CRLF file as is. <Src {...MAKA} p="packages/runtime/src/edit-replace.ts" l="182-219" />
+- **The head of foreground output is lost.** Only the tail is kept and nothing spills to a file, so a configuration error at the start of a build is cut. <Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="12-19" />
+- **Whole-file reads are uncapped.** A large file enters the context whole and relies on archiving after the fact. <Src {...MAKA} p="packages/runtime/src/filesystem-worker/operations.ts" l="123-124" />
+- **`/bin/sh` does not match model habits.** <Infer lang="en" />Bash syntax that models often write fails under a `/bin/sh` such as dash. <Src {...MAKA} p="packages/runtime/src/shell-detect.ts" l="33-35" />
+- **No public issue tracker.** The repository has issues disabled, so no public bug reports could be cited when checked on 2026-12-10 ([M4n5ter/maka-agent](https://github.com/M4n5ter/maka-agent)).
+
+## Where documentation and implementation disagree
+
+| Topic | Description | What the code does |
+|---|---|---|
+| Whether `Glob` is case-sensitive | Tool description: "Find files matching a glob pattern (case-insensitive, capped at 200, sorted by walk order)" <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="506-509" /> | Calls `nodeGlob(input.pattern, { cwd: input.cwd })` with no case option <Src {...MAKA} p="packages/runtime/src/workspace-executor.ts" l="321-329" /> <Src {...MAKA} p="packages/runtime/src/filesystem-worker/operations.ts" l="271-277" /> |
+
+## Open questions
+
+1. **Which models get `apply_patch` and which get `Edit`.** `apply_patch` is added according to `executor.applyPatch`, and `Edit` is removed according to `includeEdit`. <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="393" /> <Src {...MAKA} p="packages/runtime/src/builtin-tools.ts" l="575" /> How these values follow the model or provider is not visible in `builtin-tools.ts` or `execution-composition.ts`.
+2. **How `Glob` actually treats case.** The code sets no case option, so the result depends on the platform defaults of Node.js's `fs.glob`, and the repository has no test for it.
+3. **How the evaluated build differs from the pin.** The npm package `0.2.2-dev.92.20261019` contains the same tool names and `edit-replace.js`, but it was not compared with `b2b1b27` line by line. <Src {...EVAL} p="suites/baseten-eval.json" l="317-338" />

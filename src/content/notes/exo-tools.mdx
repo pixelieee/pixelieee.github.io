@@ -1,10 +1,11 @@
 ---
-title: "Exo 不给模型读写文件的工具，缺了怎么办？"
-titleEn: "Exo Gives the Model No File Tools. What Does It Do When It Needs One?"
-dek: "Exo 内置的只有一个 shell，外加一套让模型在运行中给自己装工具的工具。"
-summary: "顺着 Exo 的源码，讲它的 practical 配置给模型哪些工具、没有编辑工具时文件怎么改、shell 怎么跑、长结果为什么只留开头，以及模型怎样在运行中给自己装新工具。"
-summaryEn: "Exo ships one shell tool and no file tools, plus tools that let the model write and install its own tools at run time. This covers its default tools, how files get edited, how the shell runs, why long results keep only the head, and how self-installed tools work, from the source."
+title: "Exo：单一 shell、自装工具与结果截断"
+titleEn: "Exo: One Shell Tool, Self-Installed Tools and Result Truncation"
+dek: "Exo 内置的文件入口只有一个没有超时的 shell，缺少的工具由模型自己编写安装，长结果只给开头 4,000 字符的预览。"
+summary: "依据 exoharness/exo 固定提交 42add20 的源码，说明排行榜所用示例 Agent 在 practical 配置下有哪些工具、shell 怎样运行命令、模型怎样给自己安装工具，以及工具结果怎样截断。"
+summaryEn: "From the exoharness/exo source at commit 42add20: which tools the leaderboard's example agent has under the practical profile, how the shell runs commands, how the model installs its own tools, and how tool results are truncated."
 date: "2026-12-10"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "exo @ 42add20（HEAD，2026-12-09；评测用的是 8253183）"
@@ -14,130 +15,174 @@ tags:
 ---
 import Src from '../../components/Src.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
-import Keep from '../../components/fig/Keep.astro';
+import FigExoTools from '../../components/FigExoTools.astro';
 
 export const EXO = { repo: 'exoharness/exo', rev: '42add20fd1ce3c4ea0155a78d8dc684b6bcea26e' };
 export const EVAL = { repo: 'frontier-harness-eval/eval', rev: '84a29789534af5b316df642be279c23c84caa2e4' };
 
-**先说结论：** 两条路。日常的读、写、改、搜都交给唯一的 `shell` 工具，用 `cat`、`sed`、heredoc 这些命令完成（<Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="16-43" />）。真缺一个工具时，模型可以自己用 TypeScript 写一个，用 `manage_tool` 装上（<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="147-150" />），之后每一轮都会加载它（<Src {...EXO} p="examples/self-improving-agent/harness.ts" l="42-55" />）。
+研究对象是 Exo 在 exoharness/exo 固定提交 `42add20`（2026-12-09 的默认分支最新提交）上的源码，范围是排行榜所用示例 Agent 在 `practical` 配置下的工具；评测构建 `8253183` 未与之逐一核对。<Src {...EVAL} p="suites/baseten-eval.json" l="713-795" /> 内置工具只有 `shell`、`inspect_tools` 与 `manage_tool`，读、写、改和搜索文件都通过 `shell` 完成。<Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="16-43" /> `shell` 以 `/bin/bash -lc` 运行命令，没有超时参数，执行路径中也未见超时。<Src {...EXO} p="crates/executor/src/shell_tool.rs" l="33-55" /> 每个工具结果都整份存为产物，序列化后超过 8,000 字符时，模型只拿到前 4,000 字符的预览和产物引用。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="156-182" />
 
-这篇按下面的顺序讲：
+## 全景
 
-- 本文读的是哪个提交；
-- 默认给模型哪些工具；
-- 没有编辑工具，文件怎么改，模型怎么给自己装工具；
-- `shell` 怎么跑命令，结果太长留哪一段；
-- 已知问题，最后是取舍。
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 工具清单 | 内置 3 个工具，配置另注册定时、快照、记忆、Skill、网页等库工具 | 默认配置为 `practical`；库工具 20 个 | <Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="16-43" /> |
+| 读文件 | 没有读文件工具，经 `shell` 读取 | 受 8,000 字符的内联上限约束 | <Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="26-31" /> |
+| 改文件 | 没有编辑工具；模型可用 `manage_tool` 安装自写的 TypeScript 工具 | 安装后下一轮生效 | <Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="143-150" /> |
+| 执行命令 | `<shell_program> -lc <command>`，stdin 立即关闭，读到管道关闭为止 | 默认 `/bin/bash`；无超时 | <Src {...EXO} p="crates/executor/src/shell_tool.rs" l="9-55" /> |
+| 输出截断 | 结果整份存为产物；JSON 过长时只给开头预览 | 内联上限 8,000 字符；预览 4,000 字符 | <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" /> |
+| 搜索 | 没有搜索工具，也不附带程序 | 使用沙箱中已安装的命令 | <Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="26-31" /> |
+| 其他工具 | 定时任务、沙箱快照、记忆、待办、Skill、网页与自我重建 | `rebuild_and_restart_exo` 可重建并重启 Exo | <Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="25-38" /> |
 
-## 本文读的是哪个提交？
+## 工具清单：内置三个，其余由配置注册
 
-Exo 是一个开源的 Agent 运行时，自称是托管 Agent API 的替代品（<Src {...EXO} p="README.md" l="19-25" />）。它由 Rust 写的运行时（`crates/`）和 TypeScript 写的 harness 库组成。
+Exo 由 Rust 写的运行时和 TypeScript 写的 harness 库组成，自称托管 Agent API 的开源替代品。<Src {...EXO} p="README.md" l="19-25" /> 排行榜安装名为 `825318306c0e-chatargs` 的构建，运行示例 Agent `self-improving-agent`，设置 `EXO_PROFILE=practical`，沙箱用 `local_process`。<Src {...EVAL} p="suites/baseten-eval.json" l="713-795" /> 未设置 `EXO_PROFILE` 时，默认配置同样是 `practical`。<Src {...EXO} p="examples/self-improving-agent/profiles/index.ts" l="10-18" />
 
-排行榜装的是名为 `825318306c0e-chatargs` 的构建，跑 `examples/self-improving-agent` 这个示例 Agent，配置是 `EXO_PROFILE=practical`，环境用 `local_process`（<Src {...EVAL} p="suites/baseten-eval.json" l="713-795" />）。这个构建对应的提交是 `825318306c0ed220e9e90c0346cd64ec984a0b92`（2026-10-23）。
+`practical` 配置的内置工具只有三个：`shell`、`inspect_tools` 与 `manage_tool`。<Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="16-24" /> <Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="41-43" /> 打开 `enableAgentToolCreation` 时再加 `install_agent_tool` 与 `uninstall_agent_tool`；文档称这是兼容旧版的路径，默认关闭。<Src {...EXO} p="exoharness/docs/tools.md" l="21-24" /> 内置工具名的类型定义只有这五个，其中没有读文件、写文件或搜索工具。<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="26-31" />
 
-**本文固定在另一个提交上：** 2026-12-09 时默认分支的最新提交 `42add20`。下文所有源码链接都指向它，而不是评测用的 `8253183`。两者之间的差别，调研没有逐一核对。
-
-## 默认给模型哪些工具？
-
-`practical` 是不设 `EXO_PROFILE` 时的默认配置（<Src {...EXO} p="examples/self-improving-agent/profiles/index.ts" l="10-18" />）。它内置的工具只有三个：`shell`、`inspect_tools`、`manage_tool`；打开「允许 Agent 自建工具」时再加 `install_agent_tool` 和 `uninstall_agent_tool`（<Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="16-43" />、<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="26-31" />）。
-
-另外它注册了一批库里的工具（<Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="25-38" />）：
+`practical` 还注册了 20 个库工具，分属八类。<Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="25-38" />
 
 | 类别 | 工具 | 出处 |
 |---|---|---|
-| 定时任务 | `schedule_sandbox_task`、`list_scheduled_tasks` 等 4 个 | <Src {...EXO} p="examples/self-improving-agent/tools/scheduler-tools.ts" l="44" /> |
+| 定时任务 | `schedule_sandbox_task`、`list_scheduled_tasks`、`delete_scheduled_task`、`cancel_scheduled_task` | <Src {...EXO} p="examples/self-improving-agent/tools/scheduler-tools.ts" l="44" /> |
 | 回看对话 | `list_conversation_events` | <Src {...EXO} p="examples/self-improving-agent/tools/introspection-tools.ts" l="9" /> |
-| 沙箱快照 | `snapshot_sandbox`、`rewind_sandbox` 等 4 个 | <Src {...EXO} p="examples/self-improving-agent/tools/sandbox-tools.ts" l="43-83" /> |
+| 沙箱快照 | `get_sandbox_status`、`list_sandbox_snapshots`、`snapshot_sandbox`、`rewind_sandbox` | <Src {...EXO} p="examples/self-improving-agent/tools/sandbox-tools.ts" l="43-83" /> |
 | 记忆 | `remember`、`forget` | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="91" /> |
 | 待办 | `todowrite` | <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="81" /> |
-| Skill | `install_skill`、`use_skill` 等 5 个 | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="218" /> |
-| 网络 | `web_search`、`web_fetch` | <Src {...EXO} p="examples/self-improving-agent/tools/web-tools.ts" l="600" /> |
+| Skill | `install_skill`、`list_skills`、`use_skill`、`read_skill_file`、`uninstall_skill` | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="218" /> |
+| 网页 | `web_search`、`web_fetch` | <Src {...EXO} p="examples/self-improving-agent/tools/web-tools.ts" l="600" /> |
 | 自我重建 | `rebuild_and_restart_exo` | <Src {...EXO} p="examples/self-improving-agent/tools/guardian-tools.ts" l="51" /> |
 
-没有读文件、写文件、改文件或搜索的工具。`inspect_tools` 看的是工具，不是文件（<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="121-123" />）。
+除此之外，每一轮还会加载 Agent 配置中列出的工具模块，以及 Agent 自己安装的工具。<Src {...EXO} p="examples/self-improving-agent/harness.ts" l="42-55" /> 因此模型在第 10 轮看到的工具，可能比第 1 轮多出它中途安装的几个。
 
-## 没有编辑工具，文件怎么改？
+## 读文件：没有专用工具，经 shell 读取
 
-用 shell 命令改：heredoc、`sed`，或者写个脚本。所以「原文是否唯一」「换行符怎么保留」「`$` 会不会被展开」这些问题，答案取决于模型用的是哪个命令，Exo 本身不管。
+Exo 没有读文件工具，模型通过 `shell` 运行 `cat`、`sed -n` 等命令读取。<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="26-31" /> 示例 Agent 的身份提示词要求先读后讲、先读后改，并以 `file_path:line_number` 的形式引用代码。<Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="19" /> 这条要求只写在提示词中，<Infer />源码中未见检查模型是否读过文件的代码。
 
-身份提示词要求模型改文件前先读，引用时写 `file_path:line_number`（<Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="19" />）。<Infer /> 这条规则只能靠模型自觉遵守，没有工具去检查它是不是真读过。
+读取量没有单独的上限，受下文结果截断的约束。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="167-181" /> 由于截断按 JSON 序列化后的长度计算，换行符会被转义成两个字符。<Infer />一个 3,000 行、每行 5 个字符的文件约 18,000 字符，序列化后超出 8,000 的上限，模型只能看到开头约 4,000 字符。
 
-## 模型怎么给自己装工具？
+## 改文件：没有编辑工具，缺了由模型自己安装
 
-这是 Exo 的「自我改进」设计。`manage_tool` 把模型写的 TypeScript 工具装到 `/workspace/exo/.exo/tool-sources/<name>` 下（<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="147-150" />）。harness 每一轮都会加载 Agent 配置里的工具模块和 Agent 自己装的工具（<Src {...EXO} p="examples/self-improving-agent/harness.ts" l="42-55" />）。
+Exo 没有编辑工具，文件由 shell 命令修改，例如 heredoc、`sed` 或脚本。原文是否唯一、换行符是否保留、`$` 是否被展开，都取决于模型选用的命令，harness 本身不做检查。源码中未见文件编辑相关的代码，检查过的位置是 `exoharness/typescript/harness/` 与 `crates/executor/src/`。
 
-<Flow
-  label="模型给自己加一个编辑工具"
-  maxWidth={520}
-  nodes={[
-    { id: 'a', label: '发现缺一个工具', sub: '比如精确替换' },
-    { id: 'b', label: '用 TypeScript 写出来' },
-    { id: 'c', label: 'manage_tool 安装', sub: '放进 tool-sources/', kind: 'key' },
-    { id: 'd', label: '下一轮 harness 加载' },
-    { id: 'e', label: '模型直接调用新工具', kind: 'end' },
-  ]}
-  edges={[
-    { from: 'a', to: 'b' }, { from: 'b', to: 'c' },
-    { from: 'c', to: 'd' }, { from: 'd', to: 'e' },
-  ]}
-  caption="编辑工具不是内置的，但模型可以在运行中自己补上。"
-/>
+缺少的工具可以由模型在运行中编写并安装。`manage_tool` 安装一个带清单的 TypeScript 工具，来源可以是工作区中的目录，也可以是固定到某个提交的 Git 仓库。<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="143-150" /> 工具说明要求模型先用 `shell` 把源码写到 `/workspace/exo/.exo/tool-sources/<name>`，再把相对路径传给 `manage_tool`。文档说明安装是覆盖式的，安装成功后下一轮生效。<Src {...EXO} p="exoharness/docs/tools.md" l="83-92" /> 例如模型可以写一个精确替换工具，装好后在下一轮直接调用。
 
-<Infer /> 所以 Exo 的立场是：内置的工具越少越好，缺什么让模型自己补。代价是补上的工具由模型自己写，前面那些检查做不做、做得对不对，全看它写得怎么样。
+自装工具的运行位置与 `shell` 不同。文档写明，这些模块作为受信任代码在 harness 进程中运行，不受工具能力沙箱的限制。<Src {...EXO} p="exoharness/docs/tools.md" l="16-19" /> 会话沙箱只约束经 `shell` 或沙箱进程接口运行的命令，不约束加载了工具模块的 harness 进程。<Src {...EXO} p="exoharness/docs/tools.md" l="117-120" /> <Infer />因此模型自写的编辑工具，可以读写沙箱之外 harness 进程能访问的文件。
 
-更进一步，`rebuild_and_restart_exo` 让 Agent 重新构建并重启 Exo 本身（<Src {...EXO} p="examples/self-improving-agent/tools/guardian-tools.ts" l="51" />）。
+## 执行命令：每次一个登录 shell，没有超时
 
-## shell 怎么跑命令？
+`shell` 工具只有一个参数 `command`，说明只有一句「Run a shell command using /bin/bash.」。<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="84-100" /> 会话配置中有 `shell_program` 时才注册这个工具，其默认值是 `/bin/bash`。<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="56-61" /> <Src {...EXO} p="crates/executor/src/executor_types.rs" l="134" /> TypeScript 一侧只负责转发，实际执行在 Rust 一侧。
 
-工具 `shell` 只有一个参数 `command`，没有超时参数；说明就一句「用某个程序跑 shell 命令」（<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="84-100" />、<Src {...EXO} p="crates/executor/src/executor_types.rs" l="377-379" />）。会话设了 `shell_program` 才有这个工具（<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="56-61" />），默认是 `/bin/bash`（<Src {...EXO} p="crates/executor/src/executor_types.rs" l="134" />）。
+```rust title="crates/executor/src/shell_tool.rs · execute_shell_tool · 33–55"
+pub async fn execute_shell_tool(
+    conversation: &dyn ConversationHandle,
+    agent_config: &AgentConfig,
+    config: &ConversationConfig,
+    request: &ToolRequest,
+) -> Result<ToolResult> {
+    let args =
+        serde_json::from_value::<ShellToolArguments>(Value::Object(request.arguments.clone()))?;
+    let program = config
+        .shell_program
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("shell tool is not enabled for this conversation"))?;
+    let sandbox_id = ensure_shell_sandbox(conversation, agent_config, config).await?;
+    let process = conversation
+        .run_in_sandbox(RunInSandboxRequest {
+            id: sandbox_id,
+            command: vec![program, "-lc".to_string(), args.command],
+            env: Default::default(),
+            cwd: None,
+        })
+        .await?;
+    read_shell_process(process).await
+}
+```
 
-每次调用都跑 `<shell_program> -lc <command>`，在会话沙箱的默认目录里，不加额外的环境变量（<Src {...EXO} p="crates/executor/src/shell_tool.rs" l="33-55" />）。stdin 马上关掉，stdout 和 stderr 读到结束，按 UTF-8 宽松解码，返回 `stdout`、`stderr`、`exit_code` 三项（<Src {...EXO} p="crates/executor/src/shell_tool.rs" l="9-31" />）。
+这段代码说明三点。第一，每次调用都以 `-lc` 启动一个新的登录 shell，`cwd` 为空，即使用沙箱的默认工作目录。第二，`env` 为空，不额外设置 `PAGER` 等环境变量。第三，代码中没有超时参数，也没有计时器。因此模型先运行 `cd src`，下一次调用仍从默认目录开始；文件改动则保留在会话沙箱中。
 
-翻成白话：
+<FigExoTools />
 
-- **走管道，没有伪终端。** 伪终端（PTY）是让程序以为自己运行在真的终端窗口里。没有它，又关了 stdin，会提问的程序没法回答。
-- **每次都是新的登录 shell。** `-l` 表示登录 shell。每次调用都重新起一个，上一次 `cd` 过的目录不会保留。
-- **没有超时。** `shell_tool.rs` 里找不到超时逻辑，命令不结束，调用就一直等。<Infer /> 一个放到后台、却还占着 stdout 的子进程，也会让调用一直挂着，因为它要读到管道关闭为止。
-- **不设分页器变量。** <Infer /> 没有 `PAGER=cat`，`git log` 这类命令会不会停在分页器上，要看沙箱里的默认设置。
+图中上排是调用方向，下排是返回方向，金色框是没有超时的等待与结果截断。读取进程输出的函数先关闭标准输入，再同时读取 stdout、stderr 直到结束，并等待退出码。<Src {...EXO} p="crates/executor/src/shell_tool.rs" l="9-31" /> 两路输出按 UTF-8 宽松解码，返回 `stdout`、`stderr` 与 `exit_code` 三项。伪终端（PTY）是让程序以为自己连着真实终端的设备；这条路径使用管道，没有伪终端。<Infer />需要输入的程序会立即读到文件结尾，而在后台运行、仍占用标准输出的子进程，会让这次调用一直等下去。
 
-排行榜用的 `local_process` 直接在主机上起进程，进程有自己的进程组，带 `kill_on_drop`，输入输出都走管道（<Src {...EXO} p="crates/exoharness/src/sandbox/native.rs" l="849-860" />、<Src {...EXO} p="crates/exoharness/src/sandbox/native.rs" l="973-991" />）。其他几种沙箱用容器（同一文件）。调研只看了 Unix 这条路径。
+排行榜使用的 `local_process` 沙箱直接在主机上启动进程。<Src {...EXO} p="crates/exoharness/src/sandbox/native.rs" l="973-991" /> 进程设置了 `kill_on_drop`，在 Unix 上放入独立的进程组，三路标准流都是管道。<Src {...EXO} p="crates/exoharness/src/sandbox/native.rs" l="1740-1753" /> 其他沙箱提供方运行容器，定义在同一文件中；Windows 上的执行路径未作考察。
 
-## 结果太长，留哪一段？
+## 输出截断：只给开头预览，全文存为产物
 
-`shell` 本身先把全部输出收进内存，没有上限（<Src {...EXO} p="crates/executor/src/shell_tool.rs" l="9-31" />）。之后，每个工具的结果都要经过 `compactToolResult`（<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="126-181" />）：
+`shell` 先把全部输出收进内存，没有大小上限。<Src {...EXO} p="crates/executor/src/shell_tool.rs" l="15-21" /> 之后每个工具的结果，不论来源，都经过 `compactToolResult` 处理。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="126-138" />
 
-- 完整结果存成一个产物 `tool-results/<tool>/<call id>/result.json`；shell 的结果另存 `stdout.txt` 和 `stderr.txt`（<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="184-222" />）。
-- 结果的 JSON 不超过 8,000 字符，就原样给模型；超过了，`value` 置空，只给前 4,000 字符的预览，末尾标 `...[truncated]`，再附上产物的引用（<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" />、<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="168-181" />）。
+```ts title="exoharness/typescript/harness/tools.ts · compactToolResult · 156–182"
+async function compactToolResult(
+  context: TurnContext,
+  args: CompactToolResultArgs,
+): Promise<ToolResult> {
+  const fullResultArtifact = await writeToolResultArtifact(
+    context,
+    args,
+    "result.json",
+    `${JSON.stringify(args.result, null, 2)}\n`,
+    "application/json",
+  );
+  const serialized = stringifyToolResult(args.result);
+  const shellArtifacts = await writeShellOutputArtifacts(context, args);
+  const value =
+    serialized.length <= TOOL_RESULT_INLINE_LIMIT_CHARS ? args.result : null;
+  return {
+    ok: resultOk(args.result),
+    toolName: args.toolName,
+    toolCallId: args.toolCallId,
+    source: args.source,
+    resultArtifact: fullResultArtifact,
+    artifacts: [fullResultArtifact, ...shellArtifacts],
+    truncated: serialized.length > TOOL_RESULT_INLINE_LIMIT_CHARS,
+    preview: previewText(serialized),
+    value,
+  };
+}
+```
 
-<Keep
-  rows={[
-    { name: 'Exo', head: 1, tail: 0, note: '超过 8,000 字符：只给前 4,000 字符的预览，完整结果存成产物' },
-  ]}
-  caption="留开头、丢结尾，和多数 Agent 正好相反。"
-/>
+这段代码对每次调用都写入产物 `result.json`，shell 的结果另写 `stdout.txt` 与 `stderr.txt`。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="184-222" /> 长度按缩进 2 格的 JSON 计算：不超过 8,000 字符时 `value` 是原结果，超过时 `value` 为空。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" /> 预览取序列化文本的前 4,000 字符，过长时末尾加 `...[truncated]`。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="248-252" />
 
-<Infer /> 编译失败时，报错通常在最后。按这个规则，模型在预览里只看到构建开头的日志。注意这里截的是整个结果的 JSON，所以 stdout 和 stderr 挤在同一份 4,000 字符里。模型能不能从沙箱里打开那些产物文件，调研没有核实。
+这一规则保留开头、丢弃结尾。<Infer />编译失败时报错通常在末尾，而 shell 结果的 JSON 中 `stdout` 排在 `stderr` 之前，所以长构建日志的预览里可能看不到 stderr。`responses.ts` 把工具消息转换成请求格式时，内容是整个结果对象经 `JSON.stringify` 后的文本。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="735-741" /> <Infer />因此短结果在 `value` 与 `preview` 中各出现一次，长结果只剩预览和产物引用。
 
-## 已知问题有哪些？
+完整内容保存在产物中，但模型能否从沙箱内读取这些产物，源码中未见说明。产物路径形如 `tool-results/<tool>/<call id>/result.json`，由 `writeArtifactText` 写入当前轮次的产物存储。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="210-222" />
 
-Exo 的 issue 是开着的，但没搜到专门针对 shell、超时或截断的。最接近的两个：
+## 搜索：使用沙箱中已有的命令
 
-- adapter runner 启动时缓存了 Agent 配置，`exo agent update` 要重启才生效（[#44](https://github.com/exoharness/exo/issues/44)）。
-- 关于换执行器时，哪些自我更新能力能带过去的文档（[#339](https://github.com/exoharness/exo/issues/339)）。
+Exo 没有搜索工具，也不随包附带 ripgrep 等程序。<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="26-31" /> 模型通过 `shell` 运行沙箱中已安装的 `grep`、`find` 或 `rg`。`inspect_tools` 名字中有「inspect」，但它检查的是当前可用或已安装的工具，不是文件。<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="114-141" /> 因此搜索能力取决于沙箱镜像；排行榜的 `local_process` 直接使用主机上的命令。
 
-**排行榜给 Exo 打了一个补丁。** 补丁让历史里的工具调用参数「按产生时的样子」回放，而不是再包一层（<Src {...EVAL} p="suites/baseten-eval.json" l="725-765" />）。被替换的那行代码在 `42add20` 里还在：`JSON.stringify(isRecord(part.arguments) ? part.arguments : {})`（<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="931-937" />）。按补丁里的注释，底层把参数存成 `{type, value}`，直接 `JSON.stringify` 会把这层包装原样发回给模型。<Infer /> 也就是说，模型在后面几轮看到的是自己之前的调用参数被包了一层，和它真正写的不一样；不打补丁的 Exo 可能受这个影响。
+## 其他工具：快照、记忆与自我重建
 
-## 取舍
+库工具中有两类直接改变运行环境。沙箱快照工具可以给沙箱拍快照，并用 `rewind_sandbox` 回退到某个快照。<Src {...EXO} p="examples/self-improving-agent/tools/sandbox-tools.ts" l="43-83" /> `rebuild_and_restart_exo` 校验并重建 Exo，然后重启由守护进程管理的调度与适配服务。<Src {...EXO} p="examples/self-improving-agent/tools/guardian-tools.ts" l="47-60" /> 这一操作异步执行：先记录更新，等当前轮次结束，再把结果写到 `.exo/guardian-updates/<id>.json`。
 
-| 问题 | 它的做法 | 代价 |
+其余库工具与常见 Agent 相近：`remember` 与 `forget` 管理记忆，`todowrite` 记录待办，Skill 工具安装和使用 Skill，`web_search` 与 `web_fetch` 访问网页。<Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="25-38" /> 配置中列出的工具模块每轮重新加载。<Src {...EXO} p="examples/self-improving-agent/harness.ts" l="42-55" /> 但有用户报告，适配器启动时缓存了 Agent 配置，`exo agent update` 要重启后才生效（[#44](https://github.com/exoharness/exo/issues/44)，2026-12-10 查询时未关闭）。
+
+## 设计评价
+
+### 做得好的地方
+
+- **内置工具面极小。** 模型直接看到的内置工具只有 3 个，文件操作全部经 `shell`。<Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="41-43" />
+- **完整结果总是保存。** 每次调用都写 `result.json`，shell 另写 `stdout.txt` 与 `stderr.txt`，截断不丢失原始数据。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="156-222" />
+- **工具集合可以在运行中扩展。** 模型写好的工具经 `manage_tool` 安装，下一轮即可调用。<Src {...EXO} p="exoharness/docs/tools.md" l="83-85" />
+- **沙箱可以快照与回退。** 改坏环境后，可以用 `rewind_sandbox` 回到之前的状态。<Src {...EXO} p="examples/self-improving-agent/tools/sandbox-tools.ts" l="43-83" />
+
+### 代价与风险
+
+- **命令没有超时。** 执行路径中未见计时器，不退出的命令会让调用一直等待。<Src {...EXO} p="crates/executor/src/shell_tool.rs" l="9-31" />
+- **长结果只留开头。** 末尾的报错和排在后面的 stderr 可能不在预览中。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="248-252" />
+- **改文件没有校验。** 唯一性、换行符和编码都取决于模型选用的命令。<Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="26-31" />
+- **自装工具不受沙箱限制。** 文档写明工具模块作为受信任代码在 harness 进程中运行。<Src {...EXO} p="exoharness/docs/tools.md" l="16-19" />
+- **`local_process` 没有隔离。** 排行榜用的沙箱提供方直接在主机上启动进程。<Src {...EXO} p="crates/exoharness/src/sandbox/native.rs" l="973-991" />
+- **工具调用参数的回放可能被包装。** 排行榜给 Exo 打了补丁，让历史中的工具参数按产生时的原样回放；补丁注释说明，底层把参数存成 `{type, value}`。<Src {...EVAL} p="suites/baseten-eval.json" l="725-765" /> 被替换的代码在 `42add20` 上仍是 `JSON.stringify(isRecord(part.arguments) ? part.arguments : {})`。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="929-938" /> <Infer />未打补丁时，模型在后续轮次看到的旧参数可能与它当初写的不同。
+
+## 文档与实现不一致之处
+
+| 主题 | 文档原文 | 代码实际 |
 |---|---|---|
-| 几个工具 | 只有 `shell`，外加管理工具的工具 | 读、改、搜都没有专门的检查 |
-| 缺工具 | 模型自己写、自己装 | 新工具的质量全看模型 |
-| 改文件 | 用 shell 命令 | 唯一性、换行符、`$` 都没人管 |
-| 超时 | 没有 | 卡住的命令会让调用一直挂着 |
-| 交互程序 | 管道，stdin 立即关闭 | 会提问的程序跑不了 |
-| 结果太长 | 超过 8,000 字符只给前 4,000 字符 | 结尾的报错看不到，要去读产物 |
-| 版本 | 本文读 `42add20` | 和评测用的 `8253183` 可能不同 |
+| 哪些结果存为产物 | 「Large output is stored in artifacts and represented in model context by a compact preview and reference.」<Src {...EXO} p="exoharness/docs/tools.md" l="114-115" /> | 每次调用都写入 `result.json`，不论大小；8,000 字符以内的结果也附带 `preview` <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="160-181" /> |
 
-和其他 Agent 的工具放在一起比，见 [编程 Agent 的工具横评](/notes/harness-tools)。
+## 未解决的问题
+
+1. **模型能否读取工具结果产物。** 结果写入当前轮次的产物存储，路径形如 `tool-results/<tool>/<call id>/result.json`。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="210-222" /> 沙箱内是否挂载了这些产物，`crates/exoharness/src/sandbox/` 与 `exoharness/typescript/harness/` 中未见明确说明。
+2. **换执行器后哪些自我更新能力保留。** 文档尚未说明这一点，相关 issue 在 2026-12-10 仍未关闭（[#339](https://github.com/exoharness/exo/issues/339)）。
+3. **评测构建与固定提交的差异。** 评测构建 `8253183` 存在于仓库中，但未与 `42add20` 逐一比对。<Src {...EVAL} p="suites/baseten-eval.json" l="713-795" />
