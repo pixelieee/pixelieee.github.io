@@ -1,0 +1,263 @@
+---
+title: "Pi：上下文计数、摘要压缩与缓存前缀"
+titleEn: "Pi: Context Counting, Summary Compaction and the Cached Prefix"
+dek: "Pi 在剩余空间不足 16,384 token 时用当前模型写结构化摘要；系统提示词的变化只以追加补丁进入对话，到压缩时才合并成一份快照。"
+summary: "依据 earendil-works/pi 固定提交 b7a6be8 的源码，说明 Pi 怎样计算上下文用量、何时压缩、摘要怎样生成和回填，以及它怎样保持提示缓存的前缀不变。"
+summaryEn: "From the earendil-works/pi source at commit b7a6be8: how Pi counts context, when it compacts, how the summary is written and put back, and how it keeps the cached prompt prefix stable."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "earendil-works/pi @ b7a6be8"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigPiContext from '../../components/FigPiContext.astro';
+
+export const PI = { repo: 'earendil-works/pi', rev: 'b7a6be86b39cc89e8b392f8327453f108f08a11b' };
+
+研究对象是 Pi 编码 Agent 在固定提交 `b7a6be8` 上的源码，范围是请求内容、用量计数、压缩与提示缓存。Pi 以最近一次回复的用量为基数，加上其后消息的估算值；总数超过「窗口减 16,384 token」时自动压缩。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="267-270" /> 摘要由当前模型在独立请求中写成，分六节，最近约 20,000 token 的消息保留原文。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="509-540" /> 系统提示词或工具变化时，Pi 不改写请求开头，而是追加一条只含变化部分的系统消息。<Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="211-228" /> 这些补丁在下次压缩时合并成一份快照；空闲期间，Pi 还会发送只要 1 个输出 token 的请求为缓存续期。<Src {...PI} p="packages/ai/src/cache-warming.ts" l="78-80" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口取自构建时生成的 models.dev 目录；用量取最近一次有效回复的报告值，其后的消息按字符估算 | 每 4 字符折 1 token；一张图片按 4,800 字符计；自定义模型默认窗口 128,000 | <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="196-224" /> |
+| 触发条件 | 用量超过窗口减 `reserveTokens` 时自动压缩；`/compact` 手动压缩；溢出错误时压缩并重试一次 | `reserveTokens` 默认 16,384；溢出识别约 28 条正则 | <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="126-130" /> |
+| 压缩方式 | 当前模型在独立请求中阅读序列化的对话并写摘要；旧工具输出没有免模型清理 | 序列化时每条工具结果截到 2,000 字符；摘要请求不写缓存 | <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="683-695" /> |
+| 压缩后保留的内容 | 六节摘要以 user 消息回到对话，附读写文件清单；最近的消息保留原文 | `keepRecentTokens` 默认 20,000 | <Src {...PI} p="packages/coding-agent/src/core/messages.ts" l="11-17" /> |
+| 规则文件与预算 | 每个目录只取一个 AGENTS 或 CLAUDE 文件；全局文件在前，离 cwd 最近的在后，全部拼接 | 源码中未见文件大小上限；环境信息只有 cwd | <Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="262-304" /> |
+| 提示缓存 | Anthropic 设三处断点；提示词变化以追加补丁进入；空闲时发送续期请求 | 默认短期保留；续期至多 30 分钟，预计节省不少于 0.05 美元才发送 | <Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="1391-1400" /> |
+
+## 窗口与计数：报告用量为基数，余量按 4 字符估
+
+窗口大小来自 models.dev。构建时，目录生成脚本把 `limit.context` 写成 `contextWindow`，把 `limit.output` 写成 `maxTokens`。<Src {...PI} p="packages/ai/catalog/sources/models-dev.ts" l="202-203" /> 生成的 JSON 不进仓库，因此固定提交上看不到具体模型的窗口值。<Src {...PI} p="packages/ai/catalog/README.md" l="5" /> <Src {...PI} p=".gitignore" l="11" /> 自定义模型在 `models.json` 中设置 `contextWindow`，文档写明默认值为 128,000。<Src {...PI} p="packages/coding-agent/docs/models-configuration.md" l="53" />
+
+用量计数采用混合方式。Pi 找到最后一条有效的助手消息，取服务端报告的 `totalTokens`；该字段缺失时，把输入、输出、缓存读取和缓存写入四项相加。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="140-142" /> 这条消息之后的内容逐条估算，再与基数相加。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="196-224" /> 中止、出错或用量全为零的回复不能作为基数。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="148-161" /> 如果基数之后出现过 `context_edit` 或压缩条目，该基数被视为过时，整段上下文改为全部估算。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="226-262" />
+
+估算规则是字符数除以 4 再向上取整。一张图片按 4,800 字符计，约合 1,200 token；系统消息还要计入 `JSON.stringify(toolsAdded)` 的长度，即工具定义的大小。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="276-311" /> 压缩刚完成时，状态栏的上下文百分比显示为未知，直到压缩后的第一条回复报告用量。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="4462-4497" />
+
+输出空间另有一套规则。每个请求的 `max_tokens` 都会被下面的函数收紧，使输入估算与输出之和落在窗口内。
+
+<CodeTr>
+
+```ts title="packages/ai/src/api/simple-options.ts · clampMaxTokensToContext · 15–35"
+const CONTEXT_SAFETY_TOKENS = 4096;
+// OpenRouter counts the input with its own tokenizer and rejects input + max_tokens above the
+// window before routing. It counted prose up to 12% above the provider's count (#10497).
+const CONTEXT_SAFETY_RATIO = 0.15;
+// The 15% margin is kept only while it leaves at least this much output. Otherwise (a nearly full
+// large window, or any small window such as a 32k local model) only the fixed margin is kept, and
+// output is capped at this size so an OpenRouter overcount still fits for a while before compaction.
+const MIN_OUTPUT_WITH_RATIO_MARGIN = 32768;
+const MIN_MAX_TOKENS = 1;
+
+/** Fit maxTokens into the context window, leaving room for the input being counted higher than estimated. */
+export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptContext, maxTokens: number): number {
+	if (model.contextWindow <= 0) return Math.max(MIN_MAX_TOKENS, maxTokens);
+	const input = estimateContextTokens(context).tokens;
+	const margin = Math.max(CONTEXT_SAFETY_TOKENS, Math.ceil(input * CONTEXT_SAFETY_RATIO));
+	let room = model.contextWindow - input - margin;
+	if (room < MIN_OUTPUT_WITH_RATIO_MARGIN) {
+		room = Math.min(MIN_OUTPUT_WITH_RATIO_MARGIN, model.contextWindow - input - CONTEXT_SAFETY_TOKENS);
+	}
+	return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, room));
+}
+```
+
+<div slot="tr">
+
+```ts title="packages/ai/src/api/simple-options.ts · clampMaxTokensToContext · 15–35"
+const CONTEXT_SAFETY_TOKENS = 4096;
+// OpenRouter 用自己的分词器计算输入，在路由前就拒绝 input + max_tokens 超过窗口的请求。
+// 它对正文的计数比服务商最多高 12%（#10497）。
+const CONTEXT_SAFETY_RATIO = 0.15;
+// 只有在至少留下这么多输出空间时，才保留 15% 的余量。否则（大窗口几乎填满，或任何小窗口，
+// 例如 32k 的本地模型）只保留固定余量，并把输出上限设为这个值，
+// 使 OpenRouter 多算时，在压缩之前仍能维持一段时间。
+const MIN_OUTPUT_WITH_RATIO_MARGIN = 32768;
+const MIN_MAX_TOKENS = 1;
+
+/** 把 maxTokens 放进上下文窗口，并为输入被算得比估算更多留出余地。 */
+export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptContext, maxTokens: number): number {
+	if (model.contextWindow <= 0) return Math.max(MIN_MAX_TOKENS, maxTokens);
+	const input = estimateContextTokens(context).tokens;
+	const margin = Math.max(CONTEXT_SAFETY_TOKENS, Math.ceil(input * CONTEXT_SAFETY_RATIO));
+	let room = model.contextWindow - input - margin;
+	if (room < MIN_OUTPUT_WITH_RATIO_MARGIN) {
+		room = Math.min(MIN_OUTPUT_WITH_RATIO_MARGIN, model.contextWindow - input - CONTEXT_SAFETY_TOKENS);
+	}
+	return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, room));
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码给输入估算留出两档余量：一般情况取 4,096 token 与输入的 15% 中较大者；余量压得输出不足 32,768 时，只留 4,096。以 200,000 token 的窗口为例，输入 100,000 时余量为 15,000，输出至多 85,000。输入 150,000 时，按 15% 只剩 27,500，于是改用固定余量，输出上限取 32,768。压缩用的 `reserveTokens` 与这里无关，文档写明它只决定何时开始压缩。<Src {...PI} p="packages/coding-agent/docs/compaction.md" l="35" />
+
+## 触发条件：剩余不足 16,384 即压缩
+
+自动压缩的判断只有一行比较。保留量（reserve / `reserveTokens`）是窗口中留给后续输出的空间，默认 16,384 token；最近保留量（`keepRecentTokens`）是压缩后原样保留的消息量，默认 20,000 token。
+
+```ts title="packages/coding-agent/src/core/compaction/compaction.ts · DEFAULT_COMPACTION_SETTINGS 与 shouldCompact · 126–130、267–270"
+export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
+	enabled: true,
+	reserveTokens: 16384,
+	keepRecentTokens: 20000,
+};
+// ...（省略：用量计算与估算函数）
+export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
+	if (!settings.enabled) return false;
+	return contextTokens > contextWindow - settings.reserveTokens;
+}
+```
+
+<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="267-270" />
+
+这段代码说明触发线是绝对的 token 数，而不是窗口的百分比。窗口 128,000 时，用量超过 111,616 即压缩，约为 87%；窗口 1,048,576 时，触发线是 1,032,192，约为 98%。因此窗口越大，压缩发生得越晚。这两个值可以在全局或项目的 `settings.json` 中修改。按模型单独设置时，用 `compaction.modelOverrides`，键为 `provider/modelId`。<Src {...PI} p="packages/coding-agent/docs/settings.md" l="76-79" /> <Src {...PI} p="packages/coding-agent/src/core/settings-manager.ts" l="898-909" />
+
+检查发生在三个时点。第一，一轮工具结果追加完毕、下一次助手回复开始之前。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="853-872" /> 第二，`agent_end` 之后与新提示词发送之前。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3149-3165" /> 第三，溢出恢复时。对路由型的虚拟模型，比较的是路由后实际模型的窗口。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="925-928" />
+
+手动压缩用 `/compact [instructions]`。命令后的文字以 `Additional focus: …` 的形式追加到摘要提示词末尾。<Src {...PI} p="packages/coding-agent/src/modes/interactive/interactive-mode.ts" l="3548-3551" /> <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="716-719" /> 手动压缩会先中止正在进行的运行，且不会重试被中止的部分。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="2972-2988" /> 如果分支上最后一个条目已经是压缩条目，再次压缩会被拒绝，提示「Already compacted」。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="865-867" />
+
+溢出错误另有识别逻辑。`isContextOverflow` 用约 28 条正则匹配各家服务的报错文字，并排除限流类文字。<Src {...PI} p="packages/ai/src/utils/overflow.ts" l="40-88" /> 它还识别两类无报错的溢出：正常结束但输入与缓存读取之和超过窗口，以及输出为零的 `length` 结束。<Src {...PI} p="packages/ai/src/utils/overflow.ts" l="147-181" /> 遇到溢出，或遇到低于模型输出上限的 `length` 结束，Pi 先隐去失败的回复及其工具结果。隐去的方式是写入 `replacement: null` 的 `context_edit` 条目。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="1330-1360" /> 随后压缩，再重试这一轮；第二次溢出时放弃，报告「Context overflow recovery failed after one compact-and-retry attempt」。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3238-3258" /> 回复已经正常结束时，Pi 只压缩、不重试，因为无法从一条完成的回复继续。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3229-3236" />
+
+## 压缩方式：当前模型读序列化文本，不先清理
+
+压缩之前，Pi 不做任何免模型的清理。旧工具输出不会被清空或缩短，重复读取同一文件也不去重；唯一的免模型移除是溢出恢复时隐去失败回复。扩展可以提交 `context_edit` 条目，把某个条目的内容从模型上下文中省略或替换。<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="174-180" /> <Src {...PI} p="packages/coding-agent/docs/extensions.md" l="724-743" /> 图片也不按时间丢弃；只有打开 `images.blockImages` 时，所有图片才在转换阶段换成「Image reading is disabled.」。<Src {...PI} p="packages/coding-agent/src/core/sdk.ts" l="296-325" />
+
+工具结果在写入历史时已有上限。`read` 至多返回 2,000 行或 50 KB，保留开头。<Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="11-13" /> `bash` 保留最后 2,000 行或 50 KB，完整输出另存到临时文件。<Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="295" /> 用户以 `!!` 开头输入的 shell 命令完全不进入模型上下文。<Src {...PI} p="packages/coding-agent/src/core/messages.ts" l="161-165" />
+
+摘要由会话当前的模型写，思考级别也沿用当前设置；虚拟模型先完成路由。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="631-648" /> 源码中没有更便宜的专用摘要模型。摘要请求是一个独立请求，有自己的系统提示词，只含一条 user 消息。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="683-695" /> 被压缩的历史先序列化成文本，放进 `<conversation>` 标签；注释说明这样做是为了让模型不去续写对话。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="721-731" /> 序列化时，每条工具结果截到 2,000 字符，思考块不写入。<Src {...PI} p="packages/coding-agent/src/core/compaction/utils.ts" l="94-156" />
+
+摘要提示词要求写一份「structured context checkpoint summary」。摘要固定分为六节：Goal、Constraints & Preferences、Progress（Done、In Progress、Blocked）、Key Decisions、Next Steps 与 Critical Context。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="509-540" /> 结尾一句要求保留准确的文件路径、函数名与错误信息。摘要的输出上限取模型自身的输出上限，再按窗口收紧；注释引用了 issue #9512。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="649" /> 扩展可以通过 `session_before_compact` 钩子提供整份摘要，此时不调用模型。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3013-3049" />
+
+失败处理比较直接。流中断这类暂时性错误按重试策略处理。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="613-640" /> 因 `length` 截断、以错误结束或包含工具调用的回复都不会保存为摘要。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="744-750" /> 自动压缩失败时，界面显示「Auto-compaction failed: …」，不写入任何条目。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3431-3440" /> 摘要请求的输入没有大小预算，也没有兜底截断。<Infer />所以被压缩的部分本身超过窗口时，摘要请求也会失败，issue [#12914](https://github.com/earendil-works/pi/issues/12914) 记录的死锁即属此类。
+
+## 压缩后保留的内容：摘要、文件清单与 20k 尾段
+
+<FigPiContext />
+
+图中上排是压缩前的请求，下排是压缩后的请求，金色标出系统提示词的去向。保留的尾段从最新消息往回累加估算值，到约 `keepRecentTokens`（20,000 token）为止。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="791-859" /> 切点可以落在 user、助手、bash 或自定义消息上，但不落在工具结果上，以免工具结果与其调用分离。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="353-366" /> 较早的用户消息没有特殊保留，与其他消息一起进入摘要。
+
+单轮过大时另有处理。拆分轮（split turn）是指一条用户消息引出的整轮内容超过保留预算，切点只能落在这一轮中间。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="931-944" /> 这时 Pi 为这一轮的前半段另写一份「turn prefix」摘要，与历史摘要合并在 `**Turn Context (split turn):**` 之下。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="982-1021" />
+
+读写过的文件由代码记录，而不是交给模型回忆。Pi 从 `read`、`write`、`edit` 的工具调用中收集路径，代码模式中嵌套的调用也计入，并与上一次压缩的清单合并。<Src {...PI} p="packages/coding-agent/src/core/compaction/utils.ts" l="31-62" /> 清单以 `<read-files>` 与 `<modified-files>` 两个标签追加在摘要末尾。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="1044-1046" /> 摘要随后以 user 消息回到对话，正文包在 `<summary>` 中。这条消息的开头一句是「The conversation history before this point was compacted into the following summary」。<Src {...PI} p="packages/coding-agent/src/core/messages.ts" l="11-17" />
+
+再次压缩时，上一份摘要放进 `<previous-summary>` 标签，提示词改为「Update the existing structured summary」。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="542-581" /> 更新规则的第一条是保留上一份摘要的全部信息。被摘要的范围从上一次压缩保留的边界开始，因此上次原样保留的尾段这次也会进入摘要。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="878-884" />
+
+会话文件只追加、不删除。会话以 JSONL 树的形式保存，压缩只追加一个条目。<Src {...PI} p="packages/coding-agent/docs/sessions.md" l="38" /> 恢复会话时，Pi 沿当前叶子的路径只取最新的压缩条目，再接上从 `firstKeptEntryId` 起的条目与之后的全部条目。<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="476-514" /> 之后对每个条目应用最新的 `context_edit`，并通过回放系统消息恢复工具集合。<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="546-576" /> <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="1931-1969" /> 在 `/tree` 中离开一个分支时，还可以生成分支摘要，其输入预算为窗口减 16,384。<Src {...PI} p="packages/coding-agent/src/core/compaction/branch-summarization.ts" l="321-331" />
+
+## 规则文件与预算：只读 cwd 以上，全文拼接
+
+系统提示词由几个具名段落（section）组成。默认的开头段 `preamble` 只有一句「You are a coding assistant running inside pi…」，其后的 `tools`、`rules`、`docs` 等段各自包在同名标签中。<Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="152-169" /> <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="187-191" /> 默认规则只有「Be concise」与「Show file paths clearly」两条，再加上各工具提供的说明。<Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="118-124" /> <Infer />不计规则文件与 Skill 时，系统提示词约为 1–2 KB。
+
+项目可以替换或补充提示词。受信任项目中的 `.pi/SYSTEM.md`，或 `<agentDir>/SYSTEM.md`，会替换默认的开头段；`APPEND_SYSTEM.md` 按同样的方式查找，作为 `addendum` 段追加。<Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="1253-1273" /> <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="171" />
+
+规则文件（instruction file）是写给 Agent 的项目说明，如 `AGENTS.md`。每个目录按 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD` 的顺序取第一个存在的文件，所以一个目录只加载一个。<Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="214-233" /> 查找顺序是先取 `agentDir`（默认 `~/.pi/agent`）中的全局文件，再从文件系统根目录到 cwd 逐级取祖先目录的文件。<Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="262-304" /> 祖先文件用 `unshift` 插入，离 cwd 最近的文件排在最后。<Infer />文件之间没有冲突规则，全部拼接，最近的文件靠位置在后取得优先。
+
+这套查找有两处边界。第一，cwd 以下的子目录从不扫描，工具访问子目录时也不会按需加载其中的 `AGENTS.md`。第二，嵌在主仓库内部的 git worktree 会跳过主仓库中的同一文件，避免同一份规则出现两次。<Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="244-260" /> 每个文件渲染成 `<project_instructions path="…">` 块，放在 `project_context` 段中。<Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="79-86" /> 读取文件时直接读入全文，源码中未见大小上限或总量预算。<Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="214-233" />
+
+其余内容都很少。环境信息只有 cwd 一项，反斜杠替换为 `/` 后放进 `cwd` 段；提示词中没有日期、操作系统或 git 状态。<Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="182" /> Skill 只列出名称、描述和文件位置，放在 `<available_skills>` 块中。任务匹配时，模型自己用 `read` 读取 SKILL.md。<Src {...PI} p="packages/coding-agent/src/core/skills.ts" l="364-394" /> 设置了 `disableModelInvocation` 的 Skill 不列出。<Src {...PI} p="packages/coding-agent/src/core/skills.ts" l="365" /> 工具定义也不是请求级的固定列表，而是挂在系统消息的 `toolsAdded` 与 `toolsRemoved` 字段上。回放全部系统消息，即得当前的提示词和工具。<Src {...PI} p="packages/ai/src/types.ts" l="579-605" />
+
+核心中没有子 Agent，README 写明 Pi「skips features like sub-agents and plan mode」。<Src {...PI} p="packages/coding-agent/README.md" l="19" /> 示例扩展 `subagent` 另起一个 `pi` 进程，以 `--mode json -p --no-session` 运行，获得独立的上下文窗口。<Src {...PI} p="packages/coding-agent/examples/extensions/subagent/index.ts" l="1-12" /> 回到父会话的只有子进程最后一条助手文本，同样受 2,000 行或 50 KB 的上限约束。<Src {...PI} p="packages/coding-agent/examples/extensions/subagent/index.ts" l="176-186" />
+
+## 提示缓存：开头不改写，变化以补丁追加
+
+缓存断点（cache breakpoint）是请求中标记「到此为止的前缀可以缓存」的位置。对 Anthropic，Pi 在三处加 `cache_control: ephemeral`。这三处是系统块、最后一个工具定义，以及最后一条 user 或系统消息的最后一块。<Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="1391-1400" /> <Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="1682-1708" /> 保留期默认为 `short`；设置 `PI_CACHE_RETENTION=long` 后改为长期，断点带上 `ttl: "1h"`。<Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="83-107" />
+
+提示词变化时，请求开头保持不变。Pi 比较新旧两组段落，只把变化的段写成一条新的系统消息追加到对话中。
+
+<CodeTr>
+
+```ts title="packages/coding-agent/src/core/system-prompt.ts · diffSystemPromptSections · 211–228"
+/**
+ * Diff the sections the model currently has (replayed from the transcript, so never null)
+ * against the desired ones. Returns a `SystemMessage.sections` patch, or undefined when
+ * nothing changed.
+ */
+export function diffSystemPromptSections(
+	previous: Record<string, string | null>,
+	current: SystemPromptSections,
+): Record<string, string | null> | undefined {
+	const patch: Record<string, string | null> = {};
+	for (const [name, text] of Object.entries(current)) {
+		if (previous[name] !== text) patch[name] = text;
+	}
+	for (const name of Object.keys(previous)) {
+		if (current[name] === undefined) patch[name] = null;
+	}
+	return Object.keys(patch).length > 0 ? patch : undefined;
+}
+```
+
+<div slot="tr">
+
+```ts title="packages/coding-agent/src/core/system-prompt.ts · diffSystemPromptSections · 211–228"
+/**
+ * 比较模型当前拥有的段落（从对话记录回放得到，因此不会为 null）
+ * 与期望的段落。返回一个 `SystemMessage.sections` 补丁；
+ * 没有变化时返回 undefined。
+ */
+export function diffSystemPromptSections(
+	previous: Record<string, string | null>,
+	current: SystemPromptSections,
+): Record<string, string | null> | undefined {
+	const patch: Record<string, string | null> = {};
+	for (const [name, text] of Object.entries(current)) {
+		if (previous[name] !== text) patch[name] = text;
+	}
+	for (const name of Object.keys(previous)) {
+		if (current[name] === undefined) patch[name] = null;
+	}
+	return Object.keys(patch).length > 0 ? patch : undefined;
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码只产出差异：内容改变的段写入新文本，消失的段写入 `null`，没有变化时返回 `undefined`。例如会话中途启用了一个新工具，`tools` 与 `rules` 两段由工具列表生成，补丁里只有这两段，已缓存的请求开头不受影响。<Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="157-161" /> 每次请求前，`_preparePromptAndToolLoadout` 都调用这个函数，有差异时生成一条系统消息。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="1859-1871" /> 在 Anthropic 上，这类对话中途的系统消息原位发送，位于下一条助手消息之前。<Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="1515-1526" /> 不支持这种消息的服务，则改为重建首条系统消息。<Src {...PI} p="packages/ai/src/types.ts" l="582-587" />
+
+补丁在压缩时归并。压缩条目会保存当时合并后的系统消息快照，此前累积的补丁因此折叠为一份新的开头。<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="1300-1326" /> <Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="461-464" /> 摘要请求本身设置 `cacheRetention: "none"`，注释说明一次性的摘要不值得写缓存。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="628-634" /> 由于摘要请求另用系统提示词，它也读不到主对话已有的缓存，issue [#12664](https://github.com/earendil-works/pi/issues/12664) 提出了复用前缀的需求。
+
+缓存续期（cache warming）是在缓存过期之前重发请求、让服务端保留缓存的做法。Pi 的 `cacheWarming` 默认为 `"idle"`，续期请求把 `maxTokens` 设为 1。<Src {...PI} p="packages/coding-agent/src/core/settings-defaults.ts" l="65" /> <Src {...PI} p="packages/ai/src/cache-warming.ts" l="78-80" /> 续期在运行期间进行，空闲时至多持续 30 分钟；只有模型声明了缓存寿命、且预计避免的未命中费用不少于 0.05 美元时才发送。<Src {...PI} p="packages/ai/src/cache-warming.ts" l="30-37" /> <Src {...PI} p="packages/coding-agent/docs/settings.md" l="24-26" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **请求开头保持不变。** 提示词或工具变化只追加补丁，压缩时再折叠成快照，两次压缩之间缓存前缀不被改写。<Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="211-228" /> <Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="1300-1326" />
+- **文件清单不依赖模型。** 读写路径从工具调用中收集，并跨压缩累积，模型漏写也不会丢失。<Src {...PI} p="packages/coding-agent/src/core/compaction/utils.ts" l="31-62" />
+- **溢出恢复有界。** 失败的回复先被隐去，压缩后只重试一次，第二次溢出即停止并给出提示。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3238-3258" />
+- **输出上限随输入收紧。** `max_tokens` 为输入估算留出 15% 或 4,096 token 的余量，注释说明这是针对 OpenRouter 多算 12% 的情况。<Src {...PI} p="packages/ai/src/api/simple-options.ts" l="15-35" />
+- **历史不被删除。** 会话文件只追加，压缩前的原始条目仍在 JSONL 中，可供分支和导出使用。<Src {...PI} p="packages/coding-agent/docs/sessions.md" l="38" />
+
+### 代价与风险
+
+- **摘要越滚越长。** 更新提示词要求保留上一份摘要的全部信息，issue [#12242](https://github.com/earendil-works/pi/issues/12242) 记录了摘要在九次压缩中从 17k 字符增长到 164k 字符，调研时仍为打开状态。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="542-548" />
+- **估算对中日韩文本偏低。** 所有字符一律按 4 字符折 1 token，issue [#12572](https://github.com/earendil-works/pi/issues/12572) 报告这会使压缩永久失败，调研时仍为打开状态。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="294-311" />
+- **摘要输入没有预算。** 被压缩的部分超过窗口时，摘要请求本身就会溢出；issue [#12914](https://github.com/earendil-works/pi/issues/12914) 记录过这种死锁，已关闭。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="683-695" />
+- **大窗口压缩很晚。** 触发线是窗口减固定的 16,384，百万级窗口要用到约 98% 才压缩，摘要请求因此要读入接近整个窗口的内容。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="267-270" />
+- **两次压缩之间不清理。** 旧工具输出一直以全文留在上下文中，每条至多 50 KB，直到下次压缩。<Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="11-13" />
+- **摘要请求不复用缓存。** 摘要请求另用系统提示词并关闭缓存写入，每次都按未命中计费（[#12664](https://github.com/earendil-works/pi/issues/12664)，调研时仍为打开状态）。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="628-634" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或注释原文 | 代码实际 |
+|---|---|---|
+| token 估算的方向 | `estimateTokens` 的注释：「This is conservative (overestimates tokens).」<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="294-297" /> | 所有字符一律除以 4 向上取整；issue [#12572](https://github.com/earendil-works/pi/issues/12572) 报告中日韩文本被低估，导致压缩失败 <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="298-311" /> |
+
+## 未解决的问题
+
+1. **提示词中的日期、操作系统与 git 状态。** 检索了 `system-prompt.ts`、`agent-session.ts` 与 `packages/agent/src` 中的日期和平台字符串，只找到 cwd 的注入。
+2. **内置记忆与子目录规则文件的按需加载。** `resource-loader.ts` 与 `system-prompt.ts` 中都没有相应实现。
+3. **免模型清理旧工具输出、按时间丢弃图片与重复读取去重。** `compaction/` 目录与 `agent-session.ts` 中都未见；现有的只有扩展钩子和溢出恢复时的隐去。
+4. **主压缩的摘要输入预算与兜底截断。** `compaction.ts` 中未见；分支摘要有输入预算，主压缩没有。
+5. **内置的子 Agent 工具。** 核心代码中未见，只以示例扩展的形式存在。

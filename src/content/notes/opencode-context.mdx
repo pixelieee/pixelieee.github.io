@@ -1,0 +1,297 @@
+---
+title: "OpenCode：上下文计数、后台摘要与缓存"
+titleEn: "OpenCode: Context Counting, Background Summaries and Caching"
+dek: "OpenCode 在窗口剩 15% 时压缩，提前 60,000 token 趁缓存未过期在后台写好摘要，到触发线才换入，以免提前改写前缀。"
+summary: "依据 anomalyco/opencode 固定提交 eba3570 的源码，说明 OpenCode 怎样计算上下文用量、何时触发压缩、摘要怎样写成并保留哪些原文，以及规则文件和提示缓存怎样安排。"
+summaryEn: "From the anomalyco/opencode source at commit eba3570: how OpenCode measures context usage, when it compacts, how the summary is written and what stays verbatim, and how rule files and the prompt cache are arranged."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "anomalyco/opencode @ eba3570"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigOpenCodeContext from '../../components/FigOpenCodeContext.astro';
+
+export const OC = { repo: 'anomalyco/opencode', rev: 'eba357077911af6abde7af47e9101bb76db36861' };
+
+研究对象是 OpenCode 在固定提交 `eba3570` 上的源码，运行时位于 `packages/core`。范围是上下文的计数、压缩触发、压缩方式、保留内容、规则文件与提示缓存。用量以服务端上次实测为底，其后新增的内容按每 4 字符 1 token 估算。<Src {...OC} p="packages/core/src/session/compaction.ts" l="1188-1218" /> 默认在窗口只剩 15%（至少 16,000 token）时压缩，摘要请求沿用完整对话，从而复用提示缓存。<Src {...OC} p="packages/core/src/session/compaction.ts" l="1220-1233" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="482-501" /> 距触发线 60,000 token 时，OpenCode 趁缓存未过期在后台写好摘要，挂起到触发线才换入。<Src {...OC} p="packages/core/src/session/compaction.ts" l="352-361" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口取 `limit.input` 与 `limit.context` 的较小者；上次实测用量加其后新增内容的估算 | 每 4 字符折 1 token；图片 1,500、PDF 2,000 token | <Src {...OC} p="packages/core/src/session/compaction.ts" l="1188-1248" /> |
+| 触发条件 | 每个模型步骤之前检查；超窗报错后压缩并重试一次 | 窗口减 max(15%, 16,000)；窗口未知时不自动触发 | <Src {...OC} p="packages/core/src/session/compaction.ts" l="1220-1233" /> |
+| 压缩方式 | 完整对话追加一条摘要指令；可在后台预写，挂起待用 | 提前 60,000 token 预写；摘要请求被拒时依次缩到 85%、70%、50%、35% | <Src {...OC} p="packages/core/src/session/compaction.ts" l="352-431" /> |
+| 压缩后保留的内容 | 一条 `<conversation-checkpoint>` 用户消息：七段式摘要加最近原文 | 最近原文 15,000 token；其中工具输出截到 1,250 字符 | <Src {...OC} p="packages/core/src/session/compaction.ts" l="1066-1108" /> |
+| 规则文件与预算 | `AGENTS.md`（同目录无则 `CLAUDE.md`）向上发现后全部拼接；读文件时补注入子目录规则 | 单文件超过 512 KiB 跳过；内置提示词 1,093 字节 | <Src {...OC} p="packages/core/src/session/instructions.ts" l="22-23" /> |
+| 提示缓存 | 默认 4 个断点；指令变更按时间追加，基线只在压缩后重新渲染 | 断点上限 4 个；缓存寿命按 5 分钟计 | <Src {...OC} p="packages/ai/src/cache-policy.ts" l="29-36" /> |
+
+## 窗口与计数：实测为底，新增部分按字符估算
+
+输入窗口（input window / `inputWindow`）是 OpenCode 判断上下文将满时使用的上限。它取模型 `limit.input` 与 `limit.context` 中较小的一个，只设其一时用那一个。<Src {...OC} p="packages/core/src/session/compaction.ts" l="1242-1248" /> 两个上限来自 models.dev 目录，缺失时 `context` 记为 0，配置可以逐个字段覆盖。<Src {...OC} p="packages/core/src/models-dev.ts" l="669" /> <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="107-128" /> 值为 0 表示窗口未知，此时自动压缩不会触发。<Src {...OC} p="packages/core/src/session/compaction.ts" l="136-137" /> 只有服务端以超窗拒绝请求后才压缩，摘要请求按假定的 200,000 token 窗口确定大小。<Src {...OC} p="packages/core/src/session/compaction.ts" l="302-307" />
+
+当前用量是一个混合值。OpenCode 先找最近一条带实测用量的助手消息作为锚点，取其输入、缓存读写、输出与推理 token 之和。<Src {...OC} p="packages/core/src/session/compaction.ts" l="1188-1218" /> 锚点之后新增的消息在本地估算，文本按每 4 字符 1 token 计。<Src {...OC} p="packages/core/src/util/token.ts" l="1-5" /> 例如锚点实测为 120,000 token，之后读入一个 40,000 字符的文件，估算总量约为 130,000 token。锚点只认当前服务商的计数，注释说明另一家的计数可能对应本模型无法重放的原生窗口。<Src {...OC} p="packages/core/src/session/compaction.ts" l="1250-1259" />
+
+媒体按固定值或长度折算。图片按 1,500 token 计，PDF 按 2,000 token 计。<Src {...OC} p="packages/core/src/session/compaction.ts" l="151-157" /> 视频与音频按 base64 长度折算，分别约 500 与 650 字符折 1 token。<Src {...OC} p="packages/core/src/session/compaction.ts" l="1333-1341" /> 注释说明音频估高只会让压缩提前，而请求超窗则会直接失败。
+
+每次请求的输出上限也按剩余空间确定。目录未给输出上限时取 32,000，任何情况下不超过 256,000。<Src {...OC} p="packages/core/src/session/model-request.ts" l="61-72" /> 剩余空间先扣掉窗口的 1%，估算部分再乘以 1.15，结果不低于 1,024。<Src {...OC} p="packages/core/src/session/model-request.ts" l="102-111" /> 其中 15% 用来弥补字符估算在代码等密集文本上的偏低。
+
+## 触发条件：留出 15% 窗口，每步之前检查
+
+压缩上限（ceiling / `calculateCeiling`）是自动压缩的触发线，等于窗口减去缓冲。默认缓冲取窗口的 15%；窗口不小于 32,000 token 时，缓冲至少为 16,000 token。触发线由下面的函数计算。
+
+<CodeTr>
+
+```ts title="packages/core/src/session/compaction.ts · calculateCeiling · 1220–1233"
+/**
+ * The largest request the model takes while leaving room for its reply: `RESERVE_SHARE` of the window, or
+ * `RESERVE_MIN` when that is more. A summary request that must be shrunk is aimed at the same size. A window too small
+ * to give up `RESERVE_MIN` keeps `RESERVE_SHARE`.
+ */
+export const calculateCeiling = (limit: SessionContext.Loaded["model"]["limit"], buffer: Settings["buffer"]) => {
+  // With no window at all, only a provider rejection can limit the request.
+  const window = inputWindow(limit)
+  if (window <= 0) return Number.POSITIVE_INFINITY
+  const tokens = typeof buffer === "string" ? Math.round((window * Number.parseFloat(buffer)) / 100) : buffer
+  // A buffer that leaves no room, such as one set for a larger model, is ignored.
+  if (tokens !== undefined && tokens < window) return window - tokens
+  return window - Math.max(Math.floor(window * RESERVE_SHARE), window >= 2 * RESERVE_MIN ? RESERVE_MIN : 0)
+}
+```
+
+<div slot="tr">
+
+```ts title="packages/core/src/session/compaction.ts · calculateCeiling · 1220–1233"
+/**
+ * 模型在给回复留出空间的前提下能接受的最大请求：窗口的 `RESERVE_SHARE`，
+ * 或在 `RESERVE_MIN` 更大时取后者。需要缩小的摘要请求也以同一大小为目标。
+ * 窗口太小、让不出 `RESERVE_MIN` 时，只保留 `RESERVE_SHARE`。
+ */
+export const calculateCeiling = (limit: SessionContext.Loaded["model"]["limit"], buffer: Settings["buffer"]) => {
+  // 完全没有窗口时，只有服务商的拒绝能限制请求大小。
+  const window = inputWindow(limit)
+  if (window <= 0) return Number.POSITIVE_INFINITY
+  const tokens = typeof buffer === "string" ? Math.round((window * Number.parseFloat(buffer)) / 100) : buffer
+  // 不留任何空间的缓冲（例如为更大的模型设置的值）会被忽略。
+  if (tokens !== undefined && tokens < window) return window - tokens
+  return window - Math.max(Math.floor(window * RESERVE_SHARE), window >= 2 * RESERVE_MIN ? RESERVE_MIN : 0)
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码先看用户配置的 `buffer`：字符串按百分比折算，数字按 token 计，不小于窗口的值被忽略。未配置时用默认缓冲，因此 200,000 token 的窗口在 170,000 token 处触发，1,000,000 token 的窗口在 850,000 token 处触发。窗口未知时函数返回正无穷，自动压缩永不触发。常量注释说明了 15% 的依据：实际会话中单步增长的 p99 约为 22,000 token，余量要能吸收这样一步。<Src {...OC} p="packages/core/src/session/compaction.ts" l="128-135" />
+
+相关设置都在 `compaction` 下。`buffer` 接受 "1%" 到 "99%" 的百分比或一个 token 数；`auto` 默认开启，`keep.tokens` 默认 15,000，`background` 默认开启。<Src {...OC} p="packages/schema/src/config/compaction.ts" l="16-27" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="276-284" /> 检查发生在每个模型步骤之前，而不只在用户发言时。<Src {...OC} p="packages/core/src/session/runner/llm.ts" l="298-306" /> 运行器先估算用量并调用 `compact({ reason: "auto" })`，未触发时再判断是否启动后台预写。刚完成一次压缩时不会立即再判断，原生压缩的加密窗口则要等下一次实测后才参与判断。<Src {...OC} p="packages/core/src/session/compaction.ts" l="471-480" />
+
+手动压缩只能整体触发，不能指定重点。接口是 `POST /api/session/:id/compact`，载荷只有用于幂等重试的 `id` 与投递方式 `delivery`。<Src {...OC} p="packages/protocol/src/groups/session.ts" l="513-528" /> 终端界面用 `<leader>c` 触发，精简界面只精确匹配 `/compact`，不接受参数。<Src {...OC} p="packages/tui/src/config/keybind.ts" l="132" /> <Src {...OC} p="packages/tui/src/mini/prompt.shared.ts" l="82-84" /> `auto` 关闭时手动压缩仍然可用，但超窗后的自动恢复也随之关闭。<Src {...OC} p="packages/core/src/session/compaction.ts" l="314-320" />
+
+超窗恢复每轮只做一次。服务端返回 `context-overflow` 或 `payload-too-large`、且尚未记录任何输出时，OpenCode 以 `reason: "overflow"` 压缩后重试。<Src {...OC} p="packages/core/src/session/runner/step.ts" l="259-272" /> 之后 `recoverOverflow` 置为 `false`，同一轮再次超窗即报错。<Src {...OC} p="packages/core/src/session/runner/llm.ts" l="459-463" /> 由于被拒说明估算偏低，这次压缩的目标定为被拒请求估算大小的 85%。<Src {...OC} p="packages/core/src/session/compaction.ts" l="325-329" />
+
+## 压缩方式：沿用完整对话，提前在后台写好
+
+不调用模型的裁剪只有两处，且都不按对话轮次清理旧内容。V2 没有修剪旧工具输出的步骤，文档写明 V1 的修剪行为已改为摘要。<Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="255-268" /> 第一处在存储时：每个工具结果截到 2,000 行或 50 KiB，全文写入 `tool-output` 文件，标记中给出路径。<Src {...OC} p="packages/core/src/tool-output.ts" l="13-16" /> <Src {...OC} p="packages/core/src/tool-output.ts" l="83-151" /> 第二处在每次请求时：`boundMedia` 保留最新的图片，总量超过 25 MiB 时裁到 15 MiB，被移除的图片换成一段说明文字。<Src {...OC} p="packages/core/src/session/model-request.ts" l="53-60" /> 音视频另有预算，超过 60 MiB 或 4 个时裁到 30 MiB 或 2 个。<Src {...OC} p="packages/core/src/session/model-request.ts" l="358-424" /> 裁剪按「触发值、目标值」两级进行，注释说明这样被替换的前缀与缓存在两次裁剪之间保持不变。<Src {...OC} p="packages/core/src/session/model-request.ts" l="407-416" />
+
+摘要默认由会话模型撰写。配置了 `agents.compaction.model` 且能解析时，改用隐藏的 `compaction` agent 的模型。<Src {...OC} p="packages/core/src/session/compaction.ts" l="286-308" /> 摘要请求就是平常的完整对话，系统提示、工具与前缀都不变，末尾追加一条装有指令的用户消息。<Src {...OC} p="packages/core/src/session/compaction.ts" l="482-501" /> 因此摘要请求可以复用主循环刚写入的提示缓存。指令以「You MUST summarize the conversation above into a structured summary」开头。<Src {...OC} p="packages/core/src/session/compaction.ts" l="228-233" /> 指令还要求略去 AGENTS.md、仓库约定与环境信息，理由是下一个 agent 会单独收到它们的当前版本。<Src {...OC} p="packages/core/src/session/compaction.ts" l="220-227" />
+
+输出不合格时，压缩失败而不是勉强接受。模型回复未填任何模板标题时，OpenCode 追加一次提醒，仍不合格即报错；以 `length` 结束同样算失败。<Src {...OC} p="packages/core/src/session/compaction.ts" l="540-556" /> 自动压缩失败时，当前步骤以 `StepFailedError` 失败。<Src {...OC} p="packages/core/src/session/runner/llm.ts" l="299-300" /> 对话本身超过摘要请求的预算时，历史被展开为一份文本记录，从最旧的一轮开始逐级缩短。<Src {...OC} p="packages/core/src/session/compaction.ts" l="140-150" /> 五级依次是：完整；工具输出只留首尾共 2,000 字符；去掉工具输出并截短工具输入；只留用户文字；整轮省略。<Src {...OC} p="packages/core/src/session/compaction.ts" l="747-827" /> 最新一轮从不省略；服务端每拒绝一次，目标依次降到首次被拒大小的 85%、70%、50% 与 35%，之后放弃。<Src {...OC} p="packages/core/src/session/compaction.ts" l="640-652" />
+
+后台预写（background compaction / `precompute`）是在到达触发线之前先写好摘要、挂起待用的机制。用量进入触发线前 60,000 token 的区间后，OpenCode 在后台为最近一次响应之前的全部内容写摘要。<Src {...OC} p="packages/core/src/session/compaction.ts" l="158-163" /> 常量注释说明，写一份摘要需要 30 到 60 秒，其间对话约每二十次有一次增长 25,000 token 以上，因此提前量取固定值。启动条件由下面的函数判断。
+
+<CodeTr>
+
+```ts title="packages/core/src/session/compaction.ts · precompute · 362–376、400–405"
+const precompute = Effect.fn("SessionCompaction.precompute")(function* <E>(
+  load: Effect.Effect<SessionContext.Loaded, E>,
+  given?: Estimate,
+) {
+  const settings = state.get()
+  if (!settings.background || !settings.auto) return
+  const context = yield* load
+  if (context.model.compaction?.type === "native") return
+  // An unknown window has an infinite ceiling, which this never reaches. Past the ceiling it still starts: at the
+  // end of a turn, the next prompt then swaps it in instead of waiting for a summary.
+  const ceiling = calculateCeiling(context.model.limit, settings.buffer)
+  const estimate = given ?? estimatePrompt(context)
+  const first = context.messages.find((message) => hasMeasuredPrompt(message, context.model.ref))
+  const cycleStart = first?.type === "assistant" && first.tokens ? promptTokens(first.tokens) : 0
+  if (total(estimate) < ceiling - Math.min(PRECOMPUTE_LEAD, (ceiling - cycleStart) / 2)) return
+  // ...（省略：确定锚点，替换已失败或落后的旧摘要）
+  // After a model switch nothing is cached for the new model yet; wait until its first response has written it.
+  if (anchor.model.id !== context.model.ref.id || anchor.model.variant !== context.model.ref.variant) return
+  // The same once the latest response is older than the cache lifetime, as when the user comes back from a
+  // break: the summary would write the whole prefix again, at the same time as the next request.
+  const age = (yield* Clock.currentTimeMillis) - DateTime.toEpochMillis(anchor.time.created)
+  if (age > cacheLifetime(context.model.cache?.ttl) - CACHE_MARGIN) return
+```
+
+<div slot="tr">
+
+```ts title="packages/core/src/session/compaction.ts · precompute · 362–376、400–405"
+const precompute = Effect.fn("SessionCompaction.precompute")(function* <E>(
+  load: Effect.Effect<SessionContext.Loaded, E>,
+  given?: Estimate,
+) {
+  const settings = state.get()
+  if (!settings.background || !settings.auto) return
+  const context = yield* load
+  if (context.model.compaction?.type === "native") return
+  // 未知窗口的上限为无穷大，这里永远达不到。越过上限后仍会启动：
+  // 在一轮结束时启动，下一条提示就能直接换入，不必等摘要。
+  const ceiling = calculateCeiling(context.model.limit, settings.buffer)
+  const estimate = given ?? estimatePrompt(context)
+  const first = context.messages.find((message) => hasMeasuredPrompt(message, context.model.ref))
+  const cycleStart = first?.type === "assistant" && first.tokens ? promptTokens(first.tokens) : 0
+  if (total(estimate) < ceiling - Math.min(PRECOMPUTE_LEAD, (ceiling - cycleStart) / 2)) return
+  // ...（省略：确定锚点，替换已失败或落后的旧摘要）
+  // 切换模型后，新模型尚无缓存；等它的第一次响应写入缓存。
+  if (anchor.model.id !== context.model.ref.id || anchor.model.variant !== context.model.ref.variant) return
+  // 最近一次响应早于缓存寿命时同理，例如用户休息后回来：
+  // 此时摘要会把整个前缀再写一遍，而且与下一次请求同时发生。
+  const age = (yield* Clock.currentTimeMillis) - DateTime.toEpochMillis(anchor.time.created)
+  if (age > cacheLifetime(context.model.cache?.ttl) - CACHE_MARGIN) return
+```
+
+</div>
+</CodeTr>
+
+这段代码列出了启动后台预写的四个条件：两个开关都开启、不是原生压缩、用量进入提前区间、缓存仍然有效。提前区间取 60,000 token 与「本轮起点到触发线距离的一半」中较小者，所以小窗口上预写不会开始得过早。缓存条件要求最近一次响应距今不超过缓存寿命减 30 秒，默认寿命为 5 分钟。<Src {...OC} p="packages/core/src/session/compaction.ts" l="164-167" /> 用户离开超过 4 分 30 秒后，下一次请求本来就要重写缓存，此时预写只会让前缀被重复写入。
+
+<FigOpenCodeContext />
+
+图中以 200,000 token 窗口和默认缓冲为例。金色区间从 110,000 到 170,000 token，摘要在其间写好但不使用。注释给出的理由是，提前换入会改写前缀，使压缩到期前的每一步都丢掉缓存。<Src {...OC} p="packages/core/src/session/compaction.ts" l="352-361" /> 到达 170,000 token 时，挂起的摘要连同其后的原文一起换入。若其后原文超过预算的 40%（此例为 68,000 token），或对话开头已经变化，就丢弃挂起的摘要，照常重新总结。<Src {...OC} p="packages/core/src/session/compaction.ts" l="168-176" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="433-469" /> 预写连续失败 2 次后，本轮不再预写；到期时摘要仍在写，会话就等待它完成。
+
+原生压缩（native compaction）是由服务端压缩对话的方式，需要按服务商或模型显式开启，目前用于 OpenAI Responses。<Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="179-216" /> 服务端返回一个加密的检查点，OpenCode 在其旁保留 `keep` 预算内最新的真实用户消息。<Src {...OC} p="packages/core/src/session/compaction.ts" l="588-638" /> 原生压缩始终使用会话模型。<Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="130-144" /> 插件钩子也可以直接提供摘要，此时不调用模型。<Src {...OC} p="packages/core/src/session/compaction.ts" l="909-922" />
+
+## 压缩后保留的内容：七段式摘要加 15k 原文
+
+摘要按固定模板书写，共七个部分：Objective、Requirements、Decisions、Work State、Next Move、Relevant Files 与 Important Context。<Src {...OC} p="packages/core/src/session/compaction.ts" l="178-209" /> 其中 Work State 再分 Completed、Active 与 Blocked，Relevant Files 至多列 15 项。规则要求保留确切的路径、符号、命令、错误文本与 URL，并保留未提交、已推送、已合并等工作状态。<Src {...OC} p="packages/core/src/session/compaction.ts" l="211-217" /> 已回答的用户请求不再转述，未回答的按原文保留；摘要中不得提及压缩本身。
+
+最近原文（recent context）是压缩时原样保留、不进摘要的最新消息。OpenCode 从最新消息向前累加估算量，直到达到 `keep`，默认 15,000 token。起点由下面的函数确定。
+
+<CodeTr>
+
+```ts title="packages/core/src/session/compaction.ts · recentStart · 1090–1108"
+const recentStart = (
+  entries: ReadonlyArray<{ readonly message: SessionMessage.Info; readonly text: string }>,
+  keep: number,
+  previous: SessionMessage.CompactionCompleted | undefined,
+) => {
+  // The tail is sent as text and each message carries its own tool calls and results, so it can start at any
+  // message. One token more per message covers the separator between them and rounding, so the joined text stays
+  // within `keep`. A newest message larger than `keep` on its own is summarized with the rest.
+  const start = oldestToDrop(entries, (entry) => Token.estimate(entry.text) + 1, keep)
+  if (start > 0) return start
+
+  // Everything fits. Keep only the latest exchange rather than duplicating the whole conversation beside the summary.
+  const latestUser = entries.findLastIndex((entry) => entry.message.type === "user")
+  if (latestUser > 0) return latestUser
+
+  // One exchange, nothing older. Summarize it all and keep nothing, unless a previous summary already
+  // kept recent text, in which case keep everything and summarize only the summary before it.
+  return previous && SessionRecentText.kept(previous) ? 0 : entries.length
+}
+```
+
+<div slot="tr">
+
+```ts title="packages/core/src/session/compaction.ts · recentStart · 1090–1108"
+const recentStart = (
+  entries: ReadonlyArray<{ readonly message: SessionMessage.Info; readonly text: string }>,
+  keep: number,
+  previous: SessionMessage.CompactionCompleted | undefined,
+) => {
+  // 尾段以文本发送，每条消息自带其工具调用与结果，所以可以从任意消息开始。
+  // 每条多算 1 token，覆盖分隔符与取整，使拼接后的文本不超过 `keep`。
+  // 最新一条消息自身就超过 `keep` 时，它与其余内容一起被摘要。
+  const start = oldestToDrop(entries, (entry) => Token.estimate(entry.text) + 1, keep)
+  if (start > 0) return start
+
+  // 全部放得下。只保留最近一轮问答，而不是在摘要旁重复整段对话。
+  const latestUser = entries.findLastIndex((entry) => entry.message.type === "user")
+  if (latestUser > 0) return latestUser
+
+  // 只有一轮、没有更早的内容。全部摘要、不保留原文；但若上一次摘要已保留了
+  // 最近原文，则全部保留，只摘要它之前的那份摘要。
+  return previous && SessionRecentText.kept(previous) ? 0 : entries.length
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码说明保留的原文可以从任意一条消息开始，因为工具调用与结果都随消息一起转为文本。全部内容都放得下时，只保留最近一轮问答。最新一条消息自身超过 15,000 token 时，它会进入摘要，原文一条都不留。<Src {...OC} p="packages/core/src/session/compaction.ts" l="1066-1081" />
+
+保留的原文不另存副本，只记录起点 `keepID`。<Src {...OC} p="packages/core/src/session/history.ts" l="269-308" /> 每次加载时按 `keepID` 重建为文本，其中工具输出截到 1,250 字符，推理内容丢弃。<Src {...OC} p="packages/core/src/session/recent-text.ts" l="6" /> <Src {...OC} p="packages/core/src/session/recent-text.ts" l="39-55" /> 之后的请求以一条用户消息开头，外层是 `<conversation-checkpoint>`，内含 `<summary>` 与 `<recent-context>`。<Src {...OC} p="packages/core/src/session/runner/to-llm-message.ts" l="321-358" /> 开头一句要求模型把它当作历史上下文，而不是新的指令。开启 `compaction_jobs` 开关时，检查点还会列出子 agent 与后台任务，并注明列表比摘要新。<Src {...OC} p="packages/core/src/session/compaction.ts" l="965-973" />
+
+再次压缩时，OpenCode 改用「更新」指令，把已有检查点与之后的历史合并为一份。<Src {...OC} p="packages/core/src/session/compaction.ts" l="234-250" /> 指令规定新历史优先，已完成的工作移出 Active，且不得复制外层标签。按旧格式写成、含 `## Additional Context` 的检查点，会按新的详略程度重写一次。<Src {...OC} p="packages/core/src/session/compaction.ts" l="236-245" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="256-257" /> 注释说明旧模板几乎保留一切，而「先保留」的更新指令会把这些细节无限延续下去。
+
+恢复会话时，历史从最近一次完成的压缩开始加载。<Src {...OC} p="packages/core/src/session/history.ts" l="221-242" /> 更早的记录仍在 SQLite 中，只是不再发送给模型。<Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="247" /> 挂起的后台摘要只存在于内存，重启后丢失。<Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="166" /> 子 agent 以全新上下文启动，结束后只把最后一条助手消息的文本交回父会话，外层是 `<background-result kind="subagent">`。<Src {...OC} p="packages/core/src/tool/plugin/subagent.ts" l="142-156" /> <Src {...OC} p="packages/core/src/session/subagent-completion.ts" l="25-34" />
+
+## 规则文件与预算：全部拼接，大文件跳过
+
+请求的系统部分由两块组成。第一块是 agent 自己的 `system` 文本，没有时用内置提示词；第二块是合并所有指令来源的基线（baseline）。<Src {...OC} p="packages/core/src/session/model-request.ts" l="113-142" /> 内置提示词只有 16 行、1,093 字节，开头是「You are an AI agent running in OpenCode, a coding agent harness」。<Src {...OC} p="packages/core/src/session/runner/prompt/system.txt" l="1-16" /> 其中的 `${OPENCODE_TOOL_GUIDANCE}` 只在 `shell`、`write`、`edit` 存在时，为每个工具填入一到两行说明。<Src {...OC} p="packages/core/src/session/system-prompt.ts" l="9-27" />
+
+基线的来源有十余种，按固定顺序拼接。前面是 Code Mode 目录、MCP、引用与 skill，中间是发现的指令文件，后面是日期、环境与当前目录的指令。<Src {...OC} p="packages/core/src/session/context.ts" l="213-250" /> 注释说明顺序从跨会话最共享的内容排到最不共享的内容，使基线成为可复用的缓存前缀。agent 自身的指令放在最后，因为切换 agent 时它会变化。<Src {...OC} p="packages/core/src/session/context.ts" l="247-249" />
+
+规则文件名是 `AGENTS.md`；同一目录没有 `AGENTS.md` 时才读 `CLAUDE.md`，两者默认都启用。<Src {...OC} p="packages/core/src/instruction-discovery.ts" l="127-130" /> <Src {...OC} p="packages/core/src/instruction-discovery.ts" l="38-47" /> 全局文件是配置目录下的 `AGENTS.md`，缺失时回退到 `~/.claude/CLAUDE.md`。<Src {...OC} p="packages/core/src/config/plugin/instruction.ts" l="49-57" /> <Src {...OC} p="packages/core/src/config/plugin/instruction.ts" l="86-91" /> 项目文件从所在目录向上找到项目根，每层取第一个可读的文件名。<Src {...OC} p="packages/core/src/session/instructions.ts" l="88-113" /> 渲染顺序是全局文件、由近及远的项目文件，再到配置的 `instructions` 条目。<Src {...OC} p="packages/core/src/config/plugin/instruction.ts" l="206-216" /> 条目可以是 glob 或 http(s) URL，抓取超时 5 秒；每个文件前加一行 `Instructions from: <path>`。<Src {...OC} p="packages/core/src/instruction-discovery.ts" l="28-34" /> <Src {...OC} p="packages/core/src/instruction-discovery.ts" l="132-134" />
+
+源码中未见冲突时谁优先的规则，所有文件直接拼接。<Src {...OC} p="packages/core/src/session/instructions.ts" l="78-86" /> <Infer />同一目录内 `AGENTS.md` 先被匹配，因此实际压过 `CLAUDE.md`。体积上只有一条硬限制：超过 512 KiB 的文件被跳过，注释称这样大的文件不是指南，不应挤占历史。<Src {...OC} p="packages/core/src/session/instructions.ts" l="22-23" /> 子目录的规则文件按需加载：`read` 成功后向上查找，把尚未注入的 `AGENTS.md` 或 `CLAUDE.md` 作为一条持久的合成用户消息插入。<Src {...OC} p="packages/core/src/tool/plugin/read.ts" l="159-172" /> 当前目录及其上层已由基线覆盖，因此跳过；已注入过的文件也跳过。<Src {...OC} p="packages/core/src/session/instructions.ts" l="137-215" />
+
+环境与 skill 只占很少的篇幅。环境信息是一个 `<env>` 块，含工作目录、工作区根、是否为 git 仓库、平台与临时目录。<Src {...OC} p="packages/core/src/instructions/builtins.ts" l="33-60" /> 日期是单独的一条来源「Today's date: …」，提示中没有 git 状态、分支或系统版本。<Src {...OC} p="packages/core/src/instructions/builtins.ts" l="71-98" /> skill 只以 `<available_skills>` 列出 id、名称与描述，`autoinvoke: false` 的不列入；正文要等模型调用 `skill` 工具才加载。<Src {...OC} p="packages/core/src/skill/instructions.ts" l="25-33" /> <Src {...OC} p="packages/core/src/tool/plugin/skill.ts" l="20-24" /> 开启 Code Mode 时，多数工具收进一个 `execute` 工具，其目录写入基线。<Src {...OC} p="packages/core/src/session/context.ts" l="233-236" /> <Src {...OC} p="packages/core/src/tool.ts" l="911-913" />
+
+## 提示缓存：基线不改，变更按时间追加
+
+默认的 `auto` 缓存策略最多放 4 个断点。它们分别位于最后一个工具定义、第一个与最后一个系统部分，以及对话末尾。<Src {...OC} p="packages/ai/src/cache-policy.ts" l="6-13" /> <Src {...OC} p="packages/ai/src/cache-policy.ts" l="29-36" /> 按 Anthropic `cache_control` 发送时，超过 4 个的标记被静默丢弃。<Src {...OC} p="packages/ai/src/protocols/anthropic-messages.ts" l="461-471" /> OpenAI 与 Gemini 这类隐式缓存的接口不加标记。<Src {...OC} p="packages/ai/src/cache-policy.ts" l="212-225" /> 经网关访问 Gemini 时同样不加，注释说明 Gemini 只用最后一个断点，对话末尾的断点会每步写一份新缓存。<Src {...OC} p="packages/ai/src/cache-policy.ts" l="56-66" /> OpenAI 风格的 `prompt_cache_key` 取自会话的亲和 ID，截到 64 字符。<Src {...OC} p="packages/core/src/session/model-request.ts" l="513-515" />
+
+前缀稳定是有意的设计。日期翻天、`AGENTS.md` 被修改、新增 skill 或切换 agent，都不改写基线，而是作为按时间排列的 `system` 消息追加。<Src {...OC} p="packages/core/src/session/instruction-state.ts" l="38-61" /> 更新文本在写入事件时冻结，因为之后无法再取得原来的指令来源。不支持对话中途系统消息的线路，改为在用户文本中发送 `<system-update>`。<Src {...OC} p="packages/ai/src/protocols/shared.ts" l="269-276" /> 基线只在一次压缩结束时重新渲染，因为此时前缀反正要改写。<Src {...OC} p="packages/core/src/session/projector.ts" l="1157-1161" /> <Src {...OC} p="packages/core/src/session/instruction-state.ts" l="128-140" />
+
+其他几处也围绕缓存前缀安排。到达步数上限前的最后一步仍发送工具定义，只把 `toolChoice` 设为 `none`，注释说明这是为了保住服务商的缓存前缀。<Src {...OC} p="packages/core/src/session/runner/llm.ts" l="322-326" /> 分叉会话继承父会话的指令状态，基线与缓存前缀随之延续。<Src {...OC} p="packages/core/src/session.ts" l="365-416" /> 回退时只折叠保留下来的指令更新，注释说明这样能保住基线与缓存。<Src {...OC} p="packages/core/src/session/instruction-state.ts" l="145-170" />
+
+缓存预热（cache warming）是在空闲时发送保活请求、防止缓存过期的做法。OpenCode 的保活请求要求模型只回复「OK」，最长持续 30 分钟。<Src {...OC} p="packages/core/src/plugin/warming.ts" l="15-19" /> 这项功能默认关闭，需要设置 `warming` 或模型的 `cache.warming`。<Src {...OC} p="packages/core/src/plugin/warming.ts" l="44-54" /> 因此默认配置下，缓存能否命中主要取决于前缀是否稳定，以及后台预写是否赶在缓存过期前启动。
+
+## 设计评价
+
+### 做得好的地方
+
+- **摘要请求复用主循环的缓存。** 摘要请求沿用完整对话，只追加一条指令。<Src {...OC} p="packages/core/src/session/compaction.ts" l="482-501" /> 后台预写只在缓存仍有效时启动，写好后挂起到触发线才换入，压缩到期时不必停下来等摘要。<Src {...OC} p="packages/core/src/session/compaction.ts" l="352-405" />
+- **缓冲有实测依据。** 缓冲取 15% 且至少 16,000 token，注释写明实际会话单步增长的 p99 约为 22,000 token。<Src {...OC} p="packages/core/src/session/compaction.ts" l="128-135" />
+- **失败路径有界。** 超窗每轮只恢复一次，摘要请求被拒时分四档缩小后放弃。<Src {...OC} p="packages/core/src/session/runner/llm.ts" l="459-463" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="126-127" />
+- **长输出可以取回。** 超过 2,000 行或 50 KiB 的工具结果全文写入文件，标记中给出路径。<Src {...OC} p="packages/core/src/tool-output.ts" l="83-151" />
+- **摘要不重复规则文件。** 指令要求略去 AGENTS.md 与环境信息，它们会以当前版本单独进入基线。<Src {...OC} p="packages/core/src/session/compaction.ts" l="220-227" />
+
+### 代价与风险
+
+- **字符估算对中日韩文本偏低。** 新增内容按每 4 字符 1 token 估算，issue [#61202](https://github.com/anomalyco/opencode/issues/61202) 记录了韩文、中文与日文被低估，调研时仍为打开状态。<Src {...OC} p="packages/core/src/util/token.ts" l="1-5" />
+- **窗口未知时不自动压缩。** 目录缺少上限时只能等服务端拒绝。<Src {...OC} p="packages/core/src/session/compaction.ts" l="136-137" /> issue [#50574](https://github.com/anomalyco/opencode/issues/50574) 记录 1M 上下文会话在收到 HTTP 400 前从不自动压缩，且该 400 未被识别为超窗，调研时仍为打开状态。
+- **压缩后可能反复重读。** issue [#68563](https://github.com/anomalyco/opencode/issues/68563) 记录 agent 每次压缩后重读工作文件，23 次压缩未做一次修改，调研时仍为打开状态。<Infer />保留的原文只有 15,000 token，其中工具输出截到 1,250 字符，读过的文件内容多半不在其中。<Src {...OC} p="packages/core/src/session/recent-text.ts" l="6" />
+- **等待后台摘要没有时限。** 到期时若预写仍在进行，会话等待其完成。<Src {...OC} p="packages/core/src/session/compaction.ts" l="433-469" /> issue [#66766](https://github.com/anomalyco/opencode/issues/66766) 记录了摘要停滞时会话一直等待，调研时仍为打开状态。
+- **旧工具输出不裁剪。** V2 去掉了修剪步骤，两次压缩之间旧工具输出原样留在请求中，只受存储时 50 KiB 的上限约束。<Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="255-268" />
+- **手动压缩不能指定重点。** 接口载荷只有 `id` 与 `delivery`。<Src {...OC} p="packages/protocol/src/groups/session.ts" l="513-528" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或注释原文 | 代码实际 |
+|---|---|---|
+| 默认缓冲的下限 | 文档设置表中 `buffer` 的默认值：「"15%", at least 16k」<Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="89" /> | 窗口小于 32,000 token 时，16,000 的下限不生效，只取 15%（`window >= 2 * RESERVE_MIN ? RESERVE_MIN : 0`）<Src {...OC} p="packages/core/src/session/compaction.ts" l="1220-1233" /> |
+
+其余核对过的条目文档与代码一致，包括 `keep.tokens` 默认 15,000、后台摘要在后段超过 40% 时回退，以及超窗只恢复一次。<Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="160-166" /> <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="241-247" />
+
+## 未解决的问题
+
+1. **启动时加载的持久记忆。** 在 `packages/core/src` 中检索 `memory.md`、`auto memory` 与 `MemoryTool`，只在 claude-agent 服务商插件中命中，核心运行时中未见记忆功能。
+2. **提示中的 git 状态与分支。** `instructions/builtins.ts` 只写明目录是否为 git 仓库，未见分支或工作区状态。
+3. **重复读文件的去重。** `tool/plugin/read.ts` 与 `session/` 中未见去重逻辑。
+4. **V2 中旧工具输出的修剪。** 在 `session/` 中检索 prune 与 pruning 无结果，只有文档提到 V1 曾有此行为。
+5. **手动压缩的自定义指令。** 接口载荷只有 `id` 与 `delivery`，精简界面的 `/compact` 也不接受参数。
+6. **规则文件冲突时的优先级。** 源码与文档都未写明规则，只能看到拼接顺序：全局文件之后是由近及远的项目文件。
+7. **完整系统请求的 token 数。** 大小取决于指令来源，固定的只有 1,093 字节的内置提示词；代码未运行，未测得实际值。

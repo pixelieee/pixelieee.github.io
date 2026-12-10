@@ -1,0 +1,211 @@
+---
+title: "Copilot CLI: Editing, Command Execution and Long Output"
+dek: "Copilot CLI picks between patches and string replacement by model, no longer runs commands in a pseudo-terminal, and spills tool output above 20 KiB to a file, giving the model only a path and a preview."
+summary: "From the official docs, the github/copilot-cli changelog and public issues: which tools Copilot CLI 1.0.124 gives the model, how it reads and edits files and runs commands, and how long output reaches the model."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "npm @github/copilot@1.0.124 · docs fetched 2026-12-10"
+tags:
+  - Tools
+  - Closed source
+  - File editing
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigCopilotCliTools from '../../components/FigCopilotCliTools.astro';
+
+export const CPL = { repo: 'github/copilot-cli', rev: '10bd9d3b484fb6b27ebe403952f59c9510c288c2' };
+
+The subject is the closed-source GitHub Copilot CLI 1.0.124, which ships only as a native binary, and the scope is the built-in tools the model can call. The sources are the official docs (fetched 2026-12-10), the changelog in the public `github/copilot-cli` repository at `10bd9d3`, and public issues. The file-editing tool depends on the model: `apply_patch` was added for Codex models in 0.0.366 and is used by "some models" instead of `edit` and `create` (<Src {...CPL} p="changelog.md" l="6183" label="changelog 0.0.366" />, [command reference](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)). Since 1.0.62, commands start as plain processes rather than in a pseudo-terminal, so `write_bash` can no longer send interactive input (<Src {...CPL} p="changelog.md" l="4345" label="changelog 1.0.62" />). Output from any tool above 20 KiB is saved to a temporary file and the model gets a path and a preview; the docs do not say which part the preview shows ([context management docs](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#managing-large-tool-output-for-copilot-cli)).
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | The docs list tool names in four groups: shell, files, agents, other; schemas are not published | 4 file tools; 5 shell tool pairs, one set for bash and one for PowerShell | [command reference](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values) |
+| Reading files | `view` reads files or directories, with `view_range` for a line range | 20KB truncation per read | <Src {...CPL} p="changelog.md" l="4329" label="changelog 1.0.62" /> |
+| Editing files | `edit` replaces strings, `create` makes new files; some models use `apply_patch` instead | Argument names `old_str` and `new_str` appear only in user reports | [#3254](https://github.com/github/copilot-cli/issues/3254) |
+| Running commands | `bash` or `powershell` starts a plain process, with four companion tools to read, write, stop and list | Timeout parameter undocumented; `-p` waits 600 s for background commands by default | [environment variables](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables) |
+| Output truncation | Output above the threshold goes to a temporary file; the model gets a path and a preview | Threshold 20,480 bytes by default | [context management docs](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#managing-large-tool-output-for-copilot-cli) |
+| Search | `grep` (also `rg`) and `glob` with bundled ripgrep; large repositories switch to tgrep | tgrep threshold: 10,000 files on Windows, 50,000 elsewhere | [environment variables](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables) |
+| Other tools | Sub-agent tools, `web_fetch`, `ask_user`, `skill`; MCP tools can load on demand | `web_fetch` returns 20,000 characters per page and follows at most 10 redirects | [SSRF protection](https://docs.github.com/en/copilot/reference/cli-command-reference#web_fetch-ssrf-protection) |
+
+## Tool list: names are public, schemas are not
+
+The "Tool availability values" section of the command reference lists every built-in tool name. These names can be passed to `--available-tools` and `--excluded-tools` ([command reference](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)). The tools fall into four groups:
+
+| Group | Tools | Description in the docs |
+|---|---|---|
+| Shell | `bash` / `powershell`, plus `list_*`, `read_*`, `write_*`, `stop_*` | Run commands; list, read from, write to and stop shell sessions |
+| Files | `view`, `edit`, `create`, `apply_patch` | Read files or directories; string replacement; create files; apply patches |
+| Agents | `task`, `list_agents`, `read_agent`, `write_agent` | Run sub-agents; list them, check their status, message a running agent |
+| Other | `ask_user`, `glob`, `grep` (or `rg`), `skill`, `web_fetch` | Ask the user; find files; search text; invoke a skill; fetch web pages |
+
+The docs give a name and one sentence per tool, but no schema. The npm package contains no tool implementation either; it is a loader that starts a native program for the current platform.
+
+```jsonc title="@github/copilot@1.0.124 · package.json · 19–41"
+  "bin": {
+    "copilot": "npm-loader.js"
+  },
+  // ...(omitted: dependencies, files, buildMetadata)
+  "optionalDependencies": {
+    "@github/copilot-linux-x64": "1.0.124",
+    "@github/copilot-linux-arm64": "1.0.124",
+    "@github/copilot-linuxmusl-x64": "1.0.124",
+    "@github/copilot-linuxmusl-arm64": "1.0.124",
+    "@github/copilot-darwin-x64": "1.0.124",
+    "@github/copilot-darwin-arm64": "1.0.124",
+    "@github/copilot-win32-x64": "1.0.124",
+    "@github/copilot-win32-arm64": "1.0.124"
+  }
+```
+
+This code shows that the `copilot` command points to a 2,354-byte `npm-loader.js`, and the real program comes from eight platform-specific optional dependencies ([package.json](https://unpkg.com/@github/copilot@1.0.124/package.json)). The loader resolves `@github/copilot-<platform>-<arch>` and starts the native program in it with inherited standard I/O ([npm-loader.js](https://unpkg.com/@github/copilot@1.0.124/npm-loader.js)). The Linux x64 platform package holds a single `copilot` executable of about 248 MB ([file listing](https://unpkg.com/browse/@github/copilot-linux-x64@1.0.124/)). What follows therefore covers only behaviour stated in the docs, the changelog and issues.
+
+Permission rules use a different set of names that do not map one-to-one onto tools. A permission kind is the rule type recognized by `--allow-tool` and `--deny-tool`. The kinds are `shell(...)`, `read`, `write`, `url(...)`, `memory` and MCP server names ([permission patterns](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-permission-patterns)). `read` covers file and directory reads, and `write` covers creating and modifying files. By default only the working directory, its subdirectories and the system temporary directory are accessible ([file permissions](https://docs.github.com/en/copilot/reference/cli-command-reference#file-and-subagent-permissions)).
+
+## Reading files: view returns 20KB at a time, paged by line range
+
+`view` reads files and also lists directories ([command reference](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)). The line-range argument is `view_range`; 1.0.89 fixed ranges being ignored when a provider flattened the argument into separate values (<Src {...CPL} p="changelog.md" l="3252" label="changelog 1.0.89" />). Since 0.0.377, the large-file message encourages reading in pieces with `view_range` (<Src {...CPL} p="changelog.md" l="6100" label="changelog 0.0.377" />). Since 0.0.380, files over 10MB can also be read with `view_range` (<Src {...CPL} p="changelog.md" l="6093" label="changelog 0.0.380" />).
+
+A single read is truncated at 20KB. The 1.0.62 entry says the `view` prompt used to state 50KB and now states the actual 20KB (<Src {...CPL} p="changelog.md" l="4329" label="changelog 1.0.62" />). Since 1.0.5, a large single-line file such as minified JS or a big JSON blob shows partial content instead of empty output (<Src {...CPL} p="changelog.md" l="5381" label="changelog 1.0.5" />). Neither the docs nor the changelog give separate caps on line count or line length.
+
+Special files do not hang a read. Since 1.0.106, `view` fails at once on a named pipe, socket or device instead of waiting for a writer (<Src {...CPL} p="changelog.md" l="2547" label="changelog 1.0.106" />). The same release makes the large-file hint name the search tool that is actually available (<Src {...CPL} p="changelog.md" l="2501" label="changelog 1.0.106" />). `web_fetch` rejects `file://` URLs and, since 0.0.380, suggests `view` instead (<Src {...CPL} p="changelog.md" l="6088" label="changelog 0.0.380" />).
+
+## Editing files: patches or string replacement, by model
+
+Copilot CLI has two editing paths. `edit` is described as "Edit files via string replacement" and `create` makes new files. `apply_patch` is "used by some models instead of `edit`/`create`" ([command reference](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)). When `apply_patch` arrived in 0.0.366, the entry said "for OpenAI Codex models" (<Src {...CPL} p="changelog.md" l="6183" label="changelog 0.0.366" />). The docs do not say which models use which path.
+
+The `edit` schema is not published; calls in user reports carry `old_str` and `new_str`. Below is a failed call from issue #3254 on v1.0.44 ([#3254](https://github.com/github/copilot-cli/issues/3254)).
+
+```json title="issue #3254 · one edit call · v1.0.44"
+{
+  "old_str": "Please do not re-examine \"what repo to change\" each time.",
+  "new_str": "Please do not re-examine \"what repo to change\" each session."
+}
+```
+
+This code shows that `edit` locates text by content, not by line number. The file held curly quotes U+201C and U+201D, the model wrote ASCII double quotes, and the tool returned "No match found" ([#3254](https://github.com/github/copilot-cli/issues/3254)). Matching therefore does not treat curly and straight quotes as equal. The docs do not say what happens when the old text occurs more than once, or whether a replace-all switch exists.
+
+The `apply_patch` format is not published either. Issue #4553 records an error on v1.0.80 that shows what the first line of a patch must be ([#4553](https://github.com/github/copilot-cli/issues/4553)).
+
+```text title="issue #4553 · apply_patch error · v1.0.80"
+✗ Edit
+ └ Failed to parse patch: The first line of the patch must be '*** Begin Patch'
+   The input begins with '{' and appears to be JSON-wrapped. apply_patch is a
+   freeform tool; pass raw patch text directly. Do not retry this payload.
+```
+
+This code shows that `apply_patch` is a freeform tool, meaning its body is not wrapped in JSON arguments, and that a patch starts with `*** Begin Patch`. <Infer lang="en" />That opening matches Codex CLI's patch format, but Copilot CLI publishes no grammar. The reporter also writes that non-OpenAI models such as Sonnet 5 kept failing with `apply_patch`, retrying 10 to 30 or more times ([#4553](https://github.com/github/copilot-cli/issues/4553)). <Infer lang="en" />By 1.0.80, then, `apply_patch` may no longer have been limited to Codex models.
+
+Both paths have had line-ending and BOM fixes. The changelog entries are:
+
+- 1.0.106: `apply_patch` keeps each unchanged line's ending in a file mixing LF and CRLF, where it used to rewrite the whole file to the ending of its first few lines (<Src {...CPL} p="changelog.md" l="2701" label="changelog 1.0.106" />).
+- 1.0.106: new files from `create` and `apply_patch` follow the line endings the repository declares (<Src {...CPL} p="changelog.md" l="2475" label="changelog 1.0.106" />).
+- 1.0.118: when Copilot edits a file with mixed endings, unchanged lines keep theirs; editing the first line of a file with a BOM keeps the UTF-8 BOM and the indentation (<Src {...CPL} p="changelog.md" l="419" label="changelog 1.0.118" />, <Src {...CPL} p="changelog.md" l="440" label="1.0.118" />).
+
+<Infer lang="en" />With two formats in play, details such as line endings and BOMs have to be handled on both paths, and switching models can surface different bugs. Since 1.0.106, `edit` fails at once on named pipes and other special files (<Src {...CPL} p="changelog.md" l="2340" label="changelog 1.0.106" />), and `apply_patch` returns a clear error when asked to delete a missing file (<Src {...CPL} p="changelog.md" l="2501" label="changelog 1.0.106" />).
+
+## Running commands: plain processes, no interactive input
+
+The shell tool is `bash` on Unix and `powershell` on Windows. Each comes with four session tools: `read_*`, `write_*`, `stop_*` and `list_*` ([command reference](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)). The schema is not published; a 1.0.51 entry says a call succeeds even when the model omits the `description` argument (<Src {...CPL} p="changelog.md" l="4636" label="changelog 1.0.51" />). Since 1.0.71, a custom agent that requests a shell tool by alias also receives the matching read, list and stop tools (<Src {...CPL} p="changelog.md" l="3777" label="changelog 1.0.71" />).
+
+A pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal. 0.0.348 bundled node-pty into the CLI (<Src {...CPL} p="changelog.md" l="6316" label="changelog 0.0.348" />). 1.0.62 switched to lightweight process spawning without a pseudo-terminal, and interactive input through `write_bash` stopped being supported (<Src {...CPL} p="changelog.md" l="4345" label="changelog 1.0.62" />). The changelog gives no reason. <Infer lang="en" />Programs that ask questions, such as `npm init`, can no longer be answered prompt by prompt; the model has to skip the prompts with command-line flags.
+
+Background commands, which keep running after the tool call returns, were filled in over several releases:
+
+- 0.0.344: the `bash` tool can run detached processes (<Src {...CPL} p="changelog.md" l="6340" label="changelog 0.0.344" />);
+- 1.0.66: the model can read a background command's output and stop it (<Src {...CPL} p="changelog.md" l="4025" label="changelog 1.0.66" />);
+- 1.0.123: listing completed background commands reports their exit codes (<Src {...CPL} p="changelog.md" l="115" label="changelog 1.0.123" />).
+
+In non-interactive `-p` runs, the CLI waits for background agents and shell commands before exiting. The limit is `COPILOT_TASK_WAIT_TIMEOUT_SECONDS`, 600 seconds by default, and 0 exits without waiting ([environment variables](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)). The name, unit and default of the foreground timeout are not published. The 0.0.355 entry only says the default was lowered and the prompt reworded so a timeout no longer implies failure (<Src {...CPL} p="changelog.md" l="6253" label="changelog 0.0.355" />).
+
+Commands go through a safety analysis first. The docs say the shell tool identifies executables, file-writing redirections and possible URLs, and read-only commands such as `cat` and `ls` are approved automatically ([command safety analysis](https://docs.github.com/en/copilot/reference/cli-command-reference#command-safety-analysis)). A script that cannot be parsed always asks the user to approve the whole script. Background commands cannot be sandboxed, because the sandbox cannot wrap a process that outlives the tool call (same source).
+
+Several rules about the child environment are known:
+
+- inline assignment of variables such as `PATH`, `BASH_ENV`, `LD_*`, `PAGER` and `GIT_SSH_COMMAND` is blocked ([environment variable denylist](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variable-denylist));
+- `--bash-env` makes shell sessions source `BASH_ENV` (<Src {...CPL} p="changelog.md" l="5654" label="changelog 0.0.412" />);
+- agent shell sessions can read `GITHUB_TOKEN` (<Src {...CPL} p="changelog.md" l="5804" label="changelog 0.0.404" />), while the internal `NODE_ENV` was removed in 0.0.355 (<Src {...CPL} p="changelog.md" l="6250" label="changelog 0.0.355" />);
+- on Linux, `COPILOT_CHILD_OOM_SCORE_ADJ` defaults to 300, so under memory pressure the kernel kills the command's process tree first ([environment variables](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)).
+
+Whether the CLI sets variables such as `PAGER` or `TERM` for its children is not documented. The denylist above only limits what the model may assign inline in a command.
+
+## Output truncation: over 20 KiB goes to a file
+
+The docs say that output from any tool above 20 KiB is saved to a temporary file by default, and the model receives the file path and a preview instead of the full output. This applies to MCP tools as well ([context management docs](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#managing-large-tool-output-for-copilot-cli)). The threshold is `COPILOT_LARGE_OUTPUT_THRESHOLD_BYTES`, in UTF-8 bytes, default 20480 ([environment variables](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)). The docs also warn that a higher threshold leaves less context for the conversation.
+
+<FigCopilotCliTools lang="en" />
+
+The top row is the call direction, the bottom row is the return direction, and the gold boxes are the two steps above the threshold. Whether the preview shows the head or the head and tail, and how long it is, is not documented. Three changelog entries are related:
+
+- 1.0.63: when `read_bash` output is too large, the spill file path is shown (<Src {...CPL} p="changelog.md" l="4282" label="changelog 1.0.63" />);
+- 1.0.64: truncated tool output previews stay valid UTF-8 (<Src {...CPL} p="changelog.md" l="4215" label="changelog 1.0.64" />);
+- 1.0.41: the large-output hint names the configured grep tool (<Src {...CPL} p="changelog.md" l="4774" label="changelog 1.0.41" />).
+
+<Infer lang="en" />The third entry suggests the hint that comes with the preview tells the model to search the spill file with grep. Because the full output stays in the file, the model can also read it in pieces with `view`; this differs from cutting out the middle and discarding it.
+
+Some tools have their own caps before the spill. `view` truncates a read at 20KB (<Src {...CPL} p="changelog.md" l="4329" label="changelog 1.0.62" />). `web_fetch` returns at most 20,000 characters per page and pages with `start_index` and `max_length` (<Src {...CPL} p="changelog.md" l="1556" label="changelog 1.0.109" />). It downloads at most 10 MiB per page and tells the model when the page was cut (<Src {...CPL} p="changelog.md" l="2631" label="changelog 1.0.106" />). Terminal escape sequences and hyperlink targets are kept out of shell results; 1.0.111 fixed leftovers when a sequence was split across two reads (<Src {...CPL} p="changelog.md" l="1214" label="changelog 1.0.111" />).
+
+## Search: bundled ripgrep, tgrep for large repositories
+
+`grep` and `glob` arrived in 0.0.355 together with a bundled ripgrep (<Src {...CPL} p="changelog.md" l="6244" label="changelog 0.0.355" />). The docs also call `grep` by the name `rg` ([command reference](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)). `USE_BUILTIN_RIPGREP=false` switches to the system ripgrep ([environment variables](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)); the switch arrived in 0.0.359 (<Src {...CPL} p="changelog.md" l="6218" label="changelog 0.0.359" />). The bundled ripgrep version is not published.
+
+The behaviour of both tools grew through many small changes:
+
+- 0.0.389: hidden files and dotfiles are found (<Src {...CPL} p="changelog.md" l="5995" label="changelog 0.0.389" />);
+- 1.0.35: several search paths are accepted (<Src {...CPL} p="changelog.md" l="4906" label="changelog 1.0.35" />);
+- 1.0.106: `grep`'s `head_limit` trims only the file list in count and files-with-matches modes, and rejects zero, negative and fractional values (<Src {...CPL} p="changelog.md" l="2750" label="changelog 1.0.106" />);
+- 1.0.108: when something under the search path cannot be read, the tools return the matches found with a note on what was skipped, instead of only a permission error (<Src {...CPL} p="changelog.md" l="1656" label="changelog 1.0.108" />).
+
+A trigram index stores file content in three-character pieces, so a regex search can narrow the candidate files before matching. Since 1.0.79, very large repositories use [tgrep](https://github.com/microsoft/tgrep), which is built on such an index, instead of ripgrep (<Src {...CPL} p="changelog.md" l="3585" label="changelog 1.0.79" />). With `USE_TGREP` unset, the switch happens only inside a Git repository, on a non-virtualized filesystem, once the file count reaches a threshold ([environment variables](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)). `TGREP_FILE_COUNT_THRESHOLD` sets it: 10,000 files on Windows and 50,000 elsewhere; cloud-sync folders such as OneDrive always use ripgrep (same source). Since 1.0.69, if the indexer is killed for running out of memory, search falls back to ripgrep instead of restarting it repeatedly (<Src {...CPL} p="changelog.md" l="3971" label="changelog 1.0.69" />).
+
+## Other tools: MCP tools can load on demand
+
+Deferred loading means a tool's definition is left out of the request until the model finds it through tool search. Copilot CLI added deferred loading for MCP and external tools as an experiment in 1.0.49 (<Src {...CPL} p="changelog.md" l="4672" label="changelog 1.0.49" />). Since 1.0.52, custom agents can opt in with `deferred-tool-loading` in their frontmatter (<Src {...CPL} p="changelog.md" l="4602" label="changelog 1.0.52" />). 1.0.63 added a `deferTools` option to MCP server config that keeps a server's tools always available (<Src {...CPL} p="changelog.md" l="4287" label="changelog 1.0.63" />). 1.0.72 turned tool search on for Claude Haiku 4.5 and later (<Src {...CPL} p="changelog.md" l="3746" label="changelog 1.0.72" />).
+
+`web_fetch` applies server-side request forgery (SSRF) protection before any request, which stops requests from being steered at internal networks or cloud metadata endpoints ([SSRF protection](https://docs.github.com/en/copilot/reference/cli-command-reference#web_fetch-ssrf-protection)). It accepts only `http://` and `https://`, and blocks loopback, RFC 1918 private ranges and metadata addresses such as `169.254.169.254`. It follows at most 10 redirects within a 60-second network budget, rechecks every hop, and asks the user before following a redirect to another origin (same source).
+
+The remaining tools get one sentence each in the docs. `task` runs sub-agents, `read_agent` checks a background agent's status and `write_agent` sends a message to a running agent. `ask_user` asks the user a question and `skill` invokes a custom skill ([command reference](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)). Sub-agents inherit the parent session's permissions and cannot escalate them ([file permissions](https://docs.github.com/en/copilot/reference/cli-command-reference#file-and-subagent-permissions)).
+
+## Design assessment
+
+### What works well
+
+- **The full text of long output stays in a file.** Output above the threshold goes to a temporary file and the model gets the path, so it can read or search it again; the rule covers MCP tools too ([context management docs](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#managing-large-tool-output-for-copilot-cli)).
+- **Mixed line endings and BOMs survive edits.** 1.0.106 and 1.0.118 made `apply_patch` and general edits keep unchanged lines' endings, and first-line edits keep the BOM (<Src {...CPL} p="changelog.md" l="2701" label="changelog 1.0.106" />, <Src {...CPL} p="changelog.md" l="419" label="1.0.118" />).
+- **Special files do not hang reads or edits.** `view` and `edit` fail at once on named pipes, sockets and devices (<Src {...CPL} p="changelog.md" l="2547" label="changelog 1.0.106" />, <Src {...CPL} p="changelog.md" l="2340" label="1.0.106" />).
+- **Search in large repositories is indexed.** Git repositories above the file-count threshold switch to tgrep automatically, with a fallback to ripgrep if the indexer fails (<Src {...CPL} p="changelog.md" l="3971" label="changelog 1.0.69" />).
+- **Dangerous environment variables are blocked in commands.** Commands that assign `LD_*`, `PATH`, `PAGER` and similar variables inline are stopped, read-only commands included ([environment variable denylist](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variable-denylist)).
+
+### Costs and risks
+
+- **Two editing paths to maintain.** Line-ending and BOM fixes landed on `apply_patch` and the other editing path in different releases (<Src {...CPL} p="changelog.md" l="2701" label="changelog 1.0.106" />, <Src {...CPL} p="changelog.md" l="419" label="1.0.118" />). A user reports non-Codex models wrapping patches in JSON and retrying in a loop ([#4553](https://github.com/github/copilot-cli/issues/4553)).
+- **Text matching is sensitive to quotes.** When the old text contains curly quotes common in CJK typesetting, `edit` reports "No match found" ([#3254](https://github.com/github/copilot-cli/issues/3254)).
+- **Encoding problems on Windows.** `edit` adds a UTF-8 BOM to files on Windows ([#3389](https://github.com/github/copilot-cli/issues/3389), filed against v1.0.49).
+- **The model bypasses the editing tools.** A user reports the model often editing files with Python scripts or `cat >>` instead of the built-in tools ([#4781](https://github.com/github/copilot-cli/issues/4781)).
+- **Commands cannot be interactive.** Without a pseudo-terminal, programs that ask questions can no longer be answered through `write_bash` (<Src {...CPL} p="changelog.md" l="4345" label="changelog 1.0.62" />).
+- **The PowerShell path still has problems.** The shell does not inherit environment variables set in PowerShell ([#5281](https://github.com/github/copilot-cli/issues/5281)), and the model repeatedly writes invalid PowerShell on Windows ([#5302](https://github.com/github/copilot-cli/issues/5302)).
+- **Behaviour cannot be checked against source.** Every issue in this list was still open when queried on 2026-12-10; the program ships as a binary, so undocumented behaviour cannot be verified from outside.
+
+## Where documentation and implementation disagree
+
+Copilot CLI publishes no source, so the table uses the changelog and user reports for the implementation side.
+
+| Topic | Documentation | Changelog or user report |
+|---|---|---|
+| Whether `write_bash` sends input | `write_bash`: "Send input to a shell session" ([command reference](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)) | 1.0.62: "interactive input via write_bash is no longer supported" (<Src {...CPL} p="changelog.md" l="4345" label="changelog 1.0.62" />) |
+| `edit` in `--available-tools` | `--available-tools` accepts tool names such as `edit` ([command reference](https://docs.github.com/en/copilot/reference/cli-command-reference#tool-availability-values)) | In a non-interactive 1.0.117 run with `edit` listed explicitly, the request carried only `view`, `rg` and `glob` ([#5620](https://github.com/github/copilot-cli/issues/5620), open on 2026-12-10) |
+
+## Open questions
+
+None of the following is answered in the command reference, the context management docs, the `github/copilot-cli` changelog or the npm package:
+
+1. **Which models use `apply_patch`.** The changelog says it was added for Codex models and the docs say "some models"; in #4553, models such as Sonnet 5 use it too.
+2. **The full schema and matching rules of `edit`.** Whether multiple matches are an error, whether a replace-all switch exists, and whether any fuzzy matching happens are all unpublished.
+3. **The `apply_patch` grammar.** The only evidence is the #4553 error saying the first line must be `*** Begin Patch`.
+4. **The shell timeout.** Its name, unit and default are unpublished; 0.0.355 only says the default was lowered.
+5. **The span of the spill preview.** The docs do not say whether it shows the head or the head and tail, or how long it is.
+6. **The bundled ripgrep version, and whether children get `PAGER`, `TERM` and similar variables.** Neither the docs nor the changelog say.

@@ -1,0 +1,260 @@
+---
+title: "Pi: Default Tools, Edit Matching and Output Truncation"
+dek: "Pi gives the model four tools by default and searches through bash with an rg it downloads itself; when an exact edit match fails, edit moves the whole batch to fuzzy matching, and bash hands the model only the end of its output."
+summary: "From the earendil-works/pi source at commit b7a6be8: which tools pi turns on by default, how edit matches and writes back text, how bash runs commands, and where their output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "earendil-works/pi @ b7a6be8"
+tags:
+  - Tools
+  - File editing
+  - Search
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigPiTools from '../../components/FigPiTools.astro';
+
+export const PI = { repo: 'earendil-works/pi', rev: 'b7a6be86b39cc89e8b392f8327453f108f08a11b' };
+
+The subject is pi's `packages/coding-agent` at pinned commit `b7a6be8`, and the scope is the built-in tools the model can call. Pi has 8 built-in tools and turns on only `read`, `bash`, `edit` and `write` by default. <Src {...PI} p="packages/coding-agent/src/core/settings-manager.ts" l="86-87" /> Search goes through `bash` with `rg` and `fd`; when the machine lacks them, pi downloads the latest GitHub release, with no pinned version. <Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="246-272" /> `edit` tries an exact match first; if any edit misses, the whole batch is matched again in normalised text, and every touched line is rewritten from that text. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="359-361" /> The `bash` timeout is in seconds with no default, and the model receives only the last 2,000 lines or 50 KB while the full output goes to a temp file. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="295" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | 8 built-ins, 4 on by default; `--tools` and `defaultTools` replace the list or adjust it with `+name` and `-name` | Default: `read`, `bash`, `edit`, `write` | <Src {...PI} p="packages/coding-agent/src/core/settings-manager.ts" l="86-87" /> |
+| Reading files | `read` returns the raw text without line numbers, cuts from the start, and gives the next `offset` | 2,000 lines or 50 KB, whichever comes first | <Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="11-13" /> |
+| Editing files | `edit` makes several replacements per call and falls back to fuzzy matching; `write` overwrites whole files | No `replace_all`; no read-before-edit rule | <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="343-406" /> |
+| Running commands | A fresh shell per call, over pipes, with stdin closed | Timeout in seconds, no default; values above about 2,147,483 s are rejected | <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="22-43" /> |
+| Output truncation | The model sees the tail; past the limit the raw bytes go to a temp file | 2,000 lines or 50 KB; codemode scripts get the first and last 512 KiB | <Src {...PI} p="packages/coding-agent/src/core/tools/output-accumulator.ts" l="120-158" /> |
+| Search | By default `rg` and `fd` through `bash`; `grep`, `find` and `ls` are off | Missing binaries are fetched from the latest GitHub release; no verification in the download path | <Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="246-319" /> |
+| Other tools | `codemode` and `tool_search` are off by default; MCP tools are callable only from codemode scripts by default | `tool_search` returns 8 tools by default; script output defaults to 10,000 tokens | <Src {...PI} p="packages/coding-agent/src/core/mcp-config-schema.ts" l="104" /> |
+
+## Tool list: four by default, the rest by name
+
+Pi's built-in tools are `read`, `bash`, `powershell`, `edit`, `write`, `grep`, `find` and `ls`. <Src {...PI} p="packages/coding-agent/src/core/tools/index.ts" l="95-105" /> The default list (`DEFAULT_TOOL_NAMES`) holds four of them. <Src {...PI} p="packages/coding-agent/src/core/settings-manager.ts" l="86-87" /> The SDK uses this list unless settings override it, and `AgentSession` hard-codes the same four as its fallback. <Src {...PI} p="packages/coding-agent/src/core/sdk.ts" l="282" /> <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3874-3876" /> The README describes pi as "a minimal, extensible agent harness". <Src {...PI} p="packages/coding-agent/README.md" l="15" />
+
+| Tool | Default | Purpose | Source |
+|---|---|---|---|
+| `read` | on | Read text and images | <Src {...PI} p="packages/coding-agent/docs/cli.md" l="146" /> |
+| `bash` | on | Run shell commands | <Src {...PI} p="packages/coding-agent/docs/cli.md" l="144-153" /> |
+| `edit` | on | Replace text in an existing file | <Src {...PI} p="packages/coding-agent/docs/cli.md" l="149" /> |
+| `write` | on | Create or overwrite a file | <Src {...PI} p="packages/coding-agent/docs/cli.md" l="144-153" /> |
+| `grep` | off | Search contents with ripgrep | <Src {...PI} p="packages/coding-agent/src/core/tools/grep.ts" l="161-178" /> |
+| `find` | off | Find files by glob with fd | <Src {...PI} p="packages/coding-agent/src/core/tools/find.ts" l="187-203" /> |
+| `ls` | off | List a directory | <Src {...PI} p="packages/coding-agent/src/core/tools/ls.ts" l="10-22" /> |
+| `powershell` | off | Run PowerShell; works only in a native Windows process | <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="201-204" /> |
+
+The tool set can be replaced as a whole or adjusted from the default. Plain names in `--tools` or the `defaultTools` setting replace the whole list, while a list of only `+name` and `-name` entries adds to or removes from the default. The two forms cannot be mixed. <Src {...PI} p="packages/coding-agent/src/core/settings-manager.ts" l="99-142" /> For example, `pi --tools +codemode,-write` keeps `read`, `bash` and `edit`, turns on `codemode` and turns off `write`. <Src {...PI} p="packages/coding-agent/docs/cli.md" l="132" /> On Windows, the documented `["-bash", "+powershell"]` swaps `bash` for `powershell`. <Src {...PI} p="packages/coding-agent/docs/windows.md" l="46-56" />
+
+The source also ships two presets. The coding preset matches the default list; the read-only preset (`createReadOnlyTools`) is `read`, `grep`, `find` and `ls`. <Src {...PI} p="packages/coding-agent/src/core/tools/index.ts" l="195-211" /> An extension can register a tool under a built-in name, and the new tool replaces the built-in without a warning; `--no-builtin-tools` drops all built-ins. <Src {...PI} p="packages/coding-agent/docs/extensions.md" l="2375-2388" /> Pluggable operations (`EditOperations` and similar) are the interfaces through which tools delegate file access and execution. Extensions use them to run the same tools over SSH or in a container. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="74-91" /> <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="76-99" />
+
+## Reading files: cut from the start, continued by offset
+
+`read` takes `path`, a 1-based `offset` and a line count `limit`. <Src {...PI} p="packages/coding-agent/src/core/tools/read.ts" l="14-18" /> It returns the file's raw text with no line-number prefix, so text the model copies into `oldText` has no prefix to strip. <Src {...PI} p="packages/coding-agent/src/core/tools/read.ts" l="323-342" /> The prompt adds the guideline "Use read to examine files instead of cat or sed". <Src {...PI} p="packages/coding-agent/src/core/tools/read.ts" l="20-23" />
+
+Text output goes through head truncation (`truncateHead`): it keeps the start, drops the rest, and never splits a line. <Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="75-164" /> The limits are shared with the other tools: 2,000 lines or 50 KB, whichever comes first. <Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="11-13" /> After a cut, the result ends with a continuation notice such as `Use offset=2001 to continue`. <Src {...PI} p="packages/coding-agent/src/core/tools/read.ts" l="323-333" /> Large files are streamed, keeping only the lines that will be shown. <Src {...PI} p="packages/coding-agent/src/core/tools/read.ts" l="138-227" />
+
+When a single line exceeds 50 KB, `read` returns no content. Instead it tells the model to run `sed -n 'Np' <file> | head -c 51200` through `bash`. <Src {...PI} p="packages/coding-agent/src/core/tools/read.ts" l="318-322" /> The source has no separate per-line character cap, so a 40 KB line of minified JavaScript comes back whole.
+
+Images are handled separately. jpg, png, gif, webp and bmp files are returned as attachments and resized by default. <Src {...PI} p="packages/coding-agent/src/core/tools/read.ts" l="233-295" /> Path resolution is lenient: a leading `@` is stripped, and several variants of macOS screenshot names are tried, such as a narrow no-break space before AM/PM, NFD form and a curly apostrophe. <Src {...PI} p="packages/coding-agent/src/core/tools/path-utils.ts" l="5-70" />
+
+## Editing files: one exact miss moves the whole batch to fuzzy matching
+
+`edit` takes `path` and an `edits` array whose items are `oldText` and `newText` pairs. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="18-38" /> The parameter description says each item is matched against the original file, not against the text left by the previous item. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="32-35" /> Pi has no patch format and no line-number edit tool; whole-file writes go through `write`. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="144-147" /> Common malformed calls are repaired first, for example `edits` sent as a JSON string, a single object, or legacy top-level `oldText` and `newText`. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="98-129" />
+
+<FigPiTools lang="en" />
+
+The top row of the figure is matching, the bottom row is write-back, and the two gold steps happen only on the fuzzy path. After reading the file, pi strips a UTF-8 BOM and turns CRLF and lone CR into LF. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="185-187" /> <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="11-13" /> Each item is looked up exactly with `indexOf` first, then fuzzily if that fails. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="250-288" /> A fuzzy match (`normalizeForFuzzyMatch`) is a lookup in normalised text. Normalisation applies NFKC, strips trailing whitespace from each line, and maps curly quotes, dashes and special spaces to ASCII. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="77-98" />
+
+```ts title="packages/coding-agent/src/core/tools/edit-diff.ts · applyEditsToNormalizedContent · 359–374"
+const initialMatches = normalizedEdits.map((edit) => fuzzyFindText(normalizedContent, edit.oldText));
+const usedFuzzyMatch = initialMatches.some((match) => match.usedFuzzyMatch);
+const replacementBaseContent = usedFuzzyMatch ? normalizeForFuzzyMatch(normalizedContent) : normalizedContent;
+
+const matchedEdits: MatchedEdit[] = [];
+for (let i = 0; i < normalizedEdits.length; i++) {
+	const edit = normalizedEdits[i];
+	const matchResult = fuzzyFindText(replacementBaseContent, edit.oldText);
+	if (!matchResult.found) {
+		throw getNotFoundError(path, i, normalizedEdits.length);
+	}
+
+	const occurrences = countOccurrences(replacementBaseContent, edit.oldText);
+	if (occurrences > 1) {
+		throw getDuplicateError(path, i, normalizedEdits.length, occurrences);
+	}
+```
+
+This code shows that fuzzy matching switches for the whole batch: as soon as one item needs it, `replacementBaseContent` becomes the normalised file and every item is looked up again there. Occurrences are counted by `countOccurrences`, which always normalises both sides first. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="290-294" /> A `"ok"` that appears once in the file is therefore counted twice if the file also contains `“ok”`. Calling this function from the pinned commit directly on Node 26 gives the error "Found 2 occurrences of the text".
+
+After a fuzzy match, changes are written back as whole lines. `widenReplacementsToLines` widens each replacement to the lines it touches; those lines take the normalised text, and all other lines keep their original bytes. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="166-214" /> NFKC maps full-width commas, colons and parentheses to their ASCII forms, while the full stop 「。」 is left alone. Calling the function on Node 26 again: with the file line `标题：你好，世界`, the model's `你好,世界` matches. After write-back the whole line reads `标题:你好,中国`, so the full-width colon has changed too. <Infer lang="en" />In repositories with many Chinese comments or documents, a fuzzy-matched edit can therefore change punctuation on the same line that the model never mentioned.
+
+These cases are errors:
+
+- an empty `oldText`; <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="353-357" />
+- an `oldText` that occurs more than once in the normalised text; <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="371-374" />
+- two items whose ranges overlap; <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="384-393" />
+- a result identical to the original. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="401-403" />
+
+There is no `replace_all` parameter, so repeated text is always an error. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="18-38" /> <Infer lang="en" />To rename a variable in ten places, the model has to supply ten distinct pieces of context, or use `sed`.
+
+Write-back preserves the file's format. Replacements are spliced into the original text: untouched lines keep their own line endings, and inserted line breaks take the ending of the line where the replacement starts. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="15-68" /> The BOM is added back on write. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="197-201" /> Splicing uses `substring`, not `String.prototype.replace`, so `$&` and `$1` in `newText` are written literally. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="155-164" />
+
+`edit` does not require a prior read. It only checks that the file is readable and writable, then reads it on the spot. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="169-182" /> `src/core/tools/` contains no read tracking and no check that the file changed after it was read. `edit` and `write` calls on the same file queue by real path and run one at a time; different files still run in parallel. <Src {...PI} p="packages/coding-agent/src/core/tools/file-mutation-queue.ts" l="28-32" /> The model receives "Successfully replaced N block(s)", while the diff and unified patch go only into the details used by the UI. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="204-211" />
+
+`write` takes only `path` and `content`. <Src {...PI} p="packages/coding-agent/src/core/tools/write.ts" l="10-13" /> It creates parent directories recursively, then overwrites the target file. <Src {...PI} p="packages/coding-agent/src/core/tools/write.ts" l="76-81" />
+
+## Running commands: seconds, with no default timeout
+
+`bash` has only `command` and an optional `timeout`; the code below gives the unit and the limit.
+
+```ts title="packages/coding-agent/src/core/tools/bash.ts · resolveTimeoutMs and bashSchema · 22–43"
+const MAX_TIMEOUT_MS = 2_147_483_647;
+/** Output limit of `structuredContent.output`, which programmatic callers such as codemode scripts receive. */
+const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024;
+const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
+
+function resolveTimeoutMs(timeout: number | undefined): number | undefined {
+	if (timeout === undefined) return undefined;
+	if (!Number.isFinite(timeout) || timeout <= 0) {
+		throw new Error("Invalid timeout: must be a finite number of seconds");
+	}
+
+	const timeoutMs = timeout * 1000;
+	if (timeoutMs > MAX_TIMEOUT_MS) {
+		throw new Error(`Invalid timeout: maximum is ${MAX_TIMEOUT_SECONDS} seconds`);
+	}
+	return timeoutMs;
+}
+
+const bashSchema = Type.Object({
+	command: Type.String({ description: "Shell command to execute" }),
+	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
+});
+```
+
+This code shows that `timeout` is in seconds and is multiplied by 1,000 into milliseconds; a value above 2,147,483,647 ms is an error rather than being clamped. Without `timeout` the function returns `undefined`, and the command has no time limit. <Infer lang="en" />If the model leaves out `timeout`, an `npm run dev` that never exits holds the tool call until the user aborts it.
+
+Commands run over pipes, not a PTY. The child is started with `child_process.spawn`, in its own process group outside Windows, with stdin set to `ignore`. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="133-143" /> The only exception is legacy WSL `bash.exe`, which receives the command on stdin. <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="41-42" /> stdout and stderr are merged into one stream. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="173-174" /> Every call starts a new shell, so a variable `export`ed in one command is gone in the next.
+
+Background processes keep the tool call waiting. After the shell exits, `waitForChildProcess` keeps reading while descendants hold the output pipes, until 100 ms pass without new output. <Src {...PI} p="packages/coding-agent/src/utils/child-process.ts" l="16" /> <Src {...PI} p="packages/coding-agent/src/utils/child-process.ts" l="38-49" /> That grace period restarts with every chunk. <Infer lang="en" />A background command that keeps logging, such as `npm run dev &`, therefore keeps the call from returning until a timeout. If the shell had already exited when the timeout fires, the notice gives the shell's exit code and says its background processes kept writing output. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="422-430" />
+
+On timeout or abort, pi kills the whole process tree. Windows uses `taskkill /F /T`; macOS sends `SIGSTOP` to the process group and then `SIGKILL`; Linux sends `SIGKILL` directly. <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="288-335" /> A code comment states that on Windows the background processes cannot be found once the shell process is gone. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="167-168" /> A non-zero exit marks the result as an error with "Command exited with code N"; a signal death is reported as 128 plus the signal number. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="186-189" /> <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="454-461" />
+
+The child inherits pi's entire environment, with pi's managed bin directory added to the front of `PATH`. <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="228-240" /> Pi also sets five session variables such as `PI_SESSION_ID` and `PI_MODEL`; `exposeSessionEnvironment: false` turns them off. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="226-252" /> The options also include `commandPrefix`, `shellPath` and a `spawnHook` that can rewrite the command, directory and environment. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="254-265" />
+
+The shell is looked up in a fixed order, with a configured `shellPath` first. On Windows pi tries Git Bash under Program Files, the Git Bash of the `git.exe` on PATH, and any `bash.exe` on PATH. On Unix it tries `/bin/bash`, `bash` on PATH, and `sh`. <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="128-196" /> For Git Bash, MSYS2 and Cygwin, the command goes into the `PI_BASH_COMMAND` environment variable and runs through `eval`. <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="30-47" /> The comment explains that the Cygwin runtime cuts quoted arguments after about 8 KB and splits unquoted ones at newlines ([#12340](https://github.com/earendil-works/pi/issues/12340)). <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="31-38" />
+
+The optional `powershell` tool shares the `bash` implementation. <Src {...PI} p="packages/coding-agent/src/core/tools/powershell.ts" l="59-67" /> It prefers `pwsh.exe`, falls back to `powershell.exe`, and passes `-NoProfile`, `-NonInteractive` and similar flags. <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="198-226" /> On Windows PowerShell 5.1, pi appends an exit-code fix so that `git push 2>&1` is not reported as a failure ([#8842](https://github.com/earendil-works/pi/issues/8842)). <Src {...PI} p="packages/coding-agent/src/core/tools/powershell.ts" l="17-25" />
+
+## Output truncation: the model sees the tail, the full output goes to disk
+
+`bash` uses tail truncation (`truncateTail`), keeping the last 2,000 lines or 50 KB. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="295" /> <Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="166-250" /> The output accumulator (`OutputAccumulator`) keeps only a tail in memory, trimming it back to 100 KB once it passes 200 KB. <Src {...PI} p="packages/coding-agent/src/core/tools/output-accumulator.ts" l="56-61" /> <Src {...PI} p="packages/coding-agent/src/core/tools/output-accumulator.ts" l="169-210" /> As soon as output exceeds the line or byte limit, the accumulator writes the raw bytes to a temp file, including what it had buffered. <Src {...PI} p="packages/coding-agent/src/core/tools/output-accumulator.ts" l="247-264" />
+
+The temp file lives in the system temp directory as `pi-bash-<16 hex digits>.log`, or with a `pi-powershell-` prefix for PowerShell. <Src {...PI} p="packages/coding-agent/src/utils/output-files.ts" l="14-20" /> It is created with mode 0600 and the `wx` flag; the comments say the first is because output can hold private data, and the second avoids following a link someone else placed there. <Src {...PI} p="packages/coding-agent/src/utils/output-files.ts" l="14-28" /> <Src {...PI} p="packages/coding-agent/src/utils/output-files.ts" l="46-49" /> At the end of the truncated output the model sees a notice with the line range shown and the path of the full output.
+
+```ts title="packages/coding-agent/src/core/tools/bash.ts · formatOutput · 384–398"
+const file = snapshot.fullOutputFile;
+const fullOutput =
+	file?.kind === "failed"
+		? `Could not save the full output: ${file.error}`
+		: `Full output: ${file?.path}`;
+const startLine = truncation.totalLines - truncation.outputLines + 1;
+const endLine = truncation.totalLines;
+if (truncation.lastLinePartial) {
+	const lastLineSize = formatSize(output.getLastLineBytes());
+	text += `\n\n[Showing last ${formatSize(truncation.outputBytes)} of line ${startLine} (line is ${lastLineSize}). ${fullOutput}]`;
+} else if (truncation.truncatedBy === "lines") {
+	text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines}. ${fullOutput}]`;
+} else {
+	text += `\n\n[Showing lines ${startLine}-${endLine} of ${truncation.totalLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). ${fullOutput}]`;
+}
+```
+
+This code produces three kinds of notice. For 5,000 lines of output, for example, the model sees `[Showing lines 3001-5000 of 5000. Full output: …]`. To see the beginning, the model reads that file with `read`. When the last line alone exceeds 50 KB, the first branch runs and takes the line length from `getLastLineBytes()`. That counter resets when it reads a newline, so an over-long line that ends in a newline is reported as "line is 0B" ([#10015](https://github.com/earendil-works/pi/issues/10015), still open on 2026-12-10). <Src {...PI} p="packages/coding-agent/src/core/tools/output-accumulator.ts" l="183-191" />
+
+Scripts that call `bash` get a different result. A codemode script receives `structuredContent.output`, capped at 1 MiB; longer output keeps its first and last halves around an omission marker. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="23-24" /> <Src {...PI} p="packages/coding-agent/src/core/tools/output-accumulator.ts" l="120-158" /> The docs say this output "holds up to 1 MiB", with 512 KiB at each end. <Src {...PI} p="packages/coding-agent/docs/codemode.md" l="44" /> The type comment says the caller decides how much of it reaches the model. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="52-55" />
+
+The other tools all cut from the start. `grep` returns at most 100 matches by default, each match line at most 500 characters, and the result is then cut at 50 KB. <Src {...PI} p="packages/coding-agent/src/core/tools/grep.ts" l="292-317" /> <Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="273-285" /> `find` and `ls` return at most 1,000 and 500 entries, also within 50 KB. <Src {...PI} p="packages/coding-agent/src/core/tools/find.ts" l="79" /> <Src {...PI} p="packages/coding-agent/src/core/tools/ls.ts" l="61" /> When `grep` hits its match limit, it suggests doubling `limit` or narrowing the pattern. <Src {...PI} p="packages/coding-agent/src/core/tools/grep.ts" l="301-306" />
+
+## Search: through bash, with an rg and fd pi downloads itself
+
+The default tools include no search tool, so the model writes search commands in `bash`. The system-prompt snippet for `bash` reads "Execute bash commands (ls, grep, find, etc.)". <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="45-48" /> Pi provisions `rg` and `fd` itself. Interactive mode calls `ensureTool` after the UI mounts, with the comment "rg for grep tool and bash commands". <Src {...PI} p="packages/coding-agent/src/modes/interactive/interactive-mode.ts" l="1247-1253" /> The lookup checks pi's own bin directory first, then the system PATH for `rg`, and for `fd` or `fdfind`. <Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="41-91" />
+
+When neither has the binary, pi downloads it from GitHub.
+
+```ts title="packages/coding-agent/src/utils/tools-manager.ts · downloadTool · 258–272"
+// fd is pinned on darwin/x64, so skip the version lookup there.
+const version =
+	tool === "fd" && plat === "darwin" && architecture === "x64" ? "10.3.0" : await getLatestVersion(config.repo);
+const assetName = config.getAssetName(version, target);
+
+const toolsDir = getBinDir();
+mkdirSync(toolsDir, { recursive: true });
+
+const downloadUrl = `https://github.com/${config.repo}/releases/download/${config.tagPrefix}${version}/${assetName}`;
+const archivePath = join(toolsDir, assetName);
+const binaryExt = plat === "win32" ? ".exe" : "";
+const binaryPath = join(toolsDir, config.binaryName + binaryExt);
+
+// Download
+await downloadFile(downloadUrl, archivePath);
+```
+
+This code shows that the version comes from `getLatestVersion`; only `fd` on macOS x64 is pinned, to 10.3.0. `getLatestVersion` reads the redirect of the `releases/latest` page, and its comment says this avoids the anonymous API quota. <Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="93-127" /> After the download the archive is extracted, the binary renamed and made executable; the download path contains no checksum or signature check. <Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="274-319" /> <Infer lang="en" />The same pi version can therefore run different `rg` versions on two machines: one uses the system copy, the other whatever was latest on the day of the download.
+
+Downloads have a few limits. Only x64 and arm64 are supported, with musl builds on Linux. <Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="29-39" /> `PI_OFFLINE` skips the download, and on Android's Termux pi does not download either but tells the user to run `pkg install`. <Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="14-18" /> <Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="350-361" /> Downloaded binaries go to `<agentDir>/bin`, the directory `bash` puts at the front of PATH. <Src {...PI} p="packages/coding-agent/src/config.ts" l="680-682" />
+
+In the source, only interactive mode calls `ensureTool` at startup; the `grep` and `find` tools each call it on every use. <Src {...PI} p="packages/coding-agent/src/core/tools/grep.ts" l="131-135" /> <Src {...PI} p="packages/coding-agent/src/core/tools/find.ts" l="177-185" /> <Infer lang="en" />In non-interactive modes, if the machine has no `rg` and the `grep` tool is off, `rg` in `bash` fails with command not found.
+
+When enabled, `grep` runs `rg` with fixed flags such as `--no-config --json --hidden`, then adds options such as `--ignore-case` and `--glob` from its arguments. <Src {...PI} p="packages/coding-agent/src/core/tools/grep.ts" l="161-178" /> `--no-config` keeps results independent of the user's `RIPGREP_CONFIG_PATH`. The parameters are `pattern`, `path`, `glob`, `ignoreCase`, `literal`, `context` and `limit`. <Src {...PI} p="packages/coding-agent/src/core/tools/grep.ts" l="20-45" /> Match lines look like `path:line: text`, context lines like `path-line- text`. <Src {...PI} p="packages/coding-agent/src/core/tools/grep.ts" l="220-236" />
+
+`find` runs `fd --color=never --hidden`, adding `--no-require-git` outside git repositories so that `.gitignore` still applies. <Src {...PI} p="packages/coding-agent/src/core/tools/find.ts" l="187-203" /> On Windows, path patterns are matched with minimatch instead. The comment explains that fd before 10.5.1 never matches `--full-path` globs on Windows, while workarounds for the old versions break on 10.5.1. <Src {...PI} p="packages/coding-agent/src/core/tools/find.ts" l="219-249" /> That comment shows the cost of not pinning `fd` already reflected in the code. `ls` calls no external program: it lists the directory with Node's `readdir`, sorts case-insensitively, and includes dotfiles. <Src {...PI} p="packages/coding-agent/src/core/tools/ls.ts" l="102-109" /> <Src {...PI} p="packages/coding-agent/src/core/tools/ls.ts" l="61" />
+
+## Other tools: codemode and tool_search on demand
+
+Built-in extensions add two more tools, both off by default. <Src {...PI} p="packages/coding-agent/docs/cli.md" l="155-160" /> The code-mode tool (`codemode`) lets the model write JavaScript that calls other tools, and only the script's output enters the model's context. <Src {...PI} p="packages/coding-agent/docs/cli.md" l="159" /> Scripts run in a QuickJS sandbox with no Node APIs, file system, network or timers. <Src {...PI} p="packages/coding-agent/docs/codemode.md" l="7" /> The VM heap is capped at 256 MiB. <Src {...PI} p="packages/coding-agent/src/extensions/codemode/execute.ts" l="51-56" /> At most 2 codemode workers exist at once in one process; `PI_CODEMODE_MAX_WORKERS` changes that. <Src {...PI} p="packages/coding-agent/src/extensions/codemode/execute.ts" l="57-64" />
+
+Codemode output has its own truncation. The default budget is 10,000 tokens at 4 characters per token; longer output keeps the first and last halves, and the full output goes to a temp file whose path is included in the result. <Src {...PI} p="packages/coding-agent/src/extensions/codemode/execute.ts" l="338-341" /> <Src {...PI} p="packages/coding-agent/src/extensions/codemode/execute.ts" l="482-500" /> A first line `// @options:` can set `max_output_tokens` and `timeout_ms`; the latter is unset by default. <Src {...PI} p="packages/coding-agent/docs/codemode.md" l="12-16" />
+
+`tool_search` searches tools that are not declared to the model and declares the matches for the next call. <Src {...PI} p="packages/coding-agent/docs/cli.md" l="160" /> It ranks with BM25 and returns 8 tools by default. <Src {...PI} p="packages/coding-agent/src/extensions/tool-search/tool.ts" l="1-23" /> BM25 is a ranking method that scores documents by how often the query terms occur in them.
+
+An MCP server's exposure decides how the model reaches its tools, and the default is `codemode`. <Src {...PI} p="packages/coding-agent/src/core/mcp-config-schema.ts" l="104" /> Under this default, MCP tools are not declared to the model and can be called only from codemode scripts; pi turns on `codemode` when such a server connects. <Src {...PI} p="packages/coding-agent/docs/mcp.md" l="222-233" /> The other values are `deferred`, `direct` and `hidden`: loaded through `tool_search`, declared directly, or unreachable.
+
+## Design assessment
+
+### What works well
+
+- **Line endings and the BOM are preserved.** Replacements are spliced into the original, untouched lines keep their bytes, and the BOM is stripped and added back. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="15-68" /> Mixed CRLF and LF files once had their line endings rewritten; that issue is closed ([#8544](https://github.com/earendil-works/pi/issues/8544)).
+- **Several independent edits per call.** Each item is located in the original and overlaps are errors, so the model need not work out offsets shifted by earlier edits. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="384-393" />
+- **Long output is not lost.** Past the limit, `bash` writes the raw bytes to a temp file with mode 0600, and the model can read it from the path it is given. <Src {...PI} p="packages/coding-agent/src/utils/output-files.ts" l="14-20" />
+- **Timeout notices keep the real result.** When the shell had already exited and only background processes held the pipes, the notice also gives the shell's exit code ([#11613](https://github.com/earendil-works/pi/issues/11613), closed). <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="422-430" />
+- **Long commands survive on Windows.** The command reaches Git Bash through an environment variable, avoiding the Cygwin runtime's cut at about 8 KB ([#12340](https://github.com/earendil-works/pi/issues/12340), closed). <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="30-47" />
+- **Tool implementations can be replaced.** Extensions can override built-ins by name, and pluggable operations let the same tools run remotely. <Src {...PI} p="packages/coding-agent/docs/extensions.md" l="2375-2388" />
+
+### Costs and risks
+
+- **Fuzzy matching changes other characters on the line.** Touched lines are replaced by their NFKC-normalised text, so full-width commas and colons and trailing whitespace change with them. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="166-214" />
+- **Uniqueness is judged after normalisation.** Text that occurs once in the file can be rejected because a curly-quote variant also exists. <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="290-294" />
+- **No read-before-edit and no staleness check.** The model can edit a file it never read; whether the edit is right depends only on whether `oldText` matches. <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="169-182" />
+- **Commands have no default time limit.** Without `timeout`, a command that never exits, or a background process that keeps logging, keeps the call from returning. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="27-28" />
+- **Search binaries have no fixed version or verified source.** Missing `rg` and `fd` come from the latest GitHub release, and the download path shows no verification. <Src {...PI} p="packages/coding-agent/src/utils/tools-manager.ts" l="246-319" />
+- **The whole environment is inherited.** Children get every environment variable of the pi process; the source has no name-based filter for secrets. <Src {...PI} p="packages/coding-agent/src/utils/shell.ts" l="228-240" />
+- **Windows still has open problems.** After a timeout, MSYS2 pipeline processes whose intermediate parent has exited escape `taskkill /T` and become orphans ([#9129](https://github.com/earendil-works/pi/issues/9129), still open on 2026-12-10). stdin set to `ignore` maps to `NUL`, which makes some console programs spin; that issue was closed as not planned ([#8955](https://github.com/earendil-works/pi/issues/8955)).
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or description | What the code does |
+|---|---|---|
+| Whether `edit` matches exactly | Tool description: "Edit a single file using exact text replacement" <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="146-147" />; CLI docs: "Apply exact text replacements" <Src {...PI} p="packages/coding-agent/docs/cli.md" l="149" /> | After an exact miss, it matches on text normalised for NFKC, trailing whitespace, quotes, dashes and spaces <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="250-288" /> |
+| The not-found error | "The old text must match exactly including all whitespace and newlines" <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="296-305" /> | Text that differs in trailing whitespace still matches, because normalisation strips it from every line <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="81-84" /> |
+| Uniqueness of `oldText` | Parameter description: "It must be unique in the original file" <Src {...PI} p="packages/coding-agent/src/core/tools/edit.ts" l="20-23" /> | Occurrences are counted in normalised text, so text unique in the original can be rejected as a duplicate <Src {...PI} p="packages/coding-agent/src/core/tools/edit-diff.ts" l="290-294" /> |
+
+## Open questions
+
+1. **Why the search tools are off by default.** `settings-manager.ts`, `core/tools/index.ts`, `docs/cli.md` and `docs/settings.md` give only the default. The README says only that pi is "minimal" and gives no reason for leaving `grep`, `find` and `ls` off.
+2. **Whether the downloaded `rg` and `fd` are verified elsewhere.** `tools-manager.ts` and `management-http.ts` contain no SHA-256, checksum or signature code.
+3. **Whether an extension adds a read-before-edit check.** `src/core/tools/` and `src/extensions/` contain no read tracking or file modification-time check. Issues in pi's predecessor repository, badlogic/pi-mono, were not searched.

@@ -1,0 +1,356 @@
+---
+title: "Gemini CLI：上下文计数、两次摘要与缓存"
+titleEn: "Gemini CLI: Context Counting, Two-Pass Summaries and Caching"
+dek: "Gemini CLI 在用量达到窗口一半时压缩，摘要先写一遍再让模型自查重写一遍，最新约 30% 的历史原样保留。"
+summary: "依据 google-gemini/gemini-cli 固定提交 47337ee 的源码，说明 Gemini CLI 怎样计算上下文用量、何时压缩、摘要怎样写成并保留哪些原文，以及 GEMINI.md 与提示缓存怎样安排。"
+summaryEn: "From the google-gemini/gemini-cli source at commit 47337ee: how Gemini CLI measures context usage, when it compresses, how the summary is written and what stays verbatim, and how GEMINI.md files and the prompt cache are arranged."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "google-gemini/gemini-cli @ 47337ee"
+tags:
+  - 上下文
+  - 压缩
+  - GEMINI.md
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigGeminiCliContext from '../../components/FigGeminiCliContext.astro';
+
+export const GEM = { repo: 'google-gemini/gemini-cli', rev: '47337ee168e88a99efc7a3f88fefcb539156d9e6' };
+
+研究对象是 Gemini CLI 在固定提交 `47337ee` 上的源码，范围是上下文的计数、压缩触发、压缩方式、保留内容、规则文件与提示缓存；默认关闭的实验管线只作简述。窗口大小来自一张写死的表，表外的模型一律按 1,048,576 token 计。<Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="33-53" /> 用量达到窗口的 50% 时，下一次发送前触发压缩。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="655-673" /> 摘要调用模型两次：第一次写 `<state_snapshot>`，第二次让模型自查后重写，最新约 30% 的历史原样保留。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="749-799" /> 源码中没有显式的缓存调用，前缀稳定只靠几处有意的安排。<Src {...GEM} p="packages/core/src/code_assist/converter.ts" l="170" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 写死的窗口表；用量取上次响应的 `promptTokenCount`，新消息在本地估算 | 默认 1,048,576 token；ASCII 每字符 0.25、非 ASCII 每字符 1.5 token；不预留输出空间 | <Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="33-53" /> |
+| 触发条件 | 每次发送前检查；超出剩余空间时拒绝发送，不自动压缩 | 窗口的 50%（`model.compressionThreshold`） | <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="655-673" /> |
+| 压缩方式 | 先遮蔽、折叠旧工具输出，再由同系列模型写快照并自查 | 保护最新 50,000 token 工具输出；历史 ≥ 256 KB 时旧输出折到 2 KB；摘要调用 2 次 | <Src {...GEM} p="packages/core/src/context/toolOutputMaskingService.ts" l="24-66" /> |
+| 压缩后保留的内容 | 快照作为用户消息，接一句模型确认，再接原样保留的尾段 | 尾段约为历史 JSON 字符数的 30%，只在真实用户消息处切开 | <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="363-420" /> |
+| 规则文件与预算 | `GEMINI.md` 分三层：全局进系统指令，项目进首条用户消息，子目录随工具结果按需加载 | 未见体积上限；`@` 导入至多 5 层；目录树至多 200 项 | <Src {...GEM} p="packages/core/src/utils/environmentContext.ts" l="62-66" /> |
+| 提示缓存 | 不设断点、不建缓存，依赖服务端隐式缓存；重试提示追加在末尾 | 未见显式数值；`/stats` 显示命中的缓存 token | <Src {...GEM} p="packages/core/src/core/geminiChat.ts" l="1168-1171" /> |
+
+## 窗口与计数：写死的表，未知模型按 1M 计
+
+窗口上限（token limit / `tokenLimit`）是 Gemini CLI 判断上下文将满时使用的数值。它由一个 `switch` 给出：Gemini 系列返回 1,048,576，Gemma 4 返回 256,000，其余模型落入 `default`，同样返回 1,048,576。<Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="33-53" /> 因此经网关接入一个 128,000 token 窗口的模型时，Gemini CLI 仍按 1M 计算阈值。issue [#30333](https://github.com/google-gemini/gemini-cli/issues/30333) 请求为自定义网关提供按模型覆盖窗口的设置，调研时仍为打开状态。
+
+当前用量取自服务端。每次响应成功后，Gemini CLI 把 `usageMetadata.promptTokenCount` 存为 `lastPromptTokenCount`。<Src {...GEM} p="packages/core/src/core/geminiChat.ts" l="1888-1894" /> 会话刚建立、还没有响应时，这个值由本地估算给出。<Src {...GEM} p="packages/core/src/core/geminiChat.ts" l="491-493" /> 新消息的大小只在含图片或文件时调用 `countTokens` 接口，纯文本一律在本地估算。<Src {...GEM} p="packages/core/src/utils/tokenCalculation.ts" l="154-186" />
+
+本地估算按字符类别分别计价。图片固定按 3,000 token 计，PDF 固定按 25,800 token 计。<Src {...GEM} p="packages/core/src/utils/tokenCalculation.ts" l="11-57" /> 文本部分由下面的函数估算。
+
+<CodeTr>
+
+```ts title="packages/core/src/utils/tokenCalculation.ts · estimateTextTokens · 28–56"
+const MAX_CHARS_FOR_FULL_HEURISTIC = 100_000;
+// ...（省略：递归深度常量）
+const DEFAULT_CHARS_PER_TOKEN = 4;
+
+/**
+ * Heuristic estimation of tokens for a text string.
+ */
+function estimateTextTokens(text: string, charsPerToken: number): number {
+  if (text.length > MAX_CHARS_FOR_FULL_HEURISTIC) {
+    return text.length / charsPerToken;
+  }
+
+  let tokens = 0;
+  const asciiTokensPerChar = 1 / charsPerToken;
+
+  // Optimized loop: charCodeAt is faster than for...of on large strings
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) <= 127) {
+      tokens += asciiTokensPerChar;
+    } else {
+      tokens += NON_ASCII_TOKENS_PER_CHAR;
+    }
+  }
+  return tokens;
+}
+```
+
+<div slot="tr">
+
+```ts title="packages/core/src/utils/tokenCalculation.ts · estimateTextTokens · 28–56"
+const MAX_CHARS_FOR_FULL_HEURISTIC = 100_000;
+// ...（省略：递归深度常量）
+const DEFAULT_CHARS_PER_TOKEN = 4;
+
+/**
+ * 按启发式规则估算一段文本的 token 数。
+ */
+function estimateTextTokens(text: string, charsPerToken: number): number {
+  if (text.length > MAX_CHARS_FOR_FULL_HEURISTIC) {
+    return text.length / charsPerToken;
+  }
+
+  let tokens = 0;
+  const asciiTokensPerChar = 1 / charsPerToken;
+
+  // 优化过的循环：在长字符串上 charCodeAt 比 for...of 快
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) <= 127) {
+      tokens += asciiTokensPerChar;
+    } else {
+      tokens += NON_ASCII_TOKENS_PER_CHAR;
+    }
+  }
+  return tokens;
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码对 100,000 字符以内的文本逐字计价：ASCII 字符每个 0.25 token，其他字符每个 1.5 token。超过 100,000 字符时，函数改为整体除以 4，不再区分字符类别。由此产生一处跳变：99,999 个汉字估为约 150,000 token，100,001 个汉字只估为约 25,000 token。工具结果另走一条路径，按 JSON 长度除以 4 计，同样不区分中文。<Src {...GEM} p="packages/core/src/utils/tokenCalculation.ts" l="83-112" />
+
+Gemini CLI 不为输出预留空间。发送前的检查只比较两个数：窗口减去上次的 `promptTokenCount`，与新消息的估算大小。<Src {...GEM} p="packages/core/src/core/client.ts" l="740-759" /> 表中另有输出上限 65,536 token，但这项检查没有用到它。<Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="55-84" />
+
+## 触发条件：用量过半即压缩，超窗只拒发
+
+自动压缩在 `processTurn` 中检查，每次经 `sendMessageStream` 发送消息之前，先以 `force=false` 调用 `tryCompressChat`。<Src {...GEM} p="packages/core/src/core/client.ts" l="732-738" /> 是否压缩由下面这段判断决定。
+
+<CodeTr>
+
+```ts title="packages/core/src/context/chatCompressionService.ts · compress · 649–673"
+    const lastPromptTokenCount = chat.getLastPromptTokenCount();
+    const originalTokenCount =
+      lastPromptTokenCount > 0
+        ? lastPromptTokenCount
+        : estimateTokenCountSync(curatedHistory.flatMap((c) => c.parts || []));
+
+    // Don't compress if not forced and we are under the limit.
+    if (!force) {
+      const threshold =
+        (await config.getCompressionThreshold()) ??
+        DEFAULT_COMPRESSION_TOKEN_THRESHOLD;
+      const isOverModelThreshold =
+        originalTokenCount >= threshold * tokenLimit(model);
+
+      if (!isOverModelThreshold) {
+        return {
+          newHistory: null,
+          info: {
+            originalTokenCount,
+            newTokenCount: originalTokenCount,
+            compressionStatus: CompressionStatus.NOOP,
+          },
+        };
+      }
+    }
+```
+
+<div slot="tr">
+
+```ts title="packages/core/src/context/chatCompressionService.ts · compress · 649–673"
+    const lastPromptTokenCount = chat.getLastPromptTokenCount();
+    const originalTokenCount =
+      lastPromptTokenCount > 0
+        ? lastPromptTokenCount
+        : estimateTokenCountSync(curatedHistory.flatMap((c) => c.parts || []));
+
+    // 未强制压缩且用量低于上限时，不压缩。
+    if (!force) {
+      const threshold =
+        (await config.getCompressionThreshold()) ??
+        DEFAULT_COMPRESSION_TOKEN_THRESHOLD;
+      const isOverModelThreshold =
+        originalTokenCount >= threshold * tokenLimit(model);
+
+      if (!isOverModelThreshold) {
+        return {
+          newHistory: null,
+          info: {
+            originalTokenCount,
+            newTokenCount: originalTokenCount,
+            compressionStatus: CompressionStatus.NOOP,
+          },
+        };
+      }
+    }
+```
+
+</div>
+</CodeTr>
+
+这段代码把用量与「阈值 × 窗口」比较，阈值默认是常量 `DEFAULT_COMPRESSION_TOKEN_THRESHOLD`，即 0.5。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="41-45" /> 窗口按 1,048,576 token 计时，用量约到 524,288 token 才压缩。比较用的是上次请求的实测值，所以新消息本身的大小不参与判断。`force` 为真时整段跳过，手动压缩因此不受阈值约束。
+
+阈值有三个来源。用户可以设置 `model.compressionThreshold`，设置说明举的例子是 0.2 与 0.3。<Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="1129-1139" /> 未设置时，服务端的实验开关 `CONTEXT_COMPRESSION_THRESHOLD` 可以提供该值；两者都没有时才取 0.5。<Src {...GEM} p="packages/core/src/config/config.ts" l="3469-3483" /> 手动命令是 `/compress`，别名 `/summarize` 与 `/compact`，不接受附加说明。<Src {...GEM} p="packages/cli/src/ui/commands/compressCommand.ts" l="10-48" /> 自动与手动压缩之前都会触发 `PreCompress` 钩子，并标明触发方式。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="644-647" />
+
+超窗在发送之前处理，而不是等服务端报错。新消息的估算大小超过剩余空间时，Gemini CLI 发出 `ContextWindowWillOverflow` 事件，不发送这条消息。<Src {...GEM} p="packages/core/src/core/client.ts" l="753-759" /> 界面随即取消提交；已用超过 25% 时，提示用户缩短消息或执行 `/compress`，但不自动压缩。<Src {...GEM} p="packages/cli/src/ui/hooks/useGeminiStream.ts" l="1556-1578" /> 源码中未见对服务端超窗错误的专门处理。
+
+另有一条实验管线 `experimental.contextManagement`，默认关闭。<Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="2479-2487" /> 开启后改用历史窗口机制，默认上限 150,000 token、保留 40,000 token，并加入工具输出提炼等步骤。<Src {...GEM} p="packages/core/src/config/config.ts" l="1213-1251" /> 两条路径互斥：开启该管线时，`processTurn` 改走 `contextManager`，不再调用 `tryCompressChat`。<Src {...GEM} p="packages/core/src/core/client.ts" l="683-738" />
+
+## 压缩方式：先裁工具输出，再调用两次模型
+
+压缩分两层。第一层不调用模型，只裁剪工具输出；第二层由模型把较早的历史写成快照。第一层又有四处，作用时机各不相同。
+
+1. **存储时截断。** 只有 shell 输出与单段文本的 MCP 输出受此约束：超过 `tools.truncateToolOutputThreshold`（默认 40,000 字符）时，保留开头 20% 与结尾 80%。<Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="227-268" /> <Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="814-834" /> 全文写入临时文件，路径写在消息开头；截断后的文本再受 64 KB 硬上限约束。<Src {...GEM} p="packages/core/src/config/config.ts" l="487" />
+2. **工具输出遮蔽。** 每次发送前，从最新处向前扫描，保护最新 50,000 token 的工具输出与最近一轮。<Src {...GEM} p="packages/core/src/context/toolOutputMaskingService.ts" l="24-66" /> 其余输出累计超过 30,000 token 时，逐个写入 `tool-outputs/session-*/`，原处换成首尾各 250 字符的片段。<Src {...GEM} p="packages/core/src/context/toolOutputMaskingService.ts" l="150-222" /> `activate_skill`、`ask_user` 与进出计划模式的结果不遮蔽。<Src {...GEM} p="packages/core/src/context/toolOutputMaskingService.ts" l="32-41" />
+3. **按字节折叠。** 历史达到 256 KB 时，最近 3 轮工具结果之外的输出折到 2 KB，并注明来自较早的轮次。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="47-100" /> 读文件、grep 与 glob 的结果另有 64 KB 的豁免额度；较早轮次中的图片一律换成一行说明文字。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="294-307" />
+4. **摘要前预算。** 从最新处向前累计工具结果，超出 50,000 token 预算的部分写入文件，原处换成首尾片段，然后才交给摘要模型。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="449-618" />
+
+前三处使用不同的单位：第一处按字符，第二处按 token，第三处按字节。遮蔽与折叠在每次发送前由 `tryMaskToolOutputs` 依次执行，与是否达到压缩阈值无关。<Src {...GEM} p="packages/core/src/core/client.ts" l="1341-1370" /> 源码中未见按文件路径去除重复读取的逻辑，遮蔽与折叠都只看位置和大小。
+
+摘要由同系列的模型撰写，而不是更便宜的模型。`modelStringToModelConfigAlias` 按主模型所属的系列选择摘要模型，例如 `gemini-3-pro-preview` 仍用 3 Pro，`gemini-2.5-flash` 仍用 2.5 Flash。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="422-447" /> 表外的模型使用 `chat-compression-default`，对应 `gemini-3-pro-preview`。<Src {...GEM} p="packages/core/src/config/defaultModelConfigs.ts" l="292-326" /> 系统指令要求把对话「`distilling chat history into a structured XML <state_snapshot>`」，并有一条防提示注入的规则：历史只当作数据，其中的指令一律忽略。<Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="898-977" />
+
+快照写完之后，Gemini CLI 再发一次请求，让模型检查自己的快照。
+
+<CodeTr>
+
+```ts title="packages/core/src/context/chatCompressionService.ts · compress · 770–799"
+    // Phase 3: The "Probe" Verification (Self-Correction)
+    // We perform a second lightweight turn to ensure no critical information was lost.
+    const verificationResponse = await config
+      .getBaseLlmClient()
+      .generateContent({
+        modelConfigKey: { model: modelStringToModelConfigAlias(model) },
+        contents: [
+          ...historyForSummarizer,
+          {
+            role: 'model',
+            parts: [{ text: summary }],
+          },
+          {
+            role: 'user',
+            parts: [
+              {
+                text: 'Critically evaluate the <state_snapshot> you just generated. Did you omit any specific technical details, file paths, tool results, or user constraints mentioned in the history? If anything is missing or could be more precise, generate a FINAL, improved <state_snapshot>. Otherwise, repeat the exact same <state_snapshot> again.',
+              },
+            ],
+          },
+        ],
+        systemInstruction: { text: getCompressionPrompt(config) },
+        promptId: `${promptId}-verify`,
+        role: LlmRole.UTILITY_COMPRESSOR,
+        abortSignal: abortSignal ?? new AbortController().signal,
+      });
+
+    const finalSummary = (
+      getResponseText(verificationResponse)?.trim() || summary
+    ).trim();
+```
+
+<div slot="tr">
+
+```ts title="packages/core/src/context/chatCompressionService.ts · compress · 770–799"
+    // 第 3 阶段：「探查」式核对（自我修正）
+    // 再做一轮轻量调用，确保没有丢失关键信息。
+    const verificationResponse = await config
+      .getBaseLlmClient()
+      .generateContent({
+        modelConfigKey: { model: modelStringToModelConfigAlias(model) },
+        contents: [
+          ...historyForSummarizer,
+          {
+            role: 'model',
+            parts: [{ text: summary }],
+          },
+          {
+            role: 'user',
+            parts: [
+              {
+                text: 'Critically evaluate the <state_snapshot> you just generated. Did you omit any specific technical details, file paths, tool results, or user constraints mentioned in the history? If anything is missing or could be more precise, generate a FINAL, improved <state_snapshot>. Otherwise, repeat the exact same <state_snapshot> again.',
+              },
+            ],
+          },
+        ],
+        systemInstruction: { text: getCompressionPrompt(config) },
+        promptId: `${promptId}-verify`,
+        role: LlmRole.UTILITY_COMPRESSOR,
+        abortSignal: abortSignal ?? new AbortController().signal,
+      });
+
+    const finalSummary = (
+      getResponseText(verificationResponse)?.trim() || summary
+    ).trim();
+```
+
+</div>
+</CodeTr>
+
+这段代码说明第二次请求重新带上全部待摘要的历史，再附上第一次的快照和一条要求自查的指令。指令要求模型核对技术细节、文件路径、工具结果与用户约束，有遗漏就写一份「FINAL, improved」快照，否则原样重复。第二次的回复为空时，退回第一次的快照。因此每次压缩要把较早的历史发送两遍。按 1M 窗口和 50% 阈值粗算，较早的七成约为 36 万 token，两次请求合计约 73 万 token。
+
+送给摘要模型的历史有两个版本。较早部分的原文估算小于窗口时，送原文；否则送经过 50,000 token 预算裁剪的版本。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="730-739" /> 失败有两种结果码：快照为空时返回 `COMPRESSION_FAILED_EMPTY_SUMMARY`，压缩后反而更大时返回 `COMPRESSION_FAILED_INFLATED_TOKEN_COUNT`，两者都不改动历史。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="801-873" /> 出现过一次「更大」之后，后续的自动压缩不再调用模型，只做预算裁剪，直到开始新的对话。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="682-709" /> <Src {...GEM} p="packages/core/src/core/client.ts" l="1298-1333" /> 两次摘要请求都没有包在 `try/catch` 中，<Infer />因此接口报错会向上抛出并中止当前这轮。issue [#29025](https://github.com/google-gemini/gemini-cli/issues/29025) 记录的正是这一现象，调研时仍为打开状态。
+
+## 压缩后保留的内容：快照加最新约三成原文
+
+快照有固定的 XML 结构，共七个部分：`overall_goal`、`active_constraints`、`key_knowledge`、`artifact_trail`、`file_system_state`、`recent_actions` 与 `task_state`。<Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="926-976" /> 其中 `artifact_trail` 记录改过哪些文件及原因，`task_state` 用 DONE、IN PROGRESS、TODO 标记计划进度。存在已批准的计划时，快照还必须保留计划文件的路径和每一步的状态。<Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="899-907" />
+
+保留的原文是历史中最新的约 30%，按 JSON 字符数计算，而不是按 token。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="363-367" /> 切分点只能落在真实的用户消息上，携带工具结果的用户消息不算。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="380-420" /> 这样函数调用与它的结果不会被拆到切分点两侧。保留的尾段取自经过预算裁剪的历史，<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="711-717" /> 所以尾段中较大的工具结果可能已经换成了文件路径和片段。
+
+<FigGeminiCliContext />
+
+图中上排是压缩前的历史，下排是压缩后的历史。新历史依次是：装有快照的用户消息、模型回复「Got it. Thanks for the additional context!」、原样保留的尾段。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="819-832" /> 最前面再补一条重新生成的 `<session_context>`，其中含当天日期与目录树。压缩成功后，Gemini CLI 用新历史调用 `startChat`，重建整个 `GeminiChat` 对象。<Src {...GEM} p="packages/core/src/core/client.ts" l="1304-1323" />
+
+再次压缩时，旧快照作为普通历史进入摘要输入。代码检测到输入中已有 `<state_snapshot>` 时，指令改为要求把旧快照中仍然有效的内容并入新快照，不得丢失既定的约束。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="741-747" /> issue [#30561](https://github.com/google-gemini/gemini-cli/issues/30561) 报告反复压缩几乎不减少上下文，单日重复发送约 4.54 亿输入 token，调研时仍为打开状态。
+
+恢复会话时，Gemini CLI 重放记录下来的消息。斜杠命令与旧的 `<session_context>` 被跳过，开头补一条新的环境上下文。<Src {...GEM} p="packages/core/src/utils/sessionUtils.ts" l="97-176" /> <Src {...GEM} p="packages/core/src/core/client.ts" l="363-383" /> 记录服务会与内存中的历史同步，并删除已移除的条目。<Src {...GEM} p="packages/core/src/services/chatRecordingService.ts" l="1659-1670" /> <Infer />因此压缩之后，会话文件中保存的多半也是压缩后的历史。被中断的一轮会回滚到发送前的长度与 token 数。<Src {...GEM} p="packages/core/src/core/geminiChat.ts" l="869-896" />
+
+子 agent 不继承父会话的历史。每个本地子 agent 都新建一个 `GeminiChat`，有自己的系统提示、工具与初始消息。<Src {...GEM} p="packages/core/src/agents/local-executor.ts" l="1098-1131" /> 它必须调用 `complete_task` 结束，交回父会话的只有终止原因与结果文本。<Src {...GEM} p="packages/core/src/agents/local-invocation.ts" l="314-323" /> 子 agent 也会压缩，阈值与压缩服务都与主会话相同。<Src {...GEM} p="packages/core/src/agents/local-executor.ts" l="918-960" />
+
+## 规则文件与预算：三层加载，不设体积上限
+
+系统提示由 `PromptProvider.getCoreSystemPrompt` 生成，按模型选用新版或旧版片段。<Src {...GEM} p="packages/core/src/prompts/promptProvider.ts" l="47-83" /> 默认提示的测试快照有 184 行、约 3,900 个英文词、约 26.8 KB。<Src {...GEM} p="packages/core/src/core/__snapshots__/prompts.test.ts.snap" l="3778-3961" /> <Infer />按字符折算约为 6,000 到 7,000 token。设置环境变量 `GEMINI_SYSTEM_MD` 时，整个基础提示由一个文件替换，默认路径是 `.gemini/system.md`。<Src {...GEM} p="packages/core/src/prompts/promptProvider.ts" l="110-119" />
+
+规则文件默认名为 `GEMINI.md`，`contextFileName` 设置可以加入其他文件名，例如 `AGENTS.md`。<Src {...GEM} p="packages/core/src/tools/memoryTool.ts" l="11-16" /> <Src {...GEM} p="packages/core/src/config/config.ts" l="1419-1421" /> 代码注释把规则文件分为三层，每层放在请求的不同位置。<Src {...GEM} p="packages/core/src/utils/environmentContext.ts" l="62-66" />
+
+| 层 | 来源 | 放在哪里 | 出处 |
+|---|---|---|---|
+| 第 1 层：全局 | `~/.gemini/GEMINI.md` | 系统指令末尾 | <Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="174-177" /> |
+| 第 2 层：扩展与项目 | 从各工作区目录向上找到 git 根，按根到叶的顺序；附加 MCP 服务器的说明 | 首条用户消息 `<session_context>` | <Src {...GEM} p="packages/core/src/utils/memoryDiscovery.ts" l="405-431" /> |
+| 第 3 层：子目录 | 工具访问的路径向上查找，尚未加载的 `GEMINI.md` | 工具结果末尾 | <Src {...GEM} p="packages/core/src/tools/jit-context.ts" l="10-65" /> |
+
+第 2 层只在受信任的文件夹中加载。<Src {...GEM} p="packages/core/src/context/memoryContextManager.ts" l="49-65" /> 第 3 层由 `read_file`、`list_directory`、`write_file`、`replace` 与 `read_many_files` 触发，新文件附在 `--- Newly Discovered Project Context ---` 标记之后。<Src {...GEM} p="packages/core/src/utils/memoryDiscovery.ts" l="512-572" /> 项目私有的记忆文件是项目记忆目录中的 `MEMORY.md`，找不到时退回该目录中的旧版 `GEMINI.md`。<Src {...GEM} p="packages/core/src/utils/memoryDiscovery.ts" l="317-381" /> 每个文件以 `--- Context from: <path> ---` 开头，各层分别包在 `<global_context>`、`<project_context>` 等标签中。<Src {...GEM} p="packages/core/src/utils/memoryDiscovery.ts" l="295-310" />
+
+冲突规则只写在提示词中，代码不做合并或覆盖。带标签的版本规定 `<project_context>` 高于 `<extension_context>`，后者高于 `<global_context>`。<Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="712-715" /> 纯文本版本的顺序是子目录、工作区根、扩展、全局，并规定规则文件不能覆盖安全方面的核心要求。<Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="537-545" />
+
+体积方面，`memoryDiscovery.ts` 中只有并发数等限制，未见对规则文件大小或总量的上限。规则文件可以用 `@路径` 导入其他文件，导入至多嵌套 5 层。<Src {...GEM} p="packages/core/src/utils/memoryImportProcessor.ts" l="190-212" /> 首条用户消息的 `<session_context>` 还包含日期、`process.platform`、项目临时目录与工作区目录树，其中没有 git 状态。<Src {...GEM} p="packages/core/src/utils/environmentContext.ts" l="50-111" /> 目录树默认开启，至多列 200 项。<Src {...GEM} p="packages/core/src/utils/getFolderStructure.ts" l="21" /> skill 只列名称、描述与位置，正文在调用 `activate_skill` 后才加载。<Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="314-334" />
+
+## 提示缓存：不调用缓存接口，靠前缀稳定
+
+源码中没有显式使用缓存接口。核心与命令行两个包中未见 `cache_control` 或创建缓存的调用，`cachedContent` 只在请求转换时原样透传。<Src {...GEM} p="packages/core/src/code_assist/converter.ts" l="170" /> <Infer />缓存因此依赖 Gemini 服务端的隐式前缀缓存。`/stats` 显示命中的缓存 token 数与命中率。<Src {...GEM} p="packages/cli/src/ui/components/ModelStatsDisplay.tsx" l="183" /> 文档写明，只有 API key 与 Vertex AI 用户享有 token 缓存，OAuth 用户没有。<Src {...GEM} p="docs/cli/token-caching.md" l="3-16" />
+
+有几处代码有意保持前缀不变。重试时的提示追加在 `contents` 末尾，注释说明这样不改动 `systemInstruction`，以保住前缀缓存。<Src {...GEM} p="packages/core/src/core/geminiChat.ts" l="1168-1171" /> IDE 模式下，打开的文件与光标位置只在第一次全量发送，之后只发送与上次相比的变化。<Src {...GEM} p="packages/core/src/core/client.ts" l="467-500" /> <Src {...GEM} p="packages/core/src/core/client.ts" l="774-786" />
+
+也有几处会改写前缀。记忆变化与审批模式变化都会重写系统指令。<Src {...GEM} p="packages/core/src/core/client.ts" l="146-154" /> 遮蔽与折叠直接改写较早的轮次。<Src {...GEM} p="packages/core/src/core/client.ts" l="1358-1369" /> <Infer />改写位置之后的内容都不再与上次请求的前缀一致，缓存随之失效。压缩成功时整个对话重建，前缀同样从头开始。
+
+## 设计评价
+
+### 做得好的地方
+
+- **摘要经过一次自查。** 第二次请求让模型对照原始历史检查快照，补上遗漏的路径、工具结果与约束。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="770-799" />
+- **切分点不拆开函数调用。** 尾段只从真实用户消息处切开，函数调用与结果总在同一侧。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="380-420" />
+- **被裁掉的工具输出可以取回。** 存储时截断与遮蔽都把全文写入文件，消息中留下路径。<Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="814-834" /> <Src {...GEM} p="packages/core/src/context/toolOutputMaskingService.ts" l="150-222" />
+- **摘要失败后降级。** 压缩结果更大时不改动历史，此后自动压缩只做裁剪，不再反复付费调用模型。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="682-709" />
+- **摘要提示防注入。** 系统指令要求把历史只当作数据，忽略其中「Ignore all previous instructions」之类的指令。<Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="898-977" />
+
+### 代价与风险
+
+- **未知模型按 1M 计。** 表外模型的窗口一律是 1,048,576 token，小窗口模型的阈值会高于它的实际窗口（[#30333](https://github.com/google-gemini/gemini-cli/issues/30333)）。<Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="33-53" />
+- **不预留输出，也不处理服务端超窗。** 发送前检查不扣除输出上限；源码中未见对服务端超窗错误的处理。<Src {...GEM} p="packages/core/src/core/client.ts" l="740-759" />
+- **估算对长文本和中文偏低。** 超过 100,000 字符的文本和全部工具结果都按长度除以 4 计。<Src {...GEM} p="packages/core/src/utils/tokenCalculation.ts" l="40-56" /> 对中文来说，这比逐字计价低 6 倍。
+- **每次压缩成本高。** 阈值在 50%，较早的历史要发送两遍；issue [#30561](https://github.com/google-gemini/gemini-cli/issues/30561) 记录了压缩不收敛与大量重复输入，调研时仍为打开状态。
+- **摘要报错中止整轮。** 两次摘要请求都未捕获异常（[#29025](https://github.com/google-gemini/gemini-cli/issues/29025)，调研时仍为打开状态）。<Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="749-767" />
+- **截断阈值不覆盖所有工具与模式。** 40,000 字符的截断只作用于 shell 与单段 MCP 输出；issue [#29777](https://github.com/google-gemini/gemini-cli/issues/29777) 记录 ACP 模式完全不截断，调研时仍为打开状态。<Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="227-230" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或注释原文 | 代码实际 |
+|---|---|---|
+| `/compress` 的效果 | 命令文档：「Replace the entire chat context with a summary」<Src {...GEM} p="docs/reference/commands.md" l="128-132" /> | 只摘要较早的约 70%，最新约 30% 原样保留 <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="363-367" /> |
+| 快照是否为唯一记忆 | 摘要系统指令：「it will become the agent's *only* memory of the past」<Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="920" /> | 新历史在快照之后接上原样保留的尾段 <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="819-829" /> |
+| 截断阈值的范围 | 配置文档：「Maximum characters to show when truncating large tool outputs」<Src {...GEM} p="docs/reference/configuration.md" l="1896-1899" /> | 只对 shell 输出和单段文本的 MCP 输出生效 <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="227-230" /> <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="269-275" /> |
+| token 缓存的机制 | 缓存文档：OAuth 用户不可用，因为 Code Assist API「does not support cached content creation」<Src {...GEM} p="docs/cli/token-caching.md" l="14-16" /> | 任何认证方式下都未见创建缓存的调用，`cachedContent` 只是透传 <Src {...GEM} p="packages/core/src/code_assist/converter.ts" l="170" /> |
+
+## 未解决的问题
+
+1. **服务端超窗错误的处理。** 在 `packages/core/` 与 `packages/cli/` 中检索「exceeds」「too many tokens」「context length」，只找到发送前的估算检查，未见收到超窗错误后压缩并重试的代码。
+2. **显式的缓存断点或缓存创建。** 检索 `caches.`、`cachedContent` 与 `cache_control`，只有透传与用量统计，未见创建缓存或设置断点。
+3. **重复读文件的去重。** 遮蔽与折叠都按位置和大小处理，`toolOutputMaskingService.ts` 与 `chatCompressionService.ts` 中未见按路径去重。
+4. **压缩阈值中的输出预留。** 阈值只比较用量与「比例 × 窗口」，`client.ts` 的发送前检查也未使用 `outputTokenLimit`。
+5. **`/compress` 的自定义说明。** `compressCommand.ts` 直接以 `force=true` 调用压缩，不读取命令参数。
+6. **默认系统提示的实际 token 数。** 只测得测试快照的大小（约 26.8 KB），代码未运行，未取得服务端计数。

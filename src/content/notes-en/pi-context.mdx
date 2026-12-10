@@ -1,0 +1,201 @@
+---
+title: "Pi: Context Counting, Summary Compaction and the Cached Prefix"
+dek: "Pi has the current model write a structured summary once less than 16,384 tokens remain; system-prompt changes enter the conversation only as appended patches, which are merged into one snapshot at compaction."
+summary: "From the earendil-works/pi source at commit b7a6be8: how Pi counts context, when it compacts, how the summary is written and put back, and how it keeps the cached prompt prefix stable."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "earendil-works/pi @ b7a6be8"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigPiContext from '../../components/FigPiContext.astro';
+
+export const PI = { repo: 'earendil-works/pi', rev: 'b7a6be86b39cc89e8b392f8327453f108f08a11b' };
+
+The subject is the Pi coding agent source at pinned commit `b7a6be8`, and the scope is what a request contains, how usage is counted, compaction and prompt caching. Pi takes the usage reported for the latest response as a base and adds an estimate for the messages after it; when the total exceeds "window minus 16,384 tokens", it compacts automatically. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="267-270" /> The current model writes the summary in a separate request, in six sections, and roughly the newest 20,000 tokens of messages stay verbatim. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="509-540" /> When the system prompt or the tool set changes, Pi does not rewrite the head of the request; it appends a system message holding only the changed parts. <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="211-228" /> These patches are merged into one snapshot at the next compaction, and while idle Pi also sends requests with a single output token to keep the cache alive. <Src {...PI} p="packages/ai/src/cache-warming.ts" l="78-80" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Window from the models.dev catalog generated at build time; usage is the reported value of the latest valid response, with later messages estimated from characters | 4 characters per token; an image counts as 4,800 characters; custom models default to a 128,000 window | <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="196-224" /> |
+| Trigger | Automatic compaction once usage exceeds the window minus `reserveTokens`; manual `/compact`; on an overflow error, compact and retry once | `reserveTokens` defaults to 16,384; about 28 overflow regexes | <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="126-130" /> |
+| Compaction method | The current model reads the serialized conversation in a separate request and writes a summary; no model-free cleanup of old tool output | Each tool result is cut to 2,000 characters when serialized; the summary request writes no cache | <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="683-695" /> |
+| What survives compaction | A six-section summary returns as a user message with read/modified file lists; recent messages stay verbatim | `keepRecentTokens` defaults to 20,000 | <Src {...PI} p="packages/coding-agent/src/core/messages.ts" l="11-17" /> |
+| Rule files and budget | One AGENTS or CLAUDE file per directory; the global file first, the one nearest cwd last, all concatenated | No file size limit in the source; cwd is the only environment fact | <Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="262-304" /> |
+| Prompt caching | Three Anthropic breakpoints; prompt changes enter as appended patches; keep-alive requests while idle | Short retention by default; keep-alive for at most 30 minutes, only when it should save at least $0.05 | <Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="1391-1400" /> |
+
+## Window and counting: reported usage as the base, the rest at 4 characters a token
+
+The window size comes from models.dev. At build time the catalog generator writes `limit.context` as `contextWindow` and `limit.output` as `maxTokens`. <Src {...PI} p="packages/ai/catalog/sources/models-dev.ts" l="202-203" /> The generated JSON is not committed, so the pinned commit does not show the window of any particular model. <Src {...PI} p="packages/ai/catalog/README.md" l="5" /> <Src {...PI} p=".gitignore" l="11" /> Custom models set `contextWindow` in `models.json`, and the docs give 128,000 as the default. <Src {...PI} p="packages/coding-agent/docs/models-configuration.md" l="53" />
+
+Usage is counted in a hybrid way. Pi finds the last valid assistant message and takes the reported `totalTokens`; if that field is missing, it adds input, output, cache read and cache write. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="140-142" /> Everything after that message is estimated entry by entry and added to the base. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="196-224" /> Aborted responses, errored responses and all-zero usage cannot serve as the base. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="148-161" /> If a `context_edit` or compaction entry appears after the base, the base is treated as stale and the whole context is estimated instead. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="226-262" />
+
+The estimate is the character count divided by 4, rounded up. An image counts as 4,800 characters, about 1,200 tokens, and a system message also counts the length of `JSON.stringify(toolsAdded)`, that is, the size of the tool definitions. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="276-311" /> Right after a compaction, the footer shows the context percentage as unknown until the first post-compaction response reports usage. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="4462-4497" />
+
+Output room follows a separate rule. Every request's `max_tokens` is tightened by the function below, so that the input estimate plus the output fits in the window.
+
+```ts title="packages/ai/src/api/simple-options.ts · clampMaxTokensToContext · 15–35"
+const CONTEXT_SAFETY_TOKENS = 4096;
+// OpenRouter counts the input with its own tokenizer and rejects input + max_tokens above the
+// window before routing. It counted prose up to 12% above the provider's count (#10497).
+const CONTEXT_SAFETY_RATIO = 0.15;
+// The 15% margin is kept only while it leaves at least this much output. Otherwise (a nearly full
+// large window, or any small window such as a 32k local model) only the fixed margin is kept, and
+// output is capped at this size so an OpenRouter overcount still fits for a while before compaction.
+const MIN_OUTPUT_WITH_RATIO_MARGIN = 32768;
+const MIN_MAX_TOKENS = 1;
+
+/** Fit maxTokens into the context window, leaving room for the input being counted higher than estimated. */
+export function clampMaxTokensToContext(model: Model<Api>, context: TranscriptContext, maxTokens: number): number {
+	if (model.contextWindow <= 0) return Math.max(MIN_MAX_TOKENS, maxTokens);
+	const input = estimateContextTokens(context).tokens;
+	const margin = Math.max(CONTEXT_SAFETY_TOKENS, Math.ceil(input * CONTEXT_SAFETY_RATIO));
+	let room = model.contextWindow - input - margin;
+	if (room < MIN_OUTPUT_WITH_RATIO_MARGIN) {
+		room = Math.min(MIN_OUTPUT_WITH_RATIO_MARGIN, model.contextWindow - input - CONTEXT_SAFETY_TOKENS);
+	}
+	return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, room));
+}
+```
+
+This code leaves two levels of margin for the input estimate: normally the larger of 4,096 tokens and 15% of the input; when that margin would leave less than 32,768 tokens of output, only 4,096. With a 200,000-token window and 100,000 tokens of input, the margin is 15,000 and output can reach 85,000. With 150,000 tokens of input, the 15% rule leaves only 27,500, so the fixed margin applies and output is capped at 32,768. The compaction setting `reserveTokens` plays no part here; the docs say it only decides when compaction starts. <Src {...PI} p="packages/coding-agent/docs/compaction.md" l="35" />
+
+## Trigger: compact once less than 16,384 tokens remain
+
+The automatic check is a single comparison. The reserve (`reserveTokens`) is the room kept free in the window for later output, 16,384 tokens by default; the recent budget (`keepRecentTokens`) is how much of the newest conversation survives compaction verbatim, 20,000 tokens by default.
+
+```ts title="packages/coding-agent/src/core/compaction/compaction.ts · DEFAULT_COMPACTION_SETTINGS and shouldCompact · 126–130, 267–270"
+export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
+	enabled: true,
+	reserveTokens: 16384,
+	keepRecentTokens: 20000,
+};
+// ... (omitted: usage calculation and estimation functions)
+export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
+	if (!settings.enabled) return false;
+	return contextTokens > contextWindow - settings.reserveTokens;
+}
+```
+
+<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="267-270" />
+
+This code shows that the threshold is an absolute token count, not a percentage of the window. With a 128,000-token window, compaction starts above 111,616, about 87%; with a 1,048,576-token window the line is 1,032,192, about 98%. The larger the window, the later compaction happens. Both values can be changed in the global or project `settings.json`, and `compaction.modelOverrides` sets them per `provider/modelId`. <Src {...PI} p="packages/coding-agent/docs/settings.md" l="76-79" /> <Src {...PI} p="packages/coding-agent/src/core/settings-manager.ts" l="898-909" />
+
+The check runs at three points. The first is after a batch of tool results is appended and before the next assistant response. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="853-872" /> The second is after `agent_end` and before a new prompt is sent. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3149-3165" /> The third is overflow recovery. For routed virtual models, the comparison uses the window of the model the request is routed to. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="925-928" />
+
+Manual compaction is `/compact [instructions]`. The text after the command is appended to the summary prompt as `Additional focus: …`. <Src {...PI} p="packages/coding-agent/src/modes/interactive/interactive-mode.ts" l="3548-3551" /> <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="716-719" /> Manual compaction first aborts the current run and never retries the aborted part. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="2972-2988" /> If the last entry on the branch is already a compaction, another compaction is refused with "Already compacted". <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="865-867" />
+
+Overflow errors have their own detection. `isContextOverflow` matches about 28 regexes against provider error text and excludes rate-limit text. <Src {...PI} p="packages/ai/src/utils/overflow.ts" l="40-88" /> It also detects two silent kinds: a normal stop whose input plus cache read exceeds the window, and a `length` stop with zero output. <Src {...PI} p="packages/ai/src/utils/overflow.ts" l="147-181" /> On an overflow, or on a `length` stop below the model's output limit, Pi first hides the failed response and its tool results with `context_edit` entries whose `replacement` is `null`. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="1330-1360" /> It then compacts and retries the turn; a second overflow gives up with "Context overflow recovery failed after one compact-and-retry attempt". <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3238-3258" /> If the response had already completed normally, Pi compacts without retrying, because it cannot continue from a completed response. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3229-3236" />
+
+## Compaction method: the current model reads serialized text, with no cleanup first
+
+Before compacting, Pi does no model-free cleanup. Old tool output is not cleared or shortened, and repeated reads of the same file are not deduplicated; the only model-free removal is hiding a failed response during overflow recovery. Extensions can submit `context_edit` entries that omit or replace an entry's content in model context. <Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="174-180" /> <Src {...PI} p="packages/coding-agent/docs/extensions.md" l="724-743" /> Images are not dropped by age either; only with `images.blockImages` on is every image replaced by "Image reading is disabled." at conversion time. <Src {...PI} p="packages/coding-agent/src/core/sdk.ts" l="296-325" />
+
+Tool results are already capped when they enter history. `read` returns at most 2,000 lines or 50 KB, keeping the head. <Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="11-13" /> `bash` keeps the last 2,000 lines or 50 KB and saves the full output to a temp file. <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="295" /> Shell commands the user types with a `!!` prefix never enter model context. <Src {...PI} p="packages/coding-agent/src/core/messages.ts" l="161-165" />
+
+The summary is written by the session's current model at the current thinking level; a virtual model is routed first. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="631-648" /> The source has no cheaper dedicated summarizer. The summary request is a separate request with its own system prompt and a single user message. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="683-695" /> The history being compacted is serialized into text inside `<conversation>` tags; the comment says this keeps the model from continuing the conversation. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="721-731" /> During serialization each tool result is cut to 2,000 characters and thinking blocks are left out. <Src {...PI} p="packages/coding-agent/src/core/compaction/utils.ts" l="94-156" />
+
+The prompt asks for a "structured context checkpoint summary" with six fixed sections: Goal, Constraints & Preferences, Progress (Done, In Progress, Blocked), Key Decisions, Next Steps and Critical Context. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="509-540" /> Its last line asks for exact file paths, function names and error messages. The summary's output limit is the model's own output limit, tightened to fit the window; the comment cites issue #9512. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="649" /> Extensions can supply the whole summary through the `session_before_compact` hook, in which case no model is called. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3013-3049" />
+
+Failure handling is direct. Transient errors such as dropped streams go through the retry policy. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="613-640" /> A reply cut off by `length`, ending in an error or containing a tool call is not saved as a summary. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="744-750" /> When automatic compaction fails, the UI shows "Auto-compaction failed: …" and no entry is written. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3431-3440" /> The summary request's input has no size budget and no fallback truncation. <Infer lang="en" />So when the part being compacted is itself larger than the window, the summary request fails too; the deadlock in issue [#12914](https://github.com/earendil-works/pi/issues/12914) is of this kind.
+
+## What survives compaction: the summary, file lists and a 20k tail
+
+<FigPiContext lang="en" />
+
+The top row is the request before compaction and the bottom row the request after it; gold marks where the system prompt goes. The kept tail is found by adding up estimates from the newest message backwards until about `keepRecentTokens` (20,000 tokens). <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="791-859" /> The cut may land on a user, assistant, bash or custom message, but never on a tool result, so a result is never separated from its call. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="353-366" /> Older user messages get no special treatment; they go into the summary with everything else.
+
+A single oversized turn is handled separately. A split turn is a user message whose whole turn exceeds the kept budget, so the cut has to land inside that turn. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="931-944" /> Pi then writes a second "turn prefix" summary for the first part of the turn and merges it with the history summary under `**Turn Context (split turn):**`. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="982-1021" />
+
+Files read and written are recorded by code rather than left to the model's memory. Pi collects paths from `read`, `write` and `edit` tool calls, including calls nested in code mode, and merges them with the previous compaction's lists. <Src {...PI} p="packages/coding-agent/src/core/compaction/utils.ts" l="31-62" /> The lists are appended to the summary in `<read-files>` and `<modified-files>` tags. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="1044-1046" /> The summary then returns to the conversation as a user message that opens with "The conversation history before this point was compacted into the following summary", with the body inside `<summary>`. <Src {...PI} p="packages/coding-agent/src/core/messages.ts" l="11-17" />
+
+On a repeated compaction, the previous summary goes into `<previous-summary>` tags and the prompt becomes "Update the existing structured summary". <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="542-581" /> The first update rule is to preserve all information from the previous summary. The summarized span starts at the previous compaction's kept boundary, so the tail kept verbatim last time is summarized this time. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="878-884" />
+
+The session file is append-only. Sessions are stored as JSONL trees, and compaction only appends an entry. <Src {...PI} p="packages/coding-agent/docs/sessions.md" l="38" /> On resume, Pi follows the path to the current leaf, takes only the newest compaction entry, then the entries from its `firstKeptEntryId` and everything after them. <Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="476-514" /> It then applies the latest `context_edit` for each entry and restores the tool set by replaying system messages. <Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="546-576" /> <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="1931-1969" /> Leaving a branch in `/tree` can also produce a branch summary, whose input budget is the window minus 16,384. <Src {...PI} p="packages/coding-agent/src/core/compaction/branch-summarization.ts" l="321-331" />
+
+## Rule files and budget: only cwd and above, concatenated in full
+
+The system prompt is built from named sections. The default opening section, `preamble`, is a single sentence, "You are a coding assistant running inside pi…", and the sections after it, such as `tools`, `rules` and `docs`, are each wrapped in a tag of the same name. <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="152-169" /> <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="187-191" /> The default rules are only "Be concise" and "Show file paths clearly", plus the guidance each tool contributes. <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="118-124" /> <Infer lang="en" />Without rule files and skills, the system prompt is about 1–2 KB.
+
+Projects can replace or extend the prompt. `.pi/SYSTEM.md` in a trusted project, or `<agentDir>/SYSTEM.md`, replaces the default opening section; `APPEND_SYSTEM.md` is found the same way and appended as an `addendum` section. <Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="1253-1273" /> <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="171" />
+
+A rule file (instruction file) is a project note written for the agent, such as `AGENTS.md`. In each directory Pi takes the first that exists of `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md` and `CLAUDE.MD`, so only one file per directory is loaded. <Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="214-233" /> The global file in `agentDir` (default `~/.pi/agent`) comes first, then the file of every ancestor directory from the filesystem root down to cwd. <Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="262-304" /> Ancestor files are inserted with `unshift`, so the file nearest cwd comes last. <Infer lang="en" />There is no conflict rule: all files are concatenated, and the nearest file takes precedence only by coming last.
+
+The search has two limits. First, subdirectories below cwd are never scanned, and touching a subdirectory with a tool does not load its `AGENTS.md` on demand. Second, a git worktree nested inside its main repository skips the main repository's copy of the same file, so the same rules do not appear twice. <Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="244-260" /> Each file is rendered as a `<project_instructions path="…">` block in the `project_context` section. <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="79-86" /> Files are read whole; the source shows no size limit or total budget. <Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="214-233" />
+
+Everything else is small. The only environment fact is cwd, with backslashes turned into `/`, in the `cwd` section; the prompt has no date, OS or git status. <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="182" /> Skills are listed by name, description and file location in an `<available_skills>` block, and the model reads the SKILL.md with `read` when a task matches. <Src {...PI} p="packages/coding-agent/src/core/skills.ts" l="364-394" /> Skills with `disableModelInvocation` are left out. <Src {...PI} p="packages/coding-agent/src/core/skills.ts" l="365" /> Tool definitions are not a fixed request-level list either: they ride on the `toolsAdded` and `toolsRemoved` fields of system messages, and replaying all system messages gives the current prompt and tools. <Src {...PI} p="packages/ai/src/types.ts" l="579-605" />
+
+The core has no sub-agents; the README says Pi "skips features like sub-agents and plan mode". <Src {...PI} p="packages/coding-agent/README.md" l="19" /> The example `subagent` extension starts a separate `pi` process with `--mode json -p --no-session`, which gets its own context window. <Src {...PI} p="packages/coding-agent/examples/extensions/subagent/index.ts" l="1-12" /> Only the child's last assistant text returns to the parent, under the same 2,000-line or 50 KB cap. <Src {...PI} p="packages/coding-agent/examples/extensions/subagent/index.ts" l="176-186" />
+
+## Prompt caching: the head is never rewritten, changes are appended as patches
+
+A cache breakpoint marks a position in the request up to which the prefix can be cached. For Anthropic, Pi puts `cache_control: ephemeral` in three places: the system block, the last tool definition, and the last block of the last user or system message. <Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="1391-1400" /> <Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="1682-1708" /> Retention defaults to `short`; with `PI_CACHE_RETENTION=long` it becomes long and the breakpoints carry `ttl: "1h"`. <Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="83-107" />
+
+When the prompt changes, the head of the request stays the same. Pi compares the old and new sets of sections and appends only the changed ones to the conversation as a new system message.
+
+```ts title="packages/coding-agent/src/core/system-prompt.ts · diffSystemPromptSections · 211–228"
+/**
+ * Diff the sections the model currently has (replayed from the transcript, so never null)
+ * against the desired ones. Returns a `SystemMessage.sections` patch, or undefined when
+ * nothing changed.
+ */
+export function diffSystemPromptSections(
+	previous: Record<string, string | null>,
+	current: SystemPromptSections,
+): Record<string, string | null> | undefined {
+	const patch: Record<string, string | null> = {};
+	for (const [name, text] of Object.entries(current)) {
+		if (previous[name] !== text) patch[name] = text;
+	}
+	for (const name of Object.keys(previous)) {
+		if (current[name] === undefined) patch[name] = null;
+	}
+	return Object.keys(patch).length > 0 ? patch : undefined;
+}
+```
+
+This code produces only the difference: a changed section gets its new text, a vanished section gets `null`, and no change returns `undefined`. If a new tool is enabled mid-session, for example, the `tools` and `rules` sections are generated from the tool list, so the patch holds just those two and the cached head is untouched. <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="157-161" /> Before each request `_preparePromptAndToolLoadout` calls this function and creates a system message when there is a difference. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="1859-1871" /> On Anthropic these mid-conversation system messages are sent in place, just before the next assistant message. <Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="1515-1526" /> Providers that do not support them get the leading system message rebuilt instead. <Src {...PI} p="packages/ai/src/types.ts" l="582-587" />
+
+Patches are folded in at compaction. The compaction entry stores a snapshot of the merged system message at that moment, so the accumulated patches collapse into one fresh head. <Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="1300-1326" /> <Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="461-464" /> The summary request itself sets `cacheRetention: "none"`; the comment says one-off summaries should not write cache. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="628-634" /> Because the summary request uses its own system prompt, it also cannot read the main conversation's cache; issue [#12664](https://github.com/earendil-works/pi/issues/12664) asks for the prefix to be reused.
+
+Cache warming means resending a request before the cache expires so that the provider keeps it. Pi's `cacheWarming` defaults to `"idle"`, and warming requests set `maxTokens` to 1. <Src {...PI} p="packages/coding-agent/src/core/settings-defaults.ts" l="65" /> <Src {...PI} p="packages/ai/src/cache-warming.ts" l="78-80" /> Warming runs during runs and for at most 30 minutes while idle, and only when the model declares a cache lifetime and the avoided miss is expected to be worth at least $0.05. <Src {...PI} p="packages/ai/src/cache-warming.ts" l="30-37" /> <Src {...PI} p="packages/coding-agent/docs/settings.md" l="24-26" />
+
+## Design assessment
+
+### What works well
+
+- **The head of the request stays fixed.** Prompt and tool changes are only appended as patches and folded into a snapshot at compaction, so the cached prefix is not rewritten between compactions. <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="211-228" /> <Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="1300-1326" />
+- **File lists do not depend on the model.** Read and write paths are collected from tool calls and accumulate across compactions, so nothing is lost if the model forgets them. <Src {...PI} p="packages/coding-agent/src/core/compaction/utils.ts" l="31-62" />
+- **Overflow recovery is bounded.** The failed response is hidden first, the turn is retried once after compaction, and a second overflow stops with a message. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3238-3258" />
+- **The output limit tightens with the input.** `max_tokens` leaves a margin of 15% or 4,096 tokens for the input estimate; the comment ties this to OpenRouter counting 12% higher. <Src {...PI} p="packages/ai/src/api/simple-options.ts" l="15-35" />
+- **History is never deleted.** The session file is append-only, and the raw entries before a compaction remain in the JSONL for branching and export. <Src {...PI} p="packages/coding-agent/docs/sessions.md" l="38" />
+
+### Costs and risks
+
+- **The summary keeps growing.** The update prompt asks to preserve all of the previous summary, and issue [#12242](https://github.com/earendil-works/pi/issues/12242) records a summary growing from 17k to 164k characters over nine compactions; it was still open during research. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="542-548" />
+- **The estimate runs low on CJK text.** Every character counts as a quarter token, and issue [#12572](https://github.com/earendil-works/pi/issues/12572) reports that this can make compaction fail permanently; it was still open during research. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="294-311" />
+- **The summary input has no budget.** When the part being compacted exceeds the window, the summary request itself overflows; issue [#12914](https://github.com/earendil-works/pi/issues/12914) recorded such a deadlock and is closed. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="683-695" />
+- **Large windows compact late.** The threshold is the window minus a fixed 16,384, so a million-token window compacts only at about 98%, and the summary request must read nearly a whole window. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="267-270" />
+- **Nothing is cleaned between compactions.** Old tool output stays in context in full, up to 50 KB each, until the next compaction. <Src {...PI} p="packages/coding-agent/src/core/tools/truncate.ts" l="11-13" />
+- **The summary request does not reuse the cache.** It uses its own system prompt and disables cache writes, so every summary is billed as a miss ([#12664](https://github.com/earendil-works/pi/issues/12664), still open during research). <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="628-634" />
+
+## Where documentation and implementation disagree
+
+| Topic | Description or comment | What the code does |
+|---|---|---|
+| Direction of the token estimate | Comment on `estimateTokens`: "This is conservative (overestimates tokens)." <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="294-297" /> | Every character is divided by 4 and rounded up; issue [#12572](https://github.com/earendil-works/pi/issues/12572) reports CJK text being undercounted, which makes compaction fail <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="298-311" /> |
+
+## Open questions
+
+1. **Date, OS and git status in the prompt.** Date and platform strings were searched for in `system-prompt.ts`, `agent-session.ts` and `packages/agent/src`; only cwd is injected.
+2. **Built-in memory and on-demand loading of rule files in subdirectories.** Neither appears in `resource-loader.ts` or `system-prompt.ts`.
+3. **Model-free cleanup of old tool output, age-based image dropping and duplicate-read removal.** None appear in `compaction/` or `agent-session.ts`; only extension hooks and the overflow-recovery omission exist.
+4. **An input budget and fallback truncation for the main compaction's summary.** Not in `compaction.ts`; branch summaries have an input budget, the main compaction does not.
+5. **A built-in sub-agent tool.** Not in the core; it exists only as an example extension.

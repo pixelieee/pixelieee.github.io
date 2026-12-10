@@ -1,0 +1,251 @@
+---
+title: "Antigravity CLI: Tool Names, Sandboxing and Search"
+dek: "Antigravity CLI gives its file tools one set of names for the model and another for the outside, runs commands in an OS sandbox by default in auto mode, and leaves search to an embedded ripgrep."
+summary: "From the changelog, the open Python SDK and the official docs: which tools the closed-source Antigravity CLI gives the model, how it reads and edits files and runs commands, and how it handles output and search."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "google-antigravity/antigravity-cli @ d1e3e30 · antigravity-sdk-python @ 97c5c53 · docs fetched 2026-12-10"
+tags:
+  - Tools
+  - Closed source
+  - Sandbox
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigAntigravityCliTools from '../../components/FigAntigravityCliTools.astro';
+
+export const AGY = { repo: 'google-antigravity/antigravity-cli', rev: 'd1e3e30a7cd0212dfbb4862e04d7e5148707c081' };
+export const SDK = { repo: 'google-antigravity/antigravity-sdk-python', rev: '97c5c53d0741c601ea8c2401497cad3b5ee8dc98' };
+
+The subject is Google's Antigravity CLI (command `agy`) 1.5.27, which ships only as a binary; its public repository holds no source code. <Src {...AGY} p="CHANGELOG.md" l="7" /> The sources are the changelog, the open-source Python SDK, the official docs (fetched 2026-12-10) and public issues, and the scope is the built-in tools the model can call. The file tools have two sets of names: the model gets `read_file` and the other new names, while the CLI lists `view_file` and the other old names to the outside ([#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)). In auto mode commands run in an OS sandbox by default, and the sandbox has no network by default ([sandbox docs](https://antigravity.google/docs/sandbox/)). Since 1.2.7 the default tool set has no search tool, and the SDK's output truncation keeps only the head. <Src {...AGY} p="CHANGELOG.md" l="1009" /> <Src {...SDK} p="google/antigravity/types.py" l="212-226" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | The SDK enum has 15 tools and `default()` drops 4; the CLI declares new names to the model and lists old names in `init.tools` | 11 SDK defaults; 60 names in `init.tools` on 1.5.10 | [#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614) |
+| Reading files | `read_file` (`view_file` in the SDK) reads by line range | Files over 100 MB and unsupported binary formats are refused; default line count undocumented | <Src {...AGY} p="CHANGELOG.md" l="1070" /> |
+| Editing files | `edit_file` commits several non-overlapping edits in one call; `write_file` writes whole files | All edits are written or none; matching rules undocumented | <Src {...AGY} p="CHANGELOG.md" l="169" /> |
+| Running commands | `run_command` takes PascalCase arguments; in auto mode it runs in an OS sandbox | SDK timeout in seconds, 10 minutes by default; no network in the sandbox by default | <Src {...SDK} p="google/antigravity/types.py" l="229-249" /> |
+| Output truncation | The SDK keeps only the head, measured in tokens; the CLI limit is undocumented | On-demand MCP results up to 10 KB are returned inline | <Src {...SDK} p="google/antigravity/types.py" l="212-226" /> |
+| Search | No search tool by default; an embedded ripgrep, checked by SHA-256 after extraction | Three search tools left the default set in 1.2.7 | <Src {...AGY} p="CHANGELOG.md" l="1009" /> |
+| Other tools | MCP tools are called on demand through `call_mcp_tool`; `manage_task` handles background commands | `manage_task` turns on with `run_command` or `schedule` | <Src {...AGY} p="CHANGELOG.md" l="52" /> |
+
+## Tool list: one tool set, two sets of names
+
+The `BuiltinTools` enum in the open SDK lists 15 built-in tools. <Src {...SDK} p="google/antigravity/types.py" l="501-537" /> The file tools are `view_file`, `create_file` and `edit_file`, and the command tool is `run_command`. The interaction and orchestration tools are `ask_question`, `invoke_subagent`, `run_workflow`, `schedule` and `finish`. The web and image tools are `search_web`, `read_url_content` and `generate_image`. Three deprecated directory tools remain: `list_directory`, `search_directory` and `find_file`.
+
+`default()` drops `ask_question` and the three deprecated tools, leaving 11. <Src {...SDK} p="google/antigravity/types.py" l="669-681" /> The comment says autonomous agents cannot ask the user questions. The SDK does not run tools itself; it starts a local binary called `localharness`. <Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="830-849" /> The function below turns the enum into the configuration sent to that binary.
+
+```python title="google/antigravity/connections/local/local_connection.py · _to_harness_side_tools_proto · 1212–1238"
+        run_command=localharness_pb2.RunCommandToolConfig(
+            enabled=types.BuiltinTools.RUN_COMMAND in active_tools,
+            enable_daemon_commands=enable_daemon,
+            max_timeout_ms=timeout_ms,
+            enable_sandbox=enable_sandbox,
+        ),
+        manage_task=localharness_pb2.ManageTaskToolConfig(
+            enabled=(
+                types.BuiltinTools.RUN_COMMAND in active_tools
+                or types.BuiltinTools.SCHEDULE in active_tools
+            )
+        ),
+        schedule=localharness_pb2.ScheduleToolConfig(
+            enabled=types.BuiltinTools.SCHEDULE in active_tools
+        ),
+        file_edit=localharness_pb2.FileEditToolConfig(
+            enabled=types.BuiltinTools.EDIT_FILE in active_tools
+        ),
+        view_file=localharness_pb2.ViewFileToolConfig(
+            enabled=types.BuiltinTools.VIEW_FILE in active_tools
+        ),
+        write_to_file=localharness_pb2.WriteToFileToolConfig(
+            enabled=types.BuiltinTools.CREATE_FILE in active_tools
+        ),
+        grep_search=localharness_pb2.GrepSearchToolConfig(
+            enabled=types.BuiltinTools.SEARCH_DIR in active_tools
+        ),
+```
+
+This code shows that the SDK's enum names and the runtime's configuration names do not match one to one. `CREATE_FILE` turns on `write_to_file`, and `SEARCH_DIR` turns on `grep_search`. `manage_task` has no enum member of its own; it turns on whenever `run_command` or `schedule` is enabled. The SDK docs say the same ([SDK tools docs](https://antigravity.google/docs/sdk/tools/), fetched 2026-12-10).
+
+The CLI uses yet another set. A user testing agy 1.5.10 found that `init.tools` in `--print` mode lists 60 names ([#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)). They include `view_file`, `write_to_file` and `replace_file_content` (ibid.). The new names `read_file`, `write_file` and `edit_file` are not among them (ibid.). In the same run, the functions actually declared to the model were `read_file`, `run_command` and `manage_task` (ibid.). A custom agent's `tools:` list accepts either spelling, and the model is always declared the new name (ibid.).
+
+| Where | Read | Whole-file write | Edit | Source |
+|---|---|---|---|---|
+| SDK `BuiltinTools` enum | `view_file` | `create_file` | `edit_file` | <Src {...SDK} p="google/antigravity/types.py" l="523-529" /> |
+| CLI `init.tools` (1.5.10) | `view_file` | `write_to_file` | `replace_file_content` | [#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614) |
+| Declared to the model by the CLI (1.5.10) | `read_file` | `write_file` | `edit_file` | [#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614) |
+| Examples in the custom-agent docs | `read_file` | `write_file` | `edit_file` | [Subagents docs](https://antigravity.google/docs/subagents/) |
+
+Other CLI settings already use the new names. The 1.5.22 changelog mentions `read_file` and `write_file` permission rules. <Src {...AGY} p="CHANGELOG.md" l="182" /> Since 1.5.5, importing a plugin maps `Bash` in hook matchers to `run_command`. <Src {...AGY} p="CHANGELOG.md" l="515" /> <Infer lang="en" />Hooks, permission rules or log filters keyed on tool names therefore have to handle both sets.
+
+## Reading files: line ranges, files over 100 MB refused
+
+The CLI declares the read tool to the model as `read_file`; the SDK and `init.tools` call it `view_file` ([#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)). When the SDK records a read, the call carries `file_path`, `start_line` and `end_line`, and the result adds `total_lines`. <Src {...SDK} p="google/antigravity/proto/steps.proto" l="376-386" /> Reads therefore work by line range, and the result includes the file's total line count. Neither the docs nor the changelog say how many lines one read returns by default.
+
+The changelog records several refusals. Since 1.2.2, files over 100 MB and unsupported binary formats are refused before they are read. <Src {...AGY} p="CHANGELOG.md" l="1070" /> Since 1.2.14, pipes, sockets, device files and incomplete MP4, MOV or M4A recordings fail up front. <Src {...AGY} p="CHANGELOG.md" l="929" /> Since 1.5.18, incomplete or corrupt images are also refused instead of being attached to the conversation. <Src {...AGY} p="CHANGELOG.md" l="248" />
+
+On encodings, 1.5.3 fixed how non-UTF-8 text is read. UTF-16 files and legacy code-page files now come back as text instead of being treated as binary. <Src {...AGY} p="CHANGELOG.md" l="548" /> The fix was aimed mostly at files on Windows (ibid.).
+
+## Editing files: atomic multi-edits, undocumented matching
+
+Files are edited with `edit_file`, whose old name is `replace_file_content` ([#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)). Since 1.5.22 it can change several non-overlapping places in one file in a single call. <Src {...AGY} p="CHANGELOG.md" l="169" /> The changelog promises "zero partial writes": either every edit is written or none is. In the same release, `agy acp` permission prompts started previewing one diff per edit hunk (ibid.).
+
+Whole files are written with `write_file`, whose old name is `write_to_file` ([#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)). 1.1.0 added a new-file preview for writes "without overwrite", so the tool distinguishes creating from overwriting. <Src {...AGY} p="CHANGELOG.md" l="1536" /> 1.4.3 fixed a failure to create empty files such as `__init__.py` and `.gitkeep`. <Src {...AGY} p="CHANGELOG.md" l="740" />
+
+Encodings follow explicit rules. Since 1.5.3, edits keep a file's UTF-8 byte order mark (BOM) or its UTF-16 encoding. <Src {...AGY} p="CHANGELOG.md" l="548" /> PowerShell scripts (`.ps1` and similar) with non-ASCII text are written as UTF-8 with a BOM, for Windows PowerShell 5.1 (ibid.). The rule has a side effect: a user reports that `.ps1` scripts without a BOM also get one ([#1854](https://github.com/google-antigravity/antigravity-cli/issues/1854), still open on 2026-12-10).
+
+How matching works is not published. When the SDK records an edit, the call carries only `file_path`, and the result is a set of diff blocks with each line marked as inserted, deleted or unchanged. <Src {...SDK} p="google/antigravity/proto/steps.proto" l="387-407" /> The record holds no old text, new text or line numbers, so the SDK does not reveal the parameters of `edit_file`. Neither the docs nor the changelog say whether matching is exact or loose, what happens when the old text occurs more than once, or whether CRLF is kept.
+
+## Running commands: sandboxed by default in auto mode, timeouts in seconds
+
+`run_command` uses PascalCase argument names. The SDK's permission example reads the command from `CommandLine`. <Src {...SDK} p="google/antigravity/hooks/policy.py" l="58" /> An example in the SDK docs also reads `BypassSandbox` to catch calls that ask to skip the sandbox ([SDK tools docs](https://antigravity.google/docs/sdk/tools/)). How commands run is configured by `RunCommandConfig` in the SDK. <Src {...SDK} p="google/antigravity/types.py" l="229-249" />
+
+```python title="google/antigravity/types.py · RunCommandConfig · 229–249"
+class RunCommandConfig(pydantic.BaseModel):
+  """Configuration for the builtin run_command tool.
+
+  Attributes:
+    enable_daemons: Whether the agent is authorized to start long-running daemon
+      commands (e.g. background dev servers, watchers) using
+      run_command(IsDaemon=True) without blocking session completion. When True,
+      the IsDaemon argument is exposed on the run_command tool schema. Defaults
+      to False.
+    timeout_seconds: Maximum execution duration in seconds for commands. When
+      None, the default timeout (10 minutes) is used. Defaults to None.
+    enable_sandbox: When True, terminal commands (run_command) are executed
+      inside the OS-level sandbox (exebox). Forwarded to the harness/cortex,
+      which enforces the sandbox at command execution time. Has no effect on
+      platforms/environments where the sandbox is unavailable. Defaults to
+      False.
+  """
+
+  enable_daemons: bool = False
+  timeout_seconds: float | None = pydantic.Field(default=None, gt=0)
+  enable_sandbox: bool = False
+```
+
+This code shows that the timeout is in seconds and defaults to 10 minutes when unset; the SDK docs give it as 600 seconds ([SDK tools docs](https://antigravity.google/docs/sdk/tools/)). Before sending it to the runtime, the SDK multiplies the seconds by 1,000 to get milliseconds, and sends 0 when unset. <Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="1192-1196" /> `IsDaemon` appears only when `enable_daemons` is true, and starts commands such as dev servers that do not hold up the end of a turn. The SDK's default policy, `confirm_run_command()`, refuses every shell command until the user allows it ([SDK tools docs](https://antigravity.google/docs/sdk/tools/)). The CLI's own default timeout is not published.
+
+<FigAntigravityCliTools lang="en" />
+
+In the figure the top row is the call direction and the bottom row the return direction; the gold boxes are the two key points, the sandbox and the truncation. The terminal sandbox is an environment that uses OS mechanisms to isolate the commands an agent runs ([sandbox docs](https://antigravity.google/docs/sandbox/), fetched 2026-12-10). Linux uses kernel namespaces, and macOS uses `sandbox-exec` with Seatbelt profiles (ibid.). Windows uses an AppContainer and needs Windows 11 24H2 with the August 2026 update or later (ibid.). Inside the sandbox, commands can write the project folders, temp directories and common build caches; sensitive files such as `~/.ssh` and `.env` are blocked, and there is no network by default (ibid.).
+
+Whether the sandbox is on depends on the mode. From 1.5.7, where available, the CLI's `agentMode` defaults to `auto`, and auto mode turns the sandbox on ([sandbox docs](https://antigravity.google/docs/sandbox/)). In other modes `enableTerminalSandbox` defaults to `false` and has to be turned on in the settings or with `/config` (ibid.). For a command that needs to leave the sandbox, auto mode first has a separate review agent decide; other modes ask the user. <Src {...AGY} p="CHANGELOG.md" l="797" /> On systems without sandbox support, such as Windows 10, these settings have no effect from 1.4.4 on ([sandbox docs](https://antigravity.google/docs/sandbox/)).
+
+Permission rules take the form `command(prefix)` or `command(regex:pattern)` ([permissions docs](https://antigravity.google/docs/permissions/), fetched 2026-12-10). When rules conflict, Deny wins over Ask, and Ask over Allow (ibid.). Since 1.5.8, PowerShell and cmd commands on Windows must match an allow rule exactly. <Src {...AGY} p="CHANGELOG.md" l="453" /> The changelog's reason is that their quoting rules differ from POSIX shells (ibid.).
+
+Long commands can move to the background. Since 1.5.17, `run_command` can set `NotificationTimeoutSeconds`. <Src {...AGY} p="CHANGELOG.md" l="259" /> If the command is still running at that point, the CLI notifies the model (ibid.). The user can also press `Ctrl+B` to background a running command. <Src {...AGY} p="CHANGELOG.md" l="241" /> Background commands are handled by `manage_task`; see "Other tools".
+
+Windows gets some special handling. Since 1.5.1 the CLI sets `PYTHONUTF8=1` unless the user has set it, and switches PowerShell's output encoding to UTF-8. <Src {...AGY} p="CHANGELOG.md" l="586" /> Since 1.5.22 it falls back to Windows PowerShell 5.1 when `pwsh` is missing. <Src {...AGY} p="CHANGELOG.md" l="170" /> The CLI then tells the model to chain commands with `;` and `$LASTEXITCODE` instead of `&&` and `||` (ibid.). Neither the docs nor the changelog say whether commands run in a pseudo-terminal or through pipes.
+
+## Output truncation: the SDK keeps the head; the CLI limit is undocumented
+
+The SDK configures tool output truncation with `ToolOutputTruncationConfig`.
+
+```python title="google/antigravity/types.py · ToolOutputTruncationConfig · 212–226"
+class ToolOutputTruncationConfig(pydantic.BaseModel):
+  """Configuration for truncating large tool outputs.
+
+  When a tool's output exceeds `max_tokens`, the harness preserves the beginning
+  (prefix) of the output up to the limit and truncates the remainder (tail),
+  appending a notice informing the model that the output was truncated.
+
+  Attributes:
+    max_tokens: Maximum number of estimated tokens for a single tool response.
+      Must be non-negative. Preserves the beginning (prefix) of the tool
+      response and truncates the end (tail). Setting to 0 explicitly disables
+      truncation.
+  """
+
+  max_tokens: int = pydantic.Field(ge=0, le=_MAX_INT32)
+```
+
+This code shows that truncation keeps only the head, drops the whole tail, and appends a notice. Setting `max_tokens` to 0 turns truncation off. The field defaults to `None` in `CapabilitiesConfig`, and then the SDK sends no truncation config to the runtime. <Src {...SDK} p="google/antigravity/types.py" l="771-772" /> <Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="208-216" /> The runtime's own default limit is not published. <Infer lang="en" />If the CLI also keeps only the head, the error at the end of a long build will be cut off.
+
+The CLI changelog gives a few scattered limits:
+
+- every step has a token limit, and 1.4.1 fixed large JSON results from MCP tools getting past it; <Src {...AGY} p="CHANGELOG.md" l="763" />
+- since 1.4.7, on-demand MCP tools return results of up to 10 KB directly, where anything over 4 KB used to go to a file; <Src {...AGY} p="CHANGELOG.md" l="670" />
+- Agent Swarm's `read_board` has a 10 KB output cap, and since 1.5.21 it pages to fit that cap and says how to fetch the rest; <Src {...AGY} p="CHANGELOG.md" l="213" />
+- the Remote Control browser view caps inline tool output at 64 KiB for display, and the full terminal output is kept. <Src {...AGY} p="CHANGELOG.md" l="14" />
+
+The SDK has a separate threshold for MCP output. When `mcp_max_output_bytes` is unset, the runtime spills output to a file on disk at 4,096 bytes. <Src {...SDK} p="google/antigravity/types.py" l="749-752" /> That figure differs from the CLI's 10 KB since 1.4.7; see "Where documentation and implementation disagree".
+
+## Search: no search tool by default; an embedded ripgrep does the work
+
+1.2.7 removed `find_by_name`, `grep_search` and `list_dir` from the default tool set. <Src {...AGY} p="CHANGELOG.md" l="1009" /> Custom agents that list them explicitly in `tools` can still use them (ibid.). The three matching directory tools in the SDK are also off by default and enabled only when explicitly requested. <Src {...SDK} p="google/antigravity/types.py" l="652-667" />
+
+Code search relies on a ripgrep that ships with the CLI. The 1.1.13 changelog already mentions the embedded ripgrep: extracted binaries moved from `/tmp` to the user cache directory and are checked by SHA-256. <Src {...AGY} p="CHANGELOG.md" l="1321" /> Since 1.1.21, the agent's code search also runs the embedded ripgrep instead of whatever the machine provides. <Src {...AGY} p="CHANGELOG.md" l="1205" /> Setting `ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP=true` turns the embedded copy off and falls back to an `rg` on PATH or the built-in search. <Src {...AGY} p="CHANGELOG.md" l="511" /> The embedded version is not published.
+
+The embedded copy does not run on some Linux systems. Issue #1029 reports that its interpreter path points to `/usr/grte/v5`, and it was still open on 2026-12-10 ([#1029](https://github.com/google-antigravity/antigravity-cli/issues/1029)). <Infer lang="en" />The environment variable above is then a way back to the system `rg`. `/codesearch` is a slash command for the user, and since 1.1.13 it falls back to a local search when ripgrep cannot run. <Src {...AGY} p="CHANGELOG.md" l="1313" /> <Infer lang="en" />With no search tool in the default set, the model most likely searches code by running commands through `run_command`.
+
+## Other tools: MCP on demand, a separate tool for background commands
+
+Deferred loading means tool definitions stay out of the prompt until the model needs them. Since 1.5.26, MCP servers configured by the client in `agy acp` load this way by default, and the model calls them all through `call_mcp_tool`. <Src {...AGY} p="CHANGELOG.md" l="52" /> The changelog explains that large MCP servers could previously exceed the customization token budget and drop tools for the whole session (ibid.).
+
+Background commands and timers are handled by `manage_task`. The SDK records its calls with the message type below.
+
+```proto title="google/antigravity/proto/steps.proto · ManageTaskCallStep · 438–449"
+message ManageTaskCallStep {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    ACTION_LIST = 1;
+    ACTION_STATUS = 2;
+    ACTION_SEND_INPUT = 3;
+    ACTION_KILL = 4;
+  }
+  .genai.ManageTaskCallStep.Action action = 1;
+  string task_id = 2;
+  string input = 3;
+}
+```
+
+This code shows that `manage_task` has four actions: list, status, send input and kill. <Src {...SDK} p="google/antigravity/proto/steps.proto" l="438-449" /> The model can therefore send input to a running background command by its `task_id`. Since 1.1.13, declarative custom agents that have not opted out of the fundamental components can also use `manage_task` to list and kill their own background tasks. <Src {...AGY} p="CHANGELOG.md" l="1315" /> The same release removed an anti-polling reminder from `manage_task` results, because the text itself could nudge the model into polling. <Src {...AGY} p="CHANGELOG.md" l="1317" />
+
+The remaining tools appear mostly in changelog fixes. `search_web` once failed when the summarization model emitted leading thought parts. <Src {...AGY} p="CHANGELOG.md" l="1046" /> `read_url_content` once leaked a connection on every call, which could eventually exhaust the machine's ports. <Src {...AGY} p="CHANGELOG.md" l="1360" /> In the SDK, a custom tool with the same name as a built-in tool, for example `view_file` or `run_command`, replaces the built-in implementation ([SDK tools docs](https://antigravity.google/docs/sdk/tools/)).
+
+## Design assessment
+
+### What works well
+
+- **Commands are isolated by default.** Auto mode turns on the terminal sandbox, which has no network and blocks sensitive files by default ([sandbox docs](https://antigravity.google/docs/sandbox/)).
+- **Multi-edits are atomic.** The edits in one `edit_file` call are all written or none are. <Src {...AGY} p="CHANGELOG.md" l="169" />
+- **The embedded search binary is verified.** The extracted ripgrep is checked by SHA-256 and kept in the user cache directory rather than `/tmp`. <Src {...AGY} p="CHANGELOG.md" l="1321" />
+- **MCP tools load on demand.** `call_mcp_tool` keeps large MCP servers from crowding the prompt budget. <Src {...AGY} p="CHANGELOG.md" l="52" />
+- **File encodings are kept.** Edits keep a UTF-8 BOM or UTF-16 encoding, and legacy code-page files are read as text. <Src {...AGY} p="CHANGELOG.md" l="548" />
+
+### Costs and risks
+
+- **Tool names are inconsistent.** `init.tools` and the model's function declarations use different names, so rules written against one set can miss the other ([#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)).
+- **Edit rules are opaque.** Neither the parameters nor the matching of `edit_file` are published, so a failed edit cannot be checked against a rule.
+- **Truncation drops the tail.** The SDK's truncation keeps only the head. <Src {...SDK} p="google/antigravity/types.py" l="212-226" /> <Infer lang="en" />Errors from failed commands are usually at the end of the output, so this works against debugging.
+- **The embedded ripgrep fails on some Linux systems.** Its interpreter path points to `/usr/grte/v5` ([#1029](https://github.com/google-antigravity/antigravity-cli/issues/1029)).
+- **The sandbox switch does not match behavior.** With Sandbox Mode off the terminal sandbox still applies, and `BypassSandbox` is rejected ([#2410](https://github.com/google-antigravity/antigravity-cli/issues/2410)).
+- **Working directory and child process problems.** On Windows the Job Object kills intentionally detached child processes when the parent shell exits ([#1853](https://github.com/google-antigravity/antigravity-cli/issues/1853)). `--add-dir` changes the working directory of `run_command` to the added directory ([#2319](https://github.com/google-antigravity/antigravity-cli/issues/2319)). All issues in this list were open on 2026-12-10.
+- **Behavior cannot be checked against source.** The CLI ships as a binary, so anything the docs and changelog leave out cannot be verified from outside.
+
+## Where documentation and implementation disagree
+
+The CLI publishes no source, so the table sets the docs, the SDK source and a user's measurements side by side.
+
+| Topic | One side | Other side |
+|---|---|---|
+| Tool names | Subagents docs: "Double-check exact tool names (such as read_file or run_command)" ([Subagents docs](https://antigravity.google/docs/subagents/), fetched 2026-12-10) | Measured on 1.5.10: `init.tools` lists `view_file`, `write_to_file` and `replace_file_content`, not `read_file` ([#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)) |
+| MCP spill threshold | SDK docstring: "When None, the runtime's default limit (4096 bytes) is used" <Src {...SDK} p="google/antigravity/types.py" l="749-752" /> | CLI 1.4.7 changelog: results "up to 10 KB" go directly to the agent; over 4 KB used to go to a file <Src {...AGY} p="CHANGELOG.md" l="670" /> |
+| Terminal sandbox default | Permissions docs: under the default Request Review preset the terminal sandbox is "Enabled when available" ([permissions docs](https://antigravity.google/docs/permissions/), fetched 2026-12-10) | CLI section of the sandbox docs: `enableTerminalSandbox` defaults to `false`, and only auto mode turns it on ([sandbox docs](https://antigravity.google/docs/sandbox/), fetched 2026-12-10) |
+
+The permissions page states at the top that it covers both the Antigravity app and the CLI ([permissions docs](https://antigravity.google/docs/permissions/)). The two sides of the second row are the SDK runtime and the CLI, which share the same agent engine. <Src {...AGY} p="README.md" l="27-31" />
+
+## Open questions
+
+None of the following is answered by the changelog, the README, the SDK source or the fetched docs:
+
+1. **The parameters and matching rules of `edit_file`.** The SDK's `EditFileCallStep` records only `file_path`, and the docs list no parameters.
+2. **The CLI's truncation limit and direction.** The SDK sends a truncation config only when the caller sets one, and the runtime default is not published.
+3. **How many lines `read_file` returns by default.** The SDK's read record has only start and end lines.
+4. **The default timeout and terminal type of `run_command`.** The SDK says 10 minutes and the CLI does not; whether commands run in a pseudo-terminal or through pipes is not stated either.
+5. **How the model reaches the embedded ripgrep.** After `grep_search` left the default set, the changelog does not say how the model's searches call the embedded copy, and its version is not published.

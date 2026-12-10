@@ -1,0 +1,227 @@
+---
+title: "Kimi Code：上下文计数、压缩与回查"
+titleEn: "Kimi Code: Context Counting, Compaction and Recovery"
+dek: "Kimi Code 在窗口用到 85% 或余量不足 50,000 token 时压缩，压缩后只留用户原话与一份摘要，并附上事件日志的位置供模型回查。"
+summary: "依据 MoonshotAI/kimi-code 固定提交 b6e86fb 的源码，说明 Kimi Code 怎样计算上下文用量、何时压缩、压缩后保留什么，以及规则文件和提示缓存的处理。"
+summaryEn: "From the MoonshotAI/kimi-code source at commit b6e86fb: how Kimi Code counts context, when it compacts, what survives compaction, and how it handles rule files and the prompt cache."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "MoonshotAI/kimi-code @ b6e86fb"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigKimiCodeContext from '../../components/FigKimiCodeContext.astro';
+
+export const K = { repo: 'MoonshotAI/kimi-code', rev: 'b6e86fb582632926146e85138f12e37cb3cfacba' };
+
+研究对象是 Kimi Code 在固定提交 `b6e86fb` 上的源码，范围是上下文的计数、压缩、规则文件与提示缓存。窗口大小只来自用户配置，溢出报错后再按当次请求估算值的 85% 下调。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="254-263" /> 自动压缩在用量达到窗口 85%、或余量不足 50,000 token 时触发。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="18-28" /> 压缩后的历史只保留用户原话和一份摘要，助手消息、工具调用与工具结果全部移除。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="176-215" /> 摘要末尾附有事件日志 `wire.jsonl` 的路径与行号范围，模型可以回查压缩前的原始输出。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/context-recovery-footer.md" l="1-10" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口取自 `config.toml`；以最近一次 API 用量为锚，其后的消息本地估算，与纯估算取较大者 | ASCII 每 4 字符折 1 token，其余字符每个 1 token；媒体每段 2,000 token | <Src {...K} p="packages/agent-core-v2/src/features/tokenCounting/session/tokens.ts" l="10-29" /> |
+| 触发条件 | 每一步请求前检查；溢出报错后先压缩，再重试这一步 | 窗口 85% 或余量不足 50,000 token；连续 3 次溢出压缩后报错 | <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="116-135" /> |
+| 压缩方式 | 会话模型在完整历史后追加一条指令，写交接摘要；不调用模型的裁剪只在工具结果入库时发生 | 输出上限默认为窗口与 128K 中较小者；至多 5 次请求；溢出时保留最新 70%、50%、35% | <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="77-83" /> |
+| 压缩后保留的内容 | 只保留真实用户消息，其后是摘要、TODO 列表、日志回查说明与续做提醒 | 用户消息至多 20,000 token，其中开头约 2,000 | <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="10-11" /> |
+| 规则文件与预算 | `AGENTS.md` 从 git 根目录到当前目录全部拼接；子目录文件只在提醒中给出路径 | 合计超过 32 KB 只警告；组织规则合计不超过 64 KB | <Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="202-210" /> |
+| 提示缓存 | Anthropic 打三个断点；OpenAI 用会话 ID 作 `prompt_cache_key`；中途变化一律以提醒追加 | 断点在系统块、最后一个工具、最后一条消息 | <Src {...K} p="packages/core/src/llm/builtin/protocol/anthropic/lower.ts" l="213-241" /> |
+
+## 窗口与计数：窗口来自配置，溢出后按实测下调
+
+Kimi Code 没有内置的模型窗口表。`config.toml` 中的每个模型都必须写 `max_context_size`，否则加载配置时报错。<Src {...K} p="packages/agent-core-v2/src/features/providerCatalog/catalog/providerCatalogService.ts" l="584-589" /> `max_input_size` 与 `max_output_size` 是可选项。<Src {...K} p="docs/en/configuration/config-files.md" l="161-163" /> 压缩判断使用 `maxInputSize ?? maxContextSize`，即声明了输入上限时优先使用输入上限。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="74-89" />
+
+观测上限（observed max / `observedMaxContextTokensByModel`）是 Kimi Code 从溢出报错中学到的窗口值。一次请求被判为溢出后，Kimi Code 取该请求估算量的 85%，按模型别名记录下来。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="330-341" /> 此后的有效窗口取配置值与观测值中较小的一个。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="254-263" /> 例如配置写 262,144 token，而一次估算为 240,000 token 的请求被拒，有效窗口就降为 204,000 token。新的观测值只在低于当前有效窗口时才会写入。
+
+计数采用混合方式。Kimi Code 以最近一条带 API 用量的助手消息为锚，其后的消息用本地估算补足。<Src {...K} p="packages/agent-core-v2/src/features/tokenCounting/session/tokenCountingAgentModel.ts" l="89-102" /> 压缩判断还会算一个纯估算值，范围是系统提示词、未延后加载的工具定义和全部消息。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="298-304" /> 两者取较大者，所以任何一方偏高都会让压缩提前发生。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="282-296" /> 本地估算由下面的函数完成。
+
+```ts title="packages/agent-core-v2/src/features/tokenCounting/session/tokens.ts · countTokenChars 等 · 10–29"
+export function countTokenChars(text: string): TokenCharCounts {
+  let ascii = 0;
+  let nonAscii = 0;
+  for (const char of text) {
+    if (char.codePointAt(0)! <= 127) {
+      ascii++;
+    } else {
+      nonAscii++;
+    }
+  }
+  return { ascii, nonAscii };
+}
+
+export function tokensForCharCounts(counts: TokenCharCounts): number {
+  return Math.ceil(counts.ascii / 4) + counts.nonAscii;
+}
+
+export function estimateTokens(text: string): number {
+  return tokensForCharCounts(countTokenChars(text));
+}
+```
+
+这段代码按码位区分两类字符：ASCII 字符每 4 个折 1 token，其他字符每个折 1 token。因此 1,000 个汉字估为 1,000 token，1,000 个英文字符只估为 250 token。图片、音频和视频每段固定按 2,000 token 计，与尺寸无关。<Src {...K} p="packages/agent-core-v2/src/features/tokenCounting/session/tokens.ts" l="75-86" /> <Infer />与一律按字符数除以 4 的估算相比，这种算法对中文更不容易低估。
+
+对外显示的数字另有一个开关。`token_counting.strategy` 只影响显示的数字。它可选 `measured+estimated`（默认）、`measured` 或 `estimated`。<Src {...K} p="packages/agent-core-v2/src/features/tokenCounting/agent/configSection.ts" l="14-16" /> 文档写明，自动压缩、预算与溢出退让始终同时使用实测与估算两种来源。<Src {...K} p="docs/en/configuration/config-files.md" l="334-340" />
+
+## 触发条件：窗口 85% 或余量不足 50K
+
+自动压缩由两个条件中的任意一个触发。默认的触发比例 `triggerRatio` 为 0.85。默认的预留空间 `reservedContextSize` 为 50,000 token。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="18-28" /> 两个条件的判断写在同一个函数里。
+
+```ts title="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts · DefaultCompactionStrategy · 116–135"
+  shouldCompact(usedSize: number): boolean {
+    if (this.maxSize <= 0) return false;
+    return (
+      usedSize >= this.maxSize * this.config.triggerRatio ||
+      this.shouldUseReservedContext(usedSize)
+    );
+  }
+
+  shouldBlock(usedSize: number): boolean {
+    if (this.maxSize <= 0) return false;
+    return (
+      usedSize >= this.maxSize * this.config.blockRatio ||
+      this.shouldUseReservedContext(usedSize)
+    );
+  }
+
+  private shouldUseReservedContext(usedSize: number): boolean {
+    const reservedSize = this.config.reservedContextSize;
+    return reservedSize > 0 && reservedSize < this.maxSize && usedSize + reservedSize >= this.maxSize;
+  }
+```
+
+这段代码说明比例线与余量线是「或」的关系，哪条先到就按哪条触发。窗口为 262,144 token 时，85% 线是 222,822 token，余量线是 212,144 token，先到的是余量线。窗口为 1,000,000 token 时，85% 线是 850,000 token，余量线是 950,000 token，先到的是比例线。窗口值不大于 0 时，两个函数都返回 `false`，不会自动压缩。
+
+两个阈值都可以在 `[loop_control]` 中修改。`compaction_trigger_ratio` 的取值范围是 0.5 到 0.99。`reserved_context_size` 用来设置预留空间。<Src {...K} p="packages/agent-core-v2/src/agent/loop/loopControlConfig.ts" l="5-12" /> 阻塞比例 `blockRatio` 取触发比例与 0.85 中较大的一个。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="91-101" /> 两个比例不相等时，每一步结束后还会再检查一次；因此只有把触发比例调到 0.85 以下，才会启用步后检查。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="62-64" />
+
+常规检查发生在每一步模型请求之前，正在进行的压缩会让这一步等待。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="517-521" /> 一次压缩没有使计数下降时，同一回合内不会因此再次触发。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="530-541" /> 手动压缩用 `/compact [<instruction>]`，回合进行中输入的命令会排队，若期间已自动压缩则跳过。<Src {...K} p="docs/en/reference/slash-commands.md" l="38" /> 附加文字以「Optional user instruction」为标题追加到压缩指令末尾。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compactionInstruction.ts" l="9-15" />
+
+溢出恢复（overflow recovery）由循环的错误处理器完成。它接住 `context_overflow` 类错误；HTTP 413 只在估算量达到有效窗口 50% 时才算溢出。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="306-328" /> 处理器先记录观测上限，再启动自动压缩，等压缩完成后重试失败的一步。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="488-497" /> 连续 3 次溢出压缩仍未解决时，抛出 `CONTEXT_OVERFLOW` 并结束回合。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="499-509" />
+
+`strategy.ts` 还定义了 `computeCompactCount` 与 `reduceCompactOnOverflow` 两个函数。它们按「最后 4 条消息或窗口 20%」计算切分点。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="137-196" /> 在 `packages/` 的非测试代码中，只有 `strategy.ts` 自身引用这两个函数。<Infer />它们可能是早先保留尾段设计的遗留代码，当前的压缩流程不使用它们。
+
+## 压缩方式：同一模型、同一前缀写交接摘要
+
+两次压缩之间，Kimi Code 不清理旧的工具输出，也不去除重复读取。调研时检索 microcompact、prune、elide、dedup 等词，只找到重复调用熔断。该机制在同一调用连续出现 3、5、8 次时发出提醒，第 12 次强制停止。<Src {...K} p="packages/agent-core-v2/src/agent/toolDedupe/toolDedupeService.ts" l="64-67" /> 因此，在压缩之前，旧工具结果会一直以入库时的长度留在历史中。
+
+不调用模型的裁剪只发生在工具结果入库时。任何工具结果超过 50,000 字符，全文就写入 agent 的 `tool-results/` 目录。<Src {...K} p="packages/agent-core-v2/src/tool/toolContract.ts" l="7-9" /> 模型只看到开头 4,096 字符、结尾 1,024 字符和 `output_path`，单行上限为 2,000 字符。<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="24-27" /> 这一上限由工具执行适配器对所有已注册工具施加，所以写进历史的就是截断后的版本。<Src {...K} p="packages/agent-core-v2/src/agent/toolExecutor/toolExecutorService.ts" l="275-282" /> `Read` 另有自己的预算，默认 100,000 字符。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="8-9" />
+
+媒体只在请求失败时降级。遇到 `request_too_large` 时，除最近 2 段外的媒体都换成占位文字；仍然失败就移除全部媒体。<Src {...K} p="packages/core/src/llm/builtin/policy/media-degrade.ts" l="192-220" /> 当前模型不支持图片或视频输入时，`ReadMediaFile` 的结果被替换为一条省略说明。<Src {...K} p="packages/agent-core-v2/src/agent/loop/mediaPolicy.ts" l="17-90" /> 对 Anthropic，只有设置了 `thinking.keep`，请求才附带服务端的 `clear_thinking_20251015` 编辑。<Src {...K} p="packages/core/src/llm/builtin/protocol/anthropic/lower.ts" l="261-277" />
+
+摘要由会话本身的模型与配置写出。请求经 `loopService.requester` 发出，标记为 `kind: 'compaction'`，内容是完整历史再加一条用户消息。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="687-725" /> 源码中没有单独的压缩模型设置。摘要的输出上限取模型的 `maxOutputSize`，未设置时取窗口与 128K 中较小的一个。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="663-670" />
+
+压缩指令以「You are about to run out of context」开头，要求写一份交接摘要（handoff summary）。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="1-8" /> 指令不规定固定小节，要求使用对话所用的语言，且只输出文本、不调用工具。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="71-74" /> 它要求保留五类内容：最新请求的意图、仍然有效的约束、执行过的确切命令与结果、尚未掌握的信息，以及详细的后续计划。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="10-49" /> 其中约束一项要求把已定的决策与未决的问题分开写。没有验证过的「测试已通过」之类说法，必须标为未验证。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="59-63" />
+
+失败处理分三种情况。可重试的错误按退避重试，总请求次数默认至多 5 次，可用 `compaction_max_attempts` 修改。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="77-83" /> 压缩请求本身溢出，或因窗口余量不足而输出被截断时，只保留历史中最新的 70%、50%、35%，至多缩减 3 次。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="735-772" /> 返回空摘要或被截断的摘要都会抛出错误。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="1051-1071" />
+
+压缩期间，历史中只允许追加真实用户消息和注入消息。出现其他变化时，已经写好的摘要被丢弃，压缩重新开始。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="1084-1094" /> <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="557-562" />
+
+## 压缩后保留的内容：用户原话、摘要与日志指针
+
+交接形态（compaction handoff / `buildContextCompactionShape`）是压缩后历史的固定结构。它依次是保留的用户消息、摘要、续做提醒，以及压缩期间到达的注入消息。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="88-132" /> 助手消息、工具调用和工具结果全部由摘要取代，不保留任何尾段原文。
+
+<FigKimiCodeContext />
+
+图中左列是压缩前的历史，右列是压缩后的历史，金色框是指向事件日志的回查说明。哪些用户消息算作「原话」，由下面的函数判断。
+
+```ts title="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts · compactionUserMessageDisposition · 190–215"
+export function compactionUserMessageDisposition(
+  origin: PromptOrigin | undefined,
+): 'keep' | 'drop' {
+  if (origin === undefined) return 'keep';
+  switch (origin.kind) {
+    case 'user':
+      return 'keep';
+    case 'skill_activation':
+    case 'plugin_command':
+      return origin.trigger === 'user-slash' ? 'keep' : 'drop';
+    case 'injection':
+    case 'shell_command':
+    case 'compaction_summary':
+    case 'system_trigger':
+    case 'task':
+    case 'cron_job':
+    case 'cron_missed':
+    case 'hook_result':
+    case 'retry':
+      return 'drop';
+    default: {
+      const _exhaustive: never = origin;
+      return 'drop';
+    }
+  }
+}
+```
+
+这段代码把来源（origin）未标注或为 `user` 的消息视为用户原话。技能与插件命令只在用户用斜杠命令触发时保留，模型自行调用的技能被丢弃。提醒、钩子结果、定时任务以及上一次的摘要（`compaction_summary`）都被丢弃。所以再次压缩时，上一份摘要不作为消息保留，而是随其余历史交给模型重写。<Infer />其效果相当于对摘要再做摘要。
+
+用户消息的总预算是 20,000 token，其中开头部分约 2,000 token。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="10-11" /> 超出预算时，先从最新的消息往前取 18,000 token，再从最早的消息往后取 2,000 token。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="217-280" /> 两段之间插入一条 `<system-reminder>`，写明大约省略了多少 token。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="156-160" /> 例如用户消息共 50,000 token，压缩后保留最早约 2,000 与最新约 18,000，提醒写明省略约 30,000 token。
+
+摘要以一段固定前缀开头，说明这是模型「your own working summary」，并要求不要重做已完成的工作。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compaction-summary-prefix.md" l="1" /> 摘要之后由代码追加当前的 TODO 列表，指令也要求模型不要誊写这份列表。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="889-895" /> <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="53-57" /> 最后是上下文回查说明（Context Recovery），给出本 agent 的 `wire.jsonl` 路径和每次压缩对应的行号窗口。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="897-917" /> 说明还写明日志的记录格式，并给出用 grep、`sed -n` 与 `jq` 取出某一行工具输出的方法。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/context-recovery-footer.md" l="5-10" />
+
+行号窗口会逐次累积。每次压缩都把新窗口加到已有列表之后，因此第 n 次压缩的说明列出全部 n 个窗口。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="911-917" /> 子 agent 各有自己的 `wire.jsonl`，父 agent 的日志只记录调用与返回结果。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/context-recovery-footer.md" l="6" /> 系统提示词也提前告诉模型，压缩后只剩用户原话与第一人称摘要，工具状态要用工具重新确认。<Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/system.md" l="41-43" />
+
+会话以每个 agent 一份只追加的 `wire.jsonl` 存储。恢复方式有 `kimi --continue`、`kimi --session` 与 `/sessions`。<Src {...K} p="docs/en/guides/sessions.md" l="9-25" /> 恢复时逐条重放事件；遇到 `context.apply_compaction` 记录，就在重放出的历史上重新构建交接形态。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/contextOps.ts" l="18-44" /> 因此日志中不存压缩后的快照。崩溃时仍在进行的压缩，在重放时被取消。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="477-480" /> `/undo` 不能越过最近一次压缩。<Src {...K} p="docs/en/reference/slash-commands.md" l="39" />
+
+## 规则文件与预算：全部拼接，超 32 KB 只警告
+
+系统提示词模板 `system.md` 为 4,686 字节。加上编码与交付两节约 8.2 KB，尚不含 `AGENTS.md`、技能列表与目录清单。<Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/system.md" l="1-59" /> 模板的 `# Environment` 一节给出操作系统、shell、工作目录和目录清单。<Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/profile-shared.ts" l="158-221" /> 目录清单是两层的树，根目录至多 30 项，每个子目录至多 10 项，隐藏目录折叠显示。<Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="400-456" />
+
+日期不写在系统提示词里。它以 `<system-reminder>` 包裹的用户消息发送，只在日期变化时重发。<Src {...K} p="packages/agent-core-v2/src/features/dateChange/dateChangeService.ts" l="126-143" /> 这类提醒以 `role: 'user'`、`origin.kind: 'injection'` 追加到历史末尾。<Src {...K} p="packages/agent-core-v2/src/features/reminder/reminderService.ts" l="62-80" /> git 状态也不进入主 agent 的提示词。只有 `explore` 子 agent 会得到 `<git-context>`。其中含分支、`status --porcelain` 与最近 3 次提交。<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="106-124" />
+
+规则文件只认 `AGENTS.md`、`agents.md` 与 `.kimi-code/AGENTS.md`。`CLAUDE.md` 与 `GEMINI.md` 都不读取。<Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="94-102" /> 加载顺序是 `~/.kimi-code/AGENTS.md`、`~/.agents/AGENTS.md`，再从 git 根目录逐级到当前目录。<Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="152-200" /> 找到的文件全部拼接，每个文件前加一行 `<!-- From: path -->`。<Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="271-284" /> 源码中没有文件之间的冲突规则，最深的文件排在最后。<Infer />因此实际效果可能是最深的文件占优。提示词只说明 `AGENTS.md` 不能覆盖系统与用户的指令。<Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/project-information.md" l="1-11" />
+
+规则文件的大小没有硬上限。拼接后超过 32 KB 只产生一条警告，内容照常注入。<Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="202-210" /> 组织下发（managed）的 `AGENTS.md` 与 `rules/*.md` 则有硬上限：合计超过 64 KB 时阻止启动。<Src {...K} p="docs/en/configuration/managed-policy.md" l="229" /> 这部分规则在请求时由解析器追加到系统提示词末尾，不写入会话日志。<Src {...K} p="packages/agent-core-v2/src/agent/loop/managedInstructionsPolicy.ts" l="4-21" />
+
+子目录中的规则文件按需发现。Read、Edit、Write、Glob、Grep 以及能被解析的 Bash 命令执行后，Kimi Code 会探查涉及的目录。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="195-228" /> 新发现的 `AGENTS.md` 只以路径出现在提醒中，正文不会自动注入。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="371-377" /> 技能在系统提示词中按 Project、User、Extra、Built-in 分组列出，正文由 `Skill` 工具加载。<Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/profile-shared.ts" l="143-147" />
+
+## 提示缓存：变化只追加，不改写前缀
+
+显式缓存只用于 Anthropic 协议。请求在三处加 `cache_control: ephemeral`：系统块、最后一个工具、最后一条消息的最后一块。<Src {...K} p="packages/core/src/llm/builtin/protocol/anthropic/lower.ts" l="213-241" /> <Src {...K} p="packages/core/src/llm/builtin/protocol/anthropic/lower.ts" l="376-383" /> 最后一条消息的断点随对话前移，即滚动断点。OpenAI Chat 与 Responses 协议则把会话 ID 作为 `prompt_cache_key` 发送。<Src {...K} p="packages/core/src/llm/builtin/protocol/openai/lower.ts" l="357" /> <Src {...K} p="packages/agent-core-v2/src/agent/profile/profileService.ts" l="616" />
+
+请求前缀刻意保持不变。会话中途接入的 MCP 工具只在提醒中通告，不追加到工具列表。源码注释称之为「Non-negotiable product decision」，理由是追加会使提供方的缓存前缀失效。<Src {...K} p="packages/agent-core-v2/src/features/toolSelect/toolSelectService.ts" l="181-185" /> 模型具备 `dynamically_loaded_tools` 能力时，可用 `select_tools` 加载这些工具。其他模型在本会话中无法调用它们。
+
+规则文件与日期的变化同样以提醒追加。`AGENTS.md` 在磁盘上改动后，提醒声明系统提示词中的副本已过期，要求模型读取新内容，系统提示词本身不重写。<Src {...K} p="packages/agent-core-v2/src/agent/changeNotifier/changeNotifierService.ts" l="557-575" /> 子 agent 可用的模型池也写进提醒，文档说明这样做是为了保持工具定义不变。<Src {...K} p="docs/en/configuration/config-files.md" l="233" />
+
+压缩请求复用当前回合的前缀，即完整历史后面追加一条指令。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="687-689" /> 第一次压缩请求带有 `promptCacheProbe: 'compaction'` 标记。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="680-717" /> TUI 还会在恢复会话或长时间空闲后提示缓存可能已过期，并建议压缩或新建会话。<Src {...K} p="docs/en/configuration/config-files.md" l="681" /> 提示的条件是空闲时间超过按模型配置的缓存时长，且 token 数不低于设定阈值。<Src {...K} p="apps/kimi-code/src/tui/utils/cache-hint.ts" l="16-27" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **压缩后仍能取回原文。** 回查说明给出 `wire.jsonl` 路径、行号窗口和读取方法，模型可以按行号取回被摘要取代的工具输出。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/context-recovery-footer.md" l="1-10" /> 摘要因此不必复述长输出，指令也明确这样要求。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="51" />
+- **用户原话逐字保留。** 最早约 2,000 token 与最新约 18,000 token 的用户消息原样保留。最初的任务说明和最近的要求因此都不经模型改写。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="217-280" />
+- **窗口按实测下调。** 配置写错或网关另有限制时，一次溢出后有效窗口即降到该请求估算量的 85%，后续压缩会更早触发。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="330-341" />
+- **请求前缀保持稳定。** 新工具、日期与规则文件的变化都以提醒追加，系统提示词和工具列表在会话中不改写。<Src {...K} p="packages/agent-core-v2/src/features/toolSelect/toolSelectService.ts" l="181-185" />
+- **TODO 列表由代码追加。** 列表取自当前状态，不经模型誊写，避免摘要中的副本与实际状态不一致。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="889-895" />
+
+### 代价与风险
+
+- **助手侧过程全部依赖摘要。** 压缩后历史中没有任何助手消息或工具结果，摘要遗漏的内容只能靠回查日志或重新执行补回。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="88-132" />
+- **旧工具输出在两次压缩之间不清理。** 单条结果不超过 50,000 字符时全文入库，超过才换成约 5,000 字符的预览。这些结果累积起来，只能等到 85% 线才整体处理。<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="24-27" />
+- **压缩模型不能单独配置。** 压缩请求沿用会话模型与思考强度；[#4205](https://github.com/MoonshotAI/kimi-code/issues/4205) 报告 `[models.compaction-model]` 被忽略，调研时仍为打开状态。<Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="663-664" />
+- **大窗口下压缩请求本身可能过大。** [#4984](https://github.com/MoonshotAI/kimi-code/issues/4984) 报告 1M 窗口配合 0.85 触发比例时，压缩请求超过网关 2 MiB 的请求体上限，调研时仍为打开状态。
+- **其他已报告的压缩缺陷。** [#5066](https://github.com/MoonshotAI/kimi-code/issues/5066) 报告压缩后忘记经 `select_tools` 加载的 MCP 工具；[#6207](https://github.com/MoonshotAI/kimi-code/issues/6207) 报告输出预算降到 1–4 token 时压缩失败。两者调研时仍为打开状态。
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或注释原文 | 代码实际 |
+|---|---|---|
+| 压缩请求是否带组织规则 | `managed-policy.md`：规则也追加到「internal calls … such as context compaction」<Src {...K} p="docs/en/configuration/managed-policy.md" l="230" />；`config-files.md`：「internal operations such as context compaction … skip them」<Src {...K} p="docs/en/configuration/config-files.md" l="784" /> | 规则解析器注册在循环策略上，压缩请求同样经 `loopService.requester` 发出 <Src {...K} p="packages/agent-core-v2/src/agent/loop/loopService.ts" l="357-359" />；测试断言这类请求的解析器列表含 `managed-instructions` <Src {...K} p="packages/agent-core-v2/test/agent/loop/loop.test.ts" l="873-880" /> |
+| `compaction_trigger_ratio` | `loop_control` 文档表只列 4 个字段，没有该项 <Src {...K} p="docs/en/configuration/config-files.md" l="323-328" /> | 配置模式接受 0.5–0.99 <Src {...K} p="packages/agent-core-v2/src/agent/loop/loopControlConfig.ts" l="10" />，压缩策略读取它 <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="92" /> |
+| `reserved_context_size` 的默认值 | 文档表中默认值为「—」<Src {...K} p="docs/en/configuration/config-files.md" l="327" /> | 代码默认 50,000 token <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="21" /> |
+
+第一行中两份文档互相矛盾，代码与 `managed-policy.md` 的描述一致。<Infer />这一判断依据的是解析器的注册位置与测试，未实际运行程序。
+
+## 未解决的问题
+
+1. **跨会话记忆。** `packages/agent-core-v2/src/features/` 下未见记忆功能，目录已逐项列出。
+2. **两次压缩之间的裁剪与去重。** 以 microcompact、prune、elide、dedup 检索源码，只找到 `toolDedupeService.ts` 中的重复调用熔断。未见清理旧工具输出或去除重复读取的代码。
+3. **单独的压缩模型。** `packages/agent-core-v2/src/` 中检索不到 `compactionModel`；issue #4205 说明该设置被忽略，但未见修复计划。
+4. **嵌套 `AGENTS.md` 的优先规则。** `agent/profile/context.ts` 只决定拼接顺序。提示词模板 `project-information.md` 也未写明深层文件是否优先。
+5. **两个切分函数的用途。** `computeCompactCount` 与 `reduceCompactOnOverflow` 在 `packages/` 的非测试代码中没有调用方。源码注释与更新日志都未说明保留它们的原因。

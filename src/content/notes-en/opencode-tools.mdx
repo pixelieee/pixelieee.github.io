@@ -1,0 +1,269 @@
+---
+title: "opencode: Tool Assignment, File Editing and Command Timeouts"
+dek: "opencode decides by model name whether files are edited with a patch or by text replacement, the two paths check different things, and a foreground command that times out moves to the background instead of being killed."
+summary: "From the anomalyco/opencode source at commit eba3570: how opencode assigns tools to a model, what its two file-editing tools check, what happens when a command times out, and where output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "anomalyco/opencode @ eba3570"
+tags:
+  - Tools
+  - File editing
+  - Code mode
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigOpenCodeTools from '../../components/FigOpenCodeTools.astro';
+
+export const OC = { repo: 'anomalyco/opencode', rev: 'eba357077911af6abde7af47e9101bb76db36861' };
+
+The subject is the opencode source at pinned commit `eba3570`, and the scope is the built-in tools in `packages/core` that the model can call. The file-editing tool is chosen by model name: a model whose id contains `gpt-` but neither `oss` nor `gpt-4` gets only the patch tool `patch`, and every other model gets `edit` and `write`. <Src {...OC} p="packages/core/src/tool/model-policy.ts" l="20-38" /> The two paths check different things: `edit` fails when the old text occurs more than once, while `patch` takes the first match and rejoins the file with LF. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="364-368" /> <Src {...OC} p="packages/util/src/patch.ts" l="128-138" /> A foreground command that reaches its timeout is not killed but moves to the background; the timeout is in milliseconds and has no maximum. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="72-74" /> Command output over 2,000 lines or 50 KiB keeps half of the budget at each end, and the full output is written to a file kept for 7 days. <Src {...OC} p="packages/core/src/shell.ts" l="911-955" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | The model policy hides tools by model name; tools that declare `codemode: false` go on the native list, the rest are callable only from an `execute` script | A non-GPT model in a release build sees 11 tools directly, plus `websearch` when a search provider exists | <Src {...OC} p="packages/core/src/tool.ts" l="634-642" /> |
+| Reading files | `read` returns pages, each line prefixed with `N: ` | 2,000 lines or 50 KiB per page; a line over 50 KiB shows only 2,000 characters | <Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="12-18" /> |
+| Editing files | `edit` replaces exact text with two relaxed passes; `patch` applies a patch with four passes | `edit` requires a unique match by default; `patch` does not check uniqueness | <Src {...OC} p="packages/util/src/patch.ts" l="346-362" /> |
+| Running commands | `shell` runs over pipes; a foreground timeout moves the command to the background | `timeout` defaults to 120,000 ms, with no maximum | <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="33-34" /> |
+| Output truncation | `shell` keeps both ends, other tools keep the head; the full output goes to a file | 2,000 lines or 50 KiB; files kept for 7 days | <Src {...OC} p="packages/core/src/tool-output.ts" l="13-15" /> |
+| Search | Dedicated `grep` and `glob` tools, both backed by ripgrep | 100 results and a 30 s timeout by default; downloaded ripgrep pinned to 16.0.0 | <Src {...OC} p="packages/core/src/filesystem.ts" l="68-69" /> |
+| Other tools | `webfetch`, `question`, `skill` and `subagent` are direct; `todowrite` and others need a flag | Flags are off in release builds; `webfetch` allows up to 120 s and 5 MiB | <Src {...OC} p="packages/core/src/flag/resolve.ts" l="58-63" /> |
+
+## Tool list: assigned by model name, the rest go into a script
+
+All tools register as plugins in one registry, and the built-in plugins are listed in `plugin/internal.ts`. <Src {...OC} p="packages/core/src/plugin/internal.ts" l="232-262" /> The model policy (`modelTools`) first hides some tools by model and environment: `websearch` is hidden when no web-search provider exists, and `glob`, `grep` and `webfetch` are hidden when the `full_codemode` flag is on. <Src {...OC} p="packages/core/src/tool/model-policy.ts" l="15-18" /> The registry then skips hidden tools and any tool whose action the permission policy denies outright. <Src {...OC} p="packages/core/src/tool.ts" l="634-637" /> `edit`, `write` and `patch` share the permission action `edit`, so denying `edit` removes all three. <Src {...OC} p="packages/core/src/tool/AGENTS.md" l="53" />
+
+<FigOpenCodeTools lang="en" />
+
+The top row shows the three filters, the bottom row shows where a tool ends up, and the gold boxes mark two choices. The first choice, which edit tool a model gets, is made by the function below.
+
+```ts title="packages/core/src/tool/model-policy.ts · modelTools and usesPatch · 20–38"
+  // GPT-5+ edits with patch; every other model edits with edit and write.
+  if (input.model) {
+    for (const name of usesPatch(input.model) ? ["edit", "write"] : ["patch"]) hidden.add(name)
+  }
+
+  return { hidden, direct: new Set<string>() }
+}
+
+function usesPatch(model: Model.Info) {
+  const id = model.id.toLowerCase()
+  const modelID = model.modelID.toLowerCase()
+  return (
+    (id.includes("gpt-") || modelID.includes("gpt-")) &&
+    !id.includes("oss") &&
+    !modelID.includes("oss") &&
+    !id.includes("gpt-4") &&
+    !modelID.includes("gpt-4")
+  )
+}
+```
+
+This code decides only by substrings of the model id; it reads no model catalog or capability flag. Either `id` or `modelID` may contain `gpt-`, and neither may contain `oss` or `gpt-4`. So gpt-5 gets `patch`, while gpt-4o and gpt-oss-120b get `edit` and `write`. The comment gives no reason for the split. <Infer lang="en" />The `patch` format is the same as Codex's `apply_patch`, so one likely reason is to use the patch format that GPT-5-class models already know.
+
+The second choice is Code Mode. Code Mode (`execute`) is a way of working in which the model hands a script to the `execute` tool and the script calls the other tools. The script runs on the psychoscript interpreter, and the README says programs can reach the outside world only through tools the host provides. <Src {...OC} p="packages/codemode/README.md" l="1-9" /> Code Mode is available whenever the permission policy does not deny `execute`. <Src {...OC} p="packages/core/src/tool.ts" l="911-913" /> Every tool that does not declare `codemode: false` then goes inside `execute` and is left off the native list. <Src {...OC} p="packages/core/src/tool.ts" l="634-642" /> <Src {...OC} p="packages/core/src/tool/runtime.ts" l="384" />
+
+Where each tool lives, and when it appears:
+
+| Tool | Location | Condition | Source |
+|---|---|---|---|
+| `read`, `edit`, `write`, `patch`, `shell`, `websearch` | Native list | Move into `execute` when `full_codemode` is on | <Src {...OC} p="packages/core/src/tool/plugin/read.ts" l="61-63" /> |
+| `grep`, `glob`, `webfetch` | Native list | Hidden when `full_codemode` is on | <Src {...OC} p="packages/core/src/tool/plugin/grep.ts" l="94" /> |
+| `question`, `skill`, `subagent` | Native list | Always declare `codemode: false` | <Src {...OC} p="packages/core/src/tool/plugin/subagent.ts" l="76" /> |
+| `classify`, `generate_image` | Inside `execute` | Declare `codemode: true`; `classify` needs a decision model | <Src {...OC} p="packages/core/src/tool/plugin/classify.ts" l="127-131" /> |
+| MCP tools | Inside `execute` | Unless the server declares `codemode: false` | <Src {...OC} p="packages/core/src/tool/mcp.ts" l="93-98" /> |
+| `todowrite`, `request_secret` | Behind flags | `todo` and `env_secrets` must be turned on in every build | <Src {...OC} p="packages/schema/src/config/flag.ts" l="52" /> |
+| `cancel`, `cd`, `machine_*` | Behind flags | Need `full_codemode` and `machines` respectively | <Src {...OC} p="packages/core/src/tool/plugin/cancel.ts" l="82" /> |
+
+Flag defaults depend on the build channel: only `local` and `dev` builds turn flags on by default, and release and branch-preview builds leave them off. <Src {...OC} p="packages/core/src/flag/resolve.ts" l="21-22" /> <Src {...OC} p="packages/core/src/flag/resolve.ts" l="58-63" /> A non-GPT model in a release build therefore sees 11 tools directly: `read`, `edit`, `write`, `shell`, `grep`, `glob`, `webfetch`, `question`, `skill`, `subagent` and `execute`. With a web-search provider, `websearch` is added. The command tool is named `shell`, not `bash`. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="33" />
+
+## Reading files: 2,000 lines or 50 KiB per page
+
+`read` returns at most 2,000 lines or 50 KiB per page, and a `limit` above 2,000 counts as 2,000. <Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="12-13" /> <Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="184-185" /> Each line carries a prefix of the form `N: `, and the tool description says the prefix is not part of the file. <Src {...OC} p="packages/core/src/tool/plugin/read.ts" l="41" /> When a page does not reach the end, it closes with `[Output truncated. Continue reading with offset: N]`. <Src {...OC} p="packages/core/src/tool/plugin/read.ts" l="436" /> Ordinary lines have no length cap; only a single line over 50 KiB is replaced by a 2,000-character excerpt of its start. <Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="18" /> <Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="229-252" />
+
+`offset` may be negative, in which case it counts back from the end of the file. <Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="324-326" /> For example, `offset: -50` reads the last 50 lines, and an `offset` past the end returns at most the last 100 lines. <Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="17" /> Images, PDFs and audio or video up to 20 MiB come back as attachments. <Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="14" /> <Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="134-146" /> A file containing a NUL byte is treated as binary and refused. <Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="150" /> <Src {...OC} p="packages/core/src/tool/read-filesystem.ts" l="345" />
+
+`read` also does two things on the side. After a successful read, it walks up from the target path looking for AGENTS.md or CLAUDE.md and injects them as durable session instructions. <Src {...OC} p="packages/core/src/tool/plugin/read.ts" l="159-173" /> When a path does not exist, it suggests near-miss file names, the path under a different root, or the nearest existing directory. <Src {...OC} p="packages/core/src/tool/plugin/read.ts" l="226-333" /> <Infer lang="en" />The first means that reading a file in a subdirectory can change the instructions for the rest of the conversation.
+
+## Editing files: edit checks uniqueness, patch takes the first match
+
+Three tools change files: `edit` replaces a piece of text, `write` writes a whole file, and `patch` applies a patch. As the previous section showed, one model gets either the first two or the last one. `edit` takes `path`, `oldString`, `newString` and an optional `replaceAll`. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="21-31" /> A call whose old and new text are identical, or whose `oldString` is empty, is rejected outright; the latter points the model to `write`, so `edit` cannot create files. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="304-313" />
+
+```ts title="packages/core/src/tool/plugin/edit.ts · matchView · 176–191"
+const matchView = (source: string, oldString: string, newString: string) => {
+  const hasCr = source.includes("\r")
+  const view = hasCr ? source.replaceAll(crlf, "\n") : source
+  const search = oldString.replaceAll(crlf, "\n")
+  const replacement = newString.replaceAll(crlf, "\n")
+  const exact = findOccurrences(view, search)
+  // These one-to-one mappings preserve offsets into the LF view.
+  const unicode = exact.length > 0 ? [] : findOccurrences(normalizeForMatch(view), normalizeForMatch(search))
+  const trailing = exact.length > 0 || unicode.length > 0 ? [] : findLineOccurrences(view, search)
+  const found = exact.length > 0 ? exact : unicode.length > 0 ? unicode : trailing
+  if (!hasCr) {
+    return {
+      matches: found,
+      replace: () => replacement,
+    }
+  }
+```
+
+This code shows three matching passes, each tried only when the one before finds nothing. The first is an exact match; the second matches after turning curly quotes, dashes and special spaces into ASCII; the third compares line by line, ignoring trailing whitespace. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="43-48" /> <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="60-96" /> Matching always runs on an LF view, and positions in a CRLF file are mapped back to the source. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="192-203" /> The second pass maps one character to one character, so its positions apply to the source unchanged.
+
+Several checks and steps follow the match. With more than one match and `replaceAll` not set to true, the call fails and the error asks for more context. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="364-368" /> The result is assembled with `slice` and `join` rather than `String.replace`, so `$&` and `$1` in `newString` are written literally. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="337-345" /> New lines reuse the line endings of the replaced region: old and new lines are aligned by longest common subsequence, and kept lines keep their endings. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="114-133" /> Only when old and new text differ solely in `\r` is the replacement applied to the raw bytes; that is how `edit` changes line endings. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="331-336" />
+
+When nothing matches, the error carries a hint. If `newString` is already in the file, the hint says the edit may already have been applied; otherwise lines vote, ignoring whitespace, and up to 12 of the closest lines are listed with line numbers. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="206-257" /> The hint contains file content, so it is given only when reading the file is already allowed. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="351-362" /> If the model copied a line wrongly, for example, the next call can correct it from the hint without rereading the file.
+
+Encoding and concurrency follow their own rules. A file that is not valid UTF-8 is refused, because rewriting it as text would turn its non-UTF-8 bytes into U+FFFD. <Src {...OC} p="packages/core/src/file-mutation.ts" l="56-73" /> An existing UTF-8 BOM is kept, and at most one is written. <Src {...OC} p="packages/core/src/file-mutation.ts" l="160-176" /> Editing does not require an earlier read, and `FileWrite` keeps no read record and makes no staleness check. <Src {...OC} p="packages/core/src/file-write.ts" l="62-102" /> The only concurrency guard is a file lock; its comment says it serializes only opencode's own changes on one host, and external writes can still race. <Src {...OC} p="packages/core/src/file-mutation.ts" l="101-104" />
+
+After writing, the configured formatter runs, and the diff returned to the model reflects the formatted text. <Src {...OC} p="packages/core/src/file-write.ts" l="82-89" /> <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="376-382" /> `write` takes `path` and `content`, overwrites an existing file, and creates missing parent directories. <Src {...OC} p="packages/core/src/tool/plugin/write.ts" l="18-23" /> <Src {...OC} p="packages/core/src/tool/plugin/write.ts" l="53-54" /> It too goes through `FileWrite.commit`, which keeps the BOM and runs the formatter. <Src {...OC} p="packages/core/src/file-write.ts" l="82-101" />
+
+`patch` takes one parameter, `patchText`, and is also offered as a freeform tool whose body is constrained by a 19-line Lark grammar. <Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="22-26" /> <Src {...OC} p="packages/core/src/tool/patch-grammar.txt" l="1-19" /> A patch starts with `*** Begin Patch`, file headers are `Add File`, `Delete File` and `Update File`, and an update may add `*** Move to` to rename. <Src {...OC} p="packages/core/src/tool/patch.txt" l="1-33" /> The parser strips `\r` from patch lines and accepts a patch wrapped in `cat <<'EOF'`. <Src {...OC} p="packages/util/src/patch.ts" l="49-52" /> <Src {...OC} p="packages/util/src/patch.ts" l="383" />
+
+```ts title="packages/util/src/patch.ts · derive and seek · 128–138, 346–362"
+export function derive(path: string, chunks: ReadonlyArray<UpdateFileChunk>, original: string): FileUpdate {
+  const source = Bom.split(original)
+  const lines = source.text.split("\n")
+  if (lines.at(-1) === "") lines.pop()
+  const replacements = computeReplacements(lines, path, chunks)
+  for (const [start, remove, insert] of replacements.reverse()) lines.splice(start, remove, ...insert)
+  // The split removed the file's terminating newline, so restore exactly one and keep any trailing blank line.
+  lines.push("")
+  const next = Bom.split(lines.join("\n"))
+  return { content: next.text, bom: source.bom || next.bom }
+}
+// ... (omitted: patch parsing and computeReplacements)
+function seek(lines: ReadonlyArray<string>, pattern: ReadonlyArray<string>, start: number, eof = false) {
+  if (pattern.length === 0) return -1
+  if (eof) {
+    const offset = lines.length - pattern.length
+    if (offset < start) return -1
+    for (const compare of [exact, rstrip, trim, normalized]) {
+      if (matches(lines, pattern, offset, compare)) return offset
+    }
+    return -1
+  }
+  for (const compare of [exact, rstrip, trim, normalized]) {
+    for (let offset = start; offset <= lines.length - pattern.length; offset++) {
+      if (matches(lines, pattern, offset, compare)) return offset
+    }
+  }
+  return -1
+}
+```
+
+This code supports two conclusions. First, `seek` tries four passes in turn, exact, trailing whitespace ignored, surrounding whitespace ignored and punctuation normalized; each pass scans from the top and returns the first hit without checking uniqueness. <Src {...OC} p="packages/util/src/patch.ts" l="373-382" /> Second, `derive` splits the file on `\n`, so every line of a CRLF file keeps a trailing `\r`, which the second pass's `trimEnd` removes so the match still succeeds. The inserted lines come from the patch, whose `\r` was already stripped, so after joining on `\n` they end in LF alone. The lines the patch touched become LF while the rest stay CRLF, the mixed endings described in issue [#45926](https://github.com/anomalyco/opencode/issues/45926); the final `lines.push("")` always adds a trailing newline ([#45912](https://github.com/anomalyco/opencode/issues/45912)).
+
+Two more relaxations pass without an error. A chunk with only added lines and no old lines is appended to the end of the file, whatever the `@@` line says. <Src {...OC} p="packages/util/src/patch.ts" l="322-325" /> When matching fails and the last old line is blank, the blank line is dropped and the match is tried again. <Src {...OC} p="packages/util/src/patch.ts" l="326-333" /> For `*** Update File: src/app.py` with only `+` lines under `@@ def main():`, the new text therefore lands at the end of the file, not inside `main`.
+
+All file changes are computed and approved together, then written one by one with no rollback on failure. <Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="101-211" /> <Src {...OC} p="packages/core/src/file-mutation.ts" l="192-193" /> A failure message includes "Completed before failure" and the files already written. <Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="88-91" /> The new content is computed before approval, and if the file changes on disk during approval, the write does not check. <Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="101-243" /> On a case-insensitive file system, a rename that changes only case is handled as a rename, so that writing and then removing the old name does not delete the file. <Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="219-248" />
+
+## Running commands: a timeout moves the command to the background
+
+`shell` takes `command`, `workdir`, `timeout` and `background`. `timeout` is in milliseconds, defaults to 120,000 ms, and is typed as a non-negative integer with no maximum. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="66-79" /> <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="34" /> In Code Mode both parameters are removed, and the description says instead "Commands run until they exit". <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="81" /> <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="56-58" /> What a timeout means is decided by the code below.
+
+```ts title="packages/core/src/tool/plugin/shell.ts · timeout decision in execute · 491–502"
+      const background = "background" in input && input.background === true
+      // A background command's timeout stops it. A Code Mode command has no timeout and runs until it exits: only
+      // the script's own timeout moves the script, with the command, to the background. An automation's has no one
+      // to move it to, so it runs until it exits or the automation's time limit stops the program.
+      const stops = background || context.codemode === true
+      // A direct call's foreground timeout of 0 falls back to the default, so it can't block until the command exits.
+      const requested = "timeout" in input ? input.timeout : undefined
+      const timeout = stops ? (requested ?? 0) : requested || DEFAULT_TIMEOUT_MS
+      const finalTimeout = { value: timeout }
+      // An automation's code has nobody to hear how a backgrounded command ends. There a timeout stops the command
+      // and fails the call, and the command gets no job the session could move to the background or be told about.
+      const timeoutBackgrounds = !stops && context.automation === undefined
+```
+
+This code separates three cases. A command with `background: true` is stopped at its timeout, and with no `timeout` it gets 0, meaning no limit. <Src {...OC} p="packages/core/src/shell.ts" l="494" /> A foreground command with no `timeout`, or with 0, uses the default, so it cannot wait forever. Outside automations, a foreground command that reaches its timeout moves to the background and keeps running. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="583-584" />
+
+When a command moves to the background, the model gets the shell ID, the process ID, the output-file path and an instruction not to poll. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="155-166" /> <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="38-39" /> The returned text states the timeout in seconds as `timeout / 1_000`. <Infer lang="en" />A model that reads the parameter as seconds and writes `30` sends the command to the background after 30 ms, and the text reads "timeout of 0.03 seconds". When the command finishes, the session receives a synthetic notification that includes the output. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="176-227" /> Local commands run in a separate process daemon, and after a planned restart the next server takes them over; when the daemon is unavailable, the server starts the command itself. <Src {...OC} p="packages/core/src/shell.ts" l="150-152" /> <Src {...OC} p="packages/core/src/shell.ts" l="1027-1041" />
+
+A pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal. `shell` does not use one: the daemon's `create_pipe` allocates no terminal, stdin is `/dev/null` (`NUL` on Windows), and stdout and stderr share one pipe. <Src {...OC} p="packages/process-daemon/SPEC.md" l="134-144" /> <Src {...OC} p="packages/core/src/shell.ts" l="641-652" /> The fallback path without the daemon also sets `stdin: "ignore"`. <Src {...OC} p="packages/core/src/shell.ts" l="1163-1173" /> The returned `output` is one combined string with no separate stderr field. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="104-107" /> <Infer lang="en" />A command that asks questions, such as `npm init`, therefore reads no input at all.
+
+The environment of a local command starts from the session environment or opencode's own `process.env`, with `TERM=xterm-256color` and `OPENCODE_TERMINAL=1` added. <Src {...OC} p="packages/core/src/shell.ts" l="967-976" /> The tool also sets `AGENT=1`, `OPENCODE=1` and `OPENCODE_SESSION_ID`, and sets `AI_AGENT` to `opencode` when it is unset. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="568-571" /> With the `env_secrets` flag on, stored secrets are masked in the output; the flag is off by default in every build. <Src {...OC} p="packages/core/src/shell.ts" l="895-897" /> <Src {...OC} p="packages/schema/src/config/flag.ts" l="44-45" />
+
+The shell is chosen in a fixed order. opencode first uses `$SHELL`, except `fish` and `nu`. <Src {...OC} p="packages/core/src/shell/select.ts" l="14-24" /> On Windows it looks for `pwsh`, `powershell`, Git Bash and `%COMSPEC%` (default `cmd.exe`) in turn. <Src {...OC} p="packages/core/src/shell/select.ts" l="102-115" /> macOS falls back to `/bin/zsh`; other systems fall back to `bash`, then `/bin/sh`. <Src {...OC} p="packages/core/src/shell/select.ts" l="141-146" /> PowerShell starts with `-NoLogo -NoProfile -NonInteractive -Command`, and zsh with `+o nomatch`, so that an unmatched glob does not abort the whole command line. <Src {...OC} p="packages/core/src/shell/select.ts" l="173-180" /> The tool description names the current system and the selected shell. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="48-51" />
+
+## Output truncation: shell keeps both ends, other tools keep the head
+
+The `shell` limits come from the `tool_output` config keys `max_lines` and `max_bytes`, defaulting to 2,000 lines and 50 KiB. <Src {...OC} p="packages/core/src/shell.ts" l="878-880" /> <Src {...OC} p="packages/core/src/tool-output.ts" l="13-14" /> Output within the limits is returned as is; longer output is read from the output file only at its two ends. <Src {...OC} p="packages/core/src/shell.ts" l="884-885" /> <Src {...OC} p="packages/core/src/shell.ts" l="911-923" /> How much each end gets is decided by the function below.
+
+```ts title="packages/core/src/shell.ts · keepEnds · 1288–1299"
+// The start and end of an output too long for the limits, each up to half of both. `head` holds its first bytes and
+// `tail` its last ones from `tailFrom`.
+function keepEnds(head: Buffer, tail: Buffer, tailFrom: number, size: number, maxBytes: number, maxLines: number) {
+  const headSize = Math.min(size, Math.ceil(maxBytes / 2))
+  const tailStart = Math.max(0, size - Math.floor(maxBytes / 2))
+  const start = head.subarray(0, startEnd(head, headSize, Math.ceil(maxLines / 2), headSize === size, tailStart))
+  const from = endStart(tail, tailStart - tailFrom, Math.floor(maxLines / 2))
+  const end = tail.subarray(from)
+  // Whether the end starts inside a line, part of which was cut.
+  const endCutsLine = end.length > 0 && tailFrom + from > 0 && tail[from - 1] !== 10
+  return { start, end, endCutsLine, cut: Math.max(0, size - start.length - end.length) }
+}
+```
+
+This code splits both the byte budget and the line budget evenly between head and tail, which with the defaults means at most 1,000 lines or 25 KiB at each end. The middle becomes a single note such as `[lines 1001-2000 of 3000 cut (10 KB); full output saved to …]`, giving the cut line numbers, the size and the path of the full output. <Src {...OC} p="packages/core/src/shell.ts" l="1301-1312" /> The full output is written to `<shell ID>.out` under the `shell` subdirectory of the data directory and kept for 7 days. <Src {...OC} p="packages/core/src/shell.ts" l="57-58" /> <Src {...OC} p="packages/core/src/shell.ts" l="984-986" /> The path is also returned as `fullOutputPath`. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="97-99" />
+
+Results from other tools are truncated by the session runner after execution. <Src {...OC} p="packages/core/src/session/runner/step.ts" l="166-167" /> Results that have already truncated themselves, with `metadata.truncated` set, as `shell` and `read` do, are skipped. <Src {...OC} p="packages/core/src/tool-output.ts" l="84" /> The rest keep only the head, within the same 2,000 lines or 50 KiB, and no tail. <Src {...OC} p="packages/core/src/tool-output.ts" l="96-104" /> The full content goes to the `tool-output` directory for 7 days, with the note `[showing lines 1-K of N; full output saved to …]`. <Src {...OC} p="packages/core/src/tool-output.ts" l="15-16" /> <Src {...OC} p="packages/core/src/tool-output.ts" l="121-124" />
+
+`grep` truncates its own result at 50 KiB before returning it, and a very long line is previewed as a 2,000-character window around its first match. <Src {...OC} p="packages/core/src/tool/plugin/grep.ts" l="45-75" /> <Src {...OC} p="packages/core/src/ripgrep.ts" l="21-22" /> <Infer lang="en" />The two styles of cut may reflect the nature of the output: compiler and test errors tend to come at the end, which makes the tail useful for `shell`, while other tools mostly return lists whose head already shows what they contain.
+
+## Search: dedicated ripgrep tools, with a pinned download
+
+Search goes through two dedicated tools, `grep` and `glob`, both backed by ripgrep. <Src {...OC} p="packages/core/src/tool/plugin/grep.ts" l="81-96" /> <Src {...OC} p="packages/core/src/tool/plugin/glob.ts" l="46-59" /> `grep` takes `pattern`, `path`, `include`, `literal`, `caseSensitive` and `limit`, with `caseSensitive` true by default. <Src {...OC} p="packages/core/src/tool/plugin/grep.ts" l="19-40" /> `glob` takes `pattern`, `path`, `hidden` and `limit`. <Src {...OC} p="packages/core/src/tool/plugin/glob.ts" l="18-29" /> Both return 100 results by default, fetch one extra to detect truncation, and fail when a search runs past 30 seconds. <Src {...OC} p="packages/core/src/filesystem.ts" l="68-69" /> <Src {...OC} p="packages/core/src/tool/search.ts" l="21-34" /> Without ripgrep in the environment, both refuse to run. <Src {...OC} p="packages/core/src/tool/search.ts" l="8-12" />
+
+ripgrep is looked up in a fixed order: `rg` on PATH, the `OPENCODE_RIPGREP_PATH` variable, the copy embedded in release builds, a previously downloaded copy, and finally a download from GitHub. <Src {...OC} p="packages/core/src/ripgrep/binary.ts" l="87-149" /> The download is pinned to 16.0.0, and each platform's archive is checked against its SHA-256 before it is written. <Src {...OC} p="packages/core/src/ripgrep/release.ts" l="3-12" /> <Src {...OC} p="packages/core/src/ripgrep/binary.ts" l="131-142" /> The comment also says that the extracted copy is not checked again when reused. <Src {...OC} p="packages/core/src/ripgrep/binary.ts" l="89-90" /> Because `rg` on PATH comes first, a user-installed version wins, and the pin applies only when the machine has no `rg`.
+
+`shell` never downloads ripgrep. When a copy exists, `shell` appends its directory to the end of PATH, so a user-installed `rg` wins there as well. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="539-540" /> <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="572-576" /> With `full_codemode` on, `grep` and `glob` are hidden, and the comment says Code Mode programs search through the shell instead. <Src {...OC} p="packages/core/src/tool/model-policy.ts" l="17-18" />
+
+## Other tools: flags are off in release builds
+
+There are two web tools. `webfetch` times out after 30 seconds by default, allows up to 120 seconds, and returns at most 5 MiB of Markdown. <Src {...OC} p="packages/core/src/tool/plugin/webfetch.ts" l="14-16" /> <Src {...OC} p="packages/core/src/tool/html-markdown.ts" l="50" /> `websearch` appears only when a web-search provider is configured. <Src {...OC} p="packages/core/src/tool/model-policy.ts" l="16" /> <Src {...OC} p="packages/core/src/websearch.ts" l="176-179" />
+
+`question`, `skill` and `subagent` are always on the native list. <Src {...OC} p="packages/core/src/tool/plugin/question.ts" l="58" /> <Src {...OC} p="packages/core/src/tool/plugin/skill.ts" l="41" /> `classify` and `generate_image` declare `codemode: true` and can be called only inside `execute`; `classify` registers only while a decision model is available. <Src {...OC} p="packages/core/src/tool/plugin/classify.ts" l="152" /> <Src {...OC} p="packages/core/src/tool/plugin/image-generate.ts" l="264" />
+
+The remaining tools depend on flags. `todowrite` needs the `todo` flag and `request_secret` needs `env_secrets`, and both flags are off by default in every build. <Src {...OC} p="packages/core/src/tool/plugin/todo.ts" l="47-51" /> <Src {...OC} p="packages/core/src/tool/plugin/env-secret.ts" l="96" /> `cancel` needs `full_codemode`, and `cd` and `machine_*` need the `machines` flag. <Src {...OC} p="packages/core/src/tool/plugin/cancel.ts" l="82" /> <Src {...OC} p="packages/core/src/tool/plugin/cd.ts" l="28" /> Those two flags are on by default only in `local` and `dev` builds. <Src {...OC} p="packages/core/src/flag/resolve.ts" l="21-22" />
+
+No language-server diagnostics are collected after a write: in both `edit` and `write` this item is marked TODO. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="274" /> <Src {...OC} p="packages/core/src/tool/plugin/write.ts" l="31" /> <Infer lang="en" />A type error the model introduces therefore shows up only when it runs a build or test command.
+
+## Design assessment
+
+### What works well
+
+- **`edit` leaves untouched line endings alone.** Matching runs on an LF view and new lines reuse the endings of the region they replace, so in a file that mixes CRLF and LF the unchanged lines keep their bytes. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="114-133" /> <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="172-204" />
+- **A failed match comes with a usable hint.** The error lists up to 12 of the closest lines with line numbers, so the model need not reread the file; the hint appears only when reading is allowed. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="206-257" />
+- **A timeout does not throw away work in progress.** A foreground command that reaches its timeout moves to the background, and the session is notified when it ends. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="583-584" /> <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="176-227" />
+- **Truncated output can be recovered.** Both styles of cut write the full output to a file kept for 7 days and put the path in the note. <Src {...OC} p="packages/core/src/shell.ts" l="1301-1312" /> <Src {...OC} p="packages/core/src/tool-output.ts" l="121-124" />
+- **Non-UTF-8 files are not corrupted.** Both `edit` and `patch` read through `readEditableText`, which refuses non-UTF-8 files. <Src {...OC} p="packages/core/src/file-mutation.ts" l="68-73" /> <Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="155-170" />
+- **The downloaded ripgrep is pinned and verified.** The SHA-256 of each platform's archive is in the source. <Src {...OC} p="packages/core/src/ripgrep/release.ts" l="3-12" />
+
+### Costs and risks
+
+- **The two edit paths check different things.** `patch` does not check uniqueness, turns CRLF files into mixed endings ([#45926](https://github.com/anomalyco/opencode/issues/45926)), and adds a trailing newline to files that lacked one ([#45912](https://github.com/anomalyco/opencode/issues/45912)); both were still open when checked on 2026-12-10.
+- **External edits during approval are overwritten.** `patch` computes the content before approval and does not check the file again when writing ([#60595](https://github.com/anomalyco/opencode/issues/60595), still open on 2026-12-10). <Src {...OC} p="packages/core/src/tool/plugin/patch.ts" l="101-243" />
+- **A `patch` that fails midway is not rolled back.** A comment lists multi-file transactions and rollback as a TODO still to be designed; for now only the completed part is reported. <Src {...OC} p="packages/core/src/file-mutation.ts" l="192-193" />
+- **The timeout parameter is easy to misread.** It is in milliseconds, typed only as a non-negative integer, with no maximum. <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="72-74" /> A background command without `timeout` has no limit. <Infer lang="en" />A dev server nobody stops keeps running.
+- **The ripgrep version is not always pinned.** `rg` on PATH comes first, so a user-installed version may differ from the downloaded 16.0.0. <Src {...OC} p="packages/core/src/ripgrep/binary.ts" l="92-100" />
+- **No diagnostics after edits.** Language-server diagnostics are still a TODO in `edit` and `write`. <Src {...OC} p="packages/core/src/tool/plugin/edit.ts" l="274" />
+
+## Where documentation and implementation disagree
+
+| Topic | Description or comment | What the code does |
+|---|---|---|
+| Which part of `shell` output is kept | `tool/AGENTS.md`: shell "returns a bounded tail with the full-output path when truncated" <Src {...OC} p="packages/core/src/tool/AGENTS.md" l="61" /> | `keepEnds` keeps the head and the tail, each up to half of the limits <Src {...OC} p="packages/core/src/shell.ts" l="1288-1299" /> |
+| What a foreground timeout does | `timeout` parameter description: "a foreground command moves to the background" <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="72-74" /> | In automations `timeoutBackgrounds` is false, and a timeout stops the command and fails the call <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="500-502" /> |
+
+The second affects automations only. The parameter description is static text that does not change with the calling context, so a model inside an automation still reads "moves to the background". <Src {...OC} p="packages/core/src/tool/plugin/shell.ts" l="66-79" />
+
+## Open questions
+
+1. **Why the patch tool is assigned by model name.** `model-policy.ts` has only the one-line comment "GPT-5+ edits with patch"; `tool/plugin/patch.ts`, `tool/patch.txt` and `tool/AGENTS.md` give no reason either.
+2. **Whether issue #66961 can recur with the new tool.** The issue records the old `bash` tool's timeout failing to fire, leaving a call open for 6 h 49 min; it was closed on 2026-11-28 ([#66961](https://github.com/anomalyco/opencode/issues/66961)). At the pin, `shell` moves timed-out commands to the background, but neither `tool/plugin/shell.ts` nor `core/src/shell.ts` has a comment tied to the issue.
+3. **Stdin for commands in remote environments.** The pipe behavior of local commands is set out in the process daemon spec; a remote backend may bring its own `spawnToFile`, and `core/src/environment/driver.ts` does not specify how it handles stdin. <Src {...OC} p="packages/core/src/environment/driver.ts" l="36-50" />

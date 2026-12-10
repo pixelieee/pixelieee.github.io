@@ -1,0 +1,303 @@
+---
+title: "Gemini CLI: Edit Matching, Timeouts and Output Truncation"
+dek: "When the old text does not match, Gemini CLI's replace loosens its matching pass by pass down to edit distance; a command times out only after 300 seconds of silence and then loses its whole process tree; long output keeps its first fifth and last four fifths and is then capped at 64 KB."
+summary: "From the google-gemini/gemini-cli source at commit 47337ee: which tools Gemini CLI gives the model, how replace loosens its matching pass by pass, how commands time out, and where output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "google-gemini/gemini-cli @ 47337ee"
+tags:
+  - Tools
+  - File editing
+  - Fuzzy matching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigGeminiCliTools from '../../components/FigGeminiCliTools.astro';
+
+export const GEM = { repo: 'google-gemini/gemini-cli', rev: '47337ee168e88a99efc7a3f88fefcb539156d9e6' };
+
+The subject is the Google Gemini CLI source at pinned commit `47337ee`, and the scope is the built-in tools registered for the model. When the old text does not match, the edit tool `replace` tries four matching passes in turn; the last compares by edit distance and accepts a weighted difference of about 10%. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="306-359" /> Commands take no timeout parameter: a command times out only after 300 seconds without new output, and its whole process tree is then killed. <Src {...GEM} p="packages/core/src/config/config.ts" l="1321-1322" /> <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="946-956" /> Command output over 40,000 characters keeps only its first 20% and last 80%, and the full output is written to a temporary file. <Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="810-834" /> Every tool result is then capped at 64 KB, and only the head survives that cap. <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="348-359" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | `createToolRegistry()` registers every built-in tool; setting `coreTools` turns it into an allowlist; MCP tools come afterwards, with no deferred loading | 19 by default; `write_todos` is on by default only for released Gemini 2 models | <Src {...GEM} p="packages/core/src/config/config.ts" l="4013-4168" /> |
+| Reading files | `read_file` returns raw lines without numbers and honors a BOM; images, audio and PDFs come back as inline data | At most 2,000 lines per call, 2,000 characters per line, 20 MB per file | <Src {...GEM} p="packages/core/src/utils/constants.ts" l="10-12" /> |
+| Editing files | `replace` matches in four passes: exact, trimmed lines, token regex, edit distance | Fourth pass: weighted difference ≤ 10%; model-based correction is off by default | <Src {...GEM} p="packages/core/src/tools/edit.ts" l="71-73" /> |
+| Running commands | `run_shell_command` has no timeout parameter; the timer measures silence, and a timeout kills the process tree | 300 s without output by default; `is_background` moves the command to the background after 200 ms | <Src {...GEM} p="packages/core/src/tools/shell.ts" l="905-928" /> |
+| Output truncation | Command output over the threshold keeps its first 20% and last 80%, with the full output in a file; every tool result then keeps only its first bytes | 40,000 characters; 64 KB | <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="210-268" /> |
+| Search | `grep_search` runs a ripgrep binary committed to the repository; `glob` lists files changed in the last 24 hours first | At most 100 matches, 30 s timeout; context is added automatically for 1–3 matches | <Src {...GEM} p="packages/core/src/tools/constants.ts" l="6-7" /> |
+| Other tools | Web search, web fetch, sub-agents and plan mode are registered by default; there is no `save_memory` | Plan mode on by default; `tracker_*` off by default | <Src {...GEM} p="packages/core/src/config/config.ts" l="1150-1152" /> |
+
+## Tool list: 19 tools by default, narrowed by an allowlist
+
+The tool registry (`ToolRegistry`) is the set of tools handed to the model, and `createToolRegistry()` builds it in one pass. <Src {...GEM} p="packages/core/src/config/config.ts" l="4013-4168" /> Every built-in tool goes through `maybeRegister`: with no `coreTools` setting all of them are enabled, and with one the setting acts as an allowlist matched by tool name or class name. <Src {...GEM} p="packages/core/src/config/config.ts" l="4021-4045" /> After the built-in tools, `discoverAllTools()` adds discovered tools and MCP tools. <Src {...GEM} p="packages/core/src/config/config.ts" l="4165" /> `tool-registry.ts` has no deferred-loading logic, so every tool definition is sent with the request from the first turn. <Src {...GEM} p="packages/core/src/tools/tool-registry.ts" />
+
+With the default configuration, the registry holds the 19 built-in tools below:
+
+| Tool | Purpose | Condition | Source |
+|---|---|---|---|
+| `read_file`, `write_file`, `replace` | Read a file, write a whole file, replace text | Always registered | <Src {...GEM} p="packages/core/src/config/config.ts" l="4054-4094" /> |
+| `list_directory`, `glob`, `grep_search` | List a directory, find files by name, search content | Always registered | <Src {...GEM} p="packages/core/src/config/config.ts" l="4051-4085" /> |
+| `run_shell_command` | Run a command | Always registered | <Src {...GEM} p="packages/core/src/config/config.ts" l="4104-4106" /> |
+| `list_background_processes`, `read_background_output` | List background commands, read their output | Always registered | <Src {...GEM} p="packages/core/src/config/config.ts" l="4107-4116" /> |
+| `google_web_search`, `web_fetch` | Search the web, fetch a page | Always registered | <Src {...GEM} p="packages/core/src/config/config.ts" l="4095-4119" /> |
+| `read_mcp_resource`, `list_mcp_resources` | Read and list MCP resources | Always registered | <Src {...GEM} p="packages/core/src/config/config.ts" l="4098-4103" /> |
+| `invoke_agent`, `ask_user`, `activate_skill`, `update_topic` | Call a sub-agent, ask the user, activate a skill, update the topic | Always registered | <Src {...GEM} p="packages/core/src/config/config.ts" l="4047-4163" /> |
+| `enter_plan_mode`, `exit_plan_mode` | Enter and leave plan mode | Plan mode enabled, which is the default | <Src {...GEM} p="packages/core/src/config/config.ts" l="1150" /> |
+| `write_todos` | To-do list | On by default only for released Gemini 2 models with the tracker off | <Src {...GEM} p="packages/core/src/config/config.ts" l="1309-1313" /> |
+| `tracker_*` (6 tools) | Task tracking | Tracker enabled, off by default | <Src {...GEM} p="packages/core/src/config/config.ts" l="1152" /> |
+
+Two names do not behave as one might expect. `read_many_files` is defined but not registered; only the CLI's `@file` syntax and the ACP session create it directly. <Src {...GEM} p="packages/cli/src/ui/hooks/atCommandProcessor.ts" l="550" /> <Src {...GEM} p="packages/cli/src/acp/acpSession.ts" l="1101" /> The old search tool name `search_file_content` survives only as an alias, so that existing policies, skills and hooks still match. <Src {...GEM} p="packages/core/src/tools/tool-names.ts" l="205-212" />
+
+The same tool can carry a different description and parameters for each model family. `replace` has a default definition and a shorter one for Gemini 3, and `resolveToolDeclaration` picks between them by model. <Src {...GEM} p="packages/core/src/tools/definitions/coreTools.ts" l="162-167" /> The Gemini 3 version, for example, drops the default version's request for at least 3 lines of context, while keeping the same parameters. <Src {...GEM} p="packages/core/src/tools/definitions/model-family-sets/gemini-3.ts" l="356-394" />
+
+## Reading files: 2,000 lines per call, BOM honored on read
+
+`read_file` takes `file_path`, `start_line` and `end_line`. <Src {...GEM} p="packages/core/src/tools/definitions/base-declarations.ts" l="51-53" /> By default it returns at most 2,000 lines, cuts any line past 2,000 characters, and rejects files larger than 20 MB. <Src {...GEM} p="packages/core/src/utils/constants.ts" l="10-12" /> <Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="631-639" /> When only part of the file is returned, a header in front states the line range shown and suggests starting the next call at `start_line: N+1`. <Src {...GEM} p="packages/core/src/tools/read-file.ts" l="177-193" />
+
+The tool returns raw lines without line numbers, joined with `\n`. <Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="693-707" /> Text the model copies into `old_string` therefore carries no line-number prefix, and the edit tools have no code to strip one. The encoding is taken from the BOM, the few bytes at the start of a file that name its encoding: `read_file` recognizes UTF-8, UTF-16 and UTF-32 BOMs and strips them. <Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="274-292" /> As shown below, `replace` skips this step when it reads.
+
+Images, audio and PDFs take another path. Images, PDFs and video are read as base64 inline data for the model, and audio is accepted only in supported formats. <Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="730-767" /> SVG files over 1 MB are not read, and a file detected as binary returns only a one-line notice. <Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="646-660" />
+
+The result of `read_file` is also subject to the 64 KB cap described below. <Infer lang="en" />At 80 ASCII characters per line, 2,000 lines come to about 160 KB, so the part past the cap is cut and the model sees roughly the first 800 lines plus the path of a file with the full output. <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="348-359" />
+
+## Editing files: four passes, each looser, the last by edit distance
+
+`replace` requires `file_path`, `instruction`, `old_string` and `new_string`, and takes an optional `allow_multiple`. <Src {...GEM} p="packages/core/src/tools/definitions/model-family-sets/default-legacy.ts" l="349-411" /> `instruction` asks the model to explain the reason for and goal of the change. In `edit.ts` it is used only on the model-correction path, which is off by default. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="595-596" /> <Src {...GEM} p="packages/core/src/config/config.ts" l="1149" /> With the default configuration, then, the model writes this explanation on every call and the implementation never reads it.
+
+`calculateReplacement` runs the matching passes in order. As soon as one pass returns a result, it returns that result and skips the rest.
+
+```ts title="packages/core/src/tools/edit.ts · calculateReplacement · 324–351"
+  const exactResult = await calculateExactReplacement(context);
+  if (exactResult) {
+    const event = new EditStrategyEvent('exact');
+    logEditStrategy(config, event);
+    return exactResult;
+  }
+
+  const flexibleResult = await calculateFlexibleReplacement(context);
+  if (flexibleResult) {
+    const event = new EditStrategyEvent('flexible');
+    logEditStrategy(config, event);
+    return flexibleResult;
+  }
+
+  const regexResult = await calculateRegexReplacement(context);
+  if (regexResult) {
+    const event = new EditStrategyEvent('regex');
+    logEditStrategy(config, event);
+    return regexResult;
+  }
+
+  let fuzzyResult;
+  if (
+    ENABLE_FUZZY_MATCH_RECOVERY &&
+    (fuzzyResult = await calculateFuzzyReplacement(config, context))
+  ) {
+    return fuzzyResult;
+  }
+```
+
+This code shows that the order of the four passes is fixed and that the pass used is logged as a telemetry event. The switch for the fourth pass, `ENABLE_FUZZY_MATCH_RECOVERY`, is a constant in the source set to `true`, with no matching setting. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="71" /> The four passes work as follows:
+
+1. **Exact.** Counts literal occurrences. If there are several and `allow_multiple` is not set, nothing is replaced; only the count is returned, for the check below to reject. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="142-179" />
+2. **Trimmed lines.** Compares each line after `trim()`, so different indentation still matches; the new text is re-indented to the first matched line. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="181-239" />
+3. **Token regex.** Splits the old text into tokens at `( ) : [ ] { } > < =`, allows any whitespace between tokens, and anchors the pattern at the start of a line. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="241-304" /> If the model writes `foo(a,b)` and the file has `foo( a, b )`, this pass matches.
+4. **Edit distance.** The edit distance (Levenshtein distance) is the smallest number of single-character changes that turn one string into another. This pass slides a window of lines over the file and accepts a window whose weighted difference is at most 10% of the old text's length. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="1430-1568" />
+
+<FigGeminiCliTools lang="en" />
+
+The first three passes tolerate at most whitespace differences; the fourth is the only one that tolerates differences in other characters. It scores windows as follows.
+
+```ts title="packages/core/src/tools/edit.ts · calculateFuzzyReplacement · 1469–1496"
+  // Sliding window
+  for (let i = 0; i <= sourceLines.length - N; i++) {
+    const windowLines = sourceLines.slice(i, i + N);
+    const windowText = windowLines.map((l) => l.trimEnd()).join('\n'); // Normalized join for comparison
+
+    // Length Heuristic Optimization
+    const lengthDiff = Math.abs(windowText.length - searchBlock.length);
+    if (
+      lengthDiff / searchBlock.length >
+      FUZZY_MATCH_THRESHOLD / WHITESPACE_PENALTY_FACTOR
+    ) {
+      continue;
+    }
+
+    // Tiered Scoring
+    const d_raw = levenshtein.get(windowText, searchBlock);
+    const d_norm = levenshtein.get(
+      stripWhitespace(windowText),
+      stripWhitespace(searchBlock),
+    );
+
+    const weightedDist = d_norm + (d_raw - d_norm) * WHITESPACE_PENALTY_FACTOR;
+    const score = weightedDist / searchBlock.length;
+
+    if (score <= FUZZY_MATCH_THRESHOLD) {
+      candidates.push({ index: i, score });
+    }
+  }
+```
+
+This code computes two edit distances, with and without all whitespace, and counts differences caused by whitespace at 0.1×. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="1385-1387" /> A 300-character `old_string`, for example, still matches with up to 30 differing non-whitespace characters. When several windows qualify, the lowest-scoring ones that do not overlap are selected. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="1502-1517" /> The pass is skipped in two cases: when `old_string` is shorter than 10 characters, or when the file's line count times the square of `old_string`'s length exceeds 400 million. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="1437-1459" /> By the second rule, a 500-character `old_string` gets no fuzzy match in a file of more than 1,600 lines.
+
+When the fourth pass is used, the success message ends with "Applied fuzzy match at line(s) …", naming the lines that changed. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="1416-1428" /> <Src {...GEM} p="packages/core/src/tools/edit.ts" l="1093-1096" /> The message also includes a diff with 5 lines of context, so the model need not read the file again to check. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="1084-1092" />
+
+`getErrorReplaceResult` checks the result of all four passes and reports one of three errors. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="361-389" /> No occurrence gives `EDIT_NO_OCCURRENCE_FOUND`, with advice to inspect the target lines with ReadFile first; several occurrences without `allow_multiple` give `EDIT_EXPECTED_OCCURRENCE_MISMATCH`; identical old and new text gives `EDIT_NO_CHANGE`. The fourth pass does not look at `allow_multiple` itself: it returns the number of windows selected, and this check rejects anything above one. An empty `old_string` creates the file if it does not exist and fails if it does. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="707-764" />
+
+Model-based correction (`FixLLMEditWithInstruction`) asks a model for a new pair of old and new text after the first attempt fails, then reruns the four passes. It is off by default in both the core config and the CLI settings. <Src {...GEM} p="packages/core/src/config/config.ts" l="1149" /> <Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="1779-1790" /> Even when enabled it skips `.json`, `.ipynb` and similar files, and each request has a 40-second limit. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="792-815" /> <Src {...GEM} p="packages/core/src/utils/llm-edit-fixer.ts" l="16-17" />
+
+Several steps surround the write:
+
+- **Line endings.** After reading, the tool records whether the file contains CRLF and converts everything to `\n`; on write, if the original contained CRLF, every line ending is turned back into CRLF. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="691-698" /> <Src {...GEM} p="packages/core/src/tools/edit.ts" l="999-1006" /> Whether the file ends with a newline is preserved. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="120-131" />
+- **`$` is written literally.** In a JavaScript replacement string, `$&` stands for the matched text. Before replacing, the exact pass rewrites every `$` in the new text as `$$`, so `$&` lands in the file as typed. <Src {...GEM} p="packages/core/src/utils/textUtils.ts" l="13-28" />
+- **Encoding.** `replace` and `write_file` always read and write UTF-8 and do not recognize a BOM. <Src {...GEM} p="packages/core/src/services/fileSystemService.ts" l="41-44" /> This differs from `read_file`. <Infer lang="en" />For a UTF-16 file with a BOM, the model reads normal text while `replace` sees garbage decoded as UTF-8.
+- **Omission placeholders.** If the new text contains a shortcut such as "rest of methods ..." that the old text lacks, the edit is rejected; `write_file` runs the same check. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="1247-1258" /> <Src {...GEM} p="packages/core/src/tools/write-file.ts" l="705-708" />
+- **Concurrency and atomic writes.** The whole read-modify-write runs under a per-path lock; the comment says this keeps parallel sub-agents from overwriting each other. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="929-953" /> The write goes to a temporary file that is then renamed over the target; files with several hard links are written in place instead. <Src {...GEM} p="packages/core/src/services/fileSystemService.ts" l="46-120" />
+
+Whole-file writes go through `write_file`, which takes `file_path` and `content`. <Src {...GEM} p="packages/core/src/tools/write-file.ts" l="73-92" /> It creates parent directories, keeps the existing file's line endings when overwriting, and uses `os.EOL` for new files. <Src {...GEM} p="packages/core/src/tools/write-file.ts" l="457-477" /> For models other than Gemini 2, Gemini 3 and custom models, it also runs an unescape pass that calls no model before writing. <Src {...GEM} p="packages/core/src/tools/write-file.ts" l="200-221" /> <Src {...GEM} p="packages/core/src/utils/editCorrector.ts" l="32-58" />
+
+## Running commands: 300 silent seconds to time out, then the tree is killed
+
+`run_shell_command` requires only `command`; the optional parameters are `description`, `dir_path`, `is_background` and `delay_ms` in milliseconds. <Src {...GEM} p="packages/core/src/tools/definitions/dynamic-declaration-helpers.ts" l="85-160" /> There is no timeout parameter. When tool sandboxing is on, an `additional_permissions` parameter for requesting network and file access is added. <Src {...GEM} p="packages/core/src/tools/definitions/dynamic-declaration-helpers.ts" l="123-155" />
+
+The inactivity timeout (`shellToolInactivityTimeout`) is how long a command may go without new output before it is cancelled; the default is 300 seconds. <Src {...GEM} p="packages/core/src/config/config.ts" l="1321-1322" /> The CLI setting `inactivityTimeout` is given in seconds. <Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="1664-1673" /> The timer is reset like this:
+
+```ts title="packages/core/src/tools/shell.ts · ShellToolInvocation.execute · 905–928"
+      const resetTimeout = () => {
+        if (timeoutMs <= 0) {
+          return;
+        }
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        timeoutTimer = setTimeout(() => {
+          timeoutController.abort();
+        }, timeoutMs);
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+      timeoutController.signal.addEventListener('abort', onAbort, {
+        once: true,
+      });
+
+      // Start timeout
+      resetTimeout();
+
+      const { result: resultPromise, pid } =
+        await ShellExecutionService.execute(
+          commandToExecute,
+          cwd,
+          (event: ShellOutputEvent) => {
+            resetTimeout(); // Reset timeout on any event
+```
+
+This code restarts the timer on every output event, so the timeout measures silence, not total run time. A 40-minute build that prints a line every minute never times out; a command waiting at `Continue? [y/N]` waits the full 5 minutes. A value of 0 or less disables the timer. On timeout the model is told the command "exceeded the timeout of N minutes without output", followed by any output produced before the cancellation. <Src {...GEM} p="packages/core/src/tools/shell.ts" l="1135-1150" />
+
+Cancelling means killing. Once the abort signal fires, `killProcessGroup` on Unix sends SIGTERM to the process group and to every descendant, then SIGKILL if the process has not exited 200 ms later. <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="946-956" /> <Src {...GEM} p="packages/core/src/utils/process-utils.ts" l="84-120" /> On Windows it calls `taskkill /f /t` to end the whole process tree. <Src {...GEM} p="packages/core/src/utils/process-utils.ts" l="42-57" />
+
+A pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal. Gemini CLI loads `@lydell/node-pty` first and `node-pty` second, and both are optional dependencies. <Src {...GEM} p="packages/core/src/utils/getPty.ts" l="20-41" /> <Src {...GEM} p="packages/core/package.json" l="97-105" /> A PTY is used only in an interactive session with the interactive shell enabled. <Src {...GEM} p="packages/core/src/config/config.ts" l="3736-3742" /> That switch defaults to off in the core library and on in the CLI settings. <Src {...GEM} p="packages/core/src/config/config.ts" l="1286" /> <Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="1618-1629" /> If the PTY cannot be created, the command falls back to a plain child process with standard input ignored. <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="475-509" /> <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="716-729" />
+
+The child's environment is prepared in two steps. The first is redaction, which drops variables whose names contain `TOKEN`, `SECRET`, `KEY` and similar; it is off by default and forced on only in GitHub Actions. <Src {...GEM} p="packages/core/src/services/environmentSanitization.ts" l="13-22" /> <Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="1974-1982" /> The second always adds `GEMINI_CLI=1`, `TERM=xterm-256color`, `PAGER=cat` and `GIT_PAGER=cat`. <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="603-611" /> Git is locked down at the same time: system-level config is ignored, settings such as `credential.helper` and `core.hooksPath` are cleared, and interactive prompts are turned off. <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="622-663" />
+
+Commands are wrapped differently on each platform. Bash commands are prefixed with `shopt -u` to turn off options such as `nullglob` and `dotglob`. <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="91-105" /> Outside Windows every command runs in a subshell that records the PIDs still in the background with `jobs -p` on exit, and these are reported to the model as Background PIDs. <Src {...GEM} p="packages/core/src/tools/shell.ts" l="202-219" /> <Src {...GEM} p="packages/core/src/tools/shell.ts" l="1091-1131" /> On Windows `pwsh.exe` is preferred, with `powershell.exe` as the fallback, and the arguments are always `-NoProfile -NonInteractive -Command`. <Src {...GEM} p="packages/core/src/utils/shell-utils.ts" l="958-999" /> Inside a Windows PTY the command is also prefixed with `chcp 65001` so that UTF-8 output is not garbled. <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="123-139" />
+
+A command with `is_background: true` is moved to the background after `delay_ms`, 200 ms by default. <Src {...GEM} p="packages/core/src/tools/shell.ts" l="94" /> <Src {...GEM} p="packages/core/src/tools/shell.ts" l="1021-1031" /> Its output is read with `read_background_output`, which loads at most the last 64 KB of the log and returns its last 100 lines by default. <Src {...GEM} p="packages/core/src/tools/shellBackgroundTools.ts" l="22-23" /> <Src {...GEM} p="packages/core/src/tools/shellBackgroundTools.ts" l="207-209" />
+
+## Output truncation: first fifth, last four fifths, then a 64 KB cap
+
+The truncation threshold for command output defaults to 40,000 characters. <Src {...GEM} p="packages/core/src/config/config.ts" l="487" /> The threshold actually used is the smaller of that and four times the number of tokens left. <Src {...GEM} p="packages/core/src/config/config.ts" l="3881-3888" /> With 5,000 tokens of context left, for example, it falls to 20,000 characters. This truncation applies only to the text output of `run_shell_command` and to MCP output that is a single text part. <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="210-325" />
+
+```ts title="packages/core/src/utils/fileUtils.ts · formatTruncatedToolOutput · 810–834"
+/**
+ * Formats a truncated message for tool output.
+ * Shows the first 20% and last 80% of the allowed characters with a marker in between.
+ */
+export function formatTruncatedToolOutput(
+  contentStr: string,
+  outputFile: string,
+  maxChars: number,
+): string {
+  if (maxChars <= 0 || contentStr.length <= maxChars) return contentStr;
+
+  const headChars = Math.floor(maxChars * 0.2);
+  const tailChars = maxChars - headChars;
+
+  const head = contentStr.slice(0, headChars);
+  const tail = contentStr.slice(-tailChars);
+  const omittedChars = contentStr.length - headChars - tailChars;
+
+  return `Output too large. Showing first ${headChars.toLocaleString()} and last ${tailChars.toLocaleString()} characters. For full output see: ${outputFile}
+${head}
+
+... [${omittedChars.toLocaleString()} characters omitted] ...
+
+${tail}`;
+}
+```
+
+At the default threshold this code keeps the first 8,000 and the last 32,000 characters and replaces the middle with a marker. <Infer lang="en" />The tail likely gets four fifths because errors and summaries usually appear at the end of the output. The full output is written unchanged to a file under `tool-outputs/session-<id>/` in the project's temporary directory, and its path appears on the first line of the result. <Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="839-865" /> To see the middle, the model can read that file with `read_file` or search it with `grep_search`.
+
+A second cut applies to every tool. A tool result over 64 KB (counted as UTF-8 bytes) keeps only its head, followed by "Tool output truncated to conserve memory" and the path of the full output. <Src {...GEM} p="packages/core/src/utils/constants.ts" l="14-18" /> <Src {...GEM} p="packages/core/src/utils/tool-utils.ts" l="178-205" /> Command output goes through the head-and-tail cut first and is then checked against this cap. <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="256-265" /> Before the result enters the conversation history, each part is checked against the same cap once more. <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="551-560" />
+
+With both cuts in play, the tail is not always kept. <Infer lang="en" />Working from the code: 40,000 ASCII characters are about 40 KB and pass untouched, but 40,000 Chinese characters are about 120 KB in UTF-8, and the second cut keeps only the first 64 KB. The 8,000-character head survives, the 32,000-character tail is reduced to its first 13,000 or so, and the last 19,000 or so characters are dropped. They are still in the file, but that is exactly where errors most often appear.
+
+Two more limits sit at the process level. A plain child process buffers at most 16 MB of output, after which a truncation warning is appended. <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="52" /> <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="884-889" /> A PTY runs through a headless terminal emulator that keeps 50,000 lines of scrollback. <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="86-89" /> With context management enabled, a distillation service replaces these cuts; the feature is off by default. <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="214-221" /> <Src {...GEM} p="packages/core/src/config/config.ts" l="1214" />
+
+## Search: ripgrep committed to the repo, extra context for few matches
+
+`grep_search` uses ripgrep by default; when no usable `rg` is found it falls back to an older implementation registered under the same name. <Src {...GEM} p="packages/core/src/config/config.ts" l="4058-4081" /> The ripgrep binaries are committed under `packages/core/vendor/ripgrep/` for five platforms, with no Windows ARM64 build. A maintainer script downloads them from `microsoft/ripgrep-prebuilt` at v13.0.0-10. <Src {...GEM} p="scripts/download-ripgrep-binaries.ts" l="30" /> <Src {...GEM} p="scripts/download-ripgrep-binaries.ts" l="54" /> Lookup tries the bundled binary first and then `rg` on the system PATH, which is accepted only if it resolves to a trusted system path. <Src {...GEM} p="packages/core/src/tools/ripGrep.ts" l="53-95" />
+
+`rg` is called with `--ignore-case` unless `case_sensitive` is set. <Src {...GEM} p="packages/core/src/tools/ripGrep.ts" l="443-500" /> The same code adds exclusion globs, `.geminiignore` files and `--threads 4`. When there are only 1 to 3 matches and the model asked for no context, context is added automatically: 50 lines for one match, 15 lines each for two or three. <Src {...GEM} p="packages/core/src/tools/ripGrep.ts" l="358-378" /> <Infer lang="en" />This usually saves the model a `read_file` call just to see one match clearly.
+
+Search is capped at 100 matches in total and a 30-second timeout. <Src {...GEM} p="packages/core/src/tools/constants.ts" l="6-7" /> Each matching line shows at most 2,000 characters, and the rest is marked `... [truncated]`. <Src {...GEM} p="packages/core/src/tools/grep-utils.ts" l="212-219" />
+
+The older implementation tries `git grep`, system `grep` and a pure JavaScript scan in that order. <Src {...GEM} p="packages/core/src/tools/grep.ts" l="438-580" /> The first two always pass `--ignore-case` or `-i`. <Src {...GEM} p="packages/core/src/tools/grep.ts" l="444-449" /> <Src {...GEM} p="packages/core/src/tools/grep.ts" l="499" /> After falling back to either of them, search ignores case even when the model asks for a case-sensitive match.
+
+`glob` uses the `glob` package; by default it ignores case, includes dotfiles and does not follow symbolic links. <Src {...GEM} p="packages/core/src/tools/glob.ts" l="194-204" /> Files modified in the last 24 hours come first, newest first, and the rest follow in alphabetical order of path. <Src {...GEM} p="packages/core/src/tools/glob.ts" l="44-71" /> <Src {...GEM} p="packages/core/src/tools/glob.ts" l="276-285" /> `glob.ts` sets no cap on the number of results.
+
+## Other tools: web, sub-agents and plan mode on by default
+
+Web access goes through `google_web_search` and `web_fetch`, sub-agents are called through `invoke_agent`, and all three are registered by default. <Src {...GEM} p="packages/core/src/config/config.ts" l="4095-4119" /> <Src {...GEM} p="packages/core/src/config/config.ts" l="4160-4163" /> Plan mode is on by default, so `enter_plan_mode` and `exit_plan_mode` also appear by default. <Src {...GEM} p="packages/core/src/config/config.ts" l="4128-4135" /> The six `tracker_*` task-tracking tools are off by default. <Src {...GEM} p="packages/core/src/config/config.ts" l="4137-4158" />
+
+There is no dedicated memory tool. The system prompt states "There is no `save_memory` tool" and tells the model to edit files such as `GEMINI.md` directly with `replace` or `write_file`. <Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="872" />
+
+Tools that change things ask the user by default. Approval rules live in TOML policy files, and `replace`, `write_file` and `run_shell_command` default to `ask_user`. <Src {...GEM} p="packages/core/src/policy/policies/write.toml" l="30-62" /> In auto-edit mode the two file tools are allowed instead, after passing an `allowed-path` check. <Src {...GEM} p="packages/core/src/policy/policies/write.toml" l="36-49" /> Session-wide approvals for file and shell tools must be narrowed to specific paths or command prefixes. <Src {...GEM} p="packages/core/src/tools/tool-names.ts" l="169-182" />
+
+## Design assessment
+
+### What works well
+
+- **Small drift does not cost a turn.** The four passes absorb differences in indentation, whitespace and a few characters without calling a model. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="306-359" /> When fuzzy matching is used, the success message names the lines that changed. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="1416-1428" />
+- **Parallel edits do not overwrite each other.** Read, modify and write on one path are serialized, and the write goes through a temporary file and a rename. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="929-953" /> <Src {...GEM} p="packages/core/src/services/fileSystemService.ts" l="46-120" />
+- **Omission placeholders are rejected.** When the model writes "rest of methods ..." instead of real code, both edits and writes fail. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="1247-1258" />
+- **Full output can be recovered.** When command output is truncated, the full text is written to a file whose path is in the result. <Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="839-865" />
+- **A timeout leaves no orphans.** The whole process group and every descendant are killed, using `taskkill /t` on Windows. <Src {...GEM} p="packages/core/src/utils/process-utils.ts" l="42-120" />
+- **Git does not stall on prompts.** The credential helper, hooks path and editor are cleared, and terminal prompts are turned off. <Src {...GEM} p="packages/core/src/services/shellExecutionService.ts" l="622-663" />
+
+### Costs and risks
+
+- **Fuzzy matching can change text the model never checked.** A 300-character old text may differ in 30 non-whitespace characters, and the model learns that fuzzy matching was used only from the success message. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="71-73" /> Early user reports were about failures caused by matching that was too strict ([#1028](https://github.com/google-gemini/gemini-cli/issues/1028), [#6835](https://github.com/google-gemini/gemini-cli/issues/6835), both closed).
+- **Reading and editing decode differently.** `read_file` honors a BOM, while `replace` and `write_file` always use UTF-8. <Src {...GEM} p="packages/core/src/services/fileSystemService.ts" l="41-44" /> On Windows, CRLF and BOM files once sent the agent into a loop that corrupted files ([#3841](https://github.com/google-gemini/gemini-cli/issues/3841), closed).
+- **Files with mixed line endings become all CRLF.** If the original contains a single `\r\n`, every line ending is written back as CRLF. <Src {...GEM} p="packages/core/src/tools/edit.ts" l="999-1006" /> A report that `write_file` shows every line of a CRLF file as changed was still open when checked on 2026-12-10 ([#30480](https://github.com/google-gemini/gemini-cli/issues/30480)).
+- **Commands waiting for input waste 5 minutes.** The timeout counts only silence, so a command sitting at a prompt waits the full 300 seconds ([#24707](https://github.com/google-gemini/gemini-cli/issues/24707), closed).
+- **The end of multi-byte output can be lost.** <Infer lang="en" />As worked out above, after both cuts the last 19,000 or so characters of a long Chinese output never reach the context. <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="256-265" />
+- **Environment variables are inherited in full by default.** Redaction is off by default, so variables with `TOKEN` in their names reach the commands the model runs. <Src {...GEM} p="packages/core/src/services/environmentSanitization.ts" l="17-22" />
+- **ACP mode does not truncate output.** Large command output goes straight past the model's input limit; the issue was still open when checked on 2026-12-10 ([#29777](https://github.com/google-gemini/gemini-cli/issues/29777)).
+
+## Where documentation and implementation disagree
+
+| Topic | Description text | What the code does |
+|---|---|---|
+| Whether `old_string` must match exactly | `replace` parameter description: "does not match exactly, the tool will fail" <Src {...GEM} p="packages/core/src/tools/definitions/model-family-sets/default-legacy.ts" l="390" /> | After the exact pass fails, the trimmed-line, regex and edit-distance passes are tried in turn <Src {...GEM} p="packages/core/src/tools/edit.ts" l="324-351" /> |
+| Behavior with model correction disabled | Setting description: "tools will fail immediately if exact string matches are not found" <Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="1785-1788" /> | The setting is on by default and the three looser passes still run; `ENABLE_FUZZY_MATCH_RECOVERY` is fixed at `true` <Src {...GEM} p="packages/core/src/tools/edit.ts" l="71" /> |
+| The shell on Windows | Tool description: commands run as `powershell.exe -NoProfile -Command <command>` <Src {...GEM} p="packages/core/src/tools/definitions/dynamic-declaration-helpers.ts" l="63" /> | `pwsh.exe` is preferred, and the arguments also include `-NonInteractive` <Src {...GEM} p="packages/core/src/utils/shell-utils.ts" l="958-999" /> |
+
+## Open questions
+
+1. **How often each pass matches.** `calculateReplacement` logs the pass used as a telemetry event, but the repository holds no such data; neither `edit.ts` nor `telemetry/` explains how the 10% threshold was chosen.
+2. **Why the tool description still demands an exact match.** `default-legacy.ts`, `gemini-3.ts` and `edit.ts` contain no comment explaining it. <Infer lang="en" />One possibility is to push the model toward exact old text and keep the looser passes as a safety net.
+3. **How the 64 KB cap relates to the 40,000-character threshold.** The comment in `utils/constants.ts` says only that the cap protects memory; `tool-executor.ts` does not say how the two are meant to combine, and has no special handling for multi-byte output.

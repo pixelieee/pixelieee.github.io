@@ -1,0 +1,209 @@
+---
+title: "OpenCode: Context Counting, Background Summaries and Caching"
+dek: "OpenCode compacts when 15% of the window is left, writes the summary in the background 60,000 tokens early while the cache is warm, and swaps it in only at the trigger so the prefix is not rewritten early."
+summary: "From the anomalyco/opencode source at commit eba3570: how OpenCode measures context usage, when it compacts, how the summary is written and what stays verbatim, and how rule files and the prompt cache are arranged."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "anomalyco/opencode @ eba3570"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigOpenCodeContext from '../../components/FigOpenCodeContext.astro';
+
+export const OC = { repo: 'anomalyco/opencode', rev: 'eba357077911af6abde7af47e9101bb76db36861' };
+
+The subject is the OpenCode source at pinned commit `eba3570`, whose runtime lives in `packages/core`. The scope is context: counting, the compaction trigger, how compaction works, what it keeps, rule files and the prompt cache. Usage starts from the provider's last measured count, and anything added since is estimated at 4 characters per token. <Src {...OC} p="packages/core/src/session/compaction.ts" l="1188-1218" /> By default OpenCode compacts when 15% of the window (at least 16,000 tokens) is left, and the summary request reuses the full conversation, and with it the prompt cache. <Src {...OC} p="packages/core/src/session/compaction.ts" l="1220-1233" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="482-501" /> At 60,000 tokens before the trigger, OpenCode writes the summary in the background while the cache is still warm, and holds it until the trigger. <Src {...OC} p="packages/core/src/session/compaction.ts" l="352-361" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Window is the smaller of `limit.input` and `limit.context`; last measured usage plus an estimate of what came after | 4 characters per token; image 1,500, PDF 2,000 tokens | <Src {...OC} p="packages/core/src/session/compaction.ts" l="1188-1248" /> |
+| Trigger | Checked before every model step; an overflow error compacts and retries once | Window minus max(15%, 16,000); no automatic trigger for an unknown window | <Src {...OC} p="packages/core/src/session/compaction.ts" l="1220-1233" /> |
+| Compaction method | Full conversation plus one summary instruction; can be written ahead in the background and held | Starts 60,000 tokens early; a rejected summary request shrinks to 85%, 70%, 50%, 35% | <Src {...OC} p="packages/core/src/session/compaction.ts" l="352-431" /> |
+| What survives compaction | One `<conversation-checkpoint>` user message: a seven-section summary plus recent text | 15,000 tokens of recent text; tool output in it cut to 1,250 characters | <Src {...OC} p="packages/core/src/session/compaction.ts" l="1066-1108" /> |
+| Rule files and budget | `AGENTS.md` (or `CLAUDE.md` where no `AGENTS.md`) found upward and all concatenated; subdirectory rules added on read | Files over 512 KiB skipped; built-in prompt 1,093 bytes | <Src {...OC} p="packages/core/src/session/instructions.ts" l="22-23" /> |
+| Prompt caching | Up to 4 breakpoints by default; instruction changes appended in order, baseline re-rendered only after compaction | Breakpoint cap 4; cache lifetime taken as 5 minutes | <Src {...OC} p="packages/ai/src/cache-policy.ts" l="29-36" /> |
+
+## Window and counting: measured base, estimated additions
+
+The input window (`inputWindow`) is the limit OpenCode uses to decide that context is nearly full. It is the smaller of the model's `limit.input` and `limit.context`, or whichever one is set. <Src {...OC} p="packages/core/src/session/compaction.ts" l="1242-1248" /> Both limits come from the models.dev catalog; a missing `context` becomes 0, and config can override one field at a time. <Src {...OC} p="packages/core/src/models-dev.ts" l="669" /> <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="107-128" /> A value of 0 means the window is unknown, and then automatic compaction never fires. <Src {...OC} p="packages/core/src/session/compaction.ts" l="136-137" /> Compaction happens only after the provider rejects a request as too long, and the summary request is sized for an assumed 200,000-token window. <Src {...OC} p="packages/core/src/session/compaction.ts" l="302-307" />
+
+Current usage is a hybrid value. OpenCode finds the latest assistant message with measured usage and takes the sum of its input, cache read and write, output and reasoning tokens. <Src {...OC} p="packages/core/src/session/compaction.ts" l="1188-1218" /> Messages after that anchor are estimated locally, with text at 4 characters per token. <Src {...OC} p="packages/core/src/util/token.ts" l="1-5" /> For example, if the anchor measured 120,000 tokens and a 40,000-character file was read afterwards, the estimate is about 130,000 tokens. Only counts from the current provider serve as anchors; the comment says another provider's count may describe a native window this model cannot replay. <Src {...OC} p="packages/core/src/session/compaction.ts" l="1250-1259" />
+
+Media is counted by a flat value or by length. An image counts as 1,500 tokens and a PDF as 2,000. <Src {...OC} p="packages/core/src/session/compaction.ts" l="151-157" /> Video and audio go by base64 length, at about 500 and 650 characters per token. <Src {...OC} p="packages/core/src/session/compaction.ts" l="1333-1341" /> The comment notes that estimating audio high only compacts early, whereas a request past the window simply fails.
+
+The output limit of each request also follows the room left. Without a catalog output limit it is 32,000, and it never exceeds 256,000. <Src {...OC} p="packages/core/src/session/model-request.ts" l="61-72" /> The room is the window minus 1%, minus the estimated part multiplied by 1.15, and the result is never below 1,024. <Src {...OC} p="packages/core/src/session/model-request.ts" l="102-111" /> The 15% covers the character estimate running low on dense text such as code.
+
+## Trigger: 15% of the window kept free, checked before every step
+
+The ceiling (`calculateCeiling`) is the automatic compaction trigger: the window minus a buffer. The default buffer is 15% of the window; for windows of at least 32,000 tokens it is never less than 16,000 tokens. The following function computes it.
+
+```ts title="packages/core/src/session/compaction.ts · calculateCeiling · 1220–1233"
+/**
+ * The largest request the model takes while leaving room for its reply: `RESERVE_SHARE` of the window, or
+ * `RESERVE_MIN` when that is more. A summary request that must be shrunk is aimed at the same size. A window too small
+ * to give up `RESERVE_MIN` keeps `RESERVE_SHARE`.
+ */
+export const calculateCeiling = (limit: SessionContext.Loaded["model"]["limit"], buffer: Settings["buffer"]) => {
+  // With no window at all, only a provider rejection can limit the request.
+  const window = inputWindow(limit)
+  if (window <= 0) return Number.POSITIVE_INFINITY
+  const tokens = typeof buffer === "string" ? Math.round((window * Number.parseFloat(buffer)) / 100) : buffer
+  // A buffer that leaves no room, such as one set for a larger model, is ignored.
+  if (tokens !== undefined && tokens < window) return window - tokens
+  return window - Math.max(Math.floor(window * RESERVE_SHARE), window >= 2 * RESERVE_MIN ? RESERVE_MIN : 0)
+}
+```
+
+This code reads the configured `buffer` first: a string is taken as a percentage, a number as tokens, and a value not smaller than the window is ignored. Without one, the default applies, so a 200,000-token window triggers at 170,000 tokens and a 1,000,000-token window at 850,000. For an unknown window the function returns infinity, and automatic compaction never fires. The constant's comment gives the reason for 15%: in real sessions a single step grew by up to about 22,000 tokens at p99, and the margin has to absorb such a step. <Src {...OC} p="packages/core/src/session/compaction.ts" l="128-135" />
+
+The settings live under `compaction`. `buffer` takes a percentage from "1%" to "99%" or a token count; `auto` is on by default, `keep.tokens` defaults to 15,000, and `background` is on. <Src {...OC} p="packages/schema/src/config/compaction.ts" l="16-27" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="276-284" /> The check runs before every model step, not only at user turns. <Src {...OC} p="packages/core/src/session/runner/llm.ts" l="298-306" /> The runner estimates usage and calls `compact({ reason: "auto" })`; if nothing fires, it then decides whether to start a background summary. Right after a compaction there is no new check, and an encrypted native window waits for the next measured response before it counts. <Src {...OC} p="packages/core/src/session/compaction.ts" l="471-480" />
+
+Manual compaction can only be triggered as a whole, with no focus. The endpoint is `POST /api/session/:id/compact`, and its payload holds only `id` for idempotent retries and `delivery`. <Src {...OC} p="packages/protocol/src/groups/session.ts" l="513-528" /> The TUI triggers it with `<leader>c`, and the mini TUI matches `/compact` exactly, with no argument. <Src {...OC} p="packages/tui/src/config/keybind.ts" l="132" /> <Src {...OC} p="packages/tui/src/mini/prompt.shared.ts" l="82-84" /> With `auto` off, manual compaction still works, but overflow recovery is off as well. <Src {...OC} p="packages/core/src/session/compaction.ts" l="314-320" />
+
+Overflow recovery happens once per turn. When the provider returns `context-overflow` or `payload-too-large` before any output was recorded, OpenCode compacts with `reason: "overflow"` and retries. <Src {...OC} p="packages/core/src/session/runner/step.ts" l="259-272" /> `recoverOverflow` is then set to `false`, so a second overflow in the same turn is an error. <Src {...OC} p="packages/core/src/session/runner/llm.ts" l="459-463" /> Because the rejection shows the estimate ran low, this compaction aims at 85% of the rejected request's estimated size. <Src {...OC} p="packages/core/src/session/compaction.ts" l="325-329" />
+
+## Compaction method: the full conversation, written ahead in the background
+
+There are only two cuts that call no model, and neither clears old turns. V2 has no pass that prunes old tool outputs; the docs say V1's pruning behavior was replaced by summaries. <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="255-268" /> The first cut happens at store time: each tool result is cut to 2,000 lines or 50 KiB, the full text goes to a `tool-output` file, and the marker gives its path. <Src {...OC} p="packages/core/src/tool-output.ts" l="13-16" /> <Src {...OC} p="packages/core/src/tool-output.ts" l="83-151" /> The second happens on every request: `boundMedia` keeps the newest images, cuts them back to 15 MiB once they pass 25 MiB, and replaces removed images with a short note. <Src {...OC} p="packages/core/src/session/model-request.ts" l="53-60" /> Audio and video have their own budget, cut back to 30 MiB or 2 items once past 60 MiB or 4 items. <Src {...OC} p="packages/core/src/session/model-request.ts" l="358-424" /> The cut moves in steps from a trigger to a target, and the comment says this keeps the replaced prefix, and with it the cache, unchanged between cuts. <Src {...OC} p="packages/core/src/session/model-request.ts" l="407-416" />
+
+The session's model writes the summary by default. If `agents.compaction.model` is set and resolves, the hidden `compaction` agent's model is used instead. <Src {...OC} p="packages/core/src/session/compaction.ts" l="286-308" /> The summary request is the normal full conversation, with the same system prompt, tools and prefix, plus one appended user message holding the instruction. <Src {...OC} p="packages/core/src/session/compaction.ts" l="482-501" /> The summary request can therefore reuse the prompt cache the main loop just wrote. The instruction opens with "You MUST summarize the conversation above into a structured summary". <Src {...OC} p="packages/core/src/session/compaction.ts" l="228-233" /> It also asks the model to leave out AGENTS.md, repository conventions and environment details, because the next agent receives current versions of them separately. <Src {...OC} p="packages/core/src/session/compaction.ts" l="220-227" />
+
+Bad output fails the compaction instead of being accepted. If the reply fills no template heading, OpenCode sends one nudge and fails if the next reply is no better; a `length` finish also fails. <Src {...OC} p="packages/core/src/session/compaction.ts" l="540-556" /> A failed automatic compaction fails the current step with `StepFailedError`. <Src {...OC} p="packages/core/src/session/runner/llm.ts" l="299-300" /> When the conversation itself exceeds the summary request's budget, history is flattened into one text transcript and shortened level by level, oldest exchange first. <Src {...OC} p="packages/core/src/session/compaction.ts" l="140-150" /> The five levels are: whole; tool outputs cut to 2,000 characters from start and end; outputs removed and inputs cut; user text only; omitted. <Src {...OC} p="packages/core/src/session/compaction.ts" l="747-827" /> The newest exchange is never omitted, and each rejection retargets the request at 85%, 70%, 50% and then 35% of the first rejected size, after which it gives up. <Src {...OC} p="packages/core/src/session/compaction.ts" l="640-652" />
+
+Background compaction (`precompute`) writes the summary before the trigger and holds it until it is needed. Once usage is within 60,000 tokens of the trigger, OpenCode summarizes everything before the latest response in the background. <Src {...OC} p="packages/core/src/session/compaction.ts" l="158-163" /> The constant's comment says a summary takes 30 to 60 seconds, and in that time the conversation grows by 25,000 tokens or more about one time in twenty, so the lead is fixed. The following function decides when to start.
+
+```ts title="packages/core/src/session/compaction.ts · precompute · 362–376, 400–405"
+const precompute = Effect.fn("SessionCompaction.precompute")(function* <E>(
+  load: Effect.Effect<SessionContext.Loaded, E>,
+  given?: Estimate,
+) {
+  const settings = state.get()
+  if (!settings.background || !settings.auto) return
+  const context = yield* load
+  if (context.model.compaction?.type === "native") return
+  // An unknown window has an infinite ceiling, which this never reaches. Past the ceiling it still starts: at the
+  // end of a turn, the next prompt then swaps it in instead of waiting for a summary.
+  const ceiling = calculateCeiling(context.model.limit, settings.buffer)
+  const estimate = given ?? estimatePrompt(context)
+  const first = context.messages.find((message) => hasMeasuredPrompt(message, context.model.ref))
+  const cycleStart = first?.type === "assistant" && first.tokens ? promptTokens(first.tokens) : 0
+  if (total(estimate) < ceiling - Math.min(PRECOMPUTE_LEAD, (ceiling - cycleStart) / 2)) return
+  // ... (omitted: find the anchor, replace a failed or stale held summary)
+  // After a model switch nothing is cached for the new model yet; wait until its first response has written it.
+  if (anchor.model.id !== context.model.ref.id || anchor.model.variant !== context.model.ref.variant) return
+  // The same once the latest response is older than the cache lifetime, as when the user comes back from a
+  // break: the summary would write the whole prefix again, at the same time as the next request.
+  const age = (yield* Clock.currentTimeMillis) - DateTime.toEpochMillis(anchor.time.created)
+  if (age > cacheLifetime(context.model.cache?.ttl) - CACHE_MARGIN) return
+```
+
+This code lists four conditions for a background summary: both switches on, no native compaction, usage inside the lead band, and a cache still alive. The lead is the smaller of 60,000 tokens and half the distance from the cycle's start to the trigger, so on small windows the summary does not start too early. The cache condition requires the latest response to be younger than the cache lifetime minus 30 seconds, with a default lifetime of 5 minutes. <Src {...OC} p="packages/core/src/session/compaction.ts" l="164-167" /> After a break longer than 4 minutes 30 seconds, the next request has to rewrite the cache anyway, and a summary then would only write the prefix twice.
+
+<FigOpenCodeContext lang="en" />
+
+The figure uses a 200,000-token window with the default buffer. In the gold band from 110,000 to 170,000 tokens the summary is written but not used. The comment gives the reason: swapping it in early would rewrite the prefix and throw away the cache for every step until compaction is due. <Src {...OC} p="packages/core/src/session/compaction.ts" l="352-361" /> At 170,000 tokens the held summary is swapped in together with the text after it. If that text exceeds 40% of the budget (68,000 tokens here), or the start of the conversation changed, the held summary is discarded and compaction summarizes as usual. <Src {...OC} p="packages/core/src/session/compaction.ts" l="168-176" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="433-469" /> After 2 failed background summaries no new one starts in the cycle, and if a summary is still being written when compaction is due, the session waits for it.
+
+Native compaction is compaction done by the provider. It must be enabled per provider or model and currently serves OpenAI Responses. <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="179-216" /> The provider returns an encrypted checkpoint, and OpenCode keeps the newest real user messages within `keep` beside it. <Src {...OC} p="packages/core/src/session/compaction.ts" l="588-638" /> Native compaction always uses the session's model. <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="130-144" /> A plugin hook can also supply the summary itself, with no model call. <Src {...OC} p="packages/core/src/session/compaction.ts" l="909-922" />
+
+## What survives compaction: a seven-section summary plus 15k of recent text
+
+The summary follows a fixed template with seven sections: Objective, Requirements, Decisions, Work State, Next Move, Relevant Files and Important Context. <Src {...OC} p="packages/core/src/session/compaction.ts" l="178-209" /> Work State splits into Completed, Active and Blocked, and Relevant Files lists at most 15 entries. The rules require exact paths, symbols, commands, error strings and URLs, and workflow state such as uncommitted, pushed or merged. <Src {...OC} p="packages/core/src/session/compaction.ts" l="211-217" /> Answered user requests are dropped, unanswered ones are kept word for word, and the summary must not mention compaction.
+
+Recent context is the newest messages kept verbatim beside the summary instead of being summarized. OpenCode adds up estimated sizes from the newest message backwards until it reaches `keep`, 15,000 tokens by default. The following function finds the start.
+
+```ts title="packages/core/src/session/compaction.ts · recentStart · 1090–1108"
+const recentStart = (
+  entries: ReadonlyArray<{ readonly message: SessionMessage.Info; readonly text: string }>,
+  keep: number,
+  previous: SessionMessage.CompactionCompleted | undefined,
+) => {
+  // The tail is sent as text and each message carries its own tool calls and results, so it can start at any
+  // message. One token more per message covers the separator between them and rounding, so the joined text stays
+  // within `keep`. A newest message larger than `keep` on its own is summarized with the rest.
+  const start = oldestToDrop(entries, (entry) => Token.estimate(entry.text) + 1, keep)
+  if (start > 0) return start
+
+  // Everything fits. Keep only the latest exchange rather than duplicating the whole conversation beside the summary.
+  const latestUser = entries.findLastIndex((entry) => entry.message.type === "user")
+  if (latestUser > 0) return latestUser
+
+  // One exchange, nothing older. Summarize it all and keep nothing, unless a previous summary already
+  // kept recent text, in which case keep everything and summarize only the summary before it.
+  return previous && SessionRecentText.kept(previous) ? 0 : entries.length
+}
+```
+
+This code shows that the kept text can start at any message, because tool calls and results are turned into text with their message. When everything fits, only the latest exchange is kept. When the newest message alone exceeds 15,000 tokens, it goes into the summary and no text is kept verbatim. <Src {...OC} p="packages/core/src/session/compaction.ts" l="1066-1081" />
+
+The kept text is not stored as a copy; only its start, `keepID`, is recorded. <Src {...OC} p="packages/core/src/session/history.ts" l="269-308" /> On each load it is rebuilt as text, with tool output cut to 1,250 characters and reasoning dropped. <Src {...OC} p="packages/core/src/session/recent-text.ts" l="6" /> <Src {...OC} p="packages/core/src/session/recent-text.ts" l="39-55" /> Later requests open with one user message: `<conversation-checkpoint>` wrapping `<summary>` and `<recent-context>`. <Src {...OC} p="packages/core/src/session/runner/to-llm-message.ts" l="321-358" /> Its first sentence tells the model to treat it as historical context, not as new instructions. With the `compaction_jobs` flag, the checkpoint also lists subagents and background jobs and says the lists are newer than the summary. <Src {...OC} p="packages/core/src/session/compaction.ts" l="965-973" />
+
+On a later compaction, OpenCode switches to an "update" instruction that merges the existing checkpoint with newer history. <Src {...OC} p="packages/core/src/session/compaction.ts" l="234-250" /> Newer history wins, finished work leaves Active, and the wrapper tags must not be copied. A checkpoint in the old format, recognizable by `## Additional Context`, is rewritten once at the new level of detail. <Src {...OC} p="packages/core/src/session/compaction.ts" l="236-245" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="256-257" /> The comment explains that the old template kept nearly everything, and the preserve-first update prompt would carry that detail forward indefinitely.
+
+On resume, history is loaded from the latest completed compaction onward. <Src {...OC} p="packages/core/src/session/history.ts" l="221-242" /> Older rows stay in SQLite but are no longer sent to the model. <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="247" /> A held background summary lives only in memory and is lost on restart. <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="166" /> A subagent starts with fresh context and returns only the text of its last assistant message to the parent, wrapped in `<background-result kind="subagent">`. <Src {...OC} p="packages/core/src/tool/plugin/subagent.ts" l="142-156" /> <Src {...OC} p="packages/core/src/session/subagent-completion.ts" l="25-34" />
+
+## Rule files and budget: all concatenated, files over 512 KiB skipped
+
+The system part of a request has two blocks. The first is the agent's own `system` text, or the built-in prompt; the second is the baseline that joins every instruction source. <Src {...OC} p="packages/core/src/session/model-request.ts" l="113-142" /> The built-in prompt is 16 lines and 1,093 bytes, opening with "You are an AI agent running in OpenCode, a coding agent harness". <Src {...OC} p="packages/core/src/session/runner/prompt/system.txt" l="1-16" /> Its `${OPENCODE_TOOL_GUIDANCE}` is filled with one or two lines each for `shell`, `write` and `edit`, only when those tools are present. <Src {...OC} p="packages/core/src/session/system-prompt.ts" l="9-27" />
+
+The baseline joins more than ten sources in a fixed order. Code Mode catalog, MCP, references and skills come first, discovered instruction files in the middle, and the date, environment and cwd instructions last. <Src {...OC} p="packages/core/src/session/context.ts" l="213-250" /> The comment says the order runs from most shared across sessions to least shared, so the baseline stays a reusable cache prefix. The agent's own instructions go at the very end, because they change whenever the user switches agents. <Src {...OC} p="packages/core/src/session/context.ts" l="247-249" />
+
+The rule file is `AGENTS.md`; `CLAUDE.md` is read only in a directory without `AGENTS.md`, and both are on by default. <Src {...OC} p="packages/core/src/instruction-discovery.ts" l="127-130" /> <Src {...OC} p="packages/core/src/instruction-discovery.ts" l="38-47" /> The global file is `AGENTS.md` in the config directory, falling back to `~/.claude/CLAUDE.md`. <Src {...OC} p="packages/core/src/config/plugin/instruction.ts" l="49-57" /> <Src {...OC} p="packages/core/src/config/plugin/instruction.ts" l="86-91" /> Project files are found by walking up from the location to the project root, taking the first readable name in each directory. <Src {...OC} p="packages/core/src/session/instructions.ts" l="88-113" /> They render as the global file, then project files from nearest to farthest, then configured `instructions` entries. <Src {...OC} p="packages/core/src/config/plugin/instruction.ts" l="206-216" /> Entries may be globs or http(s) URLs fetched with a 5-second timeout, and each file is prefixed with `Instructions from: <path>`. <Src {...OC} p="packages/core/src/instruction-discovery.ts" l="28-34" /> <Src {...OC} p="packages/core/src/instruction-discovery.ts" l="132-134" />
+
+The source has no rule for which file wins on conflict; all files are concatenated. <Src {...OC} p="packages/core/src/session/instructions.ts" l="78-86" /> <Infer lang="en" />Within one directory `AGENTS.md` matches first, so in practice it beats `CLAUDE.md`. There is one hard size limit: files over 512 KiB are skipped, and the comment says a file that large is not guidance and should not crowd out history. <Src {...OC} p="packages/core/src/session/instructions.ts" l="22-23" /> Subdirectory rule files load on demand: after a successful `read`, OpenCode walks up and inserts any not-yet-injected `AGENTS.md` or `CLAUDE.md` as a durable synthetic user message. <Src {...OC} p="packages/core/src/tool/plugin/read.ts" l="159-172" /> Directories at or above the cwd are skipped because the baseline covers them, and so are files already injected. <Src {...OC} p="packages/core/src/session/instructions.ts" l="137-215" />
+
+Environment and skills take little room. The environment is an `<env>` block with the working directory, workspace root, whether it is a git repo, the platform and a temp directory. <Src {...OC} p="packages/core/src/instructions/builtins.ts" l="33-60" /> The date is a separate source, "Today's date: …", and the prompt carries no git status, branch or OS version. <Src {...OC} p="packages/core/src/instructions/builtins.ts" l="71-98" /> Skills appear only as an `<available_skills>` list of id, name and description, leaving out `autoinvoke: false`; the body loads when the model calls the `skill` tool. <Src {...OC} p="packages/core/src/skill/instructions.ts" l="25-33" /> <Src {...OC} p="packages/core/src/tool/plugin/skill.ts" l="20-24" /> With Code Mode on, most tools sit behind one `execute` tool and their catalog goes into the baseline. <Src {...OC} p="packages/core/src/session/context.ts" l="233-236" /> <Src {...OC} p="packages/core/src/tool.ts" l="911-913" />
+
+## Prompt caching: the baseline stays, changes are appended in order
+
+The default `auto` cache policy places up to 4 breakpoints. They sit on the last tool definition, the first and last system parts, and the conversation tail. <Src {...OC} p="packages/ai/src/cache-policy.ts" l="6-13" /> <Src {...OC} p="packages/ai/src/cache-policy.ts" l="29-36" /> When sent as Anthropic `cache_control`, markers beyond 4 are dropped silently. <Src {...OC} p="packages/ai/src/protocols/anthropic-messages.ts" l="461-471" /> APIs with implicit caching, such as OpenAI and Gemini, get no markers. <Src {...OC} p="packages/ai/src/cache-policy.ts" l="212-225" /> Gemini through a gateway gets none either; the comment says Gemini uses only the last breakpoint, so a tail breakpoint writes a new cache every step. <Src {...OC} p="packages/ai/src/cache-policy.ts" l="56-66" /> The OpenAI-style `prompt_cache_key` comes from the session's affinity ID, clamped to 64 characters. <Src {...OC} p="packages/core/src/session/model-request.ts" l="513-515" />
+
+The stable prefix is deliberate. A date rollover, an edited `AGENTS.md`, new skills or an agent switch never rewrite the baseline; they are appended as chronological `system` messages. <Src {...OC} p="packages/core/src/session/instruction-state.ts" l="38-61" /> The update text is frozen when the event is written, because the original instruction sources cannot be reached later. Routes without mid-conversation system messages get those updates as `<system-update>` user text. <Src {...OC} p="packages/ai/src/protocols/shared.ts" l="269-276" /> The baseline is re-rendered only when a compaction ends, since the prefix is rewritten then anyway. <Src {...OC} p="packages/core/src/session/projector.ts" l="1157-1161" /> <Src {...OC} p="packages/core/src/session/instruction-state.ts" l="128-140" />
+
+A few other places are arranged around the cached prefix. The last step before the step limit still sends the tool definitions and only sets `toolChoice` to `none`; the comment says this preserves the provider's cached prefix. <Src {...OC} p="packages/core/src/session/runner/llm.ts" l="322-326" /> A forked session inherits the parent's instruction state, so the baseline and cache prefix carry over. <Src {...OC} p="packages/core/src/session.ts" l="365-416" /> A revert folds only the surviving instruction updates, which the comment says keeps the baseline and the cache. <Src {...OC} p="packages/core/src/session/instruction-state.ts" l="145-170" />
+
+Cache warming sends keep-alive requests while idle so the cache does not expire. OpenCode's keep-alive asks the model to reply only "OK", for up to 30 minutes. <Src {...OC} p="packages/core/src/plugin/warming.ts" l="15-19" /> It is off by default and needs `warming` or a model's `cache.warming`. <Src {...OC} p="packages/core/src/plugin/warming.ts" l="44-54" /> With the defaults, cache hits therefore depend mainly on a stable prefix and on background summaries starting before the cache expires.
+
+## Design assessment
+
+### What works well
+
+- **The summary request reuses the main loop's cache.** It sends the full conversation plus one instruction. <Src {...OC} p="packages/core/src/session/compaction.ts" l="482-501" /> Background summaries start only while the cache is alive and are held until the trigger, so compaction does not stop to wait for one. <Src {...OC} p="packages/core/src/session/compaction.ts" l="352-405" />
+- **The buffer rests on measurements.** It is 15% and at least 16,000 tokens, and the comment records a p99 single-step growth of about 22,000 tokens in real sessions. <Src {...OC} p="packages/core/src/session/compaction.ts" l="128-135" />
+- **Failure paths are bounded.** Overflow recovery runs once per turn, and a rejected summary request shrinks in four steps before giving up. <Src {...OC} p="packages/core/src/session/runner/llm.ts" l="459-463" /> <Src {...OC} p="packages/core/src/session/compaction.ts" l="126-127" />
+- **Long output can be recovered.** Tool results over 2,000 lines or 50 KiB are saved in full, and the marker gives the path. <Src {...OC} p="packages/core/src/tool-output.ts" l="83-151" />
+- **The summary does not repeat rule files.** The instruction leaves out AGENTS.md and environment details, which re-enter the baseline in their current versions. <Src {...OC} p="packages/core/src/session/compaction.ts" l="220-227" />
+
+### Costs and risks
+
+- **The character estimate runs low on CJK text.** Additions are estimated at 4 characters per token, and issue [#61202](https://github.com/anomalyco/opencode/issues/61202) reports Korean, Chinese and Japanese being undercounted; it was open at research time. <Src {...OC} p="packages/core/src/util/token.ts" l="1-5" />
+- **No automatic compaction for an unknown window.** Without catalog limits OpenCode waits for a provider rejection. <Src {...OC} p="packages/core/src/session/compaction.ts" l="136-137" /> Issue [#50574](https://github.com/anomalyco/opencode/issues/50574) reports 1M-context sessions that never auto-compact before an HTTP 400 that is not treated as overflow; it was open at research time.
+- **Compaction can lead to repeated re-reading.** Issue [#68563](https://github.com/anomalyco/opencode/issues/68563) reports an agent re-reading its working set after every compaction, with 23 compactions and no edit; it was open at research time. <Infer lang="en" />The kept text is only 15,000 tokens with tool output cut to 1,250 characters, so file contents read earlier are mostly gone. <Src {...OC} p="packages/core/src/session/recent-text.ts" l="6" />
+- **Waiting for a background summary has no time limit.** If the summary is still being written when compaction is due, the session waits for it. <Src {...OC} p="packages/core/src/session/compaction.ts" l="433-469" /> Issue [#66766](https://github.com/anomalyco/opencode/issues/66766) reports the session waiting on a stalled summary with no bound; it was open at research time.
+- **Old tool outputs are not trimmed.** V2 dropped pruning, so between compactions old outputs stay in the request, bounded only by the 50 KiB store-time cap. <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="255-268" />
+- **Manual compaction takes no focus.** The endpoint payload has only `id` and `delivery`. <Src {...OC} p="packages/protocol/src/groups/session.ts" l="513-528" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or comment | What the code does |
+|---|---|---|
+| Floor of the default buffer | Docs settings table, default for `buffer`: `"15%", at least 16k` <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="89" /> | For windows under 32,000 tokens the 16,000 floor does not apply and only 15% is used (`window >= 2 * RESERVE_MIN ? RESERVE_MIN : 0`) <Src {...OC} p="packages/core/src/session/compaction.ts" l="1220-1233" /> |
+
+The other items checked agree between docs and code, including `keep.tokens` defaulting to 15,000, the fallback when the tail after a held summary passes 40%, and the single overflow recovery. <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="160-166" /> <Src {...OC} p="services/site/src/docs/content/compaction.mdx" l="241-247" />
+
+## Open questions
+
+1. **Persistent memory loaded at start.** A search of `packages/core/src` for `memory.md`, `auto memory` and `MemoryTool` hits only the claude-agent provider plugin; the core runtime shows no memory feature.
+2. **Git status or branch in the prompt.** `instructions/builtins.ts` states only whether the directory is a git repo, with no branch or working-tree state.
+3. **Removal of duplicate file reads.** Nothing in `tool/plugin/read.ts` or `session/` deduplicates reads.
+4. **Pruning of old tool outputs in V2.** A search of `session/` for prune and pruning finds nothing; only the docs say V1 had it.
+5. **Custom instructions for manual compaction.** The endpoint payload has only `id` and `delivery`, and the mini TUI's `/compact` takes no argument.
+6. **Which rule file wins on conflict.** Neither the source nor the docs state a rule; only the concatenation order is visible, with project files from nearest to farthest after the global file.
+7. **The token size of the full system request.** It depends on the instruction sources; only the 1,093-byte built-in prompt is fixed, and the code was not run to measure it.

@@ -1,0 +1,307 @@
+---
+title: "oh-my-pi：上下文计数、压缩链与缓存"
+titleEn: "oh-my-pi: Context Counting, the Compaction Chain and Caching"
+dek: "oh-my-pi 用本地分词器为服务商用量兜底，默认阈值封顶 690,000 token，压缩由七种方法依次回退，结果必须落到阈值的 80% 以内。"
+summary: "依据 can1357/oh-my-pi 固定提交 b03a51c 的源码与仓库文档，说明 oh-my-pi 怎样计算上下文用量、何时触发压缩、七种压缩方法怎样回退，以及规则文件与提示缓存怎样安排。"
+summaryEn: "From the can1357/oh-my-pi source and in-repo docs at commit b03a51c: how oh-my-pi counts context, when it compacts, how its seven compaction methods fall back, and how rule files and prompt caching are arranged."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "can1357/oh-my-pi @ b03a51c"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigOhMyPiContext from '../../components/FigOhMyPiContext.astro';
+
+export const OMP = { repo: 'can1357/oh-my-pi', rev: 'b03a51ce36681edb96f6c5913f11e88fdffc965a' };
+export const PI = { repo: 'earendil-works/pi', rev: 'b7a6be86b39cc89e8b392f8327453f108f08a11b' };
+
+研究对象是 oh-my-pi 在固定提交 `b03a51c` 上的源码与仓库文档，范围是上下文的计数、压缩、规则文件与提示缓存。oh-my-pi 是 Pi 的深度扩展分支，沿用 Pi 的预留与尾段默认值，另加比例预留、690,000 token 上限与本地分词器计数。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="128-129" /> <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="206-213" /> 压缩不是单一的摘要调用，而是七种方法组成的回退链，从服务端原生压缩依次退到本地模型摘要。<Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="114-123" /> 每种方法的结果必须落到触发阈值的 80% 以内才算有效，否则转入下一种。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="215-226" /> 日期与工作目录移出了系统提示词，改为随首条用户消息发送，以免前缀缓存在午夜或换目录时失效。<Src {...OMP} p="packages/coding-agent/src/session/date-cwd-reminder.ts" l="1-15" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口取自随包模型目录；用量以服务商报告为主，压缩判断再取本地分词器估算的较大值 | 预留取窗口 15% 与 16,384 token 的较大者 | <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="361-367" /> |
+| 触发条件 | 手动、溢出、`length`、轮后、轮中与空闲六个入口；阈值前另有后台预摘要 | 默认阈值为窗口减预留，最高 690,000 token | <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="431-463" /> |
+| 压缩方式 | 先做不调用模型的裁剪，再按七种方法的顺序回退 | 结果须不高于阈值的 80%；阈值裁剪保护最新 40,000 token | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="114-123" /> |
+| 压缩后保留的内容 | 结构化摘要、代码生成的 `<files>` 文件树与最近原文尾段 | 尾段默认 20,000 token；摘要至多 16,384 token；文件树至多 20 个 | <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="1667-1692" /> |
+| 规则文件与预算 | 多种文件名按提供方优先级去重，每层目录留一份，统一放进末尾的 `<project-context>` 块 | 记忆默认关闭；开启后注入上限 5,000 token | <Src {...OMP} p="docs/context-files.md" l="100-126" /> |
+| 提示缓存 | Anthropic 头部 2 个断点、其余分给消息尾部；日期与目录改为提醒；空闲时预热缓存 | API key 默认 5 分钟，OAuth 默认 1 小时；预热收益至少 0.05 美元 | <Src {...OMP} p="packages/ai/src/providers/anthropic.ts" l="3548-3573" /> |
+
+## 窗口与计数：服务商用量为主，本地分词器兜底
+
+窗口大小来自随包生成的模型目录 `models.json`，目录由上游数据源构建。<Src {...OMP} p="packages/catalog/README.md" l="9-11" /> 对 OpenAI 兼容、Gemini、Codex、Cursor 与 Ollama 等端点，oh-my-pi 还会在运行时探测模型信息。<Src {...OMP} p="packages/catalog/README.md" l="24" /> 用户可以在 `models.yml` 中写 `contextWindow` 与 `maxContextWindow`，再用 `/extended-context on` 切换到较大的一个。<Src {...OMP} p="docs/models.md" l="117-125" /> 仓库文档写明，这一切换只改变本地预算。
+
+上下文用量优先取服务商报告的数字。`calculateContextTokens` 依次取 `contextTokens`、`totalTokens` 与四项计费分量之和。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="290-312" /> 编排 token（orchestration）是服务商侧编排消耗的 token，函数会把它们从总数中扣除。注释给出的理由是，这部分 token 计费，但不会回放进对话前缀。
+
+服务商的数字只用于显示与计费，压缩判断还要和本地估算比较。
+
+<CodeTr>
+
+```ts title="packages/agent/src/compaction/compaction.ts · compactionContextTokens · 401–418"
+/**
+ * Context tokens to feed the compaction decision, floored by a local estimate of
+ * the stored conversation.
+ *
+ * The provider-reported usage is normally ground truth, but a
+ * `before_provider_request` payload transform — a compression extension (e.g.
+ * Headroom), an obfuscator, or inline snapcompact — can shrink the request below
+ * the real stored conversation. The provider then reports deflated prompt
+ * tokens, so anchoring compaction purely on that usage lets the real history
+ * grow unbounded until it overflows and native compaction can no longer run.
+ * Flooring by the agent's own estimate of the stored conversation keeps the
+ * compaction trigger honest regardless of on-wire compression. (Display/cost
+ * accounting still uses the exact provider usage; only the compaction decision
+ * takes the floor.)
+ */
+export function compactionContextTokens(providerContextTokens: number, storedConversationEstimate: number): number {
+	return Math.max(Math.max(0, providerContextTokens), Math.max(0, storedConversationEstimate));
+}
+```
+
+<div slot="tr">
+
+```ts title="packages/agent/src/compaction/compaction.ts · compactionContextTokens · 401–418"
+/**
+ * 供压缩判断使用的上下文 token 数，以本地对已存对话的估算作为下限。
+ *
+ * 服务商报告的用量通常是准确值，但 `before_provider_request`
+ * 载荷变换（压缩扩展如 Headroom、混淆器或内联 snapcompact）
+ * 可能把请求缩得比真实存储的对话小。服务商随之报告偏小的提示 token，
+ * 若压缩只以该用量为准，真实历史会无限增长，
+ * 直到溢出、原生压缩也无法运行。
+ * 以 Agent 自己对已存对话的估算为下限，
+ * 无论线上怎样压缩，压缩触发都保持准确。
+ * （显示与计费仍用服务商的精确用量；只有压缩判断取这个下限。）
+ */
+export function compactionContextTokens(providerContextTokens: number, storedConversationEstimate: number): number {
+	return Math.max(Math.max(0, providerContextTokens), Math.max(0, storedConversationEstimate));
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码对两个数取较大值：服务商报告的用量，以及本地对已存对话的估算。注释说明了这样做的原因：扩展可以在发送前压缩请求，服务商因此只看到较小的载荷。假设扩展把 300,000 token 的历史压到 120,000 token 发送，压缩判断仍按 300,000 计算。若只看服务商用量，真实历史会持续增长，直到原生压缩也无法运行。
+
+本地估算使用真实的分词器（tokenizer），不按字符数除以 4 计算。`tokenizer.ts` 为 Claude、Qwen、DeepSeek、Kimi K2、GLM5、Llama4、Gemma 等系列各映射一个原生编码。<Src {...OMP} p="packages/agent/src/tokenizer.ts" l="33-50" /> 目录中未标明系列的模型使用 o200k_base。原生模块不识别某种编码时，`strict` 与 `upperbound` 模式按原始字节数计，`approximate` 模式按字节数除以 4 计。<Src {...OMP} p="packages/agent/src/tokenizer.ts" l="168-177" /> 与之不同，Pi 在其固定提交上按字符数除以 4 估算。<Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="276-311" />
+
+输出预留（reserve）是窗口中留给模型输出、不计入提示的部分。有效预留取窗口的 15% 与 `reserveTokens` 中的较大者，后者默认 16,384 token。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="361-367" /> 以 200,000 token 的窗口为例，15% 是 30,000，大于 16,384，所以预留是 30,000。窗口小到默认预留不可行时，`resolveBudgetReserveTokens` 改用 15% 的比例预留。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="369-391" />
+
+## 触发条件：六个入口，默认阈值封顶 690K
+
+默认阈值是窗口减去预留。用户既未设置百分比、也未设置固定值时，这个阈值再以 690,000 token 封顶。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="431-463" /> 上限与回收带是相邻的两个常量。
+
+<CodeTr>
+
+```ts title="packages/agent/src/compaction/compaction.ts · 阈值上限与回收带常量 · 206–226"
+/**
+ * Ceiling on the default compaction trigger (`thresholdPercent`/`thresholdTokens`
+ * unset). Every request re-reads the whole context from the prompt cache, so the
+ * cost of a long cycle grows with absolute size, not with the window's share:
+ * 1M-class windows (past ~812K, where 85% would land above this) compact here.
+ * A configured percentage, fixed trigger, or model base is not capped.
+ */
+export const DEFAULT_THRESHOLD_CEILING_TOKENS = 690_000;
+
+/**
+ * Hysteresis band under the compaction trigger. Maintenance counts as having
+ * resolved threshold pressure only when residual context lands at or below
+ * `COMPACTION_RECOVERY_BAND × threshold`. Re-checking against the raw threshold
+ * lets a pass keep reclaiming a trickle of the previous turn's output and land
+ * just under the line every turn, sustaining the auto-continue dead loop
+ * reported in #2275; the same band stops the context-full / snapcompact tail
+ * from re-firing on a history whose single most-recent kept turn already
+ * exceeds the threshold. {@link prepareCompaction} sizes the kept tail to land
+ * inside it.
+ */
+export const COMPACTION_RECOVERY_BAND = 0.8;
+```
+
+<div slot="tr">
+
+```ts title="packages/agent/src/compaction/compaction.ts · 阈值上限与回收带常量 · 206–226"
+/**
+ * 默认压缩触发点（未设置 `thresholdPercent`/`thresholdTokens`）的上限。
+ * 每次请求都要从提示缓存重读整个上下文，因此一个长周期的成本
+ * 随绝对大小增长，而不是随占窗口的比例增长：
+ * 1M 级窗口（超过约 812K，85% 会落在此值之上）在这里压缩。
+ * 配置的百分比、固定触发点或模型基准不受此上限约束。
+ */
+export const DEFAULT_THRESHOLD_CEILING_TOKENS = 690_000;
+
+/**
+ * 压缩触发点之下的迟滞带。只有剩余上下文落在
+ * `COMPACTION_RECOVERY_BAND × threshold` 及以下时，维护才算解除了阈值压力。
+ * 若按原始阈值复查，一次维护可以每轮只回收上一轮的少量输出、
+ * 刚好落在线下，从而维持 #2275 报告的自动继续死循环；
+ * 同一条带也阻止 context-full / snapcompact 在
+ * 最近一轮保留内容本身就超过阈值的历史上反复触发。
+ * {@link prepareCompaction} 按此确定保留尾段的大小。
+ */
+export const COMPACTION_RECOVERY_BAND = 0.8;
+```
+
+</div>
+</CodeTr>
+
+这段代码的第一个常量说明，上限按绝对 token 数而不是窗口比例设定，理由是每次请求都要重读整个上下文。以 1,048,576 token 的窗口为例，窗口减去 15% 预留约为 891,290，因此阈值取 690,000。200,000 token 的窗口不受影响，阈值是 170,000，即 85%。第二个常量是回收带，用来判断一次压缩是否真正腾出了空间。
+
+阈值可以配置。`compaction.thresholdPercent` 取 1 到 99，`compaction.thresholdTokens` 是固定值，两者默认都是 -1，即未设置。<Src {...OMP} p="packages/coding-agent/src/session/context-settings.ts" l="160-200" /> 固定值优先于百分比，按模型的阈值写在 `compaction.modelThresholds` 中。<Src {...OMP} p="docs/compaction.md" l="555-556" /> 用户显式设置的百分比或固定值不受 690,000 的上限约束。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="455-463" />
+
+仓库文档列出六个入口：手动 `/compact`、溢出恢复、`stopReason: "length"` 恢复、轮后阈值检查、轮中阈值检查与空闲计时。<Src {...OMP} p="docs/compaction.md" l="72-79" /> 轮中检查在下一次请求之前执行。子 Agent 强制开启轮中检查，因为子 Agent 的整个任务只有一轮，轮后检查要等任务结束才会触发。<Src {...OMP} p="docs/compaction.md" l="78" />
+
+溢出判定看三类证据：错误标记、用量超过窗口，以及约 27 条服务商错误文本的正则。<Src {...OMP} p="packages/ai/src/error/flags.ts" l="100-127" /> 状态码 429 会否决文本匹配，以免把限流误判为溢出。<Src {...OMP} p="packages/ai/src/error/flags.ts" l="1299-1311" /> 仓库文档写明，溢出后先删除报错消息，再尝试切换到配置的更大模型，该功能默认关闭。<Src {...OMP} p="docs/compaction.md" l="130-135" /> 切换不可用时，方法链带 `willRetry: true` 运行，其中跳过 handoff，因为它的请求会复用已经溢出的输入。HTTP 413 不自动按溢出处理：本地估算仍有至少 10% 余量时，只显示载荷警告。<Src {...OMP} p="docs/compaction.md" l="163" />
+
+预摘要（speculative compaction）是在用量接近阈值时提前在后台生成摘要。区间为 `[阈值 − lead, 阈值)`，lead 取阈值的 12.5%，并限定在 8,192 到 32,000 token 之间。<Src {...OMP} p="docs/compaction.md" l="543" /> 以 690,000 的阈值为例，12.5% 是 86,250，取上限 32,000，所以预摘要从 658,000 开始。用量真正越过阈值时，备好的结果立即提交，摘要耗时因此不阻塞对话。
+
+手动压缩接受模式与重点说明。`/compact [mode] [focus]` 可以带自由文本，`/handoff [focus]` 等同于 `/compact handoff`。<Src {...OMP} p="packages/coding-agent/src/slash-commands/builtin-lifecycle.ts" l="492-542" /> `/shake` 可以选 `elide`、`images` 或 `thinking`，`/context` 用来查看各部分的用量。<Src {...OMP} p="packages/coding-agent/src/slash-commands/builtin-session.ts" l="718-722" />
+
+## 压缩方式：七种方法依次回退，以 80% 为准
+
+压缩分两层：不调用模型的裁剪先行，方法链随后。被取代的读取（superseded read）是同一文件、同一选择范围的较早 `read` 结果。有了更新的读取后，旧结果被替换为 `[Superseded by a newer read of this file]`。<Src {...OMP} p="packages/agent/src/compaction/pruning.ts" l="117-121" /> <Src {...OMP} p="packages/agent/src/compaction/pruning.ts" l="679-687" /> 这类裁剪只在候选结果之后的内容很少、或服务商缓存已经变冷时执行，注释称其为「prompt-cache-aware」。<Src {...OMP} p="packages/agent/src/compaction/pruning.ts" l="442-456" /> 零匹配的搜索、只等到空窗口的 `wait` 则被换成 `[Uneventful result elided]`。<Src {...OMP} p="docs/compaction.md" l="266-272" />
+
+阈值裁剪处理更旧的大块工具输出。它保护最新 40,000 token 的工具输出，节省不足 20,000 token 时不执行，`skill` 结果不裁剪。<Src {...OMP} p="packages/agent/src/compaction/pruning.ts" l="77-82" /> 仓库文档还写明，小于 50 token 的结果不裁剪，被裁剪的结果换成 `[Output truncated - N tokens]`。<Src {...OMP} p="docs/compaction.md" l="251-260" /> 在更早的存储环节，超过 `tools.artifactSpillThreshold`（50 KB）的工具输出存为 artifact，历史中只留尾部。<Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="150-158" />
+
+裁剪不够时进入方法链。默认顺序写在注册表中。
+
+<CodeTr>
+
+```ts title="packages/coding-agent/src/session/compaction/registry.ts · 默认方法顺序 · 114–126"
+/** Default threshold/overflow fallback order: server-native first, then local/fast methods, portable summary last. */
+export const DEFAULT_COMPACTION_METHOD_ORDER: CompactionMethod[] = [
+	"remote",
+	"snapcompact",
+	"handoff",
+	"spotlight",
+	"shake",
+	"smolscan",
+	"soft",
+];
+
+/** Default idle-compaction order: prefix-free methods run on cold resumption rather than on an idle timer. */
+export const DEFAULT_IDLE_COMPACTION_METHOD_ORDER: CompactionMethod[] = ["spotlight", "shake"];
+```
+
+<div slot="tr">
+
+```ts title="packages/coding-agent/src/session/compaction/registry.ts · 默认方法顺序 · 114–126"
+/** 阈值与溢出时的默认回退顺序：服务端原生优先，其次是本地或快速方法，可移植的摘要最后。 */
+export const DEFAULT_COMPACTION_METHOD_ORDER: CompactionMethod[] = [
+	"remote",
+	"snapcompact",
+	"handoff",
+	"spotlight",
+	"shake",
+	"smolscan",
+	"soft",
+];
+
+/** 默认的空闲压缩顺序：不依赖前缀的方法在冷启动恢复时运行，而不是按空闲计时器运行。 */
+export const DEFAULT_IDLE_COMPACTION_METHOD_ORDER: CompactionMethod[] = ["spotlight", "shake"];
+```
+
+</div>
+</CodeTr>
+
+这段代码给出两条链。阈值与溢出走七种方法，空闲压缩只走 `spotlight` 与 `shake` 两种。注释概括了排序原则：服务端原生压缩在前，本地或快速方法居中，可移植的摘要放在最后。不可用或失败的方法直接让给下一种。
+
+<FigOhMyPiContext />
+
+图中方框按默认顺序排列，金色框是每种方法都要通过的提交检验。各方法的做法如下表，`requiresWarmPrefix` 是注册表中「需要热缓存前缀」的标记。
+
+| 方法 | 做法 | `requiresWarmPrefix` | 出处 |
+|---|---|---|---|
+| `remote` | 服务端原生压缩：OpenAI Responses 压缩或 Anthropic 压缩 beta | 是 | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="24-35" /> |
+| `snapcompact` | 把历史印到位图帧上，由支持图片的当前模型读回，不调用摘要模型 | 否 | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="36-46" /> |
+| `handoff` | 生成交接文档，以它作为压缩摘要继续 | 是 | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="47-57" /> |
+| `spotlight` | 按后续问题给上下文排序，逐步裁剪到预算内 | 否 | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="58-68" /> |
+| `shake` | 就地删减可恢复的大块内容，不调用模型 | 否 | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="69-80" /> |
+| `smolscan` | 由 `@smol` 角色模型扫描轮次，原样标出关键轮次 | 否 | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="81-90" /> |
+| `soft` | 用压缩模型在本地写摘要，不用服务端压缩 | 是 | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="91-100" /> |
+
+`remote` 成功时不写本地摘要。仓库文档写明，它先试 OpenAI 的流式压缩，再试 `/responses/compact`，Anthropic 路线使用 `compact-2026-09-04` beta。<Src {...OMP} p="docs/compaction.md" l="346-359" /> `snapcompact` 需要当前模型支持图片输入，否则自动维护跳过它；默认至多 80 帧。<Src {...OMP} p="docs/compaction.md" l="233-237" /> `shake` 把大块工具结果和围栏代码块换成可恢复的 `local://N.log` 引用，并丢弃较旧的推理内容。<Src {...OMP} p="docs/compaction.md" l="217-223" />
+
+`soft` 的摘要模型按候选顺序选择。依次是按模型配置的压缩模型、当前模型、各角色模型，最后是可用模型中窗口最大的一个。<Src {...OMP} p="packages/coding-agent/src/session/session-maintenance.ts" l="4545-4597" /> 历史超过摘要模型的输入预算时，按窗口分段折叠，前一段的摘要带入下一段。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="1011-1054" /> 某段遇到溢出错误时，按实际发送量减半重试；下限是 16,384 与窗口 1/8 中的较小者，且不低于 1,024。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="926-932" /> 其他错误直接抛出。
+
+回收带（recovery band / `COMPACTION_RECOVERY_BAND`）是阈值下方 80% 处的一条线。自动维护只有在压缩后的上下文落到这条线以下时，才算解除了阈值压力。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="215-226" /> 以 170,000 的阈值为例，压缩后须不高于 136,000 token。注释说明，若只按原始阈值复查，一次维护可能每轮只回收一点，刚好落在线下，形成 [#2275](https://github.com/can1357/oh-my-pi/issues/2275) 的自动继续死循环。仓库文档写明，不缩小上下文的候选转给下一种方法；没有一种奏效时，不提交压缩，并阻止自动继续。<Src {...OMP} p="docs/compaction.md" l="528-532" />
+
+## 压缩后保留的内容：摘要、文件树与 20K 尾段
+
+摘要提示词要求结构化的交接内容。系统提示词把历史当作不可信的数据。<Src {...OMP} p="packages/agent/src/compaction/prompts/summarization-system.md" l="1-5" /> 用户提示词以「You MUST summarize the conversation above into a structured handoff summary」开头。<Src {...OMP} p="packages/agent/src/compaction/prompts/compaction-summary.md" l="1" /> 必须保留的六节是 Goal、Constraints、Progress、Key Decisions、Next Steps 与 Critical Context。<Src {...OMP} p="packages/agent/src/compaction/prompts/compaction-summary.md" l="3-38" /> 其中 Progress 再分 Done、In Progress 与 Blocked。文件路径、函数名、错误信息、分支与未提交状态须原样保留。
+
+摘要长度有绝对上限。默认输出预算是预留的 80% 与 16,384 token 中的较小者。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="228-251" /> 注释给出理由：1M 窗口的预留可以容许约 120,000 token 的摘要，到这个长度模型是在抄写而不是压缩。以 1,048,576 token 的窗口为例，预留的 80% 约为 125,829，因此预算取 16,384。
+
+触及的文件由代码记录，不靠模型回忆。仓库文档写明，摘要后附一棵 `<files>` 目录树，按工具调用标出 `(Read)`、`(Write)` 或 `(RW)`，至多列 20 个文件。<Src {...OMP} p="docs/compaction.md" l="381-393" /> 摘要回到上下文时是一条用户消息，内容包在 `<summary>` 中，并要求「MUST build on prior work」。<Src {...OMP} p="packages/agent/src/compaction/prompts/compaction-summary-context.md" l="1-6" />
+
+最近的原文作为尾段保留，默认 `keepRecentTokens` 为 20,000 token。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="255-262" /> 尾段在两种情况下缩小。其一，尾段加摘要必须落在回收带内，尾段预算取回收带减去预留下限。其二，服务商用量高于本地估算时，尾段按两者之比缩小。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="1667-1692" /> 例如服务商报告的数字是估算的 1.25 倍，20,000 就缩为 16,000。切分点可以落在用户或助手消息上，但不落在工具结果上。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="554-571" />
+
+切分点落在一轮中间时，被切开的前半轮另做一份摘要。仓库文档写明，它以「Turn Context (split turn)」为题并入主摘要。<Src {...OMP} p="docs/compaction.md" l="308-323" /> 再次压缩时改用更新提示词，旧摘要放在 `<previous-summary>` 中。<Src {...OMP} p="packages/agent/src/compaction/prompts/compaction-update-summary.md" l="1-13" /> 提示词要求保留旧摘要的全部信息，并把已完成的事项从 In Progress 移到 Done。`snapcompact` 不写文字摘要，用户写下的提示在 64,000 token 预算内以文本保留。<Src {...OMP} p="docs/compaction.md" l="554" />
+
+会话文件只追加、不删除。会话是一棵追加写入的 JSONL 树，压缩只追加一条带 `firstKeptEntryId` 的 `CompactionEntry`。<Src {...OMP} p="docs/compaction.md" l="29-52" /> 恢复会话时，`buildSessionContext` 先放模型能读取的最新压缩，再放 `firstKeptEntryId` 起的保留条目，最后放其后的条目。<Src {...OMP} p="packages/coding-agent/src/session/session-context.ts" l="812-860" /> `/clear` 也不删除历史，只追加一个 `reset_boundary`，重建的上下文从它之后开始。<Src {...OMP} p="docs/session-operations-export-share-fork-resume.md" l="257-272" />
+
+## 规则文件与预算：按优先级去重，全部放进末尾块
+
+系统提示词是一个有序的块数组。与工作目录无关的块在前，块 0 是默认模板；所有随工作目录变化的内容放进末尾一个以 `<project-context>` 开头的块。<Src {...OMP} p="docs/system-prompt-customization.md" l="16-18" /> 默认模板 `system-prompt.md` 有 258 行、17,591 字节。<Src {...OMP} p="packages/coding-agent/src/prompts/system/system-prompt.md" l="1-258" /> <Infer />按字节折算，渲染工具说明之前约为 4,000 到 5,000 token。
+
+末尾块的内容由 `project-prompt.md` 规定。它依次包含 `<workstation>` 环境信息、`<repo-rules>` 规则文件全文、`<dir-context>` 指引、`<workspace-tree>` 与 `<workspace-roots>`。<Src {...OMP} p="packages/coding-agent/src/prompts/system/project-prompt.md" l="1-68" /> 环境信息只有操作系统与 CPU 架构两项。<Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="242-248" /> 目录树深度不超过 3 层，按修改时间由新到旧排列。
+
+规则文件有多种来源。原生的 `.omp/AGENTS.md`、仅限当前目录的 `.claude/CLAUDE.md`、`.agent(s)/AGENTS.md`、独立的 `AGENTS.md` 与 `CLAUDE.md` 都会读取。<Src {...OMP} p="docs/context-files.md" l="57-66" /> `contextFiles.extra` 可以追加 `AGENTS.local.md` 等文件名，但 `~/.claude` 与 `~/.codex` 这类其他工具的主目录不读。独立的 `AGENTS.md` 与 `CLAUDE.md` 从当前目录向上找到仓库根目录。<Src {...OMP} p="docs/context-files.md" l="31" />
+
+冲突按层级与优先级处理。仓库文档写明，用户级文件全局只留一份；项目文件每层目录只留一份。<Src {...OMP} p="docs/context-files.md" l="100-126" /> 同一层有多份时，优先级高的提供方胜出：`native` 为 100，`claude` 为 80，`agents` 为 70，`agents-md` 与 `claude-md` 为 10。不同层的文件都保留，顺序是用户级、远处祖先、近处目录，离当前目录最近的文件排在最后。
+
+当前目录以下的规则文件不自动加载。开启 `includeWorkspaceTree` 时，它们的路径列在 `<dir-context>` 中，并要求模型在修改那些目录前先读取。<Src {...OMP} p="docs/context-files.md" l="165" /> <Src {...OMP} p="packages/coding-agent/src/prompts/system/project-prompt.md" l="20-27" /> 规则文件中的 `@path` 引用就地展开，至多 5 层，循环引用跳过。<Src {...OMP} p="docs/context-files.md" l="171-189" /> `RULES.md` 是常驻规则，每次请求都带上。<Src {...OMP} p="docs/context-files.md" l="204-213" />
+
+工具与 Skill 也受预算约束。只有 13 个基本工具作为顶层函数出现，例如 `read`、`edit`、`bash` 与 `task`。<Src {...OMP} p="packages/coding-agent/src/tools/essential-tools.ts" l="7-21" /> 其余工具在 `tools.commands` 开启时变成 `bash` 中的命令，该开关默认开启。<Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="1439-1442" /> Skill 在 `<skills>` 中只列名称与描述，正文要用 `read skill://<name>` 读取。<Src {...OMP} p="packages/coding-agent/src/prompts/system/system-prompt.md" l="42-49" />
+
+记忆默认关闭。仓库文档写明，选用 `local` 后端时，项目的汇总与经验以「Memory Guidance」块注入系统提示词。<Src {...OMP} p="docs/memory.md" l="3-11" /> <Src {...OMP} p="docs/memory.md" l="24" /> 两者共用 `memories.summaryInjectionTokenLimit`，默认 5,000 token。<Src {...OMP} p="docs/memory.md" l="134" /> 子 Agent 的输入另有规定：所有 `AGENTS.md` 都不带，`RULES.md` 与 `CLAUDE.md` 保留。<Src {...OMP} p="docs/system-prompt-customization.md" l="88-94" />
+
+## 提示缓存：断点分头尾，日期移出系统提示词
+
+Anthropic 每次请求至多 4 个缓存断点，oh-my-pi 先在头部放两个。一个放在最后一个非延后加载的工具上，一个放在 `<project-context>` 或 `<memories>` 之前的最后一个系统块上。<Src {...OMP} p="packages/ai/src/providers/anthropic.ts" l="3548-3573" /> 剩下的断点分给消息尾部：最新消息、每第 15 个对话轮、某个按调用标记之前的最新消息，以及倒数第二条消息。<Src {...OMP} p="packages/ai/src/providers/anthropic.ts" l="3476-3546" />
+
+缓存时长按凭证类型区分。使用 API key 时默认 5 分钟；使用 OAuth 时，在模型支持的情况下默认 1 小时。<Src {...OMP} p="packages/ai/src/providers/anthropic.ts" l="446-458" /> 注释说明，后者与 Claude Code 的默认值一致。OpenAI Responses 请求则带 `prompt_cache_key`。<Src {...OMP} p="packages/ai/src/providers/openai-responses.ts" l="1789" />
+
+日期与工作目录不在系统提示词中。它们以 `<system-reminder>` 随每次请求的首条用户消息发送，内容为「Today: …; current working directory: …」。<Src {...OMP} p="packages/coding-agent/src/prompts/system/date-cwd-reminder.md" l="1-3" /> 注释说明，这一行原来在系统提示词末尾，换目录或跨日都会让开放权重模型的整组工具定义失去缓存（[#7404](https://github.com/can1357/oh-my-pi/issues/7404)）。<Src {...OMP} p="packages/coding-agent/src/session/date-cwd-reminder.ts" l="1-15" /> 每次放置都记入会话，恢复时按原来的提醒重发。计算工具签名时也有意不含日期，跨午夜的会话因此不重建系统提示词。<Src {...OMP} p="packages/coding-agent/src/session/session-tools.ts" l="3234-3238" />
+
+随工作目录变化的内容集中在末尾块，也是为了缓存。仓库文档写明，同一 Agent 在不同目录下的会话可以共享静态提示词，例如每个任务一个 git worktree。<Src {...OMP} p="docs/context-files.md" l="147" />
+
+缓存预热（cache warming）是在缓存条目过期前重发请求，使其续期。`providers.cacheWarming` 默认为 `idle`，只在避免一次未命中的收益比预热成本至少高 0.05 美元时执行。<Src {...OMP} p="docs/settings.md" l="1211" /> 空闲期的预热持续到最后一次真实请求后 30 分钟。空闲压缩也对齐缓存：对 1 小时的缓存条目，计时器在预热点前 5 秒触发，使摘要请求仍能读到缓存前缀。<Src {...OMP} p="docs/compaction.md" l="156" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **压缩判断不受线上压缩影响。** 判断取服务商用量与本地估算的较大值，扩展在发送前压缩请求也不会推迟压缩。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="401-418" />
+- **大窗口有绝对上限。** 阈值封顶 690,000 token，摘要封顶 16,384 token。因此长周期成本与摘要长度都不随窗口线性增长。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="206-251" />
+- **回收带阻止空转。** 结果须落到阈值的 80% 以下，每轮只回收一点的维护不会被当作成功（[#2275](https://github.com/can1357/oh-my-pi/issues/2275)）。<Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="215-226" />
+- **计数使用真实分词器。** 各模型系列有对应的原生编码，中文等非 ASCII 文本不受字符数除以 4 的低估影响。<Src {...OMP} p="packages/agent/src/tokenizer.ts" l="33-50" />
+- **缓存前缀保持稳定。** 日期与目录改为提醒，目录相关内容集中在末尾块，旧读取的裁剪只在缓存不受损时执行。<Src {...OMP} p="packages/coding-agent/src/session/date-cwd-reminder.ts" l="1-15" /> <Src {...OMP} p="packages/agent/src/compaction/pruning.ts" l="442-456" />
+
+### 代价与风险
+
+- **行为路径多，排查困难。** 六个入口、七种方法与两条默认链组合在一起，一次压缩由哪种方法完成取决于模型能力、凭证和缓存状态。<Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="114-126" />
+- **许多规则只见于文档。** 规则文件去重、预摘要与空闲计时等细节，主要由 `docs/` 中的文字说明；`docs/compaction.md` 列出的默认方法链已与注册表不一致。
+- **交接请求未命中缓存。** handoff 的压缩请求没有用上主循环刚写入的缓存（[#20738](https://github.com/can1357/oh-my-pi/issues/20738)），调研时为打开状态。
+- **回退策略有缺陷。** 自动 shake 失败后会退到错误的压缩策略（[#19603](https://github.com/can1357/oh-my-pi/issues/19603)），调研时为打开状态。
+- **折叠说明会被模仿。** Spotlight 或 shake 把折叠说明写成助手文本，冷启动恢复后模型会模仿它们、停止调用工具。该问题见 [#22412](https://github.com/can1357/oh-my-pi/issues/22412)，调研时为打开状态。
+- **部分救援有损。** 没有方法能腾出空间时，维护可能丢弃附带的图片，仓库文档称这一步「destructive」。<Src {...OMP} p="docs/compaction.md" l="241" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或注释原文 | 代码实际 |
+|---|---|---|
+| 默认方法链 | `docs/compaction.md`：「`compaction.methodOrder` = `["remote", "snapcompact", "handoff", "shake", "soft"]`」<Src {...OMP} p="docs/compaction.md" l="542" /> | `DEFAULT_COMPACTION_METHOD_ORDER` 有七项，另含 `spotlight` 与 `smolscan` <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="114-123" /> |
+
+## 未解决的问题
+
+1. **默认系统提示词渲染后的 token 数。** 只测量了模板 `system-prompt.md` 的大小（17,591 字节）；代码未运行，工具说明渲染后的实际长度未知。
+2. **启动提示词是否带 git 状态。** `system-prompt.ts` 与 `project-prompt.md` 中只见操作系统、CPU 架构与 `<active-repo-context>` 提示，未见分支或工作区状态。<Src {...OMP} p="packages/coding-agent/src/prompts/system/active-repo-context.md" l="1-6" />
+3. **`read` 结果在存储时是否另有上限。** 只核对了 `tools/settings.ts` 中 50 KB 的通用溢出阈值，未检查 `read` 工具自身是否另设上限。

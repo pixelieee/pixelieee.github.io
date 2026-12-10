@@ -1,0 +1,225 @@
+---
+title: "Kimi Code: Context Counting, Compaction and Recovery"
+dek: "Kimi Code compacts at 85% of the window or when fewer than 50,000 tokens remain, keeps only the user's own words and a summary, and appends the location of its event log so the model can look things up."
+summary: "From the MoonshotAI/kimi-code source at commit b6e86fb: how Kimi Code counts context, when it compacts, what survives compaction, and how it handles rule files and the prompt cache."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "MoonshotAI/kimi-code @ b6e86fb"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigKimiCodeContext from '../../components/FigKimiCodeContext.astro';
+
+export const K = { repo: 'MoonshotAI/kimi-code', rev: 'b6e86fb582632926146e85138f12e37cb3cfacba' };
+
+The subject is the Kimi Code source at pinned commit `b6e86fb`, and the scope is context counting, compaction, rule files and the prompt cache. The window size comes only from user configuration, and after an overflow error it is lowered to 85% of that request's estimated size. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="254-263" /> Automatic compaction starts when usage reaches 85% of the window or fewer than 50,000 tokens remain. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="18-28" /> After compaction the history holds only the user's own messages and one summary; assistant messages, tool calls and tool results are all removed. <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="176-215" /> The summary ends with the path and line ranges of the `wire.jsonl` event log, so the model can look up the original output from before compaction. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/context-recovery-footer.md" l="1-10" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Window from `config.toml`; the latest API usage is the anchor, later messages are estimated locally, and the larger of that and a pure estimate wins | 1 token per 4 ASCII characters, 1 token per other character; 2,000 tokens per media part | <Src {...K} p="packages/agent-core-v2/src/features/tokenCounting/session/tokens.ts" l="10-29" /> |
+| Trigger | Checked before every step; an overflow error triggers compaction and then a retry of the step | 85% of the window or under 50,000 tokens left; error after 3 consecutive overflow compactions | <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="116-135" /> |
+| Compaction method | The session model writes a handoff summary from the full history plus one instruction; model-free cutting happens only when tool results are stored | Output cap defaults to the smaller of the window and 128K; at most 5 requests; on overflow keep the newest 70%, 50%, 35% | <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="77-83" /> |
+| What survives compaction | Only real user messages, followed by the summary, the TODO list, the recovery footer and a continue reminder | User messages capped at 20,000 tokens, about 2,000 of them from the start | <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="10-11" /> |
+| Rule files and budget | Every `AGENTS.md` from the git root to the cwd is concatenated; subdirectory files are announced by path in a reminder | Over 32 KB in total only warns; organization rules are capped at 64 KB | <Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="202-210" /> |
+| Prompt caching | Three Anthropic breakpoints; the session ID as OpenAI `prompt_cache_key`; mid-session changes are always appended as reminders | Breakpoints on the system block, the last tool and the last message | <Src {...K} p="packages/core/src/llm/builtin/protocol/anthropic/lower.ts" l="213-241" /> |
+
+## Window and counting: the window comes from config and shrinks after overflow
+
+Kimi Code has no built-in table of model windows. Every model in `config.toml` must set `max_context_size`, or loading the configuration fails. <Src {...K} p="packages/agent-core-v2/src/features/providerCatalog/catalog/providerCatalogService.ts" l="584-589" /> `max_input_size` and `max_output_size` are optional. <Src {...K} p="docs/en/configuration/config-files.md" l="161-163" /> The compaction check uses `maxInputSize ?? maxContextSize`, so a declared input limit takes precedence. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="74-89" />
+
+The observed maximum (`observedMaxContextTokensByModel`) is a window size Kimi Code learns from overflow errors. When a request is judged to have overflowed, Kimi Code records 85% of that request's estimated size against the model alias. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="330-341" /> From then on the effective window is the smaller of the configured and observed values. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="254-263" /> For example, if the config says 262,144 tokens and a request estimated at 240,000 tokens is rejected, the effective window drops to 204,000 tokens. A new observation is stored only when it is below the current effective window.
+
+Counting is hybrid. Kimi Code anchors on the latest assistant message that carries API usage and estimates the messages after it locally. <Src {...K} p="packages/agent-core-v2/src/features/tokenCounting/session/tokenCountingAgentModel.ts" l="89-102" /> The compaction check also computes a pure estimate over the system prompt, the non-deferred tool definitions and all messages. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="298-304" /> It takes the larger of the two, so an overcount on either side makes compaction happen earlier. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="282-296" /> The local estimate comes from the functions below.
+
+```ts title="packages/agent-core-v2/src/features/tokenCounting/session/tokens.ts · countTokenChars and helpers · 10–29"
+export function countTokenChars(text: string): TokenCharCounts {
+  let ascii = 0;
+  let nonAscii = 0;
+  for (const char of text) {
+    if (char.codePointAt(0)! <= 127) {
+      ascii++;
+    } else {
+      nonAscii++;
+    }
+  }
+  return { ascii, nonAscii };
+}
+
+export function tokensForCharCounts(counts: TokenCharCounts): number {
+  return Math.ceil(counts.ascii / 4) + counts.nonAscii;
+}
+
+export function estimateTokens(text: string): number {
+  return tokensForCharCounts(countTokenChars(text));
+}
+```
+
+This code splits characters by code point: every 4 ASCII characters count as 1 token, and every other character counts as 1 token. So 1,000 Chinese characters are estimated at 1,000 tokens, while 1,000 English characters come to only 250. Each image, audio or video part counts as a flat 2,000 tokens, whatever its size. <Src {...K} p="packages/agent-core-v2/src/features/tokenCounting/session/tokens.ts" l="75-86" /> <Infer lang="en" />Compared with dividing every character count by 4, this estimate is less likely to undercount Chinese text.
+
+A separate switch controls the number shown to the user. `token_counting.strategy` can be `measured+estimated` (the default), `measured` or `estimated`, and affects only the display. <Src {...K} p="packages/agent-core-v2/src/features/tokenCounting/agent/configSection.ts" l="14-16" /> The docs state that automatic compaction, budgets and overflow backoff always use both measured and estimated sources. <Src {...K} p="docs/en/configuration/config-files.md" l="334-340" />
+
+## Trigger: 85% of the window or under 50K left
+
+Either of two conditions starts automatic compaction. The defaults set the trigger ratio `triggerRatio` to 0.85 and the reserved space `reservedContextSize` to 50,000 tokens. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="18-28" /> Both conditions are checked in the same place.
+
+```ts title="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts · DefaultCompactionStrategy · 116–135"
+  shouldCompact(usedSize: number): boolean {
+    if (this.maxSize <= 0) return false;
+    return (
+      usedSize >= this.maxSize * this.config.triggerRatio ||
+      this.shouldUseReservedContext(usedSize)
+    );
+  }
+
+  shouldBlock(usedSize: number): boolean {
+    if (this.maxSize <= 0) return false;
+    return (
+      usedSize >= this.maxSize * this.config.blockRatio ||
+      this.shouldUseReservedContext(usedSize)
+    );
+  }
+
+  private shouldUseReservedContext(usedSize: number): boolean {
+    const reservedSize = this.config.reservedContextSize;
+    return reservedSize > 0 && reservedSize < this.maxSize && usedSize + reservedSize >= this.maxSize;
+  }
+```
+
+This code joins the ratio line and the reserve line with "or", so whichever comes first fires. With a 262,144-token window, the 85% line is 222,822 tokens and the reserve line is 212,144 tokens, so the reserve line comes first. With a 1,000,000-token window, the 85% line is 850,000 tokens and the reserve line is 950,000 tokens, so the ratio line comes first. When the window is not above 0, both functions return `false` and nothing is compacted automatically.
+
+Both thresholds can be changed in `[loop_control]`. `compaction_trigger_ratio` accepts 0.5 to 0.99, and `reserved_context_size` sets the reserve. <Src {...K} p="packages/agent-core-v2/src/agent/loop/loopControlConfig.ts" l="5-12" /> The block ratio `blockRatio` is the larger of the trigger ratio and 0.85. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="91-101" /> When the two ratios differ, a second check runs after each step; so the after-step check is on only when the trigger ratio is set below 0.85. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="62-64" />
+
+The regular check runs before every model step, and a compaction in progress makes that step wait. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="517-521" /> If a compaction did not lower the count, it is not triggered again for that reason within the same turn. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="530-541" /> Manual compaction is `/compact [<instruction>]`; typed during a turn it is queued, and it is skipped if an automatic compaction ran in the meantime. <Src {...K} p="docs/en/reference/slash-commands.md" l="38" /> The extra text is appended to the compaction instruction under the heading "Optional user instruction". <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compactionInstruction.ts" l="9-15" />
+
+Overflow recovery is done by a loop error handler. It catches `context_overflow` errors; an HTTP 413 counts only when the estimate is at least 50% of the effective window. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="306-328" /> The handler records the observed maximum, starts an automatic compaction, waits for it, and retries the failed step. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="488-497" /> After 3 consecutive overflow compactions without success, it throws `CONTEXT_OVERFLOW` and ends the turn. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="499-509" />
+
+`strategy.ts` also defines `computeCompactCount` and `reduceCompactOnOverflow`, which pick a split point from "the last 4 messages or 20% of the window". <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="137-196" /> In the non-test code under `packages/`, only `strategy.ts` itself refers to them. <Infer lang="en" />They are probably left over from an earlier design that kept a verbatim tail, and the current compaction path does not use them.
+
+## Compaction method: the same model and prefix write a handoff summary
+
+Between compactions, Kimi Code neither clears old tool output nor removes duplicate reads. A search for microcompact, prune, elide and dedup found only a repeat-call breaker. It sends reminders when the same call repeats 3, 5 and 8 times in a row, and forces a stop at 12. <Src {...K} p="packages/agent-core-v2/src/agent/toolDedupe/toolDedupeService.ts" l="64-67" /> Until compaction, therefore, old tool results stay in the history at the length they were stored with.
+
+Model-free cutting happens only when a tool result is stored. Any tool result over 50,000 characters is written in full to the agent's `tool-results/` folder. <Src {...K} p="packages/agent-core-v2/src/tool/toolContract.ts" l="7-9" /> The model sees only the first 4,096 characters, the last 1,024 characters and an `output_path`, with lines capped at 2,000 characters. <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="24-27" /> The tool executor adapter applies this cap to every registered tool, so the history holds the truncated version. <Src {...K} p="packages/agent-core-v2/src/agent/toolExecutor/toolExecutorService.ts" l="275-282" /> `Read` has its own budget of 100,000 characters by default. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="8-9" />
+
+Media are degraded only when a request fails. On `request_too_large`, all media except the 2 most recent become placeholders; if the request still fails, all media are removed. <Src {...K} p="packages/core/src/llm/builtin/policy/media-degrade.ts" l="192-220" /> When the current model cannot take image or video input, `ReadMediaFile` results are replaced by an omission note. <Src {...K} p="packages/agent-core-v2/src/agent/loop/mediaPolicy.ts" l="17-90" /> For Anthropic, the server-side `clear_thinking_20251015` edit is added only when `thinking.keep` is set. <Src {...K} p="packages/core/src/llm/builtin/protocol/anthropic/lower.ts" l="261-277" />
+
+The summary is written by the session's own model and profile. The request goes through `loopService.requester`, tagged `kind: 'compaction'`, and contains the full history plus one user message. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="687-725" /> The source has no separate compaction-model setting. The summary's output cap is the model's `maxOutputSize`, or else the smaller of the window and 128K. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="663-670" />
+
+The instruction opens with "You are about to run out of context" and asks for a handoff summary. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="1-8" /> It imposes no fixed sections, asks for the conversation's own language, and asks for text only with no tool calls. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="71-74" /> It asks the model to keep five things: the intent of the latest request, the constraints still in force, the exact commands and results, what is still unknown, and a detailed forward plan. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="10-49" /> For constraints, settled decisions must be kept apart from open questions. Claims never verified, such as "tests passing", must be marked as unverified. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="59-63" />
+
+Failures fall into three cases. Retryable errors are retried with backoff, up to 5 requests in total by default, adjustable with `compaction_max_attempts`. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="77-83" /> If the compaction request itself overflows, or its output is truncated for lack of room in the window, only the newest 70%, 50% or 35% of the history is kept, with at most 3 shrinks. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="735-772" /> An empty or truncated summary throws an error. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="1051-1071" />
+
+While compaction runs, only real user messages and injections may be appended to the history. Any other change discards the finished summary and restarts compaction. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="1084-1094" /> <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="557-562" />
+
+## What survives compaction: user words, a summary and a log pointer
+
+The compaction handoff (`buildContextCompactionShape`) is the fixed shape of the history after compaction. In order it holds the kept user messages, the summary, a continue reminder, and any injections that arrived during compaction. <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="88-132" /> Assistant messages, tool calls and tool results are all replaced by the summary, and no verbatim tail is kept.
+
+<FigKimiCodeContext lang="en" />
+
+The left column is the history before compaction, the right column the history after it, and the gold box is the recovery footer that points to the event log. Which user messages count as the user's own words is decided by the function below.
+
+```ts title="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts · compactionUserMessageDisposition · 190–215"
+export function compactionUserMessageDisposition(
+  origin: PromptOrigin | undefined,
+): 'keep' | 'drop' {
+  if (origin === undefined) return 'keep';
+  switch (origin.kind) {
+    case 'user':
+      return 'keep';
+    case 'skill_activation':
+    case 'plugin_command':
+      return origin.trigger === 'user-slash' ? 'keep' : 'drop';
+    case 'injection':
+    case 'shell_command':
+    case 'compaction_summary':
+    case 'system_trigger':
+    case 'task':
+    case 'cron_job':
+    case 'cron_missed':
+    case 'hook_result':
+    case 'retry':
+      return 'drop';
+    default: {
+      const _exhaustive: never = origin;
+      return 'drop';
+    }
+  }
+}
+```
+
+This code treats a message with no origin, or with origin `user`, as the user's own words. Skills and plugin commands are kept only when the user invoked them with a slash command; skills the model invoked itself are dropped. Reminders, hook results, scheduled tasks and the previous summary (`compaction_summary`) are all dropped. So on a second compaction the previous summary is not kept as a message; it goes to the model with the rest of the history to be rewritten. <Infer lang="en" />In effect, the new summary is a summary of a summary.
+
+The user messages share a budget of 20,000 tokens, about 2,000 of which go to the start of the conversation. <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="10-11" /> When the messages exceed the budget, 18,000 tokens are taken backward from the newest message, then 2,000 tokens forward from the oldest. <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="217-280" /> A `<system-reminder>` between the two parts states roughly how many tokens were left out. <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="156-160" /> For example, with 50,000 tokens of user messages, about the first 2,000 and the latest 18,000 are kept, and the reminder says about 30,000 tokens were omitted.
+
+The summary opens with a fixed prefix that calls it the model's "your own working summary" and says not to redo work it reports as done. <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compaction-summary-prefix.md" l="1" /> After the summary, code appends the live TODO list, and the instruction tells the model not to transcribe it. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="889-895" /> <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="53-57" /> Last comes the Context Recovery footer, which gives this agent's `wire.jsonl` path and the line window of each compaction. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="897-917" /> The footer also describes the record format and shows how to pull one line's tool output with grep, `sed -n` and `jq`. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/context-recovery-footer.md" l="5-10" />
+
+The line windows accumulate. Each compaction appends its window to the existing list, so the footer of the n-th compaction lists all n windows. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="911-917" /> Each subagent has its own `wire.jsonl`, and the parent's log records only the call and its result. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/context-recovery-footer.md" l="6" /> The system prompt also tells the model in advance that after compaction only user messages and a first-person summary remain, and that tool state must be re-checked with tools. <Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/system.md" l="41-43" />
+
+Sessions are stored as one append-only `wire.jsonl` per agent and resumed with `kimi --continue`, `kimi --session` or `/sessions`. <Src {...K} p="docs/en/guides/sessions.md" l="9-25" /> Resuming replays the events one by one; a `context.apply_compaction` record rebuilds the handoff shape on the replayed history. <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/contextOps.ts" l="18-44" /> The log therefore stores no compacted snapshot. A compaction still running at crash time is cancelled on replay. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="477-480" /> `/undo` cannot cross the latest compaction. <Src {...K} p="docs/en/reference/slash-commands.md" l="39" />
+
+## Rule files and budget: everything concatenated, over 32 KB only warns
+
+The system prompt template `system.md` is 4,686 bytes. With the coding and delivering-work sections it is about 8.2 KB, before `AGENTS.md`, the skill list and the directory listing. <Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/system.md" l="1-59" /> Its `# Environment` section gives the OS, the shell, the working directory and a directory listing. <Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/profile-shared.ts" l="158-221" /> The listing is a two-level tree with at most 30 root entries and 10 children per directory, and hidden directories are collapsed. <Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="400-456" />
+
+The date is not in the system prompt. It is sent as a user message wrapped in `<system-reminder>` and restated only when the date changes. <Src {...K} p="packages/agent-core-v2/src/features/dateChange/dateChangeService.ts" l="126-143" /> Such reminders are appended to the history with `role: 'user'` and `origin.kind: 'injection'`. <Src {...K} p="packages/agent-core-v2/src/features/reminder/reminderService.ts" l="62-80" /> Git status is not in the main agent's prompt either. Only the `explore` subagent gets a `<git-context>` block with the branch, `status --porcelain` and the last 3 commits. <Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="106-124" />
+
+The only rule files are `AGENTS.md`, `agents.md` and `.kimi-code/AGENTS.md`; `CLAUDE.md` and `GEMINI.md` are not read. <Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="94-102" /> The load order is `~/.kimi-code/AGENTS.md`, `~/.agents/AGENTS.md`, then every directory from the git root down to the cwd. <Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="152-200" /> All files found are concatenated, each preceded by a `<!-- From: path -->` line. <Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="271-284" /> The source has no conflict rule between files, and the deepest file comes last. <Infer lang="en" />In practice the deepest file therefore probably wins. The prompt says only that `AGENTS.md` cannot override the system's or the user's instructions. <Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/project-information.md" l="1-11" />
+
+Rule files have no hard size limit. Past 32 KB in total they produce one warning and are injected as usual. <Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="202-210" /> Organization-managed `AGENTS.md` and `rules/*.md` do have a hard limit: over 64 KB in total blocks startup. <Src {...K} p="docs/en/configuration/managed-policy.md" l="229" /> These rules are appended to the end of the system prompt by a resolver at request time and are not written to the session log. <Src {...K} p="packages/agent-core-v2/src/agent/loop/managedInstructionsPolicy.ts" l="4-21" />
+
+Rule files in subdirectories are found on demand. After Read, Edit, Write, Glob, Grep, or a Bash command that can be parsed, Kimi Code probes the directories involved. <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="195-228" /> A newly found `AGENTS.md` appears only as a path in a reminder; its content is not injected. <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="371-377" /> Skills are listed in the system prompt grouped as Project, User, Extra and Built-in, and the `Skill` tool loads their bodies. <Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/profile-shared.ts" l="143-147" />
+
+## Prompt caching: changes are appended, the prefix is never rewritten
+
+Explicit caching is used only for the Anthropic protocol. Requests put `cache_control: ephemeral` in three places: the system block, the last tool, and the last block of the last message. <Src {...K} p="packages/core/src/llm/builtin/protocol/anthropic/lower.ts" l="213-241" /> <Src {...K} p="packages/core/src/llm/builtin/protocol/anthropic/lower.ts" l="376-383" /> The breakpoint on the last message moves forward with the conversation, which makes it a rolling breakpoint. The OpenAI Chat and Responses protocols send the session ID as `prompt_cache_key`. <Src {...K} p="packages/core/src/llm/builtin/protocol/openai/lower.ts" l="357" /> <Src {...K} p="packages/agent-core-v2/src/agent/profile/profileService.ts" l="616" />
+
+The request prefix is kept fixed on purpose. MCP tools that connect mid-session are only announced in reminders, never appended to the tool list. A source comment calls this a "Non-negotiable product decision", because appending would invalidate the provider's cached prefix. <Src {...K} p="packages/agent-core-v2/src/features/toolSelect/toolSelectService.ts" l="181-185" /> Models with the `dynamically_loaded_tools` capability load such tools through `select_tools`; other models cannot call them in that session.
+
+Changes to rule files and the date are appended as reminders too. When an `AGENTS.md` changes on disk, a reminder declares the copy in the system prompt stale and asks the model to read the current file; the system prompt is not rewritten. <Src {...K} p="packages/agent-core-v2/src/agent/changeNotifier/changeNotifierService.ts" l="557-575" /> The model pool for subagents is also delivered in a reminder, which the docs say keeps the tool definitions static. <Src {...K} p="docs/en/configuration/config-files.md" l="233" />
+
+The compaction request reuses the turn's prefix: the full history with one instruction appended. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="687-689" /> The first compaction request carries a `promptCacheProbe: 'compaction'` tag. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="680-717" /> On resume, or after a long idle stretch, the TUI warns that the cache may have expired and offers to compact or start a new session. <Src {...K} p="docs/en/configuration/config-files.md" l="681" /> The warning appears when idle time exceeds the cache duration configured for the model and the token count is at or above a set threshold. <Src {...K} p="apps/kimi-code/src/tui/utils/cache-hint.ts" l="16-27" />
+
+## Design assessment
+
+### What works well
+
+- **Original output can still be recovered after compaction.** The footer gives the `wire.jsonl` path, the line windows and a way to read them, so the model can fetch tool output that the summary replaced. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/context-recovery-footer.md" l="1-10" /> The summary therefore need not repeat long output, and the instruction says so explicitly. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/compaction-instruction.md" l="51" />
+- **The user's words are kept verbatim.** About the first 2,000 and the latest 18,000 tokens of user messages stay in the history, so neither the original task nor the latest request is rewritten by a model. <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="217-280" />
+- **The window is lowered from observation.** When the config is wrong or a gateway has its own limit, one overflow brings the effective window down to 85% of that request's estimate, and later compactions start earlier. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="330-341" />
+- **The request prefix stays stable.** New tools, the date and rule-file changes are all appended as reminders; the system prompt and tool list are not rewritten during a session. <Src {...K} p="packages/agent-core-v2/src/features/toolSelect/toolSelectService.ts" l="181-185" />
+- **Code appends the TODO list.** The list comes from live state rather than the model's transcription, so the summary cannot carry a copy that contradicts it. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="889-895" />
+
+### Costs and risks
+
+- **Everything on the assistant side depends on the summary.** After compaction the history has no assistant messages or tool results, so whatever the summary leaves out must be recovered from the log or by running things again. <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="88-132" />
+- **Old tool output is not cleared between compactions.** A result up to 50,000 characters is stored in full, and only larger ones become a preview of about 5,000 characters. These results pile up until the 85% line, where they are handled all at once. <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="24-27" />
+- **The compaction model cannot be configured separately.** Compaction reuses the session model and its thinking effort; [#4205](https://github.com/MoonshotAI/kimi-code/issues/4205) reports that `[models.compaction-model]` is ignored, and was still open at the time of research. <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/fullCompactionService.ts" l="663-664" />
+- **With a large window the compaction request itself can be too large.** [#4984](https://github.com/MoonshotAI/kimi-code/issues/4984) reports that a 1M window with a 0.85 trigger ratio makes the compaction request exceed a 2 MiB gateway body limit; it was still open at the time of research.
+- **Other reported compaction bugs.** [#5066](https://github.com/MoonshotAI/kimi-code/issues/5066) reports that compaction forgets MCP tools loaded through `select_tools`; [#6207](https://github.com/MoonshotAI/kimi-code/issues/6207) reports compaction failing when its output budget collapses to 1–4 tokens. Both were still open at the time of research.
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or comment | What the code does |
+|---|---|---|
+| Whether compaction requests carry organization rules | `managed-policy.md`: rules are also appended to "internal calls … such as context compaction" <Src {...K} p="docs/en/configuration/managed-policy.md" l="230" />; `config-files.md`: "internal operations such as context compaction … skip them" <Src {...K} p="docs/en/configuration/config-files.md" l="784" /> | The rules resolver is registered on the loop policy, and compaction requests also go through `loopService.requester` <Src {...K} p="packages/agent-core-v2/src/agent/loop/loopService.ts" l="357-359" />; a test asserts that such requests include the `managed-instructions` resolver <Src {...K} p="packages/agent-core-v2/test/agent/loop/loop.test.ts" l="873-880" /> |
+| `compaction_trigger_ratio` | The `loop_control` docs table lists 4 fields and not this one <Src {...K} p="docs/en/configuration/config-files.md" l="323-328" /> | The config schema accepts 0.5–0.99 <Src {...K} p="packages/agent-core-v2/src/agent/loop/loopControlConfig.ts" l="10" />, and the compaction strategy reads it <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="92" /> |
+| Default of `reserved_context_size` | The docs table gives the default as "—" <Src {...K} p="docs/en/configuration/config-files.md" l="327" /> | The code default is 50,000 tokens <Src {...K} p="packages/agent-core-v2/src/agent/fullCompaction/strategy.ts" l="21" /> |
+
+In the first row the two documents contradict each other, and the code matches `managed-policy.md`. <Infer lang="en" />This reading rests on where the resolver is registered and on the test; the program was not run.
+
+## Open questions
+
+1. **Cross-session memory.** No memory feature appears under `packages/agent-core-v2/src/features/`; the directory was listed entry by entry.
+2. **Pruning and dedup between compactions.** Searching the source for microcompact, prune, elide and dedup found only the repeat-call breaker in `toolDedupeService.ts`, and no code that clears old tool output or removes duplicate reads.
+3. **A separate compaction model.** `packages/agent-core-v2/src/` contains no `compactionModel`; issue #4205 says the setting is ignored, but no fix is visible.
+4. **Precedence between nested `AGENTS.md` files.** `agent/profile/context.ts` decides only the concatenation order, and the prompt template `project-information.md` does not say whether deeper files take precedence.
+5. **What the two split functions are for.** `computeCompactCount` and `reduceCompactOnOverflow` have no callers in the non-test code under `packages/`, and neither source comments nor the changelog explain why they remain.

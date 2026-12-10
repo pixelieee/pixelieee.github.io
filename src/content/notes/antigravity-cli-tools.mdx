@@ -1,140 +1,307 @@
 ---
-title: "Antigravity CLI 的读文件工具，到底叫 view_file 还是 read_file？"
-titleEn: "Is Antigravity CLI's File-Reading Tool Called view_file or read_file?"
-dek: "Google 的 agy 命令行不开源：从更新日志、开源 SDK 和文档里，能拼出它给模型哪些工具、改文件和跑命令怎么做，以及哪些还没人说清楚。"
-summary: "同一个工具在 SDK、模型和自定义 Agent 配置里有三种名字。这篇从更新日志、开源 SDK 和官方文档讲 Antigravity CLI 的读、改、跑、搜四类工具，并标出哪些细节没有公开。"
-summaryEn: "The same tool goes by three names across the SDK, the model's tool list and custom-agent configs. From the changelog, the open SDK and the docs, this covers how Antigravity CLI reads, edits, runs and searches, and marks what is not documented."
+title: "Antigravity CLI：命名、沙箱与搜索"
+titleEn: "Antigravity CLI: Tool Names, Sandboxing and Search"
+dek: "Antigravity CLI 的文件工具对模型和对外各用一套名字，命令在 auto 模式下默认进入系统沙箱，搜索交给内嵌的 ripgrep。"
+summary: "依据更新日志、开源 Python SDK 与官方文档，说明闭源的 Antigravity CLI 给模型哪些工具、怎样读写文件和运行命令，以及输出与搜索的处理。"
+summaryEn: "From the changelog, the open Python SDK and the official docs: which tools the closed-source Antigravity CLI gives the model, how it reads and edits files and runs commands, and how it handles output and search."
 date: "2026-12-10"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "google-antigravity/antigravity-cli @ d1e3e30 · antigravity-sdk-python @ 97c5c53 · docs fetched 2026-12-10"
 tags:
   - 工具
   - 闭源
+  - 沙箱
 ---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
+import FigAntigravityCliTools from '../../components/FigAntigravityCliTools.astro';
 
-**先说结论：** 要看你在哪儿看。开源 SDK 的工具枚举写的是 `view_file`；有用户在 agy 1.5.10 上实测，CLI 声明给模型的是 `read_file`；自定义 Agent 的工具列表里写旧名 `view_file` 也能用，会被当作别名（[#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)）。官方没有一张新旧名字的对照表。
+export const AGY = { repo: 'google-antigravity/antigravity-cli', rev: 'd1e3e30a7cd0212dfbb4862e04d7e5148707c081' };
+export const SDK = { repo: 'google-antigravity/antigravity-sdk-python', rev: '97c5c53d0741c601ea8c2401497cad3b5ee8dc98' };
 
-这篇按这个顺序讲：
+研究对象是 Google 的 Antigravity CLI（命令名 `agy`）1.5.27，它只发布二进制程序，公开仓库中没有源码。<Src {...AGY} p="CHANGELOG.md" l="7" /> 依据是更新日志、开源的 Python SDK、官方文档（2026-12-10 抓取）与公开 issue，范围是模型可调用的内置工具。文件工具有两套名字：模型拿到 `read_file` 等新名，CLI 对外列出 `view_file` 等旧名（[#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)）。命令在 auto 模式下默认进入操作系统沙箱，沙箱内默认不能联网（[沙箱文档](https://antigravity.google/docs/sandbox/)）。1.2.7 起默认工具集中没有搜索工具，SDK 的输出截断只保留开头。<Src {...AGY} p="CHANGELOG.md" l="1009" /> <Src {...SDK} p="google/antigravity/types.py" l="212-226" />
 
-- 三套名字分别出现在哪；
-- 默认给模型哪些工具；
-- 改文件、跑命令、输出太长时各做了什么；
-- 搜索、已知问题，最后是取舍。
+## 全景
 
-先交代来源。Antigravity CLI 不开源：公开仓库里只有更新日志、README 和几个示例脚本，最新一版是 1.5.27（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L7)）。它用安装脚本装成一个程序，命令叫 `agy`（[README](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/README.md#L35-L58)）。README 说它和 Antigravity 2.0 「run on the same core agent engine」（[README](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/README.md#L27-L31)）。它取代 Gemini CLI，官方给了迁移指南（[迁移文档](https://antigravity.google/docs/cli/gcli-migration/)）。开源的只有 Python SDK，它驱动同一套引擎，工具本身跑在一个闭源的本地程序里（[SDK types.py](https://github.com/google-antigravity/antigravity-sdk-python/blob/97c5c53d0741c601ea8c2401497cad3b5ee8dc98/google/antigravity/types.py#L501-L537)）。
-
-## 同一个工具，为什么有三套名字？
-
-| 出现在哪 | 读文件 | 写文件 | 改文件 |
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
 |---|---|---|---|
-| SDK 的 `BuiltinTools` 枚举 | `view_file` | `create_file` | `edit_file` |
-| CLI 声明给模型（用户在 1.5.10 实测） | `read_file` | `write_file` | `edit_file` |
-| 旧名，自定义 Agent 里仍可当别名 | `view_file` | `write_to_file` | `replace_file_content` |
+| 工具清单 | SDK 枚举 15 个工具，`default()` 去掉 4 个；CLI 向模型声明新名，`init.tools` 列出旧名 | SDK 默认 11 个；1.5.10 的 `init.tools` 有 60 个名字 | [#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614) |
+| 读文件 | `read_file`（SDK 称 `view_file`）按行范围读取 | 超过 100 MB 或不支持的二进制格式被拒绝；默认行数未公开 | <Src {...AGY} p="CHANGELOG.md" l="1070" /> |
+| 改文件 | `edit_file` 一次提交多处互不重叠的修改；`write_file` 整文件写入 | 全部写入或全部不写；匹配规则未公开 | <Src {...AGY} p="CHANGELOG.md" l="169" /> |
+| 执行命令 | `run_command` 参数为大写驼峰式；auto 模式下在系统沙箱中运行 | SDK 超时单位为秒，默认 10 分钟；沙箱默认无网络 | <Src {...SDK} p="google/antigravity/types.py" l="229-249" /> |
+| 输出截断 | SDK 按 token 只保留开头；CLI 的上限未公开 | 按需加载的 MCP 结果 10 KB 以内直接返回 | <Src {...SDK} p="google/antigravity/types.py" l="212-226" /> |
+| 搜索 | 默认无搜索工具；内嵌 ripgrep，解压后按 SHA-256 校验 | 1.2.7 起三个搜索工具移出默认集 | <Src {...AGY} p="CHANGELOG.md" l="1009" /> |
+| 其他工具 | MCP 工具经 `call_mcp_tool` 按需调用；`manage_task` 管理后台命令 | `manage_task` 随 `run_command` 或 `schedule` 自动启用 | <Src {...AGY} p="CHANGELOG.md" l="52" /> |
 
-出处：SDK 枚举（[types.py](https://github.com/google-antigravity/antigravity-sdk-python/blob/97c5c53d0741c601ea8c2401497cad3b5ee8dc98/google/antigravity/types.py#L501-L537)）；后两行（[#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)）。自定义 Agent 的文档举例时用的是新名字 `read_file`、`edit_file`、`write_file`、`run_command`（[subagents 文档](https://antigravity.google/docs/subagents/)）。
+## 工具清单：一组工具，两套名字
 
-<Flow
-  label="自定义 Agent 写旧名时发生了什么"
-  maxWidth={480}
-  nodes={[
-    { id: 'a', label: 'tools 里写 view_file', sub: '旧名' },
-    { id: 'b', label: '当作别名接受', kind: 'key' },
-    { id: 'c', label: '模型看到 read_file', kind: 'end' },
-    { id: 'd', label: 'init.tools 仍列旧名', kind: 'bad' },
-  ]}
-  edges={[
-    { from: 'a', to: 'b' },
-    { from: 'b', to: 'c', label: '声明' },
-    { from: 'b', to: 'd', label: '列出', kind: 'bad' },
-  ]}
-  caption="旧名能用，但列出来的名字和模型拿到的不一样，#1614 报的就是这个。"
-/>
+开源 SDK 的 `BuiltinTools` 枚举列出 15 个内置工具。<Src {...SDK} p="google/antigravity/types.py" l="501-537" /> 文件工具是 `view_file`、`create_file`、`edit_file`，命令工具是 `run_command`。交互与调度工具有 `ask_question`、`invoke_subagent`、`run_workflow`、`schedule` 和 `finish`。网页与图像工具有 `search_web`、`read_url_content` 和 `generate_image`。另有三个已弃用的目录工具：`list_directory`、`search_directory` 与 `find_file`。
 
-<Infer /> 这对你的影响是：按工具名写 hook、权限规则或日志过滤时，新旧两套名字都要考虑。这份对照来自一位用户在 1.5.10 上的观察，新版本可能已经变了。
+`default()` 去掉 `ask_question` 和三个弃用工具，剩下 11 个。<Src {...SDK} p="google/antigravity/types.py" l="669-681" /> 注释给出的理由是，自主运行的 Agent 无法向用户提问。SDK 本身不执行工具，而是启动一个名为 `localharness` 的本地二进制程序。<Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="830-849" /> 下面的函数把枚举翻译成发给这个程序的配置。
 
-## 默认给模型哪些工具？
+```python title="google/antigravity/connections/local/local_connection.py · _to_harness_side_tools_proto · 1212–1238"
+        run_command=localharness_pb2.RunCommandToolConfig(
+            enabled=types.BuiltinTools.RUN_COMMAND in active_tools,
+            enable_daemon_commands=enable_daemon,
+            max_timeout_ms=timeout_ms,
+            enable_sandbox=enable_sandbox,
+        ),
+        manage_task=localharness_pb2.ManageTaskToolConfig(
+            enabled=(
+                types.BuiltinTools.RUN_COMMAND in active_tools
+                or types.BuiltinTools.SCHEDULE in active_tools
+            )
+        ),
+        schedule=localharness_pb2.ScheduleToolConfig(
+            enabled=types.BuiltinTools.SCHEDULE in active_tools
+        ),
+        file_edit=localharness_pb2.FileEditToolConfig(
+            enabled=types.BuiltinTools.EDIT_FILE in active_tools
+        ),
+        view_file=localharness_pb2.ViewFileToolConfig(
+            enabled=types.BuiltinTools.VIEW_FILE in active_tools
+        ),
+        write_to_file=localharness_pb2.WriteToFileToolConfig(
+            enabled=types.BuiltinTools.CREATE_FILE in active_tools
+        ),
+        grep_search=localharness_pb2.GrepSearchToolConfig(
+            enabled=types.BuiltinTools.SEARCH_DIR in active_tools
+        ),
+```
 
-SDK 枚举里的工具分四类（[types.py](https://github.com/google-antigravity/antigravity-sdk-python/blob/97c5c53d0741c601ea8c2401497cad3b5ee8dc98/google/antigravity/types.py#L501-L537)）：
+这段代码说明 SDK 的枚举名与运行时的配置名并不一一对应。`CREATE_FILE` 打开的是 `write_to_file`，`SEARCH_DIR` 打开的是 `grep_search`。`manage_task` 没有自己的枚举项，只要启用了 `run_command` 或 `schedule` 就随之打开。SDK 文档对此有同样的说明（[SDK 工具文档](https://antigravity.google/docs/sdk/tools/)，2026-12-10 抓取）。
 
-| 类别 | 工具 |
-|---|---|
-| 文件 | `view_file`、`create_file`、`edit_file` |
-| 命令 | `run_command` |
-| 交互和调度 | `ask_question`、`invoke_subagent`、`run_workflow`、`schedule`、`finish` |
-| 网页和媒体 | `search_web`、`read_url_content`、`generate_image` |
+CLI 一侧又是另一套名字。一位用户在 agy 1.5.10 上实测，`--print` 模式输出的 `init.tools` 共有 60 个名字（[#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)）。其中有 `view_file`、`write_to_file` 与 `replace_file_content`（同上）。新名 `read_file`、`write_file`、`edit_file` 都不在其中（同上）。同一次运行中，模型实际拿到的函数声明是 `read_file`、`run_command` 与 `manage_task`（同上）。自定义 Agent 的 `tools:` 列表接受两种写法，声明给模型的总是新名（同上）。
 
-还有三个已弃用的目录工具：`list_directory`、`search_directory`、`find_file`。SDK 的 `default()` 不带 `ask_question` 和这三个（[types.py](https://github.com/google-antigravity/antigravity-sdk-python/blob/97c5c53d0741c601ea8c2401497cad3b5ee8dc98/google/antigravity/types.py#L652-L683)）。只要开了 `run_command` 或 `schedule`，`manage_task` 会自动加上，用来管后台命令（[SDK 工具文档](https://antigravity.google/docs/sdk/tools/)）。
+| 出现位置 | 读文件 | 整文件写入 | 改文件 | 出处 |
+|---|---|---|---|---|
+| SDK 的 `BuiltinTools` 枚举 | `view_file` | `create_file` | `edit_file` | <Src {...SDK} p="google/antigravity/types.py" l="523-529" /> |
+| CLI 的 `init.tools`（1.5.10） | `view_file` | `write_to_file` | `replace_file_content` | [#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614) |
+| CLI 声明给模型（1.5.10） | `read_file` | `write_file` | `edit_file` | [#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614) |
+| 自定义 Agent 文档的示例 | `read_file` | `write_file` | `edit_file` | [Subagents 文档](https://antigravity.google/docs/subagents/) |
 
-更新日志里还出现过 `call_mcp_tool`（[1.5.26](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L52)）和 Agent Swarm 带来的 `read_board`（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L213)）。
+CLI 的其他配置也已改用新名。1.5.22 的更新日志提到 `read_file` 与 `write_file` 两类权限规则。<Src {...AGY} p="CHANGELOG.md" l="182" /> 1.5.5 起导入插件时，钩子匹配器中的 `Bash` 被映射为 `run_command`。<Src {...AGY} p="CHANGELOG.md" l="515" /> <Infer />因此按工具名编写钩子、权限规则或日志过滤时，需要同时考虑两套名字。
 
-## 改文件：edit_file 查什么？
+## 读文件：按行范围读取，超过 100 MB 拒绝
 
-公开的信息只有三条。
+CLI 向模型声明的读文件工具是 `read_file`，SDK 和 `init.tools` 中称为 `view_file`（[#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)）。SDK 记录一次读取时，调用一侧有 `file_path`、`start_line` 与 `end_line`，结果一侧另有 `total_lines`。<Src {...SDK} p="google/antigravity/proto/steps.proto" l="376-386" /> 因此读取以行范围为单位，结果中带有文件的总行数。默认一次读多少行，文档和更新日志都没有写明。
 
-- **一次多处，要么全成要么全不改。** 1.5.22 起，`edit_file` 能在一次调用里改同一文件的多处互不重叠的地方，不会只写一半（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L169)）。
-- **整文件写入能选是否覆盖。** 1.1.0 给 `write_to_file` 加了「不覆盖」时的新建预览，说明这个工具带一个覆盖开关（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L1536)）。
-- **保留编码。** 1.5.3 起，UTF-16 和旧代码页的文件能当文本读；编辑时保留 UTF-8 BOM 或 UTF-16 编码；含非 ASCII 字符的 `.ps1` 等 PowerShell 文件写成带 BOM 的 UTF-8，照顾 Windows PowerShell 5.1（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L548)）。
+更新日志记录了几条拒绝规则。1.2.2 起，超过 100 MB 的文件和不支持的二进制格式在读取前即被拒绝。<Src {...AGY} p="CHANGELOG.md" l="1070" /> 1.2.14 起，管道、套接字、设备文件，以及不完整的 MP4、MOV、M4A 录音都直接报错。<Src {...AGY} p="CHANGELOG.md" l="929" /> 1.5.18 起，不完整或损坏的图片也被拒绝，不再附加到对话中。<Src {...AGY} p="CHANGELOG.md" l="248" />
 
-最后一条有副作用：有人报告 `edit_file` 给本来没有 BOM 的 `.ps1` 脚本悄悄加上了 BOM（[#1854](https://github.com/google-antigravity/antigravity-cli/issues/1854)）。
+编码方面，1.5.3 修正了非 UTF-8 文字的读取。UTF-16 和旧代码页编码的文件，现在按文字内容返回，不再被当作二进制。<Src {...AGY} p="CHANGELOG.md" l="548" /> 这一修正主要针对 Windows 上的文件（同上）。
 
-**没有公开的：** `edit_file` 的参数名、精确匹配还是宽松匹配、原文出现多处时怎么办、CRLF 和 `$` 怎么处理。文档和能读到的代码里都没写。SDK 记录一次编辑时，只存 `file_path` 和一份 diff 结果（[steps.proto](https://github.com/google-antigravity/antigravity-sdk-python/blob/97c5c53d0741c601ea8c2401497cad3b5ee8dc98/google/antigravity/proto/steps.proto#L387-L400)）。
+## 改文件：多处修改原子提交，匹配规则未公开
 
-## 跑命令：run_command 怎么跑？
+改文件用 `edit_file`，旧名是 `replace_file_content`（[#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)）。1.5.22 起，它能在一次调用中修改同一文件的多处互不重叠的位置。<Src {...AGY} p="CHANGELOG.md" l="169" /> 更新日志的原话是「zero partial writes」，即要么全部写入，要么不写。同一版本中，`agy acp` 的权限确认改为每个修改块单独预览一份 diff（同上）。
 
-`run_command` 的参数用大写开头的驼峰名，SDK 的权限示例读的是 `CommandLine`（[policy.py](https://github.com/google-antigravity/antigravity-sdk-python/blob/97c5c53d0741c601ea8c2401497cad3b5ee8dc98/google/antigravity/hooks/policy.py#L58)）。文档的示例里还有 `BypassSandbox`；只有开了常驻进程选项时，模型才会看到 `IsDaemon`（[SDK 工具文档](https://antigravity.google/docs/sdk/tools/)）。
+整文件写入用 `write_file`，旧名是 `write_to_file`（[#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)）。1.1.0 为「不覆盖」的写入加了新建文件的预览，可见这个工具区分新建与覆盖。<Src {...AGY} p="CHANGELOG.md" l="1536" /> 1.4.3 修复了无法新建 `__init__.py`、`.gitkeep` 这类空文件的问题。<Src {...AGY} p="CHANGELOG.md" l="740" />
 
-**超时按秒算。** SDK 的 `RunCommandConfig.timeout_seconds` 单位是秒，不设时默认 10 分钟（[types.py](https://github.com/google-antigravity/antigravity-sdk-python/blob/97c5c53d0741c601ea8c2401497cad3b5ee8dc98/google/antigravity/types.py#L229-L251)）。CLI 自己的默认值没有公开。
+编码有明确的保留规则。1.5.3 起，编辑保留文件原有的 UTF-8 BOM 或 UTF-16 编码。<Src {...AGY} p="CHANGELOG.md" l="548" /> 含非 ASCII 字符的 PowerShell 脚本（`.ps1` 等）写成带 BOM 的 UTF-8，照顾 Windows PowerShell 5.1（同上）。这条规则有副作用：有用户报告，原本没有 BOM 的 `.ps1` 脚本也被加上了 BOM（[#1854](https://github.com/google-antigravity/antigravity-cli/issues/1854)，2026-12-10 仍未关闭）。
 
-**长命令放后台。** 1.5.17 起，`run_command` 可以设 `NotificationTimeoutSeconds`，到点叫醒模型回来看（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L259)）。`manage_task` 用来查看、交互或取消后台命令（[SDK 工具文档](https://antigravity.google/docs/sdk/tools/)）。用户也能按 `Ctrl+B` 把正在跑的命令放到后台（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L241)）。
+匹配方式没有公开。SDK 记录一次编辑时，调用一侧只有 `file_path`，结果一侧是按行标注插入、删除或不变的 diff 块。<Src {...SDK} p="google/antigravity/proto/steps.proto" l="387-407" /> 记录中没有旧文本、新文本或行号，所以无法从 SDK 推出 `edit_file` 的参数结构。精确匹配还是宽松匹配、原文出现多处时怎样处理、CRLF 是否保留，文档与更新日志都未说明。
 
-**默认在沙箱里跑。** 沙箱是操作系统层面的隔离，限制命令能碰哪些文件和网络。默认的 "Request Review" 预设下，只要系统支持，shell 命令就在沙箱里跑（[权限文档](https://antigravity.google/docs/permissions/)）。Linux 用命名空间，macOS 用 `sandbox-exec`，Windows 用 AppContainer（要 Windows 11 24H2 以上）；默认不能联网，只有工作区和临时目录可写（[沙箱文档](https://antigravity.google/docs/sandbox/)）。
+## 执行命令：auto 模式下默认进沙箱，超时按秒
 
-**Windows 上的几处处理。** 1.5.1 起，CLI 在用户没设时加上 `PYTHONUTF8=1`，并把 PowerShell 输出切到 UTF-8（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L586)）。没装 `pwsh` 时退回 PowerShell 5.1，并告诉模型用 `;` 而不是 `&&` 连接命令（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L170)）。
+`run_command` 的参数名采用大写开头的驼峰式。SDK 权限示例读取的命令参数是 `CommandLine`。<Src {...SDK} p="google/antigravity/hooks/policy.py" l="58" /> SDK 文档的示例还读取 `BypassSandbox`，用来识别请求绕过沙箱的调用（[SDK 工具文档](https://antigravity.google/docs/sdk/tools/)）。命令的运行方式由 SDK 中的 `RunCommandConfig` 配置。<Src {...SDK} p="google/antigravity/types.py" l="229-249" />
 
-**没有公开的：** 用不用伪终端、能不能给运行中的命令输入内容。
+<CodeTr>
 
-## 输出太长，留哪一段？
+```python title="google/antigravity/types.py · RunCommandConfig · 229–249"
+class RunCommandConfig(pydantic.BaseModel):
+  """Configuration for the builtin run_command tool.
 
-SDK 的 `ToolOutputTruncationConfig` 按 token 数截断，「preserves the beginning (prefix)」：只留开头，结尾丢掉（[types.py](https://github.com/google-antigravity/antigravity-sdk-python/blob/97c5c53d0741c601ea8c2401497cad3b5ee8dc98/google/antigravity/types.py#L212-L226)）。CLI 用什么上限、是不是也只留开头，没有公开。<Infer /> 如果 CLI 也只留开头，一条长构建命令最后的报错会被截掉。
+  Attributes:
+    enable_daemons: Whether the agent is authorized to start long-running daemon
+      commands (e.g. background dev servers, watchers) using
+      run_command(IsDaemon=True) without blocking session completion. When True,
+      the IsDaemon argument is exposed on the run_command tool schema. Defaults
+      to False.
+    timeout_seconds: Maximum execution duration in seconds for commands. When
+      None, the default timeout (10 minutes) is used. Defaults to None.
+    enable_sandbox: When True, terminal commands (run_command) are executed
+      inside the OS-level sandbox (exebox). Forwarded to the harness/cortex,
+      which enforces the sandbox at command execution time. Has no effect on
+      platforms/environments where the sandbox is unavailable. Defaults to
+      False.
+  """
 
-其他几个已知上限：
+  enable_daemons: bool = False
+  timeout_seconds: float | None = pydantic.Field(default=None, gt=0)
+  enable_sandbox: bool = False
+```
 
-- 读文件：超过 100 MB 或不支持的二进制格式直接拒绝（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L1070)）；按行范围读，默认读多少行没有公开（[steps.proto](https://github.com/google-antigravity/antigravity-sdk-python/blob/97c5c53d0741c601ea8c2401497cad3b5ee8dc98/google/antigravity/proto/steps.proto#L376-L386)）。
-- 按需加载的 MCP 工具：结果在 10 KB 以内直接给模型，更大的存进文件（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L670)）。
+<div slot="tr">
 
-## 搜索：为什么默认没有搜索工具？
+```python title="google/antigravity/types.py · RunCommandConfig · 229–249"
+class RunCommandConfig(pydantic.BaseModel):
+  """内置 run_command 工具的配置。
 
-1.2.7 把 `find_by_name`、`grep_search`、`list_dir` 移出了默认工具集，自定义 Agent 写上还能用（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L1009)）。<Infer /> 模型要搜代码，就在 `run_command` 里自己跑 `rg` 或 `grep`。
+  属性：
+    enable_daemons：是否允许 Agent 用 run_command(IsDaemon=True)
+      启动长期运行的常驻命令（如后台开发服务器、监听进程），
+      且不阻塞会话结束。为 True 时，run_command 的工具定义中
+      会出现 IsDaemon 参数。默认 False。
+    timeout_seconds：命令的最长运行时间，单位为秒。为 None 时
+      使用默认超时（10 分钟）。默认 None。
+    enable_sandbox：为 True 时，终端命令（run_command）在操作系统级
+      沙箱（exebox）中执行。该设置转交给 harness/cortex，
+      由它在执行命令时施加沙箱。在沙箱不可用的平台或环境中
+      不起作用。默认 False。
+  """
 
-CLI 自带一份 ripgrep；设 `ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP=true` 改用系统里的 `rg`（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L511)）。自带的版本号没有公开。
+  enable_daemons: bool = False
+  timeout_seconds: float | None = pydantic.Field(default=None, gt=0)
+  enable_sandbox: bool = False
+```
 
-MCP 工具也做了减法：在 `agy acp` 模式下，MCP 工具不再把每个定义都放进提示词，而是通过一个 `call_mcp_tool` 按需调用（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L52)）。
+</div>
+</CodeTr>
 
-## 有哪些已知问题？
+这段代码说明超时以秒为单位，不设时默认 10 分钟，SDK 文档写作 600 秒（[SDK 工具文档](https://antigravity.google/docs/sdk/tools/)）。SDK 在发给运行时之前把秒数乘以 1,000 换成毫秒，不设时传 0。<Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="1192-1196" /> `IsDaemon` 只在 `enable_daemons` 为真时出现，用来启动开发服务器这类不阻塞回合结束的命令。SDK 的默认策略 `confirm_run_command()` 在用户放行前拒绝所有 shell 命令（[SDK 工具文档](https://antigravity.google/docs/sdk/tools/)）。CLI 自身的默认超时没有公开。
 
-以下都还开着：
+<FigAntigravityCliTools />
 
-- 工具名对不上，见上文（[#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)）。
-- `edit_file` 给没有 BOM 的 `.ps1` 加上 BOM（[#1854](https://github.com/google-antigravity/antigravity-cli/issues/1854)）。
-- 自带的 ripgrep 在普通 Linux 上跑不起来，解释器路径指向 `/usr/grte/v5`（[#1029](https://github.com/google-antigravity/antigravity-cli/issues/1029)）。
-- Windows 上父 shell 退出时，有意脱离的子进程也被杀掉（[#1853](https://github.com/google-antigravity/antigravity-cli/issues/1853)）。
-- 用 `--add-dir` 加目录后，`run_command` 的工作目录变成了那个目录（[#2319](https://github.com/google-antigravity/antigravity-cli/issues/2319)）。
-- 关了沙箱模式，终端沙箱仍然生效，`BypassSandbox` 也被拒绝（[#2410](https://github.com/google-antigravity/antigravity-cli/issues/2410)）。
+图中上排是调用方向，下排是返回方向，金色框是沙箱与截断两个关键点。终端沙箱（terminal sandbox）是用操作系统机制隔离 Agent 所运行命令的环境（[沙箱文档](https://antigravity.google/docs/sandbox/)，2026-12-10 抓取）。Linux 上用内核命名空间，macOS 上用 `sandbox-exec` 的 Seatbelt 配置（同上）。Windows 上用 AppContainer，要求 Windows 11 24H2 及 2026 年 8 月以后的更新（同上）。沙箱内可写项目目录、临时目录和常见构建缓存，`~/.ssh`、`.env` 等敏感文件默认被挡住，默认也没有网络（同上）。
 
-## 取舍
+沙箱是否开启取决于模式。CLI 的 `agentMode` 在 1.5.7 及以后、条件允许时默认为 `auto`，auto 模式会自动开启沙箱（[沙箱文档](https://antigravity.google/docs/sandbox/)）。其他模式下，`enableTerminalSandbox` 默认为 `false`，需要在设置或 `/config` 中打开（同上）。需要离开沙箱的命令，auto 模式先交给一个单独的审查 Agent 判断，其他模式则请用户批准。<Src {...AGY} p="CHANGELOG.md" l="797" /> 系统不支持沙箱时（如 Windows 10），1.4.4 起这些设置不起作用（[沙箱文档](https://antigravity.google/docs/sandbox/)）。
 
-<Infer /> 把上面的做法和它的代价并排放：
+权限规则写成 `command(前缀)` 或 `command(regex:模式)`（[权限文档](https://antigravity.google/docs/permissions/)，2026-12-10 抓取）。规则冲突时按 Deny、Ask、Allow 的顺序生效（同上）。1.5.8 起，在 Windows 上，PowerShell 与 cmd 的命令必须与允许规则完全一致。<Src {...AGY} p="CHANGELOG.md" l="453" /> 更新日志给出的理由是这两种 shell 的引号规则与 POSIX shell 不同（同上）。
 
-| 问题 | 它的做法 | 代价 |
+长命令可以转入后台。1.5.17 起，`run_command` 可以设置 `NotificationTimeoutSeconds`。<Src {...AGY} p="CHANGELOG.md" l="259" /> 命令到点仍在运行时，CLI 主动通知模型（同上）。 用户也可以按 `Ctrl+B` 把正在运行的命令转入后台。<Src {...AGY} p="CHANGELOG.md" l="241" /> 后台命令由 `manage_task` 管理，见「其他工具」一节。
+
+Windows 上有几处专门处理。1.5.1 起，CLI 在用户未设置时加上 `PYTHONUTF8=1`，并把 PowerShell 的输出编码切换为 UTF-8。<Src {...AGY} p="CHANGELOG.md" l="586" /> 1.5.22 起，没有 `pwsh` 时退回 Windows PowerShell 5.1。<Src {...AGY} p="CHANGELOG.md" l="170" /> 此时 CLI 提示模型用 `;` 和 `$LASTEXITCODE` 连接命令，不用 `&&`、`||`（同上）。 命令跑在伪终端还是管道中，文档与更新日志都没有写明。
+
+## 输出截断：SDK 只留开头，CLI 上限未公开
+
+SDK 用 `ToolOutputTruncationConfig` 配置工具输出的截断。
+
+<CodeTr>
+
+```python title="google/antigravity/types.py · ToolOutputTruncationConfig · 212–226"
+class ToolOutputTruncationConfig(pydantic.BaseModel):
+  """Configuration for truncating large tool outputs.
+
+  When a tool's output exceeds `max_tokens`, the harness preserves the beginning
+  (prefix) of the output up to the limit and truncates the remainder (tail),
+  appending a notice informing the model that the output was truncated.
+
+  Attributes:
+    max_tokens: Maximum number of estimated tokens for a single tool response.
+      Must be non-negative. Preserves the beginning (prefix) of the tool
+      response and truncates the end (tail). Setting to 0 explicitly disables
+      truncation.
+  """
+
+  max_tokens: int = pydantic.Field(ge=0, le=_MAX_INT32)
+```
+
+<div slot="tr">
+
+```python title="google/antigravity/types.py · ToolOutputTruncationConfig · 212–226"
+class ToolOutputTruncationConfig(pydantic.BaseModel):
+  """截断过大工具输出的配置。
+
+  工具输出超过 `max_tokens` 时，harness 保留输出的开头（前缀）
+  直到上限，截掉其余部分（尾部），并附上一条提示，
+  告诉模型输出已被截断。
+
+  属性：
+    max_tokens：单次工具响应的估算 token 上限。必须非负。
+      保留工具响应的开头（前缀），截掉结尾（尾部）。
+      显式设为 0 表示不截断。
+  """
+
+  max_tokens: int = pydantic.Field(ge=0, le=_MAX_INT32)
+```
+
+</div>
+</CodeTr>
+
+这段代码说明截断只保留开头，结尾整段丢弃，再附上一条提示。`max_tokens` 设为 0 表示不截断。`CapabilitiesConfig` 中这一项默认为 `None`，此时 SDK 不向运行时发送截断配置。<Src {...SDK} p="google/antigravity/types.py" l="771-772" /> <Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="208-216" /> 运行时自己的默认上限没有公开。<Infer />如果 CLI 也只保留开头，长构建命令结尾的报错就会被截掉。
+
+CLI 的更新日志给出了几个零散的上限：
+
+- 每一步有 token 上限；1.4.1 修复了 MCP 的大型 JSON 结果绕过这一上限的问题；<Src {...AGY} p="CHANGELOG.md" l="763" />
+- 按需加载的 MCP 工具，1.4.7 起 10 KB 以内的结果直接交给模型，此前超过 4 KB 就存入文件；<Src {...AGY} p="CHANGELOG.md" l="670" />
+- Agent Swarm 的 `read_board` 输出上限为 10 KB，1.5.21 起按上限分页，并提示如何读取剩余消息；<Src {...AGY} p="CHANGELOG.md" l="213" />
+- Remote Control 浏览器视图把内联的工具输出限制在 64 KiB 以内显示，完整的终端输出仍然保留。<Src {...AGY} p="CHANGELOG.md" l="14" />
+
+SDK 对 MCP 输出另有一个阈值。`mcp_max_output_bytes` 不设时，运行时在 4,096 字节处把输出转存到磁盘文件。<Src {...SDK} p="google/antigravity/types.py" l="749-752" /> 这个数字与 CLI 1.4.7 以后的 10 KB 不同，见「文档与实现不一致之处」。
+
+## 搜索：默认不给搜索工具，依赖内嵌 ripgrep
+
+1.2.7 把 `find_by_name`、`grep_search` 与 `list_dir` 移出了默认工具集。<Src {...AGY} p="CHANGELOG.md" l="1009" /> 自定义 Agent 在 `tools` 中明确列出时，仍然可以使用这三个工具（同上）。SDK 中对应的三个目录工具同样默认关闭，只在显式请求时启用。<Src {...SDK} p="google/antigravity/types.py" l="652-667" />
+
+代码搜索依赖随 CLI 附带的 ripgrep。1.1.13 的更新日志已提到内嵌 ripgrep：解压出的程序改放在用户缓存目录而非 `/tmp`，并按 SHA-256 校验内容。<Src {...AGY} p="CHANGELOG.md" l="1321" /> 1.1.21 起，Agent 的代码搜索也改为运行内嵌的 ripgrep，不再调用机器上已有的程序。<Src {...AGY} p="CHANGELOG.md" l="1205" /> 设置 `ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP=true` 可以停用内嵌版本，改用 PATH 上的 `rg` 或内置搜索。<Src {...AGY} p="CHANGELOG.md" l="511" /> 内嵌版本的版本号没有公开。
+
+内嵌版本在部分 Linux 系统上无法运行。issue #1029 报告其解释器路径指向 `/usr/grte/v5`，在 2026-12-10 仍未关闭（[#1029](https://github.com/google-antigravity/antigravity-cli/issues/1029)）。<Infer />这时可以用上面的环境变量退回系统中的 `rg`。`/codesearch` 是供用户使用的斜杠命令，1.1.13 起在 ripgrep 无法执行时退回本地搜索。<Src {...AGY} p="CHANGELOG.md" l="1313" /> <Infer />默认工具集中既然没有搜索工具，模型要搜索代码时多半经 `run_command` 运行命令。
+
+## 其他工具：MCP 按需调用，后台命令另有工具
+
+延后加载是指工具定义先不放进提示词，等模型需要时再调用。1.5.26 起，`agy acp` 中由客户端配置的 MCP 服务器默认这样加载，模型统一经 `call_mcp_tool` 调用。<Src {...AGY} p="CHANGELOG.md" l="52" /> 更新日志说明，此前接入大型 MCP 服务器可能超出定制内容的 token 预算，使部分工具在整个会话中丢失（同上）。
+
+后台命令和定时任务由 `manage_task` 管理。SDK 记录它的调用时，用下面的消息类型。
+
+```proto title="google/antigravity/proto/steps.proto · ManageTaskCallStep · 438–449"
+message ManageTaskCallStep {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    ACTION_LIST = 1;
+    ACTION_STATUS = 2;
+    ACTION_SEND_INPUT = 3;
+    ACTION_KILL = 4;
+  }
+  .genai.ManageTaskCallStep.Action action = 1;
+  string task_id = 2;
+  string input = 3;
+}
+```
+
+这段代码说明 `manage_task` 有四种操作：列出、查看状态、发送输入与终止。<Src {...SDK} p="google/antigravity/proto/steps.proto" l="438-449" /> 因此模型可以按 `task_id` 向运行中的后台命令写入输入。1.1.13 起，未退出基础组件的声明式自定义 Agent 也能用 `manage_task` 列出并终止自己的后台任务。<Src {...AGY} p="CHANGELOG.md" l="1315" /> 同一版本去掉了 `manage_task` 结果中的「反轮询」提醒，理由是这段文字反而可能诱导模型轮询。<Src {...AGY} p="CHANGELOG.md" l="1317" />
+
+其余工具多见于更新日志的修复记录。`search_web` 修复过摘要模型输出思考片段时搜索失败的问题。<Src {...AGY} p="CHANGELOG.md" l="1046" /> `read_url_content` 修复过每次调用泄漏一个连接、最终耗尽端口的问题。<Src {...AGY} p="CHANGELOG.md" l="1360" /> 在 SDK 中，自定义工具与内置工具同名时直接替换内置实现，例如 `view_file` 或 `run_command`（[SDK 工具文档](https://antigravity.google/docs/sdk/tools/)）。
+
+## 设计评价
+
+### 做得好的地方
+
+- **命令默认隔离。** auto 模式自动开启终端沙箱，沙箱内默认不能联网，敏感文件默认不可读（[沙箱文档](https://antigravity.google/docs/sandbox/)）。
+- **多处修改原子提交。** `edit_file` 一次调用中的多处修改要么全部写入，要么都不写。<Src {...AGY} p="CHANGELOG.md" l="169" />
+- **内嵌的搜索程序经过校验。** 解压出的 ripgrep 按 SHA-256 校验，并放在用户缓存目录而非 `/tmp`。<Src {...AGY} p="CHANGELOG.md" l="1321" />
+- **MCP 工具按需加载。** `call_mcp_tool` 避免大型 MCP 服务器挤占提示词预算。<Src {...AGY} p="CHANGELOG.md" l="52" />
+- **保留文件原有编码。** 编辑保留 UTF-8 BOM 与 UTF-16 编码，旧代码页文件按文字读取。<Src {...AGY} p="CHANGELOG.md" l="548" />
+
+### 代价与风险
+
+- **工具名不统一。** `init.tools` 与模型的函数声明用两套名字，按名字编写的规则可能漏掉一套（[#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)）。
+- **编辑规则不透明。** `edit_file` 的参数与匹配方式都没有公开，出错时无法对照规则排查。
+- **截断丢掉结尾。** SDK 的截断只保留开头。<Src {...SDK} p="google/antigravity/types.py" l="212-226" /> <Infer />失败命令的报错多在输出末尾，这种截断不利于排查。
+- **内嵌 ripgrep 在部分 Linux 上无法运行。** 解释器路径指向 `/usr/grte/v5`（[#1029](https://github.com/google-antigravity/antigravity-cli/issues/1029)）。
+- **沙箱开关与实际行为不符。** 关闭 Sandbox Mode 后终端沙箱仍然生效，`BypassSandbox` 也被拒绝（[#2410](https://github.com/google-antigravity/antigravity-cli/issues/2410)）。
+- **工作目录与子进程的问题。** Windows 上父 shell 退出时，Job Object 会终止有意脱离的子进程（[#1853](https://github.com/google-antigravity/antigravity-cli/issues/1853)）。`--add-dir` 会把 `run_command` 的工作目录改成新加入的目录（[#2319](https://github.com/google-antigravity/antigravity-cli/issues/2319)）。本节列出的 issue 在 2026-12-10 均未关闭。
+- **行为无法从源码核对。** CLI 以二进制发布，文档与更新日志没有写明的行为，外部无法验证。
+
+## 文档与实现不一致之处
+
+CLI 不公开源码，下表把文档、SDK 源码与用户实测并列。
+
+| 主题 | 一方原文 | 另一方原文 |
 |---|---|---|
-| 工具名 | 新旧两套并存，旧名当别名 | 按名字写规则时要两套都认 |
-| 改文件 | 多处编辑原子提交 | 匹配规则没公开，出错时只能猜 |
-| 编码 | 保留 BOM 和 UTF-16，`.ps1` 加 BOM | 没有 BOM 的脚本也被加上 |
-| 跑命令 | 默认进系统沙箱，超时按秒 | 沙箱开关和实际行为对不上 |
-| 搜索 | 不给专用工具，自带 ripgrep | 自带的 rg 在部分 Linux 上跑不起来 |
-| 长输出 | SDK 只留开头 | 结尾的报错可能看不到 |
+| 工具名 | Subagents 文档：「Double-check exact tool names (such as read_file or run_command)」（[Subagents 文档](https://antigravity.google/docs/subagents/)，2026-12-10 抓取） | 1.5.10 实测：`init.tools` 列出 `view_file`、`write_to_file`、`replace_file_content`，不含 `read_file`（[#1614](https://github.com/google-antigravity/antigravity-cli/issues/1614)） |
+| MCP 结果转存阈值 | SDK 说明：「When None, the runtime's default limit (4096 bytes) is used」<Src {...SDK} p="google/antigravity/types.py" l="749-752" /> | CLI 1.4.7 更新日志：结果「up to 10 KB」直接交给 Agent，此前超过 4 KB 存入文件 <Src {...AGY} p="CHANGELOG.md" l="670" /> |
+| 终端沙箱的默认状态 | 权限文档：默认的 Request Review 预设下，终端沙箱「Enabled when available」（[权限文档](https://antigravity.google/docs/permissions/)，2026-12-10 抓取） | 沙箱文档的 CLI 一节：`enableTerminalSandbox` 默认 `false`，auto 模式才自动开启（[沙箱文档](https://antigravity.google/docs/sandbox/)，2026-12-10 抓取） |
 
-和其他 Agent 的对照，见[工具横评](/notes/harness-tools)。
+第三行的权限文档在页首标明同时适用于 Antigravity 应用与 CLI（[权限文档](https://antigravity.google/docs/permissions/)）。第二行的两方分别是 SDK 的运行时与 CLI，二者共用同一个 Agent 引擎。<Src {...AGY} p="README.md" l="27-31" />
+
+## 未解决的问题
+
+以下问题在更新日志、README、SDK 源码与已抓取的文档中都找不到答案：
+
+1. **`edit_file` 的参数与匹配规则。** SDK 的 `EditFileCallStep` 只记录 `file_path`，文档没有列出参数。
+2. **CLI 的输出截断上限与方向。** SDK 只在调用方显式设置时才发送截断配置，运行时的默认值没有公开。
+3. **`read_file` 默认一次读多少行。** SDK 的读取记录只有起止行号。
+4. **`run_command` 的默认超时与终端类型。** SDK 写明 10 分钟，CLI 未写明；命令跑在伪终端还是管道中，也没有说明。
+5. **模型经什么途径使用内嵌 ripgrep。** 默认工具集去掉 `grep_search` 后，更新日志没有说明模型的搜索怎样调用内嵌版本，内嵌版本号也未公开。

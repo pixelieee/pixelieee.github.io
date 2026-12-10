@@ -1,0 +1,227 @@
+---
+title: "oh-my-pi: Context Counting, the Compaction Chain and Caching"
+dek: "oh-my-pi floors provider usage with a local tokenizer count, caps its default threshold at 690,000 tokens, and walks seven compaction methods in turn until one lands under 80% of the threshold."
+summary: "From the can1357/oh-my-pi source and in-repo docs at commit b03a51c: how oh-my-pi counts context, when it compacts, how its seven compaction methods fall back, and how rule files and prompt caching are arranged."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "can1357/oh-my-pi @ b03a51c"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigOhMyPiContext from '../../components/FigOhMyPiContext.astro';
+
+export const OMP = { repo: 'can1357/oh-my-pi', rev: 'b03a51ce36681edb96f6c5913f11e88fdffc965a' };
+export const PI = { repo: 'earendil-works/pi', rev: 'b7a6be86b39cc89e8b392f8327453f108f08a11b' };
+
+The subject is the oh-my-pi source and in-repo docs at pinned commit `b03a51c`, and the scope is context counting, compaction, rule files and prompt caching. oh-my-pi is a heavily extended fork of Pi: it keeps Pi's 16,384-token reserve and 20,000-token tail, and adds a proportional reserve, a 690,000-token default ceiling and local tokenizer counts. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="128-129" /> <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="206-213" /> Compaction is not a single summary call but a fallback chain of seven methods, from server-native compaction down to a local model-written summary. <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="114-123" /> A method's result counts only if it lands within 80% of the trigger threshold; otherwise the next method runs. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="215-226" /> The date and working directory were moved out of the system prompt into the first user message, so the prefix cache does not break at midnight or on a directory change. <Src {...OMP} p="packages/coding-agent/src/session/date-cwd-reminder.ts" l="1-15" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Window from the bundled model catalog; usage from the provider, floored by a local tokenizer estimate for the compaction decision | Reserve is the larger of 15% of the window and 16,384 tokens | <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="361-367" /> |
+| Trigger | Six entry points: manual, overflow, `length`, post-turn, mid-turn and idle; a background pre-summary runs below the threshold | Default threshold is window minus reserve, at most 690,000 tokens | <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="431-463" /> |
+| Compaction method | Model-free pruning first, then seven methods in order | Result must be ≤ 80% of the threshold; threshold pruning protects the newest 40,000 tokens | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="114-123" /> |
+| What survives compaction | Structured summary, a code-built `<files>` tree and a verbatim recent tail | Tail 20,000 tokens by default; summary at most 16,384 tokens; tree at most 20 files | <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="1667-1692" /> |
+| Rule files and budget | Several file names, deduplicated by provider priority, one file per directory depth, all in the trailing `<project-context>` block | Memory off by default; when on, injection is capped at 5,000 tokens | <Src {...OMP} p="docs/context-files.md" l="100-126" /> |
+| Prompt caching | Two Anthropic head breakpoints, the rest on the message tail; date and directory sent as a reminder; idle cache warming | API keys default to 5 minutes, OAuth to 1 hour; warming needs at least $0.05 of benefit | <Src {...OMP} p="packages/ai/src/providers/anthropic.ts" l="3548-3573" /> |
+
+## Window and counting: provider usage first, floored by a local tokenizer
+
+The window size comes from a bundled, generated model catalog, `models.json`, built from upstream sources. <Src {...OMP} p="packages/catalog/README.md" l="9-11" /> For OpenAI-compatible, Gemini, Codex, Cursor and Ollama endpoints, oh-my-pi also discovers model details at runtime. <Src {...OMP} p="packages/catalog/README.md" l="24" /> Users can set `contextWindow` and `maxContextWindow` in `models.yml` and switch to the larger one with `/extended-context on`. <Src {...OMP} p="docs/models.md" l="117-125" /> The repository docs state that this switch changes only the local budget.
+
+Context usage is taken from the provider's report first. `calculateContextTokens` uses `contextTokens`, then `totalTokens`, then the sum of the four billed components. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="290-312" /> Orchestration tokens are tokens the provider spends on its own orchestration, and the function subtracts them. The comment explains why: they are billed, but they never replay into the conversation prefix.
+
+The provider's figure is used for display and cost; the compaction decision also compares it with a local estimate.
+
+```ts title="packages/agent/src/compaction/compaction.ts · compactionContextTokens · 401–418"
+/**
+ * Context tokens to feed the compaction decision, floored by a local estimate of
+ * the stored conversation.
+ *
+ * The provider-reported usage is normally ground truth, but a
+ * `before_provider_request` payload transform — a compression extension (e.g.
+ * Headroom), an obfuscator, or inline snapcompact — can shrink the request below
+ * the real stored conversation. The provider then reports deflated prompt
+ * tokens, so anchoring compaction purely on that usage lets the real history
+ * grow unbounded until it overflows and native compaction can no longer run.
+ * Flooring by the agent's own estimate of the stored conversation keeps the
+ * compaction trigger honest regardless of on-wire compression. (Display/cost
+ * accounting still uses the exact provider usage; only the compaction decision
+ * takes the floor.)
+ */
+export function compactionContextTokens(providerContextTokens: number, storedConversationEstimate: number): number {
+	return Math.max(Math.max(0, providerContextTokens), Math.max(0, storedConversationEstimate));
+}
+```
+
+This code takes the larger of two numbers: the provider-reported usage and the local estimate of the stored conversation. The comment gives the reason: an extension can compress the request before it is sent, so the provider sees a smaller payload. If an extension sends a 300,000-token history as 120,000 tokens, the compaction decision still counts 300,000. Relying on provider usage alone would let the real history grow until native compaction can no longer run.
+
+The local estimate uses real tokenizers rather than dividing characters by 4. `tokenizer.ts` maps Claude, Qwen, DeepSeek, Kimi K2, GLM5, Llama4, Gemma and other families to native encodings. <Src {...OMP} p="packages/agent/src/tokenizer.ts" l="33-50" /> Models whose family the catalog does not resolve use o200k_base. When the native addon does not know an encoding, the `strict` and `upperbound` modes count raw bytes and the `approximate` mode counts bytes divided by 4. <Src {...OMP} p="packages/agent/src/tokenizer.ts" l="168-177" /> Pi, by contrast, estimates characters divided by 4 at its own pin. <Src {...PI} p="packages/coding-agent/src/core/compaction/compaction.ts" l="276-311" />
+
+The output reserve is the part of the window held back for the model's output. The effective reserve is the larger of 15% of the window and `reserveTokens`, which defaults to 16,384 tokens. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="361-367" /> For a 200,000-token window, 15% is 30,000, which beats 16,384, so the reserve is 30,000. When a window is so small that the default reserve is impossible, `resolveBudgetReserveTokens` falls back to the 15% proportional reserve. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="369-391" />
+
+## Trigger: six entry points, a default threshold capped at 690K
+
+The default threshold is the window minus the reserve. When the user sets neither a percentage nor a fixed value, that threshold is further capped at 690,000 tokens. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="431-463" /> The ceiling and the recovery band are adjacent constants.
+
+```ts title="packages/agent/src/compaction/compaction.ts · threshold ceiling and recovery band constants · 206–226"
+/**
+ * Ceiling on the default compaction trigger (`thresholdPercent`/`thresholdTokens`
+ * unset). Every request re-reads the whole context from the prompt cache, so the
+ * cost of a long cycle grows with absolute size, not with the window's share:
+ * 1M-class windows (past ~812K, where 85% would land above this) compact here.
+ * A configured percentage, fixed trigger, or model base is not capped.
+ */
+export const DEFAULT_THRESHOLD_CEILING_TOKENS = 690_000;
+
+/**
+ * Hysteresis band under the compaction trigger. Maintenance counts as having
+ * resolved threshold pressure only when residual context lands at or below
+ * `COMPACTION_RECOVERY_BAND × threshold`. Re-checking against the raw threshold
+ * lets a pass keep reclaiming a trickle of the previous turn's output and land
+ * just under the line every turn, sustaining the auto-continue dead loop
+ * reported in #2275; the same band stops the context-full / snapcompact tail
+ * from re-firing on a history whose single most-recent kept turn already
+ * exceeds the threshold. {@link prepareCompaction} sizes the kept tail to land
+ * inside it.
+ */
+export const COMPACTION_RECOVERY_BAND = 0.8;
+```
+
+The first constant in this code sets the ceiling in absolute tokens rather than as a share of the window, because every request re-reads the whole context. For a 1,048,576-token window, the 15% reserve is 157,286 and the window minus the reserve is about 891,290, so the threshold becomes 690,000. A 200,000-token window is unaffected: its threshold is 170,000, or 85%. The second constant is the recovery band, which decides whether a compaction really freed space.
+
+The threshold is configurable. `compaction.thresholdPercent` takes 1 to 99 and `compaction.thresholdTokens` is a fixed value; both default to -1, meaning unset. <Src {...OMP} p="packages/coding-agent/src/session/context-settings.ts" l="160-200" /> The fixed value wins over the percentage, and per-model thresholds go in `compaction.modelThresholds`. <Src {...OMP} p="docs/compaction.md" l="555-556" /> A percentage or fixed value the user sets is not subject to the 690,000 ceiling. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="455-463" />
+
+The repository docs list six entry points: manual `/compact`, overflow recovery, `stopReason: "length"` recovery, the post-turn threshold check, the mid-turn threshold check and an idle timer. <Src {...OMP} p="docs/compaction.md" l="72-79" /> The mid-turn check runs before the next request. Subagents always have it on, because a subagent's whole assignment is one turn and a post-turn check would fire only after the run ended. <Src {...OMP} p="docs/compaction.md" l="78" />
+
+Overflow is detected from three kinds of evidence: an error flag, usage above the window, and about 27 regexes over provider error text. <Src {...OMP} p="packages/ai/src/error/flags.ts" l="100-127" /> A 429 status vetoes the text match, so rate limits are not mistaken for overflow. <Src {...OMP} p="packages/ai/src/error/flags.ts" l="1299-1311" /> The repository docs state that after an overflow the error message is removed and promotion to a configured larger model is tried first; promotion is off by default. <Src {...OMP} p="docs/compaction.md" l="130-135" /> Without promotion, the method chain runs with `willRetry: true` and skips handoff, because its request would reuse the overflowing input. HTTP 413 is not treated as overflow automatically: when the local estimate still shows at least 10% headroom, only a payload warning is shown. <Src {...OMP} p="docs/compaction.md" l="163" />
+
+Speculative compaction is a summary generated in the background before usage reaches the threshold. The band is `[threshold − lead, threshold)`, where lead is 12.5% of the threshold clamped between 8,192 and 32,000 tokens. <Src {...OMP} p="docs/compaction.md" l="543" /> For a 690,000-token threshold, 12.5% is 86,250, clamped to 32,000, so speculation starts at 658,000. When usage actually crosses the threshold, the prepared result is committed at once, so summarization does not stall the conversation.
+
+Manual compaction accepts a mode and a focus. `/compact [mode] [focus]` takes free text, and `/handoff [focus]` is the same as `/compact handoff`. <Src {...OMP} p="packages/coding-agent/src/slash-commands/builtin-lifecycle.ts" l="492-542" /> `/shake` accepts `elide`, `images` or `thinking`, and `/context` shows where the usage goes. <Src {...OMP} p="packages/coding-agent/src/slash-commands/builtin-session.ts" l="718-722" />
+
+## Compaction method: seven methods in turn, judged against 80%
+
+Compaction has two layers: model-free pruning comes first, the method chain second. A superseded read is an older `read` result for the same file and selector. Once a newer read exists, the old result becomes `[Superseded by a newer read of this file]`. <Src {...OMP} p="packages/agent/src/compaction/pruning.ts" l="117-121" /> <Src {...OMP} p="packages/agent/src/compaction/pruning.ts" l="679-687" /> This pruning runs only when the content after the candidate is small or the provider cache is already cold; the comment calls it "prompt-cache-aware". <Src {...OMP} p="packages/agent/src/compaction/pruning.ts" l="442-456" /> Zero-match searches and `wait` calls that saw only an empty window become `[Uneventful result elided]`. <Src {...OMP} p="docs/compaction.md" l="266-272" />
+
+Threshold pruning handles older large tool outputs. It protects the newest 40,000 tokens of tool output, skips the pass if it would save less than 20,000 tokens, and never prunes `skill` results. <Src {...OMP} p="packages/agent/src/compaction/pruning.ts" l="77-82" /> The repository docs add that results under 50 tokens are never pruned, and pruned results become `[Output truncated - N tokens]`. <Src {...OMP} p="docs/compaction.md" l="251-260" /> Earlier, at store time, any tool output above `tools.artifactSpillThreshold` (50 KB) is saved as an artifact and only its tail stays in history. <Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="150-158" />
+
+When pruning is not enough, the method chain runs. The default order is set in the registry.
+
+```ts title="packages/coding-agent/src/session/compaction/registry.ts · default method order · 114–126"
+/** Default threshold/overflow fallback order: server-native first, then local/fast methods, portable summary last. */
+export const DEFAULT_COMPACTION_METHOD_ORDER: CompactionMethod[] = [
+	"remote",
+	"snapcompact",
+	"handoff",
+	"spotlight",
+	"shake",
+	"smolscan",
+	"soft",
+];
+
+/** Default idle-compaction order: prefix-free methods run on cold resumption rather than on an idle timer. */
+export const DEFAULT_IDLE_COMPACTION_METHOD_ORDER: CompactionMethod[] = ["spotlight", "shake"];
+```
+
+This code defines two chains. Threshold and overflow compaction walk all seven methods; idle compaction walks only `spotlight` and `shake`. The comment states the ordering principle: server-native compaction first, local or fast methods in the middle, the portable summary last. A method that is unavailable or fails hands over to the next one.
+
+<FigOhMyPiContext lang="en" />
+
+The boxes follow the default order, and the gold box is the commit check every method must pass. The table below describes each method; `requiresWarmPrefix` is the registry flag for methods that need a warm cached prefix.
+
+| Method | What it does | `requiresWarmPrefix` | Source |
+|---|---|---|---|
+| `remote` | Server-native compaction: OpenAI Responses compaction or the Anthropic compaction beta | yes | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="24-35" /> |
+| `snapcompact` | Prints history onto bitmap frames that the current vision model reads back; no summary model | no | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="36-46" /> |
+| `handoff` | Writes a handoff document and continues from it as the summary | yes | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="47-57" /> |
+| `spotlight` | Ranks context against the follow-up query and trims to budget step by step | no | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="58-68" /> |
+| `shake` | Elides recoverable heavy content in place; no model call | no | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="69-80" /> |
+| `smolscan` | The `@smol` role model scans the turns and marks key ones verbatim | no | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="81-90" /> |
+| `soft` | A compaction model writes a local summary without server compaction | yes | <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="91-100" /> |
+
+When `remote` succeeds, no local summary is written. The repository docs state that it tries OpenAI's streaming compaction first, then `/responses/compact`, and uses the `compact-2026-09-04` beta on Anthropic routes. <Src {...OMP} p="docs/compaction.md" l="346-359" /> `snapcompact` needs a current model with image input, otherwise automatic maintenance skips it; it renders at most 80 frames by default. <Src {...OMP} p="docs/compaction.md" l="233-237" /> `shake` replaces large tool results and fenced blocks with recoverable `local://N.log` references and drops older reasoning. <Src {...OMP} p="docs/compaction.md" l="217-223" />
+
+The summary model for `soft` is picked from a candidate list. In order: a per-model configured compaction model, the active model, the role models, and finally the available model with the largest window. <Src {...OMP} p="packages/coding-agent/src/session/session-maintenance.ts" l="4545-4597" /> When history exceeds the summarizer's input budget, it is folded window by window, carrying each summary into the next window. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="1011-1054" /> If a window hits an overflow error, the amount actually sent is halved and retried, down to the smaller of 16,384 and one-eighth of the window, and never below 1,024. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="926-932" /> Any other error is thrown.
+
+The recovery band (`COMPACTION_RECOVERY_BAND`) is a line at 80% of the threshold. Automatic maintenance counts threshold pressure as resolved only when the compacted context lands at or below that line. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="215-226" /> With a 170,000-token threshold, the result must be at most 136,000 tokens. The comment explains that checking against the raw threshold let a pass reclaim a little each turn and land just under the line, causing the auto-continue dead loop in [#2275](https://github.com/can1357/oh-my-pi/issues/2275). The repository docs state that candidates that do not shrink the context pass to the next method; if none works, no compaction is committed and auto-continue is blocked. <Src {...OMP} p="docs/compaction.md" l="528-532" />
+
+## What survives compaction: a summary, a file tree and a 20K tail
+
+The summary prompt asks for a structured handoff. The system prompt treats the history as untrusted data. <Src {...OMP} p="packages/agent/src/compaction/prompts/summarization-system.md" l="1-5" /> The user prompt opens with "You MUST summarize the conversation above into a structured handoff summary". <Src {...OMP} p="packages/agent/src/compaction/prompts/compaction-summary.md" l="1" /> The required sections are Goal, Constraints, Progress, Key Decisions, Next Steps and Critical Context. <Src {...OMP} p="packages/agent/src/compaction/prompts/compaction-summary.md" l="3-38" /> Progress splits into Done, In Progress and Blocked, and file paths, function names, error messages, branch and uncommitted state must be kept exactly.
+
+The summary length has an absolute cap. The default output budget is the smaller of 80% of the reserve and 16,384 tokens. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="228-251" /> The comment gives the reason: a 1M window's reserve would allow a summary of about 120,000 tokens, and at that size the model copies rather than compresses. For a 1,048,576-token window, 80% of the reserve is about 125,829, so the budget is 16,384.
+
+Touched files are recorded by code, not recalled by the model. The repository docs state that the summary carries a `<files>` directory tree built from tool calls, marked `(Read)`, `(Write)` or `(RW)`, with at most 20 files. <Src {...OMP} p="docs/compaction.md" l="381-393" /> The summary re-enters the context as a user message wrapped in `<summary>`, with the instruction "MUST build on prior work". <Src {...OMP} p="packages/agent/src/compaction/prompts/compaction-summary-context.md" l="1-6" />
+
+Recent messages are kept verbatim as a tail, with `keepRecentTokens` defaulting to 20,000 tokens. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="255-262" /> The tail shrinks in two cases. First, tail plus summary must land inside the recovery band, so the tail budget is the band minus the reserve floor. Second, when provider usage exceeds the local estimate, the tail is divided by the ratio of the two. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="1667-1692" /> If the provider reports 1.25 times the estimate, 20,000 becomes 16,000. The cut may fall on a user or assistant message, never on a tool result. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="554-571" />
+
+When the cut falls inside a turn, the cut-off first half of that turn gets its own summary. The repository docs state that it is merged into the main summary under "Turn Context (split turn)". <Src {...OMP} p="docs/compaction.md" l="308-323" /> Later compactions use an update prompt, with the old summary in `<previous-summary>`. <Src {...OMP} p="packages/agent/src/compaction/prompts/compaction-update-summary.md" l="1-13" /> The prompt asks to keep everything in the old summary and to move finished items from In Progress to Done. `snapcompact` writes no text summary; user-written prompts are kept as text within a 64,000-token budget. <Src {...OMP} p="docs/compaction.md" l="554" />
+
+The session file is append-only. A session is an append-only JSONL tree, and compaction only appends a `CompactionEntry` with a `firstKeptEntryId`. <Src {...OMP} p="docs/compaction.md" l="29-52" /> On resume, `buildSessionContext` emits the newest compaction the model can read, then the kept entries from `firstKeptEntryId`, then later entries. <Src {...OMP} p="packages/coding-agent/src/session/session-context.ts" l="812-860" /> `/clear` does not delete history either; it appends a `reset_boundary`, and the rebuilt context starts after it. <Src {...OMP} p="docs/session-operations-export-share-fork-resume.md" l="257-272" />
+
+## Rule files and budget: deduplicated by priority, all in the trailing block
+
+The system prompt is an ordered array of blocks. Blocks that do not depend on the working directory come first, with block 0 holding the default template; everything that depends on the working directory goes into one trailing block opening with `<project-context>`. <Src {...OMP} p="docs/system-prompt-customization.md" l="16-18" /> The default template `system-prompt.md` is 258 lines and 17,591 bytes. <Src {...OMP} p="packages/coding-agent/src/prompts/system/system-prompt.md" l="1-258" /> <Infer lang="en" />By byte count, that is roughly 4,000 to 5,000 tokens before tool documentation is rendered in.
+
+`project-prompt.md` defines the trailing block. It holds `<workstation>` environment data, the full text of rule files in `<repo-rules>`, `<dir-context>` pointers, `<workspace-tree>` and `<workspace-roots>`. <Src {...OMP} p="packages/coding-agent/src/prompts/system/project-prompt.md" l="1-68" /> The environment data has only two items, the OS and the CPU architecture. <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="242-248" /> The workspace tree is at most 3 levels deep, newest modification time first.
+
+Rule files come from several sources. The native `.omp/AGENTS.md`, `.claude/CLAUDE.md` in the current directory only, `.agent(s)/AGENTS.md`, and standalone `AGENTS.md` and `CLAUDE.md` are all read. <Src {...OMP} p="docs/context-files.md" l="57-66" /> `contextFiles.extra` can add names such as `AGENTS.local.md`, but other tools' home directories such as `~/.claude` and `~/.codex` are never read. Standalone `AGENTS.md` and `CLAUDE.md` are found by walking up from the current directory to the repository root. <Src {...OMP} p="docs/context-files.md" l="31" />
+
+Conflicts are resolved by depth and priority. The repository docs state that only one user-level file is kept in total, and only one project file per directory depth. <Src {...OMP} p="docs/context-files.md" l="100-126" /> When one depth has several, the higher-priority provider wins: `native` is 100, `claude` 80, `agents` 70, and `agents-md` and `claude-md` 10. Files at different depths all survive, ordered user-level, then farther ancestors, then nearer directories, so the file closest to the current directory comes last.
+
+Rule files below the current directory are not loaded automatically. With `includeWorkspaceTree` on, their paths are listed in `<dir-context>`, and the model is told to read them before editing those directories. <Src {...OMP} p="docs/context-files.md" l="165" /> <Src {...OMP} p="packages/coding-agent/src/prompts/system/project-prompt.md" l="20-27" /> `@path` imports in a rule file expand inline, up to 5 hops, skipping cycles. <Src {...OMP} p="docs/context-files.md" l="171-189" /> `RULES.md` is a sticky rule sent with every request. <Src {...OMP} p="docs/context-files.md" l="204-213" />
+
+Tools and skills are budgeted too. Only 13 essential tools appear as top-level functions, for example `read`, `edit`, `bash` and `task`. <Src {...OMP} p="packages/coding-agent/src/tools/essential-tools.ts" l="7-21" /> The rest become commands inside `bash` when `tools.commands` is on, which it is by default. <Src {...OMP} p="packages/coding-agent/src/tools/settings.ts" l="1439-1442" /> Skills are listed in `<skills>` by name and description only, and the body is read with `read skill://<name>`. <Src {...OMP} p="packages/coding-agent/src/prompts/system/system-prompt.md" l="42-49" />
+
+Memory is off by default. The repository docs state that with the `local` backend, the project's summary and lessons are injected into the system prompt as a "Memory Guidance" block. <Src {...OMP} p="docs/memory.md" l="3-11" /> <Src {...OMP} p="docs/memory.md" l="24" /> The two share `memories.summaryInjectionTokenLimit`, 5,000 tokens by default. <Src {...OMP} p="docs/memory.md" l="134" /> Subagents get different inputs: every `AGENTS.md` is dropped, while `RULES.md` and `CLAUDE.md` are kept. <Src {...OMP} p="docs/system-prompt-customization.md" l="88-94" />
+
+## Prompt caching: split breakpoints, the date moved out
+
+Anthropic allows at most 4 cache breakpoints per request, and oh-my-pi places two at the head. One goes on the last non-deferred tool, the other on the last system block before `<project-context>` or `<memories>`. <Src {...OMP} p="packages/ai/src/providers/anthropic.ts" l="3548-3573" /> The remaining breakpoints go to the message tail: the newest message, every 15th conversational turn, the newest message before a per-call mark, and the second-newest message. <Src {...OMP} p="packages/ai/src/providers/anthropic.ts" l="3476-3546" />
+
+Cache lifetime depends on the credential. API keys default to 5 minutes; OAuth defaults to 1 hour where the model supports it. <Src {...OMP} p="packages/ai/src/providers/anthropic.ts" l="446-458" /> The comment says the latter matches Claude Code's default. OpenAI Responses requests carry a `prompt_cache_key`. <Src {...OMP} p="packages/ai/src/providers/openai-responses.ts" l="1789" />
+
+The date and working directory are not in the system prompt. They travel as a `<system-reminder>` on the first user message of each request, reading "Today: …; current working directory: …". <Src {...OMP} p="packages/coding-agent/src/prompts/system/date-cwd-reminder.md" l="1-3" /> The comment explains that this line used to sit at the end of the system prompt, and every directory change or day rollover cost open-weight models the cache for the whole tool array ([#7404](https://github.com/can1357/oh-my-pi/issues/7404)). <Src {...OMP} p="packages/coding-agent/src/session/date-cwd-reminder.ts" l="1-15" /> Each placement is journaled in the session, so a resume re-sends the original reminders. The tool signature also leaves the date out on purpose, so a session that crosses midnight does not rebuild its system prompt. <Src {...OMP} p="packages/coding-agent/src/session/session-tools.ts" l="3234-3238" />
+
+Gathering directory-dependent content in the trailing block also serves the cache. The repository docs state that sessions of the same agent in different directories, such as one git worktree per task, share the static prompt as a cached prefix. <Src {...OMP} p="docs/context-files.md" l="147" />
+
+Cache warming re-sends a request just before its cache entry expires so the entry is renewed. `providers.cacheWarming` defaults to `idle` and warms only when the avoided miss is worth at least $0.05 more than the refresh. <Src {...OMP} p="docs/settings.md" l="1211" /> Idle warming continues until 30 minutes after the last real request. Idle compaction is aligned with the cache as well: for a 1-hour entry, the timer fires 5 seconds before the warming point, so the summary request still reads the cached prefix. <Src {...OMP} p="docs/compaction.md" l="156" />
+
+## Design assessment
+
+### What works well
+
+- **On-wire compression cannot hide growth.** The decision takes the larger of provider usage and the local estimate, so an extension that compresses requests before sending them does not delay compaction. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="401-418" />
+- **Large windows have absolute caps.** The default threshold stops at 690,000 tokens and the summary at 16,384 tokens, so cycle cost and summary length do not scale linearly with the window. <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="206-251" />
+- **The recovery band stops idle loops.** Results must land under 80% of the threshold, so a pass that reclaims only a trickle each turn does not count as success ([#2275](https://github.com/can1357/oh-my-pi/issues/2275)). <Src {...OMP} p="packages/agent/src/compaction/compaction.ts" l="215-226" />
+- **Counting uses real tokenizers.** Each model family has a native encoding, so non-ASCII text such as Chinese is not undercounted by a characters-divided-by-4 rule. <Src {...OMP} p="packages/agent/src/tokenizer.ts" l="33-50" />
+- **The cached prefix stays stable.** The date and directory travel as a reminder, directory-dependent content sits in the trailing block, and old reads are pruned only when the cache does not suffer. <Src {...OMP} p="packages/coding-agent/src/session/date-cwd-reminder.ts" l="1-15" /> <Src {...OMP} p="packages/agent/src/compaction/pruning.ts" l="442-456" />
+
+### Costs and risks
+
+- **Many paths make debugging hard.** Six entry points, seven methods and two default chains combine, and which method performs a given compaction depends on model capability, credentials and cache state. <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="114-126" />
+- **Many rules are documented only in prose.** Rule-file deduplication, speculative compaction and idle timing are described mainly in `docs/`; the default method chain in `docs/compaction.md` already disagrees with the registry.
+- **The handoff request misses the cache.** The handoff compaction request does not use the cache the main loop just wrote ([#20738](https://github.com/can1357/oh-my-pi/issues/20738)); open at the time of research.
+- **A fallback goes to the wrong strategy.** A failed automatic shake falls back to the wrong compaction strategy ([#19603](https://github.com/can1357/oh-my-pi/issues/19603)); open at the time of research.
+- **Collapse notes get imitated.** After Spotlight or shake, collapsed tool-exchange notes are written as assistant text, and after a cold resume the model imitates them and stops calling tools ([#22412](https://github.com/can1357/oh-my-pi/issues/22412)); open at the time of research.
+- **Some rescue steps are lossy.** When no method frees enough space, maintenance may drop attached images, which the repository docs call "destructive". <Src {...OMP} p="docs/compaction.md" l="241" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or comment | What the code does |
+|---|---|---|
+| Default method chain | `docs/compaction.md`: "`compaction.methodOrder` = `["remote", "snapcompact", "handoff", "shake", "soft"]`" <Src {...OMP} p="docs/compaction.md" l="542" /> | `DEFAULT_COMPACTION_METHOD_ORDER` has seven entries, adding `spotlight` and `smolscan` <Src {...OMP} p="packages/coding-agent/src/session/compaction/registry.ts" l="114-123" /> |
+
+## Open questions
+
+1. **The token count of the rendered default system prompt.** Only the template `system-prompt.md` was measured (17,591 bytes); the code was not run, so the length after tool documentation is rendered in is unknown.
+2. **Whether the start-up prompt carries git status.** `system-prompt.ts` and `project-prompt.md` show only the OS, CPU architecture and an `<active-repo-context>` hint, with no branch or working-tree state. <Src {...OMP} p="packages/coding-agent/src/prompts/system/active-repo-context.md" l="1-6" />
+3. **Whether `read` results have their own store-time cap.** Only the general 50 KB spill threshold in `tools/settings.ts` was checked; whether the `read` tool sets a separate cap was not.

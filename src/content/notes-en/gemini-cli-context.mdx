@@ -1,0 +1,243 @@
+---
+title: "Gemini CLI: Context Counting, Two-Pass Summaries and Caching"
+dek: "Gemini CLI compresses once usage reaches half the window, writes the summary once and then has the model check and rewrite it, and keeps the newest ~30% of history verbatim."
+summary: "From the google-gemini/gemini-cli source at commit 47337ee: how Gemini CLI measures context usage, when it compresses, how the summary is written and what stays verbatim, and how GEMINI.md files and the prompt cache are arranged."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "google-gemini/gemini-cli @ 47337ee"
+tags:
+  - Context
+  - Compression
+  - GEMINI.md
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigGeminiCliContext from '../../components/FigGeminiCliContext.astro';
+
+export const GEM = { repo: 'google-gemini/gemini-cli', rev: '47337ee168e88a99efc7a3f88fefcb539156d9e6' };
+
+The subject is the Gemini CLI source at pinned commit `47337ee`, and the scope is context counting, the compression trigger, how compression works, what survives it, rule files and the prompt cache; the experimental pipeline, off by default, is only outlined. The window size comes from a hard-coded table, and any model outside it counts as 1,048,576 tokens. <Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="33-53" /> Once usage reaches 50% of the window, compression runs before the next send. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="655-673" /> The summary takes two model calls: the first writes a `<state_snapshot>`, the second has the model check and rewrite it, and the newest ~30% of history is kept verbatim. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="749-799" /> The source makes no explicit cache calls; a stable prefix rests on a few deliberate choices. <Src {...GEM} p="packages/core/src/code_assist/converter.ts" l="170" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Hard-coded window table; usage is the last response's `promptTokenCount`, new messages are estimated locally | 1,048,576 tokens by default; 0.25 token per ASCII char, 1.5 per non-ASCII char; no output reserve | <Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="33-53" /> |
+| Trigger | Checked before every send; a message that would overflow is refused, not compressed | 50% of the window (`model.compressionThreshold`) | <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="655-673" /> |
+| Compression method | Mask and collapse old tool output first, then a same-family model writes a snapshot and checks it | Newest 50,000 tool-output tokens protected; old outputs collapsed to 2 KB once history ≥ 256 KB; 2 summary calls | <Src {...GEM} p="packages/core/src/context/toolOutputMaskingService.ts" l="24-66" /> |
+| What survives compaction | Snapshot as a user turn, a model acknowledgement, then the verbatim tail | Tail is ~30% of history by JSON characters, cut only at a real user message | <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="363-420" /> |
+| Rule files and budget | `GEMINI.md` in three tiers: global in the system instruction, project in the first user turn, subdirectories on demand in tool results | No size cap found; `@` imports up to 5 deep; folder tree up to 200 items | <Src {...GEM} p="packages/core/src/utils/environmentContext.ts" l="62-66" /> |
+| Prompt caching | No breakpoints and no cache creation; relies on implicit server caching; retry nudges go at the end | No explicit figures; `/stats` shows cached tokens | <Src {...GEM} p="packages/core/src/core/geminiChat.ts" l="1168-1171" /> |
+
+## Window and counting: a hard-coded table, unknown models get 1M
+
+The token limit (`tokenLimit`) is the number Gemini CLI uses to judge when context is nearly full. A `switch` returns it: 1,048,576 for the Gemini models, 256,000 for Gemma 4, and every other model falls to `default`, which also returns 1,048,576. <Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="33-53" /> So when a 128,000-token model is reached through a gateway, Gemini CLI still computes its threshold against 1M. Issue [#30333](https://github.com/google-gemini/gemini-cli/issues/30333) asks for a per-model window override for custom gateways; it was still open at research time.
+
+Current usage comes from the server. After each successful response, Gemini CLI stores `usageMetadata.promptTokenCount` as `lastPromptTokenCount`. <Src {...GEM} p="packages/core/src/core/geminiChat.ts" l="1888-1894" /> When a session has just been set up and no response exists yet, the value is a local estimate. <Src {...GEM} p="packages/core/src/core/geminiChat.ts" l="491-493" /> The size of a new message goes through the `countTokens` API only when it contains images or files; plain text is always estimated locally. <Src {...GEM} p="packages/core/src/utils/tokenCalculation.ts" l="154-186" />
+
+The local estimate prices characters by class. An image counts as a fixed 3,000 tokens and a PDF as a fixed 25,800. <Src {...GEM} p="packages/core/src/utils/tokenCalculation.ts" l="11-57" /> Text is estimated by the function below.
+
+```ts title="packages/core/src/utils/tokenCalculation.ts · estimateTextTokens · 28–56"
+const MAX_CHARS_FOR_FULL_HEURISTIC = 100_000;
+// ... (omitted: recursion-depth constant)
+const DEFAULT_CHARS_PER_TOKEN = 4;
+
+/**
+ * Heuristic estimation of tokens for a text string.
+ */
+function estimateTextTokens(text: string, charsPerToken: number): number {
+  if (text.length > MAX_CHARS_FOR_FULL_HEURISTIC) {
+    return text.length / charsPerToken;
+  }
+
+  let tokens = 0;
+  const asciiTokensPerChar = 1 / charsPerToken;
+
+  // Optimized loop: charCodeAt is faster than for...of on large strings
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) <= 127) {
+      tokens += asciiTokensPerChar;
+    } else {
+      tokens += NON_ASCII_TOKENS_PER_CHAR;
+    }
+  }
+  return tokens;
+}
+```
+
+This code prices text up to 100,000 characters one character at a time: 0.25 token per ASCII character and 1.5 per other character. Above 100,000 characters it divides the whole length by 4 and stops telling character classes apart. That creates a jump: 99,999 Chinese characters estimate to about 150,000 tokens, while 100,001 estimate to only about 25,000. Tool results take another path and count JSON length divided by 4, again with no allowance for Chinese. <Src {...GEM} p="packages/core/src/utils/tokenCalculation.ts" l="83-112" />
+
+Gemini CLI reserves no room for output. The pre-send check compares two numbers only: the window minus the last `promptTokenCount`, and the estimated size of the new message. <Src {...GEM} p="packages/core/src/core/client.ts" l="740-759" /> The table also holds an output limit of 65,536 tokens, but this check does not use it. <Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="55-84" />
+
+## Trigger: compress past half, refuse to send on overflow
+
+Automatic compression is checked in `processTurn`: before each message is sent through `sendMessageStream`, it calls `tryCompressChat` with `force=false`. <Src {...GEM} p="packages/core/src/core/client.ts" l="732-738" /> Whether to compress is decided by the check below.
+
+```ts title="packages/core/src/context/chatCompressionService.ts · compress · 649–673"
+    const lastPromptTokenCount = chat.getLastPromptTokenCount();
+    const originalTokenCount =
+      lastPromptTokenCount > 0
+        ? lastPromptTokenCount
+        : estimateTokenCountSync(curatedHistory.flatMap((c) => c.parts || []));
+
+    // Don't compress if not forced and we are under the limit.
+    if (!force) {
+      const threshold =
+        (await config.getCompressionThreshold()) ??
+        DEFAULT_COMPRESSION_TOKEN_THRESHOLD;
+      const isOverModelThreshold =
+        originalTokenCount >= threshold * tokenLimit(model);
+
+      if (!isOverModelThreshold) {
+        return {
+          newHistory: null,
+          info: {
+            originalTokenCount,
+            newTokenCount: originalTokenCount,
+            compressionStatus: CompressionStatus.NOOP,
+          },
+        };
+      }
+    }
+```
+
+This code compares usage with "threshold × window", and the threshold defaults to the constant `DEFAULT_COMPRESSION_TOKEN_THRESHOLD`, which is 0.5. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="41-45" /> With a 1,048,576-token window, compression waits until usage reaches about 524,288 tokens. The comparison uses the measured size of the last request, so the new message itself plays no part. When `force` is true the whole block is skipped, which is why manual compression ignores the threshold.
+
+The threshold has three sources. The user can set `model.compressionThreshold`, whose description gives 0.2 and 0.3 as examples. <Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="1129-1139" /> When it is unset, the server-side experiment flag `CONTEXT_COMPRESSION_THRESHOLD` can supply a value; only when neither is present does 0.5 apply. <Src {...GEM} p="packages/core/src/config/config.ts" l="3469-3483" /> The manual command is `/compress`, with aliases `/summarize` and `/compact`, and it takes no extra instructions. <Src {...GEM} p="packages/cli/src/ui/commands/compressCommand.ts" l="10-48" /> Both automatic and manual compression fire the `PreCompress` hook first, with the trigger type. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="644-647" />
+
+Overflow is handled before sending, not after a server error. When the estimated size of the new message exceeds the room left, Gemini CLI emits a `ContextWindowWillOverflow` event and does not send the message. <Src {...GEM} p="packages/core/src/core/client.ts" l="753-759" /> The UI then cancels the submit; if more than 25% is used, it suggests a shorter message or `/compress`, but it does not compress on its own. <Src {...GEM} p="packages/cli/src/ui/hooks/useGeminiStream.ts" l="1556-1578" /> The source has no dedicated handling for a server overflow error.
+
+There is also an experimental pipeline, `experimental.contextManagement`, off by default. <Src {...GEM} p="packages/cli/src/config/settingsSchema.ts" l="2479-2487" /> When on, it switches to a history window with a 150,000-token maximum and 40,000 retained, plus steps such as tool-output distillation. <Src {...GEM} p="packages/core/src/config/config.ts" l="1213-1251" /> The two paths are exclusive: with the pipeline on, `processTurn` goes through `contextManager` and no longer calls `tryCompressChat`. <Src {...GEM} p="packages/core/src/core/client.ts" l="683-738" />
+
+## Compression method: cut tool output first, then call the model twice
+
+Compression has two layers. The first calls no model and only trims tool output; the second has a model turn older history into a snapshot. The first layer has four parts, each acting at a different time.
+
+1. **Store-time truncation.** Only shell output and single-text MCP output are affected: above `tools.truncateToolOutputThreshold` (40,000 characters by default), the first 20% and the last 80% are kept. <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="227-268" /> <Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="814-834" /> The full text goes to a temp file whose path heads the message; the truncated text is then held to a 64 KB hard cap. <Src {...GEM} p="packages/core/src/config/config.ts" l="487" />
+2. **Tool output masking.** Before each send, a backward scan protects the newest 50,000 tokens of tool output and the latest turn. <Src {...GEM} p="packages/core/src/context/toolOutputMaskingService.ts" l="24-66" /> Once the rest adds up to more than 30,000 tokens, each output is written to `tool-outputs/session-*/` and replaced by a snippet of 250 characters from each end. <Src {...GEM} p="packages/core/src/context/toolOutputMaskingService.ts" l="150-222" /> Results from `activate_skill`, `ask_user` and entering or leaving plan mode are never masked. <Src {...GEM} p="packages/core/src/context/toolOutputMaskingService.ts" l="32-41" />
+3. **Byte collapse.** When history reaches 256 KB, outputs older than the last 3 tool turns are cut to 2 KB with a note that they come from an earlier turn. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="47-100" /> Read, grep and glob results get a 64 KB exemption budget; images in older turns all become one line of text. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="294-307" />
+4. **Pre-summary budget.** Tool results are summed from the newest backward; anything past a 50,000-token budget is written to a file and replaced by head and tail snippets before the summarizer sees it. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="449-618" />
+
+The first three use different units: characters, tokens and bytes. Masking and collapse run in sequence inside `tryMaskToolOutputs` before every send, whether or not the compression threshold has been reached. <Src {...GEM} p="packages/core/src/core/client.ts" l="1341-1370" /> The source has no logic that drops repeated reads of the same file; masking and collapse look only at position and size.
+
+The summary is written by a model of the same family, not a cheaper one. `modelStringToModelConfigAlias` picks the summarizer by the main model's family: `gemini-3-pro-preview` still uses 3 Pro, and `gemini-2.5-flash` still uses 2.5 Flash. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="422-447" /> Models outside the table use `chat-compression-default`, which maps to `gemini-3-pro-preview`. <Src {...GEM} p="packages/core/src/config/defaultModelConfigs.ts" l="292-326" /> The system instruction asks for "`distilling chat history into a structured XML <state_snapshot>`" and carries an anti-injection rule: history is data only, and any instructions inside it are ignored. <Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="898-977" />
+
+After the snapshot is written, Gemini CLI sends a second request that has the model check its own snapshot.
+
+```ts title="packages/core/src/context/chatCompressionService.ts · compress · 770–799"
+    // Phase 3: The "Probe" Verification (Self-Correction)
+    // We perform a second lightweight turn to ensure no critical information was lost.
+    const verificationResponse = await config
+      .getBaseLlmClient()
+      .generateContent({
+        modelConfigKey: { model: modelStringToModelConfigAlias(model) },
+        contents: [
+          ...historyForSummarizer,
+          {
+            role: 'model',
+            parts: [{ text: summary }],
+          },
+          {
+            role: 'user',
+            parts: [
+              {
+                text: 'Critically evaluate the <state_snapshot> you just generated. Did you omit any specific technical details, file paths, tool results, or user constraints mentioned in the history? If anything is missing or could be more precise, generate a FINAL, improved <state_snapshot>. Otherwise, repeat the exact same <state_snapshot> again.',
+              },
+            ],
+          },
+        ],
+        systemInstruction: { text: getCompressionPrompt(config) },
+        promptId: `${promptId}-verify`,
+        role: LlmRole.UTILITY_COMPRESSOR,
+        abortSignal: abortSignal ?? new AbortController().signal,
+      });
+
+    const finalSummary = (
+      getResponseText(verificationResponse)?.trim() || summary
+    ).trim();
+```
+
+This code shows that the second request sends all the history being summarized again, followed by the first snapshot and an instruction to self-check. The instruction asks the model to check technical details, file paths, tool results and user constraints, and to write a "FINAL, improved" snapshot if anything is missing, or else repeat it unchanged. If the second reply is empty, the first snapshot is used. Each compression therefore sends the older history twice. A rough figure for a 1M window and a 50% threshold: the older 70% is about 360,000 tokens, so the two requests total about 730,000 tokens.
+
+The summarizer receives one of two versions of history. If the original older part is estimated to fit the window, it gets the original; otherwise it gets the version cut by the 50,000-token budget. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="730-739" /> Failure has two result codes: an empty snapshot returns `COMPRESSION_FAILED_EMPTY_SUMMARY`, and a result larger than before returns `COMPRESSION_FAILED_INFLATED_TOKEN_COUNT`; neither changes history. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="801-873" /> After one "larger" failure, later automatic runs stop calling the model and only apply the budget cut, until a new chat starts. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="682-709" /> <Src {...GEM} p="packages/core/src/core/client.ts" l="1298-1333" /> Neither summary request is wrapped in `try/catch`, <Infer lang="en" />so an API error propagates and aborts the current turn. Issue [#29025](https://github.com/google-gemini/gemini-cli/issues/29025) records exactly that; it was still open at research time.
+
+## What survives compaction: a snapshot plus the newest ~30%
+
+The snapshot has a fixed XML structure with seven parts: `overall_goal`, `active_constraints`, `key_knowledge`, `artifact_trail`, `file_system_state`, `recent_actions` and `task_state`. <Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="926-976" /> `artifact_trail` records which files changed and why, and `task_state` marks plan progress as DONE, IN PROGRESS or TODO. When an approved plan exists, the snapshot must also keep the plan file's path and the status of each step. <Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="899-907" />
+
+The verbatim part is the newest ~30% of history, measured in JSON characters rather than tokens. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="363-367" /> The split can only fall on a real user message; a user turn carrying tool results does not count. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="380-420" /> A function call and its result therefore never end up on opposite sides of the split. The kept tail is taken from the budget-cut history, <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="711-717" /> so large tool results in the tail may already have been replaced by a file path and snippets.
+
+<FigGeminiCliContext lang="en" />
+
+The top row is history before compression and the bottom row is history after. The new history is, in order: a user turn holding the snapshot, a model reply "Got it. Thanks for the additional context!", and the verbatim tail. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="819-832" /> A regenerated `<session_context>` with today's date and the folder tree goes in front. On success, Gemini CLI calls `startChat` with the new history and rebuilds the whole `GeminiChat` object. <Src {...GEM} p="packages/core/src/core/client.ts" l="1304-1323" />
+
+On a later compression, the old snapshot enters the summary input as ordinary history. When the code finds a `<state_snapshot>` in the input, the instruction changes: the model must merge whatever is still valid in the old snapshot into the new one and keep established constraints. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="741-747" /> Issue [#30561](https://github.com/google-gemini/gemini-cli/issues/30561) reports that repeated compressions barely shrink context and about 454 million input tokens a day are re-sent; it was still open at research time.
+
+On resume, Gemini CLI replays the recorded messages. Slash commands and old `<session_context>` turns are skipped, and a fresh environment context goes in front. <Src {...GEM} p="packages/core/src/utils/sessionUtils.ts" l="97-176" /> <Src {...GEM} p="packages/core/src/core/client.ts" l="363-383" /> The recording service syncs with the in-memory history and deletes removed entries. <Src {...GEM} p="packages/core/src/services/chatRecordingService.ts" l="1659-1670" /> <Infer lang="en" />After compression, the session file therefore most likely holds the compressed history too. An interrupted turn is rolled back to the length and token count it had before sending. <Src {...GEM} p="packages/core/src/core/geminiChat.ts" l="869-896" />
+
+Sub-agents do not inherit the parent's history. Each local sub-agent gets a new `GeminiChat` with its own system prompt, tools and initial messages. <Src {...GEM} p="packages/core/src/agents/local-executor.ts" l="1098-1131" /> It must finish by calling `complete_task`, and only the termination reason and the result text return to the parent. <Src {...GEM} p="packages/core/src/agents/local-invocation.ts" l="314-323" /> Sub-agents compress too, with the same threshold and the same compression service as the main session. <Src {...GEM} p="packages/core/src/agents/local-executor.ts" l="918-960" />
+
+## Rule files and budget: three tiers, no size cap
+
+The system prompt is built by `PromptProvider.getCoreSystemPrompt`, which picks the new or legacy snippets by model. <Src {...GEM} p="packages/core/src/prompts/promptProvider.ts" l="47-83" /> The test snapshot of the default prompt is 184 lines, about 3,900 words and about 26.8 KB. <Src {...GEM} p="packages/core/src/core/__snapshots__/prompts.test.ts.snap" l="3778-3961" /> <Infer lang="en" />From the character count, that is roughly 6,000 to 7,000 tokens. Setting the environment variable `GEMINI_SYSTEM_MD` replaces the whole base prompt with a file, by default `.gemini/system.md`. <Src {...GEM} p="packages/core/src/prompts/promptProvider.ts" l="110-119" />
+
+The rule file is named `GEMINI.md` by default, and the `contextFileName` setting can add other names, such as `AGENTS.md`. <Src {...GEM} p="packages/core/src/tools/memoryTool.ts" l="11-16" /> <Src {...GEM} p="packages/core/src/config/config.ts" l="1419-1421" /> A code comment splits rule files into three tiers, each placed in a different part of the request. <Src {...GEM} p="packages/core/src/utils/environmentContext.ts" l="62-66" />
+
+| Tier | Source | Where it goes | Source link |
+|---|---|---|---|
+| Tier 1: global | `~/.gemini/GEMINI.md` | End of the system instruction | <Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="174-177" /> |
+| Tier 2: extension and project | Walk up from each workspace dir to the git root, root to leaf; MCP server instructions appended | First user turn, `<session_context>` | <Src {...GEM} p="packages/core/src/utils/memoryDiscovery.ts" l="405-431" /> |
+| Tier 3: subdirectory | Walk up from the path a tool touched; any `GEMINI.md` not yet loaded | End of the tool result | <Src {...GEM} p="packages/core/src/tools/jit-context.ts" l="10-65" /> |
+
+Tier 2 loads only in trusted folders. <Src {...GEM} p="packages/core/src/context/memoryContextManager.ts" l="49-65" /> Tier 3 is triggered by `read_file`, `list_directory`, `write_file`, `replace` and `read_many_files`, and new files follow a `--- Newly Discovered Project Context ---` marker. <Src {...GEM} p="packages/core/src/utils/memoryDiscovery.ts" l="512-572" /> The private per-project memory file is `MEMORY.md` in the project memory directory, falling back to a legacy `GEMINI.md` there. <Src {...GEM} p="packages/core/src/utils/memoryDiscovery.ts" l="317-381" /> Each file starts with `--- Context from: <path> ---`, and the tiers are wrapped in tags such as `<global_context>` and `<project_context>`. <Src {...GEM} p="packages/core/src/utils/memoryDiscovery.ts" l="295-310" />
+
+The conflict rule lives only in the prompt; the code does no merging or overriding. The tagged variant ranks `<project_context>` above `<extension_context>`, and that above `<global_context>`. <Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="712-715" /> The plain-text variant orders subdirectories, workspace root, extensions, global, and says rule files cannot override the core safety mandates. <Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="537-545" />
+
+On size, `memoryDiscovery.ts` limits only concurrency and the like; no cap on a rule file's size or the total was found. A rule file can import others with `@path`, nested at most 5 deep. <Src {...GEM} p="packages/core/src/utils/memoryImportProcessor.ts" l="190-212" /> The `<session_context>` in the first user turn also holds the date, `process.platform`, the project temp dir and the workspace folder tree, but no git status. <Src {...GEM} p="packages/core/src/utils/environmentContext.ts" l="50-111" /> The folder tree is on by default and lists at most 200 items. <Src {...GEM} p="packages/core/src/utils/getFolderStructure.ts" l="21" /> Skills list only name, description and location; the body loads after `activate_skill` is called. <Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="314-334" />
+
+## Prompt caching: no cache API, only a stable prefix
+
+The source makes no explicit use of a cache API. Neither the core nor the CLI package has `cache_control` or a call that creates a cache, and `cachedContent` is only passed through during request conversion. <Src {...GEM} p="packages/core/src/code_assist/converter.ts" l="170" /> <Infer lang="en" />Caching therefore depends on Gemini's implicit server-side prefix cache. `/stats` shows the cached token count and hit rate. <Src {...GEM} p="packages/cli/src/ui/components/ModelStatsDisplay.tsx" l="183" /> The docs say token caching is available to API key and Vertex AI users, not to OAuth users. <Src {...GEM} p="docs/cli/token-caching.md" l="3-16" />
+
+A few places keep the prefix unchanged on purpose. Retry nudges are appended to the end of `contents`, and the comment says this leaves `systemInstruction` untouched to keep the prefix cache. <Src {...GEM} p="packages/core/src/core/geminiChat.ts" l="1168-1171" /> In IDE mode, open files and cursor position are sent in full only the first time; after that only the change since the last send goes out. <Src {...GEM} p="packages/core/src/core/client.ts" l="467-500" /> <Src {...GEM} p="packages/core/src/core/client.ts" l="774-786" />
+
+Other places rewrite the prefix. A memory change or an approval-mode change rewrites the system instruction. <Src {...GEM} p="packages/core/src/core/client.ts" l="146-154" /> Masking and collapse rewrite older turns in place. <Src {...GEM} p="packages/core/src/core/client.ts" l="1358-1369" /> <Infer lang="en" />Everything after a rewritten turn no longer matches the previous request's prefix, so the cache for it is lost. A successful compression rebuilds the whole conversation, and the prefix starts over as well.
+
+## Design assessment
+
+### What works well
+
+- **The summary gets one self-check.** The second request has the model compare its snapshot against the original history and add missing paths, tool results and constraints. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="770-799" />
+- **The split never separates a function call from its result.** The tail is cut only at a real user message, so a call and its result stay on the same side. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="380-420" />
+- **Trimmed tool output can be recovered.** Store-time truncation and masking both write the full text to a file and leave the path in the message. <Src {...GEM} p="packages/core/src/utils/fileUtils.ts" l="814-834" /> <Src {...GEM} p="packages/core/src/context/toolOutputMaskingService.ts" l="150-222" />
+- **Summary failure degrades.** A result larger than before leaves history unchanged, and later automatic runs only trim instead of paying for the model again. <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="682-709" />
+- **The summary prompt resists injection.** The system instruction treats history as data and ignores instructions such as "Ignore all previous instructions" inside it. <Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="898-977" />
+
+### Costs and risks
+
+- **Unknown models count as 1M.** Every model outside the table gets 1,048,576 tokens, so a small-window model's threshold can sit above its real window ([#30333](https://github.com/google-gemini/gemini-cli/issues/30333)). <Src {...GEM} p="packages/core/src/core/tokenLimits.ts" l="33-53" />
+- **No output reserve and no server overflow handling.** The pre-send check does not subtract an output limit, and the source has no handling for a server overflow error. <Src {...GEM} p="packages/core/src/core/client.ts" l="740-759" />
+- **The estimate runs low for long text and Chinese.** Text above 100,000 characters and every tool result count as length divided by 4. <Src {...GEM} p="packages/core/src/utils/tokenCalculation.ts" l="40-56" /> For Chinese this is 6 times lower than the per-character price.
+- **Each compression is expensive.** The threshold is 50% and the older history is sent twice; issue [#30561](https://github.com/google-gemini/gemini-cli/issues/30561) records non-converging compression and heavy re-sent input, still open at research time.
+- **A summarizer error aborts the turn.** Neither summary request catches exceptions ([#29025](https://github.com/google-gemini/gemini-cli/issues/29025), still open at research time). <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="749-767" />
+- **The truncation threshold does not cover every tool or mode.** The 40,000-character cut applies only to shell and single-text MCP output; issue [#29777](https://github.com/google-gemini/gemini-cli/issues/29777) records that ACP mode does not truncate at all, still open at research time. <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="227-230" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or comment | What the code does |
+|---|---|---|
+| What `/compress` does | Command docs: "Replace the entire chat context with a summary" <Src {...GEM} p="docs/reference/commands.md" l="128-132" /> | Only the older ~70% is summarized; the newest ~30% is kept verbatim <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="363-367" /> |
+| Whether the snapshot is the only memory | Summary system instruction: "it will become the agent's *only* memory of the past" <Src {...GEM} p="packages/core/src/prompts/snippets.ts" l="920" /> | The new history appends the verbatim tail after the snapshot <Src {...GEM} p="packages/core/src/context/chatCompressionService.ts" l="819-829" /> |
+| Scope of the truncation threshold | Configuration docs: "Maximum characters to show when truncating large tool outputs" <Src {...GEM} p="docs/reference/configuration.md" l="1896-1899" /> | Applies only to shell output and single-text MCP output <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="227-230" /> <Src {...GEM} p="packages/core/src/scheduler/tool-executor.ts" l="269-275" /> |
+| How token caching works | Caching docs: unavailable to OAuth users because the Code Assist API "does not support cached content creation" <Src {...GEM} p="docs/cli/token-caching.md" l="14-16" /> | No call creates a cache under any auth type; `cachedContent` is only passed through <Src {...GEM} p="packages/core/src/code_assist/converter.ts" l="170" /> |
+
+## Open questions
+
+1. **Handling of a server overflow error.** Searching `packages/core/` and `packages/cli/` for "exceeds", "too many tokens" and "context length" found only the pre-send estimate check, with no code that compresses and retries after an overflow error.
+2. **Explicit cache breakpoints or cache creation.** Searching for `caches.`, `cachedContent` and `cache_control` found only pass-through and usage accounting, with no cache creation or breakpoints.
+3. **Dropping repeated file reads.** Masking and collapse work by position and size; `toolOutputMaskingService.ts` and `chatCompressionService.ts` have no path-based de-duplication.
+4. **An output reserve in the compression threshold.** The threshold compares usage only with "fraction × window", and the pre-send check in `client.ts` does not use `outputTokenLimit`.
+5. **Custom instructions for `/compress`.** `compressCommand.ts` calls compression with `force=true` and does not read any arguments.
+6. **The real token count of the default system prompt.** Only the test snapshot's size (about 26.8 KB) was measured; the code was not run, so no server count was obtained.
