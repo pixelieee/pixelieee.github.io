@@ -1,9 +1,9 @@
 ---
-title: "Claude Code: How an Instruction Reaches the Next Request"
-dek: "A successful Edit leaves two versions of an index in play. Follow the real payloads to see when memory reloads, where post-write errors come from, and which worktree drops a skill."
-summary: "Write, Edit, Read and a linked-worktree control expose memory reloads, post-write warnings, skill deduplication, and permission lifetimes in Claude Code 2.1.327."
+title: "Claude Code: Memory, Skills and Project Rules"
+dek: "Startup loads only the first 200 lines or 25 KB of the memory index, and mid-session writes leave the startup snapshot unchanged; skill bodies are injected on invocation, and one empty directory in a linked worktree cuts off skill fallback."
+summary: "From local traces of Claude Code 2.1.327 and its official documentation: where project rules, auto memory and skills are stored, when each enters a request, and how far they are shared across worktrees and subagents."
 date: "2026-11-18"
-updated: "2026-11-19"
+updated: "2026-12-10"
 topic: "Agent engineering"
 status: "published"
 pinned: "Claude Code 2.1.327"
@@ -16,45 +16,112 @@ import FigClaudeArch from '../../components/FigClaudeArch.astro';
 import FigClaudeTrace from '../../components/FigClaudeTrace.astro';
 import FigClaudeMemory from '../../components/FigClaudeMemory.astro';
 import FigClaudeScope from '../../components/FigClaudeScope.astro';
+import Infer from '../../components/Infer.astro';
 
-**The short version:** Claude Code splits durable knowledge into three tracks—team-reviewed project rules, repo-shared local auto memory, and on-demand skills—loading bounded prefixes at startup without rewriting the active turn's snapshot, while a single empty directory is enough to cut off a linked worktree's skill fallback.
+The subject is Claude Code 2.1.327. The release ships only as a binary, so the evidence is local tracing, the official documentation (fetched 2026-11-18) and the [pinned release changelog](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L3). The traces connect the real CLI to a local loopback endpoint; a script dictates the tool calls, and the CLI itself performs every read and write, so no model predictions are involved. Durable knowledge falls into three kinds: project rules reviewed with the code, machine-local auto memory shared per repository, and skills loaded on demand. Startup loads only bounded prefixes, mid-session writes do not rewrite the startup snapshot, and in a linked worktree a single empty `.claude/skills/` directory cuts off skill fallback while auto memory remains shared.
 
-By the end you will be able to answer four questions:
+## Overview
 
-1. Right after `Write` and `Edit` succeed on auto memory, why does the next outgoing request still carry the **old index** in its startup attachment?
-2. When `MEMORY.md` reaches 202 lines, how can the disk write succeed, `tool_result` report no error, and the next request still include an "Error" warning?
-3. Why does a Git linked worktree inherit the repo's auto-memory index automatically yet suddenly lose main-checkout skills the moment an **empty directory** exists?
-4. Why can an invoked skill's instructions stay visible in later turns after its `allowed-tools` pre-approval has already expired?
-
-This note traces the installed **Claude Code 2.1.327** against a local loopback endpoint (scripted tool calls executed by the real CLI—no API key or model predictions), with official docs verified on November 18, 2026. [Pinned release changelog](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L3)
-
-## The big picture: three tracks and the first request
-
-Deciding where a piece of knowledge belongs in Claude Code starts with **who owns it**—team conventions live in Git, local corrections go to auto memory, and multi-step procedures live in skills:
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Memory files | Project rules in `CLAUDE.md`, `CLAUDE.local.md` and `.claude/rules/`; auto memory in a machine-local `MEMORY.md` plus topic files | Startup loads the first 200 lines or 25 KB of the index, whichever comes first | [How auto memory is read and written](https://code.claude.com/docs/en/memory#how-it-works) |
+| Session history | Transcripts are stored locally, visible when that session is resumed, and not carried into new sessions | Memory files are kept when session history expires | [Write scope and storage](https://code.claude.com/docs/en/memory#auto-memory) |
+| Skills | The catalog lists only names and descriptions; bodies are injected on invocation or when the user types `/name` | The catalog budget is 1% of the context window | [Catalog budget](https://code.claude.com/docs/en/skills#skill-descriptions-are-cut-short) |
+| Write and effect timing | Writes reach disk immediately while the startup snapshot stays fixed; only a new process reloads the index, and topic files enter a request only through `Read` | After compaction, skills are reattached at up to 5,000 tokens each and 25,000 in total | [Skill content lifecycle](https://code.claude.com/docs/en/skills#skill-content-lifecycle) |
+| Scope | Auto memory belongs to the repository and is shared by worktrees on one machine; project skills check the current worktree first and fall back to the main checkout only when the directory is absent | Since v2.1.277, an empty directory disables fallback | [Project skill discovery](https://code.claude.com/docs/en/skills#discovery-from-parent-and-nested-directories) |
 
 <FigClaudeArch lang="en" />
 
-| What should survive | Where it lives & who maintains it | When it enters context next time |
+The three kinds of knowledge are separated by ownership. Team conventions go into the repository and are reviewed with the code, local corrections go into auto memory, and multi-step procedures go into skills. The three are stored in different places and reach a request at different times. Diagnosing whether something will be remembered therefore starts with deciding which kind of knowledge it is.
+
+## Memory files: two sets of files, only an index prefix at startup
+
+Project rules and auto memory are two independent sets of files, with different maintainers and different loading times:
+
+| What should survive | Where it lives and who maintains it | When it enters context next time |
 |---|---|---|
-| Repo-wide conventions (e.g., on-call sign-off) | Root `CLAUDE.md` / `CLAUDE.local.md`, reviewed in Git | Concatenated from ancestors down to `cwd` at startup as a user message after the system prompt |
-| Rules scoped to part of the tree (`module/`) | `.claude/rules/` (with `paths`) or nested `CLAUDE.md` | Absent on request 1; injected only after a real file access matches |
-| Local corrections and preferences | `~/.claude/projects/<project>/memory/MEMORY.md` + topic files | First **200 lines or 25 KB** of index at startup; topic bodies wait for `Read` |
-| Reusable steps, checklists, templates | `.claude/skills/<name>/SKILL.md` + attachments | Name & description in a 1% catalog budget; body loads on invocation or `/name` |
-| Last command run and its logs | Conversation transcript | Available when resuming that session; omitted from fresh sessions |
+| Repo-wide conventions (e.g., on-call sign-off before release) | Root `CLAUDE.md` / `CLAUDE.local.md`, reviewed in code review | Concatenated from ancestors down to the working directory at startup, as a user message after the system prompt |
+| Rules scoped to part of the tree (e.g., `module/`) | `.claude/rules/` (with `paths`) or a nested `CLAUDE.md` | Absent from the first request; included in the next request only after a real access to a matching file |
+| Local facts and preferences corrected in conversation | `~/.claude/projects/<project>/memory/MEMORY.md` and topic files | The first **200 lines or 25 KB** of the index in a new conversation; topic bodies wait for `Read` |
 
-Two loading rules frequently surprise teams:
-- **Scoped rules wait for file access**: with `.claude/rules/module.md` (`paths: ["module/**/*.py"]`) and `module/CLAUDE.md` present, both markers were absent from request 1. After a real CLI `Read` of `module/a.py`, the file, nested instructions, and path rule all arrived together in the next request. Use the `InstructionsLoaded` hook (`session_start`, `nested_traversal`, `path_glob_match`) to diagnose which path fired. [Instruction loading order](https://code.claude.com/docs/en/memory#how-claude-md-files-load) · [Path-specific rules](https://code.claude.com/docs/en/memory#path-specific-rules) · [InstructionsLoaded hook](https://code.claude.com/docs/en/hooks#instructionsloaded)
-- **`CLAUDE.md` suppresses `AGENTS.md` fallback**: by default (direct `AGENTS.md` support arrived in v2.1.277), any project-side `CLAUDE.md` or `CLAUDE.local.md` in or above `cwd` prevents fallback to `AGENTS.md`. With both files at root, only `CLAUDE.md` reached request 1; teams maintaining both must configure joint loading or import via `@AGENTS.md`. [AGENTS.md selection rules](https://code.claude.com/docs/en/memory#agents-md)
+### Project rules: root files at startup, scoped rules on access
 
-Avoid duplicating commands that already live in a `Makefile`—record non-obvious conventions in rules, keep procedures in skills. [Project memory](https://code.claude.com/docs/en/memory) · [Where skills live](https://code.claude.com/docs/en/skills#where-skills-live)
+Scoped rules load lazily on file access. The experiment placed `.claude/rules/module.md` (limited to `paths: ["module/**/*.py"]`) and `module/CLAUDE.md` in the repository, and neither appeared in the first request. After the CLI performed a real `Read` of `module/a.py`, the file contents, the nested instructions and the path rule arrived together in the next request. [Instruction loading order](https://code.claude.com/docs/en/memory#how-claude-md-files-load) · [Path-specific rules](https://code.claude.com/docs/en/memory#path-specific-rules) The `InstructionsLoaded` hook identifies which path fired, distinguishing `session_start`, `nested_traversal` and `path_glob_match`. [InstructionsLoaded hook](https://code.claude.com/docs/en/hooks#instructionsloaded)
 
-## One edit, three requests: why startup snapshots stay put
+When a `CLAUDE.md` exists, there is no fallback to `AGENTS.md` by default. Direct `AGENTS.md` support arrived in v2.1.277, but the fallback is disabled when a project-side `CLAUDE.md` or `CLAUDE.local.md` exists in or above the working directory. With both files at the experiment's root, only the `CLAUDE.md` marker reached the first request. Using both requires explicit configuration or an `@AGENTS.md` import inside `CLAUDE.md`. [AGENTS.md selection rules](https://code.claude.com/docs/en/memory#agents-md)
 
-In an isolated config directory, I initialized a Git repo whose `MEMORY.md` started with `INDEX_BEFORE`. The loopback endpoint had the real CLI read the index, write `release-owner.md` containing `DETAIL_QUARTZ`, and `Edit` the index to `INDEX_AFTER`; then I launched a fresh process (`--no-session-persistence`) in the same repo and issued a `Read`.
+Rule files should record only constraints that cannot be inferred from the code. If a `Makefile` already states the release command, a long-term note need not repeat it; long procedures belong in skills. [Project memory](https://code.claude.com/docs/en/memory) · [Where skills live](https://code.claude.com/docs/en/skills#where-skills-live)
+
+### Auto memory: stored per repository, index capped by lines and bytes
+
+Auto memory is on by default for local terminal sessions and lives in `~/.claude/projects/<project>/memory/`. It belongs to the repository, so multiple worktrees of the same repository on one machine share it. Users can inspect, edit or disable it with `/memory`. [Write scope and storage](https://code.claude.com/docs/en/memory#auto-memory) It can also be disabled locally with `autoMemoryEnabled: false` or `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. In background sessions, or sessions started by another Claude Code instance, `/memory` can turn it off but not back on. [Auto-memory settings](https://code.claude.com/docs/en/memory#enable-or-disable-auto-memory)
+
+At startup the `MEMORY.md` index loads only its first 200 lines or first 25 KB, whichever comes first, and this limit is counted separately from the `CLAUDE.md` budget. Topic files stay on disk and enter a request only after the model opens them with `Read`. The experiment also found that the YAML passed to `Write` carried only a name, a description and a type, and that a `modified` timestamp was added on disk. The timestamp records when the file was last written, not whether its content is still valid today. [How auto memory is read and written](https://code.claude.com/docs/en/memory#how-it-works)
+
+### Oversized writes: the write succeeds and a warning follows
+
+The experiment had the real CLI `Read` the index and then use `Write` to replace `MEMORY.md` with 202 lines. The last three lines were marked `EDGE_200`, `EDGE_201` and `EDGE_202`; the file was small, so it reached the 200-line limit before the 25 KB limit. Three places were checked for the same write:
+
+| Where checked | Actual 2.1.327 outcome |
+|---|---|
+| `MEMORY.md` on disk | All 202 lines persisted, including `EDGE_202` on line 202 |
+| `user.tool_result` returned to the assistant | Reported a successful update; **no** `is_error` |
+| A separate `system` message in the next request | Tagged `PostToolUse:Write`, warned that the read limit was exceeded, and asked for the index to be condensed with details moved into topic files |
+
+The three results do not contradict one another. `Write` completed the file write, while `PostToolUse` checks whether the next startup can load the whole index. Checking only the success flag therefore misses the request to condense; retrying the same write on seeing "Error" merely rewrites the oversized file. [Index write and load limits](https://code.claude.com/docs/en/memory#how-it-works)
+
+<FigClaudeMemory lang="en" />
+
+The first request after a restart also misleads full-text search. The startup truncation warning quotes the first omitted line, so a search for `EDGE_201` still matches. Yet `EDGE_201` appears **only inside the warning quote**: the index body ends at `EDGE_200`, and `EDGE_202` does not appear at all. Verifying whether a key entry took effect therefore requires checking the index body, not counting full-text matches.
+
+## Session history: visible only when that session is resumed
+
+Transcripts are stored locally and are visible when that session is resumed; a new session does not carry them in alongside the project instructions. When session history expires, memory files are kept and are not deleted with it. [Write scope and storage](https://code.claude.com/docs/en/memory#auto-memory) The experiment's fresh process was started with `--no-session-persistence`, and the previous process's tool history did not enter the new requests; see "Write and effect timing" below. Neither the experiment nor the cited documentation covers the storage format or retrieval of transcripts, so this section records only the visible behavior above.
+
+## Skills: the catalog lists descriptions, bodies arrive on invocation
+
+### Catalog and invocation rights: knowing a name is not permission
+
+Claude Code limits skill size through three levels of progressive disclosure: the catalog lists descriptions, the body loads on invocation, and supporting scripts are read when used. [Anthropic engineering article](https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills) With many skills, the catalog is limited to **1%** of the context window. Beyond that budget names remain, and descriptions are dropped starting with the less-used entries. [Catalog budget](https://code.claude.com/docs/en/skills#skill-descriptions-are-cut-short)
+
+| Skill config | Startup catalog in a normal session | Who can invoke directly |
+|---|---|---|
+| Default | Lists the description; body loads on demand | User and model |
+| `disable-model-invocation: true` | **Withholds even the description from the model** | User only, via `/name` |
+| `user-invocable: false` | Lists the description | Model only; the user cannot run `/name` |
+
+In the trace, calling the `Skill` tool with the manual-only `release-manual` returned `is_error: true` with no body. When the user typed `/release-manual` instead, the body entered the first request immediately. Knowing a skill's name therefore does not give the model the right to invoke it. [Invocation controls](https://code.claude.com/docs/en/skills#control-who-invokes-a-skill)
+
+### Bodies and permissions: repeats are deduplicated, pre-approval lasts one turn
+
+Repeated invocations within a turn are deduplicated. The endpoint called `Skill({"skill":"release-card"})` twice; both tool results reported that the skill was launching, but the full body appeared in the request only **once**. The second call was followed by a short note that the skill was already loaded and unchanged. Manual edits to a skill on disk are picked up again, but messages already sent stay as they were. [Skill content lifecycle](https://code.claude.com/docs/en/skills#skill-content-lifecycle)
+
+The `allowed-tools` pre-approval applies only to the turn that invoked the skill. The injected body remains in later conversation, but the pre-approval ends when the user sends the next message. A body still present in context therefore does not mean that the tools it names are still pre-approved. [Tool pre-approval](https://code.claude.com/docs/en/skills#pre-approve-tools-for-a-skill)
+
+### Trigger evaluation: it tests only whether the description fires
+
+Anthropic's public `skill-creator` evaluator tests only whether a description triggers the skill. It generates a unique name, writes the description under test and a placeholder body to a temporary command file, and passes it to `claude -p` to see whether the tool stream hits `Skill` or `Read`. [Pinned source · L51–75](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/scripts/run_eval.py#L51-L75) · [Trigger detection](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/scripts/run_eval.py#L132-L168)
+
+```python title="run_eval.py · L51–54"
+unique_id = uuid.uuid4().hex[:8]
+clean_name = f"{skill_name}-skill-{unique_id}"
+project_commands_dir = Path(project_root) / ".claude" / "commands"
+command_file = project_commands_dir / f"{clean_name}.md"
+```
+
+This code shows that the evaluation measures whether the description triggers accurately and whether it triggers falsely; it never runs the team's real release steps. A perfect trigger score for `release-card` can therefore coexist with release notes that miss breaking changes. Showing that the body improves output requires assertions on output for a known change set, compared against a no-skill baseline or an earlier version. [Output evaluation and baselines](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/SKILL.md#L145-L201)
+
+## Write and effect timing: writes do not change the startup snapshot
+
+The experiment initialized a repository in an isolated config directory, with an index that began as a single line, `INDEX_BEFORE`. The endpoint had the real CLI read the old index, write `release-owner.md` containing `DETAIL_QUARTZ`, and `Edit` the index to `INDEX_AFTER`. The process was then closed (`--no-session-persistence`), a new process was started in the same repository, and a `Read` was issued. The [experiment script](/experiments/claude-memory-trace.py) needs only Python's standard library, Git and the local CLI; each request's JSON is saved under `requests/` in a temporary directory, and the memory files written to disk under `config/projects/`.
+
+### The same process: the new index appears only in tool history
 
 <FigClaudeTrace lang="en" />
 
-Searching the raw text of request 4 finds both `INDEX_BEFORE` and `INDEX_AFTER`, which easily misleads you into thinking the index reloaded. Splitting by message slot shows the truth: the startup `user` attachment **still holds the old index**, while the assistant's own `Edit` call carries `new_string`. Within the turn, tool history bridges the gap without mutating the startup prefix. Restarting discards tool history and loads `INDEX_AFTER` from disk—yet `DETAIL_QUARTZ` remains absent until `Read` returns it as a `tool_result`:
+A full-text search of the fourth request finds both `INDEX_BEFORE` and `INDEX_AFTER`, which suggests that the CLI reloaded the index. Splitting the request by message slot shows that the startup `user` attachment **still holds the old index**. The new index appears only in the input of the assistant's own `Edit` call. Within the turn, then, the change is known through tool history while the startup attachment, and therefore the prefix, stays fixed.
+
+After the restart the tool history is gone, and the first request loads `INDEX_AFTER` from disk. `DETAIL_QUARTZ` in the topic file is still absent, however, until a `Read` runs before the second request:
 
 ```json title="Fresh process · request 2 · adjacent message blocks (abridged)"
 [
@@ -75,123 +142,60 @@ Searching the raw text of request 4 finds both `INDEX_BEFORE` and `INDEX_AFTER`,
 ]
 ```
 
-Inspecting `release-owner.md` on disk also revealed an added `modified` timestamp beyond the YAML fields passed to `Write`—useful for knowing when a note was written, though not whether it is still accurate today. [How auto memory is read and written](https://code.claude.com/docs/en/memory#how-it-works)
+This payload shows that a topic file's body enters a request only through the `tool_result` of a `Read`, paired with the adjacent `tool_use` by `tool_use_id`. Comparing `writer-4.json` with `restart-1.json` under `requests/` separates in-turn tool history from a fresh process's reload from disk.
 
-## Oversized writes and background paths: success plus an Error
+### Foreground writes and background extraction: a disk change does not reveal its source
 
-Auto memory is on by default for local terminal sessions under `~/.claude/projects/<project>/memory/`. **Worktrees of the same repository on one machine share auto memory**, and memory files survive session-history expiration; inspect, edit, or toggle via `/memory`. [Write scope and storage](https://code.claude.com/docs/en/memory#auto-memory)
+Besides direct foreground reads and writes, the client has a separate background extraction path. The public changelog records a v2.1.77 fix for a race between extraction writes and the main transcript. [Transcript race fix](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L8904) A v2.1.273 fix tightened extraction's access to repository-configured memory directories when `permissions.blockReadsOutsideWorkingDirectories` is enabled. [Extraction and directory permissions](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L4404) A change to `MEMORY.md` on disk therefore cannot by itself show whether the foreground or the background wrote it.
 
-### The 202-line test: three checks, three outcomes
+The Help Center's quick reference lists `/dream`, but the public command reference gives no fixed schedule for local consolidation; `/help` in the current session is authoritative. [CLI Help Center](https://support.claude.com/en/articles/14554000-claude-code-power-user-tips) The Dreams API of the hosted Managed Agents service defines an explicit two-store protocol. It reads an existing memory store and 1–100 sessions asynchronously, writes the result to a new store, and the result is adopted after review. [Dreams API](https://platform.claude.com/docs/en/managed-agents/dreams) The hosted protocol cannot, however, be used to infer the local CLI's schedule or overwrite policy.
 
-After reading `MEMORY.md`, the real CLI wrote 202 lines ending in `EDGE_200`, `EDGE_201`, and `EDGE_202` (small enough to trip the 200-line limit before 25 KB):
+### Compaction: root instructions reload, skills reattach within caps
 
-| Where I checked | Actual 2.1.327 outcome |
-|---|---|
-| `MEMORY.md` on disk | All 202 lines persisted, including `EDGE_202` |
-| `user.tool_result` to assistant | Reported update success; **no** `is_error` flag |
-| Separate `system` message in next request | Tagged `PostToolUse:Write`, warned that the read limit was exceeded and asked to move details into topic files |
+After `/compact`, the root `CLAUDE.md` is reloaded from disk and nested rules return to on-demand loading. [Instructions after compaction](https://code.claude.com/docs/en/memory#instructions-seem-lost-after-/compact) Invoked skills are reattached most recent first, but at up to **5,000 tokens** each and **25,000 tokens** in total. [Skill content lifecycle](https://code.claude.com/docs/en/skills#skill-content-lifecycle) A key acceptance check written at the end of a long skill can therefore be visible on first read and cut off after compaction.
 
-All three hold at once: `Write` finished saving the file, while `PostToolUse` enforces **how much the next startup can load** (first 200 lines or 25 KB, whichever hits first, separate from `CLAUDE.md` caps). Checking only `is_error` misses the cleanup prompt; retrying the same write on seeing "Error" just rewrites the oversized index. [Index write and load limits](https://code.claude.com/docs/en/memory#how-it-works)
+## Scope: memory is shared per repository, skill fallback can be cut off
 
-Restarting exposes a subtler search trap:
+### Linked worktrees: one empty directory cuts off skill fallback
 
-<FigClaudeMemory lang="en" />
-
-Because the startup truncation warning quotes the first omitted line, a full-payload grep for `EDGE_201` still hits—even though `EDGE_200` is the last line in the actual index body, `EDGE_201` appears **only inside the warning quote**, and `EDGE_202` is completely gone.
-
-### Foreground writes, background extraction, and dreams
-
-Beyond direct foreground tool calls, Claude Code also runs a separate extraction path: public release notes document a v2.1.77 fix for a race between extraction writes and the main transcript, and a v2.1.273 fix enforcing `permissions.blockReadsOutsideWorkingDirectories` on repo-configured memory paths during extraction—meaning a change on disk alone cannot identify which path wrote it. [Transcript race fix](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L8904) · [Extraction & directory permissions](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L4404)
-
-Disable auto memory locally via `autoMemoryEnabled: false` or `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` (in background or nested sessions, `/memory` can turn it off but not back on). While the Help Center lists `/dream`, the public command reference promises no fixed local schedule—check `/help` in your active CLI. Separately, Anthropic's **Managed Agents Dreams API** defines an explicit async two-store protocol (1–100 sessions distilled into a new reviewable store), though managed-service guarantees cannot be extrapolated to local CLI cadence or overwrite policies. [Auto-memory settings](https://code.claude.com/docs/en/memory#enable-or-disable-auto-memory) · [CLI Help Center](https://support.claude.com/en/articles/14554000-claude-code-power-user-tips) · [Dreams API](https://platform.claude.com/docs/en/managed-agents/dreams)
-
-## Why one empty directory cuts off linked-worktree skills
-
-With an uncommitted `release-card` skill added to the main checkout *after* `git worktree add`, I launched three fresh processes in the linked worktree using the exact same prompt and CLI config—changing only `.claude/skills/` in the worktree root:
+The experiment wrote an uncommitted `release-card` skill to the main checkout after the worktree had been created. It then started three fresh processes in the linked worktree created with `git worktree add`. All three used the same prompt and CLI config; only `.claude/skills/` at the worktree root changed:
 
 <FigClaudeScope lang="en" />
 
-An unrelated Git repo run under the exact same CLI config contained neither `INDEX_AFTER` nor either skill description, ruling out config-directory leakage.
+As a control, an unrelated Git repository was started with the same CLI config. Its first request contained neither `INDEX_AFTER` nor either skill description, which rules out leakage through the shared config directory.
 
-The split is sharp: auto memory resolves to the same repo-scoped machine directory across worktrees, whereas project skills (since v2.1.277) fall back to the main checkout **only when `.claude/skills/` is absent—an empty directory switches fallback off immediately**. Adding a branch's first local skill can silently hide main-checkout procedures while shared memory entries remain visible. [What worktrees share](https://code.claude.com/docs/en/worktrees#what-worktrees-share-with-the-main-checkout) · [Project skill discovery](https://code.claude.com/docs/en/skills#discovery-from-parent-and-nested-directories)
+The two kinds of knowledge follow different lookup rules. Auto memory belongs to the repository, and all worktrees share one machine-local memory directory. [What worktrees share](https://code.claude.com/docs/en/worktrees#what-worktrees-share-with-the-main-checkout) Since v2.1.277, project skills first check whether `.claude/skills/` exists at the current worktree root, and **fall back to the main checkout only when it is absent; once the directory exists, even empty, fallback is disabled at once**. [Project skill discovery](https://code.claude.com/docs/en/skills#discovery-from-parent-and-nested-directories) When a branch gains its first local skill, the release procedure previously visible from the main checkout can therefore disappear while the memory index still appears. Comparing `linked-1.json` with `linked-empty-1.json` reproduces the difference.
 
-## Skill descriptions, bodies, and permissions expire separately
+### Subagents: auto memory is not inherited by default
 
-Skills follow three-level progressive disclosure: catalog descriptions first, full body on invocation, supporting scripts on demand. With many skills, the catalog budget is **1% of the context window**—names remain visible, but descriptions drop starting from less-used entries. [Anthropic engineering article](https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills) · [Catalog budget](https://code.claude.com/docs/en/skills#skill-descriptions-are-cut-short)
+Ordinary subagents do not inherit the main conversation's auto memory; forked subagents do. Dedicated subagents can be configured with their own memory: `memory: project` lives in `.claude/agent-memory/<name>/`, and `local` in `.claude/agent-memory-local/<name>/`. [Subagent persistent memory](https://code.claude.com/docs/en/sub-agents#enable-persistent-memory) Skills preloaded into a subagent have their bodies injected at startup, bypassing the catalog. [Preloading skills](https://code.claude.com/docs/en/sub-agents#preload-skills-into-subagents)
 
-| Skill config | Startup catalog | Who can invoke directly |
-|---|---|---|
-| Default | Advertises description; body on demand | User and model |
-| `disable-model-invocation: true` | **Withholds even the description** | User only via `/name` |
-| `user-invocable: false` | Advertises description | Model only; user cannot run `/name` |
+## Design assessment
 
-Three independent lifetimes govern what happens once invoked: [Invocation controls](https://code.claude.com/docs/en/skills#control-who-invokes-a-skill) · [Skill content lifecycle](https://code.claude.com/docs/en/skills#skill-content-lifecycle) · [Tool pre-approval](https://code.claude.com/docs/en/skills#pre-approve-tools-for-a-skill)
+### What works well
 
-1. **Duplicate invocations deduplicate; manual-only skills block tool calls**: invoking `Skill({"skill":"release-card"})` twice produced two "launching" tool results, yet the body appeared only **once**—followed on the second call by a short "already loaded and unchanged" note. Calling `Skill({"skill":"release-manual"})` returned `is_error: true` with no body, while typing `/release-manual` injected it immediately—knowing a skill's name does not grant the model permission to run it.
-2. **`allowed-tools` expires on the next user message**: the injected procedure remains in conversation history, but its tool pre-approval ends when the next user turn starts—**the text stays longer than the permission**.
-3. **Compaction and subagents change who sees what**: after `/compact`, root `CLAUDE.md` reloads from disk and nested rules return to on-demand, while invoked skills reattach most-recent-first up to **5,000 tokens each and 25,000 total**—critical checks at the tail of a long skill can vanish mid-session. Ordinary subagents do not inherit main auto memory (forks do); dedicated subagents can opt into `memory: project` (`.claude/agent-memory/<name>/`) or `local`, and preloaded skills inject their full body at startup. [Instructions after compaction](https://code.claude.com/docs/en/memory#instructions-seem-lost-after-/compact) · [Subagent persistent memory](https://code.claude.com/docs/en/sub-agents#enable-persistent-memory) · [Preloading skills](https://code.claude.com/docs/en/sub-agents#preload-skills-into-subagents)
+1. **A stable startup snapshot.** Mid-session writes do not rewrite the startup attachment; the current turn learns of the change through tool history, so the request prefix stays unchanged. [How auto memory is read and written](https://code.claude.com/docs/en/memory#how-it-works)
+2. **Oversized writes are not blocked.** The write still reaches disk, and a separate `system` message issues the warning and says to move details into topic files. No data is lost, and the model receives a clear way to fix the problem.
+3. **Visibility and invocation rights are controlled separately.** `disable-model-invocation` and `user-invocable` decide whether the model can see a skill and who can invoke it, so a manual-only skill cannot be triggered by the model by mistake. [Invocation controls](https://code.claude.com/docs/en/skills#control-who-invokes-a-skill)
+4. **Repeated invocations do not repeat the body.** A second invocation in the same turn adds only a short note rather than the full body, which keeps duplicate content out of the context. [Skill content lifecycle](https://code.claude.com/docs/en/skills#skill-content-lifecycle)
+5. **Memory and session history are retained separately.** When session history expires, memory files are unaffected. [Write scope and storage](https://code.claude.com/docs/en/memory#auto-memory)
 
-## What skill-creator measures, and four pitfalls to watch
+### Costs and risks
 
-A skill can score 100% on trigger evals and still miss breaking changes in real release notes. Anthropic's public `skill-creator` evaluator explains why: it writes **the description under test plus a placeholder body** to a temporary command file and checks whether `claude -p` calls `Skill` or `Read` with that generated name. [Pinned source · L51–75](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/scripts/run_eval.py#L51-L75) · [Trigger detection](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/scripts/run_eval.py#L132-L168)
+1. **Full-text search misjudges whether memory took effect.** An `Edit` in the same turn puts old and new markers in one request, and the truncation warning quotes line 201 even though it was dropped. Only checking the body of the startup attachment gives a reliable answer.
+2. **Auto memory is unsuitable for team conventions.** It is machine-local, does not follow the user to another machine, and is capped at 200 lines or 25 KB. Important conventions belong in `CLAUDE.md` with CI enforcement, because the order of text in an instruction file is no substitute for a gate.
+3. **Constraints at the end of a long skill can be lost after compaction.** Reattachment keeps only the first 5,000 tokens of each skill, so checks placed at the end are the most likely to vanish in the middle of a long task.
+4. **Skill fallback in a linked worktree is easy to cut off unintentionally.** One empty directory disables fallback while the memory index still appears. <Infer lang="en" />Only the skill catalog is missing, which users can easily overlook.
+5. **The source of a write cannot be determined from the disk.** Foreground writes and background extraction write to the same directory, and the file content alone does not show which one wrote it.
+6. **A perfect trigger score does not show that the body works.** `skill-creator` tests only whether the description fires; the body's effect needs a separate baseline comparison.
+7. **The body remains after the permission has lapsed.** `allowed-tools` expires at the next user message, yet the skill body stays in context. <Infer lang="en" />When later turns follow the body and call those tools, they return to the normal approval flow.
 
-```python title="run_eval.py · L51–54"
-unique_id = uuid.uuid4().hex[:8]
-clean_name = f"{skill_name}-skill-{unique_id}"
-project_commands_dir = Path(project_root) / ".claude" / "commands"
-command_file = project_commands_dir / f"{clean_name}.md"
-```
+## Where documentation and implementation disagree
 
-That measures **discoverability and false-positive rate**, not whether the real procedure produces better outputs—which requires separate output assertions against a no-skill or prior-version baseline. [Output evaluation and baselines](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/SKILL.md#L145-L201)
+None found. Comparing the traced behavior with the memory, skills and worktrees documentation pages revealed no conflict. The Help Center lists `/dream` while the command reference gives no local schedule; that is a gap between two documents, not a conflict between documentation and implementation.
 
-### Four practical takeaways
+## Open questions
 
-1. **Inspect payload slots, never whole-request greps**: mid-turn `Edit` arguments put old and new index markers in the same request, and 200-line truncation warnings quote line 201 even when it was dropped from the body.
-2. **Enforce team policies in `CLAUDE.md` + CI, not auto memory**: auto memory is machine-local and capped at 200 lines / 25 KB, and prompt ordering in `CLAUDE.md` is no substitute for CI gates.
-3. **Front-load critical checks in long skills**: post-compaction reattachment caps each skill at its first 5,000 tokens.
-4. **Treat `.claude/skills/` in linked worktrees as all-or-nothing**: even an empty directory disables fallback to the main checkout.
-
-## Answering the four opening questions
-
-**1. Right after `Write` and `Edit` succeed on auto memory, why does the next request still carry the old index in its startup attachment?**
-The startup `MEMORY.md` block is a frozen snapshot captured when the session starts; mid-turn edits write to disk and stay visible in tool history without rewriting that prefix (preserving prompt cache). Only a fresh process reloads the new index into startup, and detailed topic files still stay on disk until the model explicitly calls `Read`.
-
-**2. When `MEMORY.md` hits 202 lines, how can disk write succeed, `tool_result` report no error, and the next request still warn with an Error?**
-They check two different things: `Write` succeeded at saving all 202 lines to disk, while a separate post-write check watches the next startup's 200-line / 25 KB load budget and sends a system warning telling the model to move details into topic files. After restart, the truncation warning also quotes the first dropped line (line 201), making naive text searches misleading.
-
-**3. Why does a linked worktree inherit auto memory automatically yet lose main-checkout skills as soon as an empty directory exists?**
-Their lookup rules diverge: auto memory is tied to the repository, so every worktree on the machine shares it; project skills check the current worktree for `.claude/skills/` first and **only fall back to the main checkout when that folder doesn't exist—even an empty folder turns fallback off**.
-
-**4. Why do a skill's instructions remain in later turns after `allowed-tools` has expired?**
-Because the text and the permission live on separate clocks: the loaded skill body stays in conversation history (and even gets partially reattached after compaction), while `allowed-tools` pre-approval lasts only for the turn that invoked it and expires the moment you send the next message.
-
-<details>
-<summary>Expand: offline reproduction script & three key payload pairs</summary>
-<div class="d-body">
-
-Requires only Python's standard library, Git, and Claude Code CLI. It isolates config and repos, sends requests to loopback, and lets the real CLI execute every file and skill action. [Download full experiment script](/experiments/claude-memory-trace.py)
-
-```bash title="Run the trace and inspect raw payloads"
-claude --version
-python claude-memory-trace.py
-```
-
-Compare three payload pairs in the printed temporary directory (`requests/` and `config/projects/`):
-- `writer-4.json` vs `restart-1.json`: separates in-turn tool history from fresh-process disk reload;
-- `oversize-3.json` vs `truncation-1.json`: separates `PostToolUse:Write` warning from startup `EDGE_200 / EDGE_201 / EDGE_202` truncation;
-- `linked-1.json` vs `linked-empty-1.json`: isolates the empty-directory fallback cutoff.
-
-A privately held historical snapshot informed which branches to verify; every claim about the current release is independently reproducible from the script, pinned public source, and official docs cited above.
-
-</div>
-</details>
-
-### Across the series
-
-| Agent | What to compare with Claude Code |
-|---|---|
-| [Hermes Agent](/notes/hermes-memory-skills/) | Compare writers: foreground `Edit` in Claude Code vs. Hermes background-review staging for deletions |
-| [Codex CLI](/notes/codex-memory-skills/) | Compare Claude Code's immediate `MEMORY.md` file index vs. Codex's two 6-hour async memory clocks |
-| [Pi](/notes/pi-memory-skills/) | Pi skips auto memory and post-compaction skill reattachment—everything relies on explicit file edits and branch summaries |
-| [OpenCode](/notes/opencode-memory-skills/) | OpenCode caches its skill catalog per process, whereas Claude Code supports live change detection and repeat-call deduplication |
-| [DeepSeek Harness](/notes/dsh-memory-skills/) | DSH offloads long-term memory to MCP and lets a sub-agent search full history instead of maintaining a local `MEMORY.md` index |
+1. **The schedule and overwrite policy of local `/dream`.** Neither the command reference nor the Help Center states them; the Dreams API is a hosted-service protocol and cannot be used to infer local behavior.
+2. **When background extraction runs.** The changelog discloses only the v2.1.77 and v2.1.273 fixes; the experiment included no case designed around background extraction.
+3. **The storage format and retrieval of transcripts.** Neither the experiment nor the cited memory and skills documentation covers them, and the binary release offers no source to inspect.

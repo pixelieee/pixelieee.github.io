@@ -1,9 +1,9 @@
 ---
-title: "Codex CLI: Two Six-Hour Clocks, Three Layers, and a Format-Only Done"
-dek: "Cross-session memory runs as a two-phase async pipeline behind App Server; extraction rows, source files and memory_summary.md can disagree indefinitely, and writer validation checks format only."
-summary: "Trace Codex CLI 0.169.0's two-phase memory pipeline in the real App Server: extraction, empty-result retraction, 6h cooldowns, V1 vs. V2 stores, skill reload, and why the prompt debugger omits memories."
+title: "Codex CLI: Memory, Skills and Background Consolidation"
+dek: "App Server builds cross-session memory in the background in two phases, each behind a six-hour gate; consolidation is validated on format alone, while project skills are discovered immediately per working directory."
+summary: "From the Codex CLI 0.169.0 source (openai/codex at d32063f) and App Server experiments: how memories are extracted, consolidated, read and retracted, and how project skills are discovered and refreshed."
 date: "2026-11-18"
-updated: "2026-11-19"
+updated: "2026-12-10"
 topic: "Agent engineering"
 status: "published"
 pinned: "openai/codex @ d32063f"
@@ -16,40 +16,53 @@ import Infer from '../../components/Infer.astro';
 import FigCodexMemory from '../../components/FigCodexMemory.astro';
 import FigCodexRetention from '../../components/FigCodexRetention.astro';
 
-export const source = { repo: "openai/codex", rev: "d32063f96c2dff1dc96af839b3952abb6acfeda4" };
+export const source = { repo: 'openai/codex', rev: 'd32063f96c2dff1dc96af839b3952abb6acfeda4' };
 
-**The one-sentence version:** Codex CLI runs cross-session memory as a two-phase async pipeline behind App Server—waiting 6 hours of thread inactivity to extract and a second 6-hour cooldown to consolidate `memory_summary.md`, while writer validation checks only format rather than factual inclusion. <Src {...source} p="codex-rs/app-server/src/request_processors/turn_processor.rs" l="747-783" /> <Src {...source} p="codex-rs/memories/write/src/workspace.rs" l="103-130" />
+The subject is the source of Codex CLI 0.169.0 (pinned commit `d32063f`) and its local App Server runtime, read alongside the [official memory guide](https://learn.chatgpt.com/docs/customization/memories). Cross-session memory is a two-phase asynchronous process behind App Server: a past thread is extracted only after 6 idle hours, and global consolidation runs again only 6 hours after its last success. <Src {...source} p="codex-rs/app-server/src/request_processors/turn_processor.rs" l="747-783" /> Extraction rows, source files on disk and the summary `memory_summary.md` can therefore stay out of step for long periods. Consolidation is validated on the summary's format only, not on whether new facts were written. <Src {...source} p="codex-rs/memories/write/src/workspace.rs" l="103-130" /> Project skills follow a separate path, discovered per working directory and unaffected by memory cooldowns.
 
-By the end, four things should be clear:
+## Overview
 
-1. Why can a consolidation job report `done` after extracting a correction in repo A while a new thread in repo B still sees only the old summary?
-2. Why does an **empty** extraction delete prior evidence while an error leaves prior evidence standing?
-3. After an empty extraction drops SQLite rows to zero, why does the disk file under `rollout_summaries/` survive for another 6 hours?
-4. Why does `codex debug prompt-input` never show a valid summary that real App Server threads read cleanly?
-
-This note pins **Codex CLI 0.169.0** (`d32063f`) on the local App Server runtime (IDE extensions share their host's local store; ChatGPT web uses a separate store). [Official memory guide](https://learn.chatgpt.com/docs/customization/memories)
-
-## One map: three persisted layers & two six-hour clocks
-
-In Codex, "saved" spans three separate stores—**`stage1_outputs`** (per-thread SQLite rows), **`rollout_summaries/`** (materialized source files), and **`memory_summary.md`** (what new threads read first). They can disagree briefly or indefinitely, while project skills follow `cwd` on an independent track:
+| Mechanism | Approach | Key figures or defaults | Source |
+|---|---|---|---|
+| Memory files | New threads read the summary `memory_summary.md`; a clean `CODEX_HOME` uses `memories_v2/`, an existing `memories/` stays on V1 | `features.memories` defaults to `false`; trimmed to 2,500 tokens on read | <Src {...source} p="codex-rs/core/src/config/mod.rs" l="3721-3735" /> |
+| Session history | Active threads append events to a rollout; phase 1 scans idle past rollouts backwards and samples by evidence tier | 1 MiB per record, 8 MiB in total; 9,000 bytes per thread output | <Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="28-68" /> |
+| Skills | `.agents/skills` scanned from `cwd` up to the project root; the catalog enters the prompt and bodies are read on selection; `forceReload` refreshes without restart | independent of memory cooldowns | <Src {...source} p="codex-rs/ext/skills/src/host_roots.rs" l="101-177" /> |
+| Write and effect timing | A new turn with input triggers phase 1; phase 2 syncs source files and a temporary agent updates the summary; validation checks format only | idle ≥ 6 h, active within 10 days, ≤ 2 per pass; 6 h global cooldown; ≤ 256 rows from 30 days | <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="24-29" /> |
+| Scope | Extraction ignores `cwd` and project, so repositories under one `CODEX_HOME` share memory; ephemeral sessions and sub-agents are excluded | interactive sources only: `Cli`, `VSCode`, `atlas`, `chatgpt` | <Src {...source} p="codex-rs/rollout/src/lib.rs" l="86-95" /> |
 
 <FigCodexMemory lang="en" />
 
-| Object | Where it lives | How it reaches a future turn |
-|---|---|---|
-| **Rollout** | Active thread appends events; index tracks source & last activity | Phase 1 claims idle past threads and scans their rollouts backwards |
-| **Local memory** | Phase 1 writes SQLite; Phase 2 syncs `rollout_summaries/` & `memory_summary.md` | New thread reads `memory_summary.md` (capped at 2,500 tokens), opening source files lazily |
-| **Project skills** | `.agents/skills/<name>/SKILL.md` | Discovered per `cwd` into a catalog; body opened on selection |
+The figure shows the two-phase memory process and the separate project-skill path. A correction must clear two six-hour gates and then pass through three layers in turn: extraction rows, source files and the summary. Project skills, by contrast, take effect immediately with the working directory and do not interact with the memory process.
 
-Controls split cleanly: `features.memories` defaults to `false`; once enabled, `generate_memories` and `use_memories` both default to `true` and can be toggled independently alongside per-chat `/memories`. <Src {...source} p="codex-rs/features/src/lib.rs" l="1449-1454" /> <Src {...source} p="codex-rs/config/src/types.rs" l="330-338" /> <Src {...source} p="codex-rs/config/src/types.rs" l="382-391" />
+## Memory files: one summary, trimmed only by length on read
 
-## Phase 1: triggered on new turns, tiered sampling, empty means retract
+Memory is off by default: `features.memories` defaults to `false`. <Src {...source} p="codex-rs/features/src/lib.rs" l="1449-1454" /> Once enabled, `generate_memories` decides whether new threads become future extraction material, and `use_memories` decides whether the existing summary is read. Both default to `true` and can be turned off separately. <Src {...source} p="codex-rs/config/src/types.rs" l="330-338" /> <Src {...source} p="codex-rs/config/src/types.rs" l="382-391" /> The `/memories` command controls the current conversation interactively.
 
-Memory scheduling fires inside App Server's `turn/start` handler—requiring **input that starts a new turn** (steering an in-flight turn skips it) and ignoring ephemeral sessions and non-root agents. <Src {...source} p="codex-rs/app-server/src/request_processors/turn_processor.rs" l="747-783" /> <Src {...source} p="codex-rs/memories/write/src/start.rs" l="24-99" />
+In Codex, "remembered" spans three independent layers, which can disagree briefly or hold different content for a long time:
 
-The scanner **explicitly excludes the triggering thread** and queries past threads across all directories (no `cwd` or project filter):
-- **First 6-hour clock**: idle at least **6 hours**, active within **10 days**, claiming up to **2** threads per pass from interactive sources only (`Cli`, `VSCode`, `atlas`, `chatgpt`—not `codex exec`); when a Codex quota snapshot exists, it also requires ≥ 25% remaining headroom. <Src {...source} p="codex-rs/config/src/types.rs" l="57-62" /> <Src {...source} p="codex-rs/rollout/src/lib.rs" l="86-95" /> <Src {...source} p="codex-rs/memories/write/src/phase1.rs" l="127-143" /> <Src {...source} p="codex-rs/memories/write/src/guard.rs" l="42-80" />
-- **8 MiB tiered input**: scans backwards (1 MiB per record, 8 MiB total), replaces media, caps tool outputs, and fills remaining budget in strict tier order before restoring chronology—so user corrections outrank routine tool logs. Each V2 output is redacted and capped at **9,000 bytes**: <Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="28-68" /> <Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="239-304" /> <Src {...source} p="codex-rs/memories/write/src/phase1_output.rs" l="29-52" />
+- **`stage1_outputs`**: per-thread evidence rows in SQLite, written by phase 1.
+- **`rollout_summaries/`**: source copies that phase 2 syncs to disk.
+- **`memory_summary.md`**: the summary a new thread reads first.
+
+### Store versions: V1 and V2
+
+A clean `CODEX_HOME` uses `memories_v2/` by default; an existing `memories/` directory stays on V1. <Src {...source} p="codex-rs/core/src/config/mod.rs" l="3721-3735" /> The V1 template may generate `skills/` inside the memory directory, but those skills are not installed into the project's `.agents/skills/`. The writer imposes a format on the V2 summary: `v1` on the first line, four fixed headings, and fewer than 10,000 bytes, as described under write and effect timing.
+
+### Reading: trimmed to 2,500 tokens, format not rechecked
+
+The read-side extension requires only that `memory_summary.md` be non-empty readable text, and trims it to **2,500 tokens**. <Src {...source} p="codex-rs/ext/memories/src/extension.rs" l="45-76" /> It does not recheck the `v1` line or the four headings, so the reader is far more permissive than the writer. <Src {...source} p="codex-rs/ext/memories/src/prompts.rs" l="35-62" /> A new thread reads the summary first and, when it needs details, opens source files under `rollout_summaries/` as the summary directs. When the user asks on the spot to "remember" or "forget" something, the V2 template first writes to `extensions/ad_hoc/notes/` for later consolidation. <Src {...source} p="codex-rs/ext/memories/templates/memories/read_path_v2.md" l="3-20" />
+
+An experiment confirms the permissive reader. A two-line summary of `v1` and `SUMMARY_7392`, missing all four headings, is returned as is by `thread/memory/read` when `use_memories` is on, and `null` is returned when it is off. <Src {...source} p="codex-rs/app-server/tests/suite/v2/memory_read.rs" l="99-125" />
+
+### Debug command: `prompt-input` omits memory
+
+Only threads that go through App Server load the memory extension. With `SUMMARY_7392` written to a temporary V2 store, `codex debug prompt-input` shows the user input `INPUT_6185` whether or not `features.memories` is on, but never includes `SUMMARY_7392`. The debug command bypasses App Server and builds its own extension registry, which registers Skills but not `codex_memories_extension`. <Src {...source} p="codex-rs/cli/src/main.rs" l="2186-2230" /> <Src {...source} p="codex-rs/app-server/src/extensions.rs" l="101-111" /> To check what memory a new thread actually receives, use `thread/memory/read` instead. The reproduction script is [codex-prompt-input.py](/experiments/codex-prompt-input.py).
+
+## Session history: extraction material, sampled by evidence tier
+
+A rollout is the event log that an active thread appends to, and an index separately records each thread's source and last activity time. Rollouts are the material for phase 1, and only threads from interactive sources are selected: `Cli`, `VSCode`, `atlas` and `chatgpt`. Threads produced by `codex exec` batch runs are excluded. <Src {...source} p="codex-rs/rollout/src/lib.rs" l="86-95" />
+
+Once phase 1 claims an idle past thread, it scans the rollout backwards, with 1 MiB per record and 8 MiB in total. <Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="28-68" /> Media is replaced with placeholders and tool output is length-capped. When the budget runs short, evidence is picked from newest to oldest in strict tier order below, and chronological order is restored afterwards. <Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="239-304" />
 
 ```rust title="codex-rs/memories/write/src/rollout_input.rs · 269–277 (evidence priority)"
     for tier in [
@@ -63,16 +76,37 @@ The scanner **explicitly excludes the triggering thread** and queries past threa
         for (index, (row_tier, text)) in rows.iter().enumerate().rev() {
 ```
 
-- **Empty vs. failure do opposite things**: content updates the row and advances consolidation; an **empty string** advances the watermark and **deletes any prior row for that thread** (triggering consolidation only if a row was actually deleted); an error consumes a retry with 1-hour backoff and **leaves prior rows intact**. <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="860-873" /> <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="946-955" /> <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="1003-1029" /> With `disable_on_external_context`, qualifying external tools/MCP can also mark a thread `polluted` to schedule retraction. <Src {...source} p="codex-rs/core/src/mcp_tool_call.rs" l="1052-1068" /> <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="632-667" />
+This code fixes the tier order: user messages (`Human`) first, then final answers, other agents, commentary and context, with tool output (`Tool`) last. A correction the user makes mid-conversation is therefore more likely to survive than a screen of tool logs. Each V2 per-thread output is redacted and then truncated to **9,000 bytes**. <Src {...source} p="codex-rs/memories/write/src/phase1_output.rs" l="29-52" />
 
-## Phase 2: second 6-hour cooldown, format-only validation, and permissive reads
+## Skills: discovered per working directory, refreshable without restart
 
-Phase 2 ranks up to **256** stage-1 rows from the past **30 days** by usage count and recency, materializes `rollout_summaries/`, computes a Git diff, and hands the diff to an ephemeral consolidation agent to update `memory_summary.md`. <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="440-491" /> <Src {...source} p="codex-rs/memories/write/src/phase2.rs" l="64-180" />
+Project skills and memory follow two independent paths, and skills are unaffected by memory cooldowns. A skill lives at `.agents/skills/<name>/SKILL.md`. Codex scans `.agents/skills` from the current `cwd` up to the project root, and also scans `~/.agents/skills`, the legacy `$CODEX_HOME/skills`, and the system, admin and plugin roots. <Src {...source} p="codex-rs/ext/skills/src/host_roots.rs" l="101-177" /> <Src {...source} p="codex-rs/ext/skills/src/host_roots.rs" l="235-260" /> The results form a catalog in the prompt, and the model reads a skill's body after selecting it.
 
-Three decisive details:
+The skill catalog can be refreshed without restarting App Server. An experiment on one connection, with `forceReload: true`, ran four steps: query an empty directory, write `Marker alpha`, change it to `Marker beta`, and query a sibling directory. App Server returned the latest description each time without exposing the body, and the sibling directory returned nothing, so skills do not leak between projects. <Src {...source} p="codex-rs/app-server/src/request_processors/catalog_processor.rs" l="548-617" /> The reproduction script is [codex-skill-refresh.py](/experiments/codex-skill-refresh.py).
 
-1. **Second 6-hour clock**: global consolidation cannot claim a new lease until 6 hours after the last successful consolidation—so newly added or deleted SQLite rows wait before `rollout_summaries/` or `memory_summary.md` reflect them. <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="24-29" /> <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="1081-1102" />
-2. **`done` checks structure, never factual inclusion**: V2 completion validates only `v1` on line 1, four headings, and `< 10,000` UTF-8 bytes: <Src {...source} p="codex-rs/memories/write/src/workspace.rs" l="103-130" />
+## Write and effect timing: two six-hour gates, format-only validation
+
+### Phase 1: triggered by new turns; empty results retract evidence
+
+Writing is triggered by App Server's `turn/start`, and only for input that starts a new turn. Steering an in-flight turn (`Steered`) does not trigger it, and ephemeral sessions and sub-agents are skipped. <Src {...source} p="codex-rs/app-server/src/request_processors/turn_processor.rs" l="747-783" /> <Src {...source} p="codex-rs/memories/write/src/start.rs" l="24-99" />
+
+The background scan explicitly excludes the thread that triggered it and claims other past threads. The first six-hour gate requires a thread idle for at least **6 hours**, active within the last **10 days**, with at most **2** claimed per pass. <Src {...source} p="codex-rs/config/src/types.rs" l="57-62" /> <Src {...source} p="codex-rs/memories/write/src/phase1.rs" l="127-143" /> When a quota snapshot exists, at least 25% of the quota must also remain by default. <Src {...source} p="codex-rs/memories/write/src/guard.rs" l="42-80" />
+
+An extraction has three possible outcomes, each handled differently:
+
+- **Content** is written as an extraction row and wakes phase 2. <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="860-873" />
+- **An empty string** advances the processing watermark and deletes the thread's existing row; phase 2 is told to retract only if a row was actually deleted. <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="946-955" />
+- **A model error** consumes a retry, backs off for 1 hour, and leaves the previous output in place. <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="1003-1029" />
+
+<Infer lang="en" />An empty result means the thread was rechecked and holds nothing worth keeping, whereas an error is a transient fault; the first retracts old evidence and the second keeps it. With `disable_on_external_context` enabled, certain external tools or MCP servers can mark a thread `polluted`, which schedules consolidation to retract its evidence. <Src {...source} p="codex-rs/core/src/mcp_tool_call.rs" l="1052-1068" /> <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="632-667" />
+
+### Phase 2: six-hour global cooldown, format-only validation
+
+Phase 2 selects up to **256** extraction rows from the past **30 days** by usage count and recency, and syncs them to `rollout_summaries/`. <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="440-491" /> It then computes a diff against a Git baseline and hands it to a temporary consolidation agent, which updates `memory_summary.md`. <Src {...source} p="codex-rs/memories/write/src/phase2.rs" l="64-180" />
+
+The second six-hour gate is a global cooldown: the global job cannot obtain a lease until 6 hours after the last successful consolidation. <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="24-29" /> Rows just added to or deleted from the database therefore reach `rollout_summaries/` and the summary only after the cooldown ends. <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="1081-1102" />
+
+When consolidation finishes, V2 validation runs only the following function. <Src {...source} p="codex-rs/memories/write/src/workspace.rs" l="103-130" />
 
 ```rust title="codex-rs/memories/write/src/workspace.rs · 118–129"
 pub fn is_valid_v2_summary(summary: &str) -> bool {
@@ -89,78 +123,61 @@ pub fn is_valid_v2_summary(summary: &str) -> bool {
 }
 ```
 
-3. **Strict writer, permissive reader, and V1 vs. V2 stores**: a clean `CODEX_HOME` selects `memories_v2/` (existing `memories/` stays on V1, whose template may write `skills/` inside its memory workspace—not into project `.agents/skills/`). On read, the extension accepts any non-empty readable `memory_summary.md` capped at **2,500 tokens** without rechecking headings; explicit user "remember/forget" requests append to `extensions/ad_hoc/notes/` for later consolidation. <Src {...source} p="codex-rs/core/src/config/mod.rs" l="3721-3735" /> <Src {...source} p="codex-rs/ext/memories/src/extension.rs" l="45-76" /> <Src {...source} p="codex-rs/ext/memories/src/prompts.rs" l="35-62" /> <Src {...source} p="codex-rs/ext/memories/templates/memories/read_path_v2.md" l="3-20" />
+This code checks three things only: `v1` on the first line, all four headings present, and fewer than 10,000 bytes in total. It does not check whether new evidence reached the body. If the consolidation agent leaves the file untouched, a validly formatted old summary still passes and the job is recorded as `done`.
 
-### Experiment: consolidation says `done`, yet the new thread reads the old summary
+### Experiment: consolidation reports `done`, the new thread reads the old summary
 
-Driving the release `codex app-server` against a loopback Responses fixture: create two synthetic histories in dir A, shift their timestamps back 8 hours in the disposable DB, and open a turn in dir B. Have phase 1 return `check-atlas-47` for thread 1 and empty for thread 2, while phase 2 replies "finished" **without editing any file**:
+The experiment drove the release `codex app-server`, with model requests sent to a local loopback service. Two synthetic histories were created in directory A, their activity times were moved back 8 hours in a temporary database, and a turn in directory B triggered the scan. The extractor returned the command `check-atlas-47` for the first thread and an empty result for the second. The consolidator only replied "finished" and edited no file. The table compares two starting states.
 
 | Observation | Empty store at start | Seeded with a valid old summary |
 |---|---|---|
-| Phase 1 & source files | 1 extraction row + 1 file with `check-atlas-47` | Same |
+| Phase 1 and source files | 1 extraction row + 1 file containing `check-atlas-47` | Same |
 | Global consolidation job | `error / failed_invalid_artifacts` | **`done`** (`selected_for_phase2 = 1`) |
-| New thread `thread/memory/read` | `null` | **Old `PRIOR_ONLY_63`, no new command** |
+| New thread `thread/memory/read` | `null` | **Old marker `PRIOR_ONLY_63`, no new command** |
 
-Appending a turn to thread A so re-extraction returns empty drops `stage1_outputs` from 1 to 0 and marks the global job `pending`, while **`rollout_summaries/` still keeps 1 file** until the global completion timestamp passes the 6-hour cooldown:
+With an old summary in place, the job is `done`, yet the new thread still reads the old marker `PRIOR_ONLY_63`. This matches the validation function above: a validly formatted old summary passes unchanged. Starting from an empty store there is no valid summary, so the job is recorded as failed.
+
+### Experiment: retraction takes effect in two steps
+
+A further message was then appended to thread A so that its re-extraction returned empty. `stage1_outputs` in the database dropped from 1 row to 0 at once and the global job became `pending`, but `rollout_summaries/` on disk still held 1 file. Only after the last completion time was moved back 7 hours in the temporary database and a new turn was opened did the disk count reach 0.
 
 <FigCodexRetention lang="en" />
 
-## Live project skills—and the `debug prompt-input` counterexample
+Retraction and cleanup belong to different phases. Phase 1 deletes the extraction row immediately and queues consolidation; phase 2 is bound by the global cooldown, so old files remain on disk until it ends.
 
-Project skills walk `.agents/skills` from `cwd` to repo root (plus `~/.agents/skills`, legacy `$CODEX_HOME/skills`, system/admin/plugin roots), completely independent of memory cooldowns. <Src {...source} p="codex-rs/ext/skills/src/host_roots.rs" l="101-177" /> <Src {...source} p="codex-rs/ext/skills/src/host_roots.rs" l="235-260" />
+Both experiments are reproduced by [codex-memory-lifecycle.py](/experiments/codex-memory-lifecycle.py). The arguments `blank` and `stale` correspond to the two starting states above, and `malformed` checks partial tolerance of malformed output. The script requires Python 3, Git and `codex-cli 0.169.0`, plus the Python package `zstandard` when requests use Zstd. Every run is isolated in temporary directories and leaves the machine's default `CODEX_HOME` untouched.
 
-- **Live reload without restarting App Server**: over one stdio connection with `forceReload: true`, writing `Marker alpha` then `Marker beta` updates the catalog immediately without leaking body text, while a sibling directory sees nothing; a 2-line `v1` + `SUMMARY_7392` file (missing all 4 headings) is still returned by `thread/memory/read` when `use_memories` is on. <Src {...source} p="codex-rs/app-server/src/request_processors/catalog_processor.rs" l="548-617" /> <Src {...source} p="codex-rs/app-server/tests/suite/v2/memory_read.rs" l="99-125" />
-- **Debugging trap: `codex debug prompt-input` omits the memory extension**: with `SUMMARY_7392` in place, the debugger prints user input `INPUT_6185` whether memories are off or on, yet **never includes `SUMMARY_7392`**—because it bypasses App Server and builds a custom extension registry that installs Skills without `codex_memories_extension`. <Src {...source} p="codex-rs/cli/src/main.rs" l="2186-2230" /> <Src {...source} p="codex-rs/app-server/src/extensions.rs" l="101-111" />
+## Scope: memory shared across repositories, skills isolated per directory
 
-## Practical gotchas
+The phase 1 scan does not filter by `cwd` or project, so threads from every repository under one `CODEX_HOME` share a single memory. A test command corrected in repository A may later appear in a new thread in repository B. If the switch happens within minutes, however, A's thread has not been idle for 6 hours, and B cannot read the correction.
 
-<Infer lang="en" /> Four takeaways when working with Codex memory and skills:
+The store's location is set by `CODEX_HOME` and `CODEX_SQLITE_HOME`, combined with the V1 / V2 directory choice. <Src {...source} p="codex-rs/config/src/config_toml.rs" l="373-377" /> <Src {...source} p="codex-rs/state/src/runtime.rs" l="355-377" /> If any of the three differs, two launches do not read the same memory store.
 
-1. **Put team invariants in `AGENTS.md` or `.agents/skills/`, not background memory**: opening repo B minutes after repo A is far inside the 6-hour idle window, and checked-in files can be reviewed and scoped cleanly.
-2. **Debug recall in three layers**: inspect `stage1_outputs` for extraction, global job state + 6h cooldown for stale source files, and `thread/memory/read` for what a thread receives (**never trust `codex debug prompt-input` for memory**).
-3. **`done` guarantees format, not content**: a lazy consolidator that leaves a valid stale summary untouched still passes `is_valid_v2_summary`.
-4. **Verify `CODEX_HOME`, `CODEX_SQLITE_HOME` and V1/V2 together**: any mismatch points two launches at different stores. <Src {...source} p="codex-rs/config/src/config_toml.rs" l="373-377" /> <Src {...source} p="codex-rs/state/src/runtime.rs" l="355-377" />
+As for runtimes, IDE extensions share the local memory of the host they connect to, while ChatGPT on the web keeps a separate store. Only threads from interactive sources are extracted, and ephemeral sessions and sub-agents do not trigger writes. Project skills are isolated per working directory: a sibling directory does not see another project's skills, as the experiment under Skills shows.
 
-## Answering the four opening questions
+## Design assessment
 
-**1. After correcting a test command in repo A—even after consolidation reports `done`—why can a new chat in repo B still read the old summary?**
-First is timing: switching to repo B minutes later means repo A hasn't been idle for 6 hours yet, so extraction hasn't even touched it. Even after both 6-hour waits pass, the completion check **only verifies formatting** (`v1` on line 1, four headings, under 10,000 bytes), never whether new facts were actually added—so an untouched stale summary still passes as `done`.
+### What works well
 
-**2. Why does an empty extraction delete prior evidence while an extraction error preserves it?**
-Codex treats them as opposites: an empty result means "we re-checked this thread and nothing here is worth keeping," so it clears the thread's old memory row; an error is just a transient hiccup, so it backs off for an hour and leaves the existing evidence intact.
+1. **Sampling keeps the user's words first.** When the budget runs short, evidence is picked from `Human` down to `Tool`, so mid-conversation corrections outlast tool logs. <Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="239-304" />
+2. **Empty results and errors are handled differently.** An error only backs off and retries with old evidence intact, so a transient fault never deletes existing memory. <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="1003-1029" />
+3. **Reading and writing can be disabled separately.** `generate_memories` and `use_memories` are independent, so a user can read without writing or write without reading. <Src {...source} p="codex-rs/config/src/types.rs" l="330-338" />
+4. **Skills are not held back by the memory process.** Project skills are discovered per directory, `forceReload` refreshes them without a restart, and they do not leak between projects. <Src {...source} p="codex-rs/app-server/src/request_processors/catalog_processor.rs" l="548-617" />
 
-**3. After retraction sets SQLite rows to 0, why does `rollout_summaries/` stay on disk for another 6 hours?**
-Retracting the database row and syncing the disk folder belong to two separate phases. Phase 1 deletes the SQLite row immediately and queues a cleanup, but phase 2 is what removes old files from disk and rewrites the summary—and it can't run until its own 6-hour global cooldown expires.
+### Costs and risks
 
-**4. Why does `codex debug prompt-input` miss a valid summary that App Server reads?**
-That debug command bypasses App Server and assembles its own extension list—wiring up Skills while **forgetting to register the memory extension**, so it always reports a false negative for memory.
+The following points are inferred from code paths and experiments.
 
-<details>
-<summary>Expand: three offline App Server reproduction scripts</summary>
-<div class="d-body">
+1. **`done` does not mean new facts were written.** Validation checks format only, so a valid old summary passes when the consolidation agent edits nothing. <Src {...source} p="codex-rs/memories/write/src/workspace.rs" l="103-130" />
+2. **The three layers can stay out of step.** Because of the global cooldown, evidence already retracted in the database can remain on disk for up to 6 hours. <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="24-29" /> Diagnosis has to go layer by layer: `stage1_outputs` and `last_success_watermark` for extraction, global job state and the cooldown for stale files, and `thread/memory/read` for what a new thread receives.
+3. **A quick repository switch misses new corrections.** The first gate requires 6 idle hours, so a thread started minutes later reads only the old summary. <Src {...source} p="codex-rs/config/src/types.rs" l="57-62" /> <Infer lang="en" />Fixed team conventions are better placed in `AGENTS.md` or `.agents/skills/`, where they can be reviewed and rolled back.
+4. **The debug command gives false negatives.** `codex debug prompt-input` does not load the memory extension, so using it to check memory suggests that memory is broken. <Src {...source} p="codex-rs/cli/src/main.rs" l="2186-2230" />
+5. **Several settings jointly decide where memory lives.** If `CODEX_HOME`, `CODEX_SQLITE_HOME` or the V1 / V2 choice differs, two launches point at different stores. <Src {...source} p="codex-rs/state/src/runtime.rs" l="355-377" />
 
-Requires Python 3, Git, and `codex-cli 0.169.0` (plus Python `zstandard` if requests are Zstd-compressed). All runs use disposable temp directories:
+## Where documentation and implementation disagree
 
-- **Extraction, empty retraction, 6h cooldown & malformed-reply isolation**: [Download codex-memory-lifecycle.py](/experiments/codex-memory-lifecycle.py)
+None found.
 
-```sh title="Run all three scenarios"
-python codex-memory-lifecycle.py blank
-python codex-memory-lifecycle.py stale
-python codex-memory-lifecycle.py malformed
-```
+## Open questions
 
-- **Live `forceReload` skill refresh & permissive read check**: [Download codex-skill-refresh.py](/experiments/codex-skill-refresh.py) → `python codex-skill-refresh.py`
-- **`codex debug prompt-input` missing memory extension**: [Download codex-prompt-input.py](/experiments/codex-prompt-input.py) → `python codex-prompt-input.py`
-
-</div>
-</details>
-
-### Companion notes
-
-| Agent | What to compare with Codex CLI |
-|---|---|
-| [Hermes Agent](/notes/hermes-memory-skills/) | Hermes evaluates background review right at turn end, vs. Codex's 6h thread idle + 6h global cooldown |
-| [Pi](/notes/pi-memory-skills/) | Pi skips built-in cross-session memory altogether in favor of explicit `AGENTS.md` / `SKILL.md` edits |
-| [OpenCode](/notes/opencode-memory-skills/) | SQLite persistence without cross-session consolidation; process-cached skill bodies vs. Codex `forceReload` |
-| [DeepSeek Harness](/notes/dsh-memory-skills/) | External MCP servers own cross-project memory vs. Codex's built-in two-phase pipeline |
-| [Claude Code](/notes/claude-code-memory-skills/) | Immediate `MEMORY.md` file index (200 lines / 25 KB) vs. Codex's async global summary |
+None.

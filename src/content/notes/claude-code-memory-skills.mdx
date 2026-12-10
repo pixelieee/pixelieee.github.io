@@ -1,11 +1,11 @@
 ---
-title: "Claude Code：一条约定怎样进入下一次请求"
-titleEn: "Claude Code: How an Instruction Reaches the Next Request"
-dek: "一次成功的 Edit 留下两份不同的索引。顺着真实报文看清记忆何时重载、超限告警从哪来、Skill 在哪个 worktree 突然消失。"
-summary: "用 Write、Edit、Read 和 linked worktree 对照，实测 Claude Code 2.1.327 的索引重载、超限告警、Skill 去重与权限边界。"
-summaryEn: "Write, Edit, Read and a linked-worktree control expose memory reloads, post-write warnings, skill deduplication, and permission lifetimes in Claude Code 2.1.327."
+title: "Claude Code：记忆、Skill 与项目规则"
+titleEn: "Claude Code: Memory, Skills and Project Rules"
+dek: "启动时只载入记忆索引的前 200 行或 25 KB，会话中途的写入不改启动快照；Skill 正文在调用时注入，linked worktree 中一个空目录即可切断 Skill 回退。"
+summary: "依据 Claude Code 2.1.327 的本地实测与官方文档，说明项目规则、自动记忆和 Skill 怎样存放、何时进入请求，以及在 worktree 与子 Agent 之间的共享范围。"
+summaryEn: "From local traces of Claude Code 2.1.327 and its official documentation: where project rules, auto memory and skills are stored, when each enters a request, and how far they are shared across worktrees and subagents."
 date: "2026-11-18"
-updated: "2026-11-19"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "Claude Code 2.1.327"
@@ -18,45 +18,112 @@ import FigClaudeArch from '../../components/FigClaudeArch.astro';
 import FigClaudeTrace from '../../components/FigClaudeTrace.astro';
 import FigClaudeMemory from '../../components/FigClaudeMemory.astro';
 import FigClaudeScope from '../../components/FigClaudeScope.astro';
+import Infer from '../../components/Infer.astro';
 
-**一句话结论：** Claude Code 把长期知识拆成「团队审阅的项目规则、本机按仓共享的自动记忆、按需加载的 Skill」三条线——启动只载受限前缀，写入不改当轮启动快照，而一个空目录就足以切断 worktree 的 Skill 继承。
+研究对象是 Claude Code 2.1.327；该版本只发布二进制，依据是本机实测、官方文档（2026-11-18 抓取）和[固定版本的发布记录](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L3)。实测让真实 CLI 连接本地环回接收端，由脚本指定工具调用，读写全部由 CLI 执行，不依赖模型预测。长期知识分为三类：随代码评审的项目规则、本机按仓库共享的自动记忆，以及按需加载的 Skill。启动时只载入受限的前缀，会话中途的写入不改写启动快照。在 linked worktree 中，一个空的 `.claude/skills/` 目录就足以切断 Skill 回退，而自动记忆照常共享。
 
-读完这篇，你能搞清四件事：
+## 全景
 
-1. 刚用 `Write` 和 `Edit` 改完记忆索引且全部报成功，为什么紧接着发出的请求里启动说明还是**旧索引**？
-2. `MEMORY.md` 写到 202 行时，为什么磁盘落盘、`tool_result` 报成功、请求里却同时冒出一条 `Error` 告警？
-3. 为什么新建一个 Git linked worktree 能自动继承仓库的记忆索引，却可能因为多了一个**空目录**突然看不到主仓的 Skill？
-4. 为什么 Skill 的正文在后续轮次还在对话里，它附带的 `allowed-tools` 免审批授权却已经过期了？
-
-本文基于本机 **Claude Code 2.1.327** 配合本地环回接收端实测（脚本只指定工具调用，读写全部由真实 CLI 执行，不依赖模型预测），官方资料核对日期为 2026-11-18。[固定版本发布记录](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L3)
-
-## 一张图看懂：三条知识线与首次请求
-
-在 Claude Code 里，「让下次还记得」先要分清**谁拥有这条知识**——团队规范进仓库审阅，本机纠偏进自动记忆，跨步流程进 Skill，三条线落盘位置和送达时机各不相同：
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 记忆文件 | 项目规则写在 `CLAUDE.md`、`CLAUDE.local.md` 与 `.claude/rules/`；自动记忆写在本机 `MEMORY.md` 与主题文件 | 启动载入索引前 200 行或 25 KB，先到为准 | [自动记忆如何读写](https://code.claude.com/docs/en/memory#how-it-works) |
+| 会话历史 | 会话记录保存在本机，恢复该会话时可见，新会话不自动带入 | 历史到期清理时，记忆文件单独保留 | [写入范围与存放位置](https://code.claude.com/docs/en/memory#auto-memory) |
+| Skill | 清单只列名称与简介，正文在调用或用户输入 `/name` 时注入 | 清单预算为上下文窗口的 1% | [目录预算](https://code.claude.com/docs/en/skills#skill-descriptions-are-cut-short) |
+| 写入与生效时机 | 写入立即落盘，启动快照不变；新进程才重读索引，主题文件等 `Read` 才进入请求 | 压缩后 Skill 重附每个 5,000 token、总计 25,000 token | [正文生命周期](https://code.claude.com/docs/en/skills#skill-content-lifecycle) |
+| 作用域 | 自动记忆按仓库归属，同机 worktree 共享；项目 Skill 先查当前 worktree，目录缺席才回退主 checkout | v2.1.277 起，空目录即关闭回退 | [项目技能发现规则](https://code.claude.com/docs/en/skills#discovery-from-parent-and-nested-directories) |
 
 <FigClaudeArch />
+
+三类知识的分界取决于谁拥有这条知识。团队规范进入仓库并随代码评审，本机纠偏进入自动记忆，跨步骤的流程进入 Skill。三者的落盘位置不同，进入请求的时机也不同。因此，排查「下次还记不记得」时，先要确定一条知识属于哪一类。
+
+## 记忆文件：两套文件，启动只载索引前缀
+
+项目规则和自动记忆是两套独立的文件，维护者和载入时机都不同：
 
 | 希望留下什么 | 落点与维护者 | 下一次何时进入上下文 |
 |---|---|---|
 | 仓库级约定（如发布前需值班人确认） | 根 `CLAUDE.md` / `CLAUDE.local.md`，随代码评审 | 启动时从上级拼接到当前目录，作为用户消息附在系统提示之后 |
 | 只约束局部代码的规则（如 `module/`） | `.claude/rules/`（带 `paths`）或子目录 `CLAUDE.md` | 首次请求缺席；真实读到匹配文件时才随下一次请求进入 |
 | 对话中纠正的本机事实与偏好 | `~/.claude/projects/<project>/memory/MEMORY.md` 及主题文件 | 新对话带入前 **200 行或 25 KB** 索引；正文等 `Read` 才读 |
-| 可复用步骤、检查项与模板 | `.claude/skills/<name>/SKILL.md` 及附件脚本 | 起步只在 1% 预算清单里列简介；调用或 `/name` 才注正文 |
-| 上次命令执行日志 | 当前会话记录 | 恢复该会话可见；另起新会话不随项目说明自动带入 |
 
-有两条规则特别容易踩坑：
-- **局部规则按访问延迟加载**：实验中根目录放了 `.claude/rules/module.md`（限定 `paths: ["module/**/*.py"]`）和 `module/CLAUDE.md`，首份请求里两者都缺席；让 CLI 真实 `Read` 一次 `module/a.py` 后，文件内容、子目录说明和路径规则同时出现在下一次请求里。排查触发来源可用 `InstructionsLoaded` hook（区分 `session_start`、`nested_traversal`、`path_glob_match`）。[说明文件加载顺序](https://code.claude.com/docs/en/memory#how-claude-md-files-load) · [路径规则](https://code.claude.com/docs/en/memory#path-specific-rules) · [InstructionsLoaded 事件](https://code.claude.com/docs/en/hooks#instructionsloaded)
-- **有 `CLAUDE.md` 时默认不回退 `AGENTS.md`**：只要工作目录或上级存在项目侧的 `CLAUDE.md` 或 `CLAUDE.local.md`，直接读 `AGENTS.md` 的回退（v2.1.277 起支持）就会关闭。实验根同时放了两份文件，首份请求只出现了 `CLAUDE.md` 的标记；两份都要用时须显式配置或在 `CLAUDE.md` 里 `@AGENTS.md` 导入。[AGENTS.md 选择条件](https://code.claude.com/docs/en/memory#agents-md)
+### 项目规则：根目录启动载入，局部规则按访问载入
 
-如果 `Makefile` 已经写清了发布命令，就别在长期笔记里再抄一份——只记代码推不出来的约束，把长流程放进 Skill。[项目记忆](https://code.claude.com/docs/en/memory) · [Skill 存放位置](https://code.claude.com/docs/en/skills#where-skills-live)
+局部规则按文件访问延迟载入。实验在根目录放了 `.claude/rules/module.md`（限定 `paths: ["module/**/*.py"]`）和 `module/CLAUDE.md`，首份请求中两者都缺席。让 CLI 真实 `Read` 一次 `module/a.py` 后，文件内容、子目录说明和路径规则同时出现在下一次请求中。[说明文件加载顺序](https://code.claude.com/docs/en/memory#how-claude-md-files-load) · [路径规则](https://code.claude.com/docs/en/memory#path-specific-rules) 排查触发来源可用 `InstructionsLoaded` hook，它区分 `session_start`、`nested_traversal` 与 `path_glob_match` 三种来源。[InstructionsLoaded 事件](https://code.claude.com/docs/en/hooks#instructionsloaded)
 
-## 一次改写，三份请求：写入为何不改启动快照
+存在 `CLAUDE.md` 时，默认不回退到 `AGENTS.md`。直接读取 `AGENTS.md` 的回退自 v2.1.277 起支持，但工作目录或上级存在项目侧的 `CLAUDE.md` 或 `CLAUDE.local.md` 时，这一回退关闭。实验根目录同时放了两份文件，首份请求只出现了 `CLAUDE.md` 的标记。两份都要使用时，须显式配置，或在 `CLAUDE.md` 中用 `@AGENTS.md` 导入。[AGENTS.md 选择条件](https://code.claude.com/docs/en/memory#agents-md)
 
-为看清一条新知识如何跨越进程，我在隔离配置目录里初始化了仓库，索引原有一行 `INDEX_BEFORE`。接收端依次让真实 CLI 读旧索引、写入含 `DETAIL_QUARTZ` 的 `release-owner.md`、用 `Edit` 把索引改为 `INDEX_AFTER`；随后关闭进程（`--no-session-persistence`），在同仓另起新进程并执行一次 `Read`。
+规则文件只应记录代码推不出来的约束。例如 `Makefile` 已经写清了发布命令，就不必在长期笔记中再抄一份；长流程则放进 Skill。[项目记忆](https://code.claude.com/docs/en/memory) · [Skill 存放位置](https://code.claude.com/docs/en/skills#where-skills-live)
+
+### 自动记忆：按仓库存放，索引受行数和字节上限
+
+本地终端默认开启自动记忆，文件存放在 `~/.claude/projects/<project>/memory/`。默认按仓库归属，同一台机器上同一仓库的多个 worktree 共享自动记忆。用户可用 `/memory` 查看、编辑或关闭它。[写入范围与存放位置](https://code.claude.com/docs/en/memory#auto-memory) 本地也可用 `autoMemoryEnabled: false` 或 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` 关闭。在后台会话或由另一个 Claude Code 启动的会话中，`/memory` 只能关闭、不能重新开启。[自动记忆开关](https://code.claude.com/docs/en/memory#enable-or-disable-auto-memory)
+
+索引 `MEMORY.md` 在启动时只载入前 200 行或前 25 KB，先到为准，这一上限与 `CLAUDE.md` 的预算分开计算。主题文件留在磁盘上，模型用 `Read` 打开后才进入请求。实验还发现，传给 `Write` 的 YAML 只有名称、描述和类型三个字段，落盘后自动补上了 `modified` 时间戳。这个时间戳能说明最后一次写入的时间，但不能说明内容今天是否仍然有效。[自动记忆如何读写](https://code.claude.com/docs/en/memory#how-it-works)
+
+### 超限写入：落盘成功，另发告警
+
+实验让真实 CLI 先 `Read` 索引，再用 `Write` 把 `MEMORY.md` 替换成 202 行。最后三行标记为 `EDGE_200`、`EDGE_201`、`EDGE_202`；文件很小，因此先触及 200 行上限而不是 25 KB 上限。对同一次写入检查三个位置：
+
+| 检查位置 | 2.1.327 的实际结果 |
+|---|---|
+| 磁盘上的 `MEMORY.md` | 202 行全部落盘，包括第 202 行的 `EDGE_202` |
+| 回给助手的 `user.tool_result` | 报告更新成功，**没有** `is_error` |
+| 后续请求里的独立 `system` 消息 | 标明 `PostToolUse:Write`，提示超出读取上限，要求压缩索引并把细节移入主题文件 |
+
+三个结果并不矛盾。`Write` 完成的是文件写入，而 `PostToolUse` 检查的是下次启动能否完整读入索引。因此，只看成功标记会漏掉压缩提醒；见到「Error」就原样重试，只会再写一遍超限的文件。[索引的写入与加载限制](https://code.claude.com/docs/en/memory#how-it-works)
+
+<FigClaudeMemory />
+
+重启后的首份请求还会误导全文检索。启动截断告警会摘引第一个被省略的行，所以全文搜索 `EDGE_201` 仍能命中。但 `EDGE_201` **只出现在告警引文中**，进入索引正文的内容止于 `EDGE_200`，`EDGE_202` 则完全不出现。因此，核对关键条目是否生效时，必须检查索引正文段落，不能只统计全文命中。
+
+## 会话历史：只在恢复该会话时可见
+
+会话记录保存在本机，恢复该会话时可见，另起新会话时不随项目说明自动带入。会话历史到期清理时，记忆文件单独保留，不随之删除。[写入范围与存放位置](https://code.claude.com/docs/en/memory#auto-memory) 实验中的新进程用 `--no-session-persistence` 启动，上一个进程的工具历史不进入新请求，见下文「写入与生效时机」。本次实验与所引文档都没有涉及会话记录的存储格式和检索方式，因此本节只记录上述可见行为。
+
+## Skill：清单只列简介，正文调用时注入
+
+### 清单与调用权限：知道名字不等于能调用
+
+Claude Code 用三级按需披露控制 Skill 的体积：平时只列简介清单，调用时加载正文，用到附件脚本时再读取。[Anthropic 工程文章](https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills) Skill 很多时，清单受上下文窗口 **1%** 的预算限制。超出预算时名称保留，描述从低频条目开始略去。[目录预算](https://code.claude.com/docs/en/skills#skill-descriptions-are-cut-short)
+
+| Skill 配置 | 普通会话起步清单 | 谁能直接调用 |
+|---|---|---|
+| 默认 | 列出简介，正文按需加载 | 用户和模型 |
+| `disable-model-invocation: true` | **连简介也不列给模型** | 仅用户输入 `/name` 显式调用 |
+| `user-invocable: false` | 列出简介 | 仅模型触发；用户不能 `/name` 运行 |
+
+实测中，把 `Skill` 工具的入参换成手动专用的 `release-manual` 时，工具直接返回 `is_error: true`，不附正文。改为用户输入 `/release-manual` 后，正文立即进入首份请求。因此，模型知道一个 Skill 的名字，并不等于有权调用它。[谁能调用](https://code.claude.com/docs/en/skills#control-who-invokes-a-skill)
+
+### 正文与授权：重复调用去重，授权只管一轮
+
+同一轮内重复调用会自动去重。实测中接收端连续两次调用 `Skill({"skill":"release-card"})`，两次工具结果都报告正在启动，但请求中完整正文只出现**一次**。第二次调用之后紧跟一条「已加载且说明未变化」的短提示。手动修改磁盘上的 Skill 会被重新发现，但已经发出的旧消息不变。[正文生命周期](https://code.claude.com/docs/en/skills#skill-content-lifecycle)
+
+`allowed-tools` 的免审批只对调用它的这一轮有效。Skill 注入的正文会留在后续对话中，但预授权在用户下一次发消息时失效。因此，正文仍在上下文中，不代表其中提到的工具仍然免审批。[工具预授权](https://code.claude.com/docs/en/skills#pre-approve-tools-for-a-skill)
+
+### 触发评测：只测简介能否命中
+
+Anthropic 公开的 `skill-creator` 评测脚本只检验简介能否触发 Skill。它生成唯一名字，把待测简介和占位正文写进临时命令文件，再交给 `claude -p`，观察工具流是否命中 `Skill` 或 `Read`。[固定版本源码 · L51–75](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/scripts/run_eval.py#L51-L75) · [触发判定](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/scripts/run_eval.py#L132-L168)
+
+```python title="run_eval.py · L51–54"
+unique_id = uuid.uuid4().hex[:8]
+clean_name = f"{skill_name}-skill-{unique_id}"
+project_commands_dir = Path(project_root) / ".claude" / "commands"
+command_file = project_commands_dir / f"{clean_name}.md"
+```
+
+这段代码说明，评测对象是简介能否准确触发、是否误触发，不运行团队真正的发布步骤。因此，`release-card` 的触发评测即使满分，生成的发布说明仍可能漏掉不兼容变更。要证明正文确实提升了产出质量，需要用已知变更集对照无 Skill 基线或旧版本，对输出做断言。[输出评估与基线](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/SKILL.md#L145-L201)
+
+## 写入与生效时机：写入不改启动快照
+
+实验在隔离的配置目录中初始化仓库，索引原有一行 `INDEX_BEFORE`。接收端依次让真实 CLI 读旧索引、写入含 `DETAIL_QUARTZ` 的 `release-owner.md`、用 `Edit` 把索引改为 `INDEX_AFTER`。随后关闭进程（`--no-session-persistence`），在同一仓库另起新进程，并执行一次 `Read`。[实验脚本](/experiments/claude-memory-trace.py)只需 Python 标准库、Git 和本机 CLI，每次请求的 JSON 保存在临时目录的 `requests/` 下，落盘的记忆文件保存在 `config/projects/` 下。
+
+### 同一进程：新索引只出现在工具历史中
 
 <FigClaudeTrace />
 
-如果只对第四份请求全文搜字符串，会同时搜到 `INDEX_BEFORE` 和 `INDEX_AFTER`，误以为 CLI 已经重载了索引。按消息槽位拆开才看清真相：启动时作为 `user` 文本附上的**仍是旧索引**，新索引只出现在助手自己的 `Edit` 工具入参里——同一回合靠工具历史知道发生了什么，但启动附件不动（保住前缀稳定）。另起进程后工具历史清空，首份请求才从磁盘读入 `INDEX_AFTER`；而真正的口令 `DETAIL_QUARTZ` 依然不在请求里，直到第二次请求前执行 `Read`：
+只对第四份请求做全文搜索，会同时搜到 `INDEX_BEFORE` 和 `INDEX_AFTER`，容易误以为 CLI 已重载索引。按消息槽位拆开后可以看到，启动时作为 `user` 文本附上的**仍是旧索引**。新索引只出现在助手自己的 `Edit` 工具入参中。也就是说，同一回合靠工具历史得知变化，启动附件保持不变，前缀因此保持稳定。
+
+另起进程后工具历史清空，首份请求才从磁盘读入 `INDEX_AFTER`。但主题文件中的 `DETAIL_QUARTZ` 仍不在请求中，直到第二次请求前执行了 `Read`：
 
 ```json title="重启后第 2 次请求 · messages 中相邻的两个内容块（节选）"
 [
@@ -77,123 +144,60 @@ import FigClaudeScope from '../../components/FigClaudeScope.astro';
 ]
 ```
 
-查看磁盘上的 `release-owner.md` 还能发现，输入给 `Write` 的 YAML 只带名字、描述和类型，落盘后自动补上了 `modified` 时间戳——它能回答最后何时写过，但不能保证值班安排今天仍然有效。[自动记忆如何读写](https://code.claude.com/docs/en/memory#how-it-works)
+这段报文说明，主题文件的正文只经 `Read` 的 `tool_result` 进入请求，并通过 `tool_use_id` 与紧邻的 `tool_use` 配对。对照 `requests/` 下的 `writer-4.json` 与 `restart-1.json`，可以区分当前回合的工具历史与新进程从磁盘的重载。
 
-## 自动记忆的超限与后台路径：Write 成功，为何另报 Error
+### 前台写入与后台提取：磁盘变化无法区分来源
 
-本地终端默认开启自动记忆，存放在 `~/.claude/projects/<project>/memory/`。默认按仓库归属，**同一台机器上同一仓库的多个 worktree 共享自动记忆**；会话历史到期清理时记忆文件单独保留，可用 `/memory` 查看、编辑或关闭。[写入范围与存放位置](https://code.claude.com/docs/en/memory#auto-memory)
+除了前台对话直接读写，客户端还有独立的后台提取路径。官方发布记录披露，v2.1.77 修复了提取写入与主会话记录之间的竞态。[恢复会话竞态修复](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L8904) v2.1.273 则在开启 `permissions.blockReadsOutsideWorkingDirectories` 时，收紧了提取流程对仓库自定义记忆目录的权限。[记忆提取与目录权限](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L4404) 因此，磁盘上的 `MEMORY.md` 发生变化时，不能仅凭结果判断写入来自前台还是后台。
 
-### 202 行实测：三处检查给出三种状态
+帮助中心的速查表列出了 `/dream`，但公开命令参考没有给出本地定时整理的固定周期，应以当前会话的 `/help` 为准。[CLI 帮助中心](https://support.claude.com/en/articles/14554000-claude-code-power-user-tips) 托管服务 Managed Agents 的 Dreams API 给出了明确的双库协议。它异步读取旧记忆库与 1–100 份会话，结果写入新库，经审核后再采用。[Dreams API](https://platform.claude.com/docs/en/managed-agents/dreams) 但托管服务的协议不能用来推定本机终端的触发间隔或覆盖策略。
 
-我让真实 CLI 先 `Read` 索引，再用 `Write` 把 `MEMORY.md` 替换成 202 行（最后三行标记为 `EDGE_200`、`EDGE_201`、`EDGE_202`，文件很小，先撞 200 行上限）。对同一次写入检查三个位置：
+### 压缩：根说明重读，Skill 按上限重附
 
-| 检查位置 | 2.1.327 的实际结果 |
-|---|---|
-| 磁盘上的 `MEMORY.md` | 202 行全部落盘，包括第 202 行的 `EDGE_202` |
-| 回给助手的 `user.tool_result` | 报告更新成功，**没有** `is_error` |
-| 后续请求里的独立 `system` 消息 | 标明 `PostToolUse:Write`，提示超出读取上限，要求压缩索引并把细节移入主题文件 |
+`/compact` 之后，根 `CLAUDE.md` 从磁盘重读，子目录规则恢复为按需载入。[压缩后说明](https://code.claude.com/docs/en/memory#instructions-seem-lost-after-/compact) 已调用的 Skill 按最近优先重新附上，但单个上限 **5,000 token**，总计 **25,000 token**。[正文生命周期](https://code.claude.com/docs/en/skills#skill-content-lifecycle) 因此，写在长 Skill 末尾的关键验收条件，初次读取时可见，压缩后可能正好被截掉。
 
-三者并不矛盾：`Write` 完成的是文件写入，而 `PostToolUse` 盯的是**下次启动能不能完整读入**（上限为前 200 行或前 25 KB，先到为准，与 `CLAUDE.md` 预算分开）。只看成功位会漏掉压缩提醒；见到 “Error” 就原样重试，只会再写一遍超限文件。[索引的写入与加载限制](https://code.claude.com/docs/en/memory#how-it-works)
+## 作用域：记忆按仓库共享，Skill 回退可被切断
 
-重启后的首份请求里还有个更隐蔽的检索陷阱：
+### linked worktree：一个空目录切断 Skill 回退
 
-<FigClaudeMemory />
-
-启动截断告警会摘引第一个被省略的行，所以全文搜 `EDGE_201` 依然命中——但它**只出现在告警引文里**，真正进了索引正文的只有到 `EDGE_200` 为止，`EDGE_202` 则彻底消失。核对关键条目是否生效时，必须检查索引正文段落，不能只数全文命中。
-
-### 前台写入、后台提取与 Dream 的边界
-
-除了前台对话直接读写，客户端还有独立的后台提取路径：官方发布记录披露过 v2.1.77 修复提取写入与主会话记录的竞态、v2.1.273 修复开启 `permissions.blockReadsOutsideWorkingDirectories` 时仓库自定义记忆目录对提取流程的权限收紧——这意味着磁盘上 `MEMORY.md` 变了，不能单凭结果断定是前台还是后台写的。[恢复会话竞态修复](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L8904) · [记忆提取与目录权限](https://github.com/anthropics/claude-code/blob/9fa26078be418ec4b217334812e2a04cc63336ae/CHANGELOG.md#L4404)
-
-本地可用 `autoMemoryEnabled: false` 或 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` 关闭自动记忆（后台会话或由另一 Claude Code 启动的会话里 `/memory` 只能关不能重开）。帮助中心速查表列出了 `/dream`，但公开命令参考并未承诺本地定时整理的固定周期，以当前交互会话 `/help` 为准。Anthropic 对 **Managed Agents 的 Dreams API** 则给出了明确双库协议：异步读取旧记忆库与 1–100 份会话，结果写入新库供审核后再采用；不过托管服务的协议不能直接拿来推定本机终端的触发间隔或覆盖策略。[自动记忆开关](https://code.claude.com/docs/en/memory#enable-or-disable-auto-memory) · [CLI 帮助中心](https://support.claude.com/en/articles/14554000-claude-code-power-user-tips) · [Dreams API](https://platform.claude.com/docs/en/managed-agents/dreams)
-
-## 一个空目录，为什么能切断 linked worktree 的 Skill 继承
-
-我在主 checkout 写入未提交的 `release-card` Skill（在创建 worktree 之后才写入），然后在 `git worktree add` 建出的 linked worktree 里连续起三个新进程——提示词和 CLI 配置完全不变，只改变这个 worktree 根部的 `.claude/skills/`：
+实验在主 checkout 中写入未提交的 `release-card` Skill，写入发生在创建 worktree 之后。然后在 `git worktree add` 建出的 linked worktree 中连续启动三个新进程。三次的提示词和 CLI 配置完全相同，只改变这个 worktree 根部的 `.claude/skills/`：
 
 <FigClaudeScope />
 
-我还用同一份 CLI 配置启动了一个完全无关的 Git 仓库作对照：它的首份请求里既没有 `INDEX_AFTER`，也没有两份 Skill 的简介——排除了「共用配置目录导致串号」的干扰。
+作为对照，同一份 CLI 配置还启动了一个无关的 Git 仓库。它的首份请求中既没有 `INDEX_AFTER`，也没有两份 Skill 的简介，从而排除了共用配置目录导致串号的可能。
 
-结论非常干脆：自动记忆按仓库归属，所有 worktree 共享同一本机记忆目录；而项目级 Skill 从 v2.1.277 起先查当前 worktree 根部是否存在 `.claude/skills/`，**缺席才回退到主 checkout，只要本地目录存在——哪怕里面一个文件都没有——回退立刻关闭**。团队在一条分支上刚建了第一个本地 Skill，就可能让主仓原先可见的发布流程瞬间消失，而记忆索引却照常出现。排查时先分清丢的是索引事实还是 Skill 流程。[worktree 共享范围](https://code.claude.com/docs/en/worktrees#what-worktrees-share-with-the-main-checkout) · [项目技能发现规则](https://code.claude.com/docs/en/skills#discovery-from-parent-and-nested-directories)
+两类知识的查找规则不同。自动记忆按仓库归属，所有 worktree 共享同一个本机记忆目录。[worktree 共享范围](https://code.claude.com/docs/en/worktrees#what-worktrees-share-with-the-main-checkout) 项目级 Skill 从 v2.1.277 起先查当前 worktree 根部是否存在 `.claude/skills/`，**缺席时才回退到主 checkout；目录一旦存在，即使为空，回退也立即关闭**。[项目技能发现规则](https://code.claude.com/docs/en/skills#discovery-from-parent-and-nested-directories) 因此，某条分支刚建了第一个本地 Skill，主仓原先可见的发布流程就可能随之消失，而记忆索引照常出现。对照 `linked-1.json` 与 `linked-empty-1.json` 可以复核这一差别。
 
-## Skill 的简介、正文与授权：三者各自何时过期
+### 子 Agent：默认不继承自动记忆
 
-Claude Code 用三级按需披露控制 Skill 体积：平时只进简介清单，正文调用时加载，附件脚本用到再读。当 Skill 很多时，清单受**模型上下文窗口 1%** 的预算限制——超预算时保留名字，但会从低频条目开始略去描述。[Anthropic 工程文章](https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills) · [目录预算](https://code.claude.com/docs/en/skills#skill-descriptions-are-cut-short)
+普通子 Agent 不继承主对话的自动记忆，fork 出的子 Agent 才继承。专职子 Agent 可以配置独立的记忆：`memory: project` 存放在 `.claude/agent-memory/<name>/`，`local` 存放在 `.claude/agent-memory-local/<name>/`。[子 Agent 持久记忆](https://code.claude.com/docs/en/sub-agents#enable-persistent-memory) 预加载给子 Agent 的 Skill 则在启动时直接注入正文，不经过清单。[预加载 Skill](https://code.claude.com/docs/en/sub-agents#preload-skills-into-subagents)
 
-| Skill 配置 | 普通会话起步清单 | 谁能直接调用 |
-|---|---|---|
-| 默认 | 列出简介，正文按需加载 | 用户和模型 |
-| `disable-model-invocation: true` | **连简介也不列给模型** | 仅用户输入 `/name` 显式调用 |
-| `user-invocable: false` | 列出简介 | 仅模型触发；用户不能 `/name` 运行 |
+## 设计评价
 
-调用时的生命周期拆成三条彼此独立的时钟：[谁能调用](https://code.claude.com/docs/en/skills#control-who-invokes-a-skill) · [正文生命周期](https://code.claude.com/docs/en/skills#skill-content-lifecycle) · [工具预授权](https://code.claude.com/docs/en/skills#pre-approve-tools-for-a-skill)
+### 做得好的地方
 
-1. **同轮重复调用自动去重，手改磁盘热发现但旧消息不变**：实测里接收端连续两次调用 `Skill({"skill":"release-card"})`，两次工具结果都说正在启动，但请求里完整正文只出现**一次**，第二次紧跟一条「已加载且说明未变化」的短提示。把入参换成手动专用的 `release-manual` 时，`Skill` 工具直接返回 `is_error: true` 且无正文；改为用户输入 `/release-manual`，正文立刻进入首份请求——说明**知道名字也不等于模型有调用权**。
-2. **`allowed-tools` 免审批只管这一轮**：Skill 注入的正文会留在后续对话里，但预授权在**下次用户发消息时立刻失效**——**文字还在，不等于操作授权还在**。
-3. **压缩与委派会改写可见性**：`/compact` 之后，根 `CLAUDE.md` 从磁盘重读，子目录规则恢复按需；已调用的 Skill 按最近优先重新附上，但**单个上限 5,000 token、总计 25,000 token**——把关键验收条件写在长 Skill 末尾，初读能看见，压缩后可能正好被截掉。普通子 Agent 不继承主对话自动记忆（fork 才继承），专职子 Agent 可配置独立 `memory: project`（`.claude/agent-memory/<name>/`）或 `local`（`.claude/agent-memory-local/<name>/`）；预加载给子 Agent 的 Skill 则在启动时直接注入正文。[压缩后说明](https://code.claude.com/docs/en/memory#instructions-seem-lost-after-/compact) · [子 Agent 持久记忆](https://code.claude.com/docs/en/sub-agents#enable-persistent-memory) · [预加载 Skill](https://code.claude.com/docs/en/sub-agents#preload-skills-into-subagents)
+1. **启动快照稳定。** 会话中途的写入不改写启动附件，同一回合通过工具历史得知变化，请求前缀因此保持不变。[自动记忆如何读写](https://code.claude.com/docs/en/memory#how-it-works)
+2. **超限不阻断写入。** 写入照常落盘，告警由独立的 `system` 消息给出，并指明把细节移入主题文件。这样不丢失数据，也给了模型明确的修复方向。
+3. **简介可见与调用权限分开控制。** `disable-model-invocation` 与 `user-invocable` 分别决定模型能否看到、谁能调用，手动专用的 Skill 不会被模型误触发。[谁能调用](https://code.claude.com/docs/en/skills#control-who-invokes-a-skill)
+4. **重复调用不重复注入。** 同一轮内第二次调用只附一条短提示，不再注入完整正文，避免上下文被重复内容占用。[正文生命周期](https://code.claude.com/docs/en/skills#skill-content-lifecycle)
+5. **记忆与会话历史分开保留。** 会话历史到期清理时，记忆文件不受影响。[写入范围与存放位置](https://code.claude.com/docs/en/memory#auto-memory)
 
-## skill-creator 到底测了什么，以及踩坑清单
+### 代价与风险
 
-哪怕 `release-card` 的触发评测拿了满分，生成的发布说明仍可能漏掉不兼容变更。翻开 Anthropic 公开的 `skill-creator` 脚本就能看清原因：它生成唯一名字，把**待测简介和占位正文**写进临时命令文件，再交给 `claude -p` 观察工具流是否命中 `Skill` 或 `Read`。[固定版本源码 · L51–75](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/scripts/run_eval.py#L51-L75) · [触发判定](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/scripts/run_eval.py#L132-L168)
+1. **全文检索会误判记忆是否生效。** 同一回合中的 `Edit` 会让新旧标记同时出现在请求中；截断告警还会摘引已被截掉的第 201 行。只有核对启动附件的正文，结论才可靠。
+2. **自动记忆不适合承载团队约定。** 它存放在本机，不随更换机器同步，还受 200 行或 25 KB 的上限约束。重要约定应写进 `CLAUDE.md`，并由 CI 强制检查，因为说明文件中的文字顺序不能替代门禁。
+3. **长 Skill 末尾的约束可能在压缩后丢失。** 压缩重附时每个 Skill 只保留前 5,000 token，放在末尾的检查项最容易在长任务中途消失。
+4. **linked worktree 的 Skill 回退容易被无意切断。** 一个空目录就能关闭回退，而记忆索引照常出现。<Infer />缺失的只是 Skill 清单，用户不易察觉。
+5. **写入来源无法从磁盘结果区分。** 前台写入与后台提取写同一个目录，仅凭文件内容无法判断是哪一方写入。
+6. **触发评测满分不代表正文有效。** `skill-creator` 只检验简介能否触发，正文的效果需要另行做基线对照。
+7. **正文仍在而授权已失效。** `allowed-tools` 在下一条用户消息时失效，但 Skill 正文仍留在上下文中。<Infer />后续轮次按正文调用这些工具时，会回到常规审批流程。
 
-```python title="run_eval.py · L51–54"
-unique_id = uuid.uuid4().hex[:8]
-clean_name = f"{skill_name}-skill-{unique_id}"
-project_commands_dir = Path(project_root) / ".claude" / "commands"
-command_file = project_commands_dir / f"{clean_name}.md"
-```
+## 文档与实现不一致之处
 
-它验证的是**简介能不能准确触发、会不会误触发**，根本不跑团队真正的发布步骤。要证明正文确实提升了产出质量，必须用已知变更集对照无技能基线或旧版本做输出断言。[输出评估与基线](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/skill-creator/SKILL.md#L145-L201)
+未发现。对照实测结果与 memory、skills、worktrees 三页文档，未见冲突。帮助中心列出 `/dream` 而命令参考未给出本地周期，这是文档之间的差异，不是文档与实现的冲突。
 
-### 四条实战避坑清单
+## 未解决的问题
 
-1. **查记忆是否生效，别只搜全文、要看消息槽位**：同一回合里的 `Edit` 会让新旧标记同时出现；200 行截断后的告警也会摘引第 201 行，唯有核对启动附件正文才靠谱。
-2. **重要约定写进 `CLAUDE.md` 并配 CI，别只靠自动记忆**：自动记忆存在本机、不随换机器同步、还会撞 200 行/25 KB 上限；而 `CLAUDE.md` 的文本先后顺序也不能替代 CI 强制门禁。
-3. **长 Skill 把硬性约束往前放**：压缩重附每个 Skill 只留前 5,000 token，放在末尾的检查项最容易在长任务中途消失。
-4. **linked worktree 要么别建本地 `.claude/skills/`，要么完整维护**：哪怕一个空目录也会切断主 checkout 回退，排查时先确认缺的是记忆索引还是 Skill 清单。
-
-## 回看开篇的四个问题
-
-**1. 刚用 `Write` 和 `Edit` 改完记忆索引且全部报成功，为什么紧接着发出的请求里启动说明还是旧索引？**
-启动时附上的 `MEMORY.md` 是一份定格快照，会话中途去改磁盘，Claude Code 不会回头改写这份启动说明（以免弄乱前面的缓存）；当前这一轮只能靠刚刚的 `Edit` 工具记录知道改了什么。只有关掉重启一个新进程，启动说明才会换上新索引；而详细内容所在的主题文件，还得等模型真的用 `Read` 打开后才会进入对话。
-
-**2. `MEMORY.md` 写到 202 行时，为什么磁盘落盘、`tool_result` 报成功、请求里却同时冒出一条 `Error` 告警？**
-这两件事各管各的：`Write` 工具只负责把 202 行完整写进磁盘，写成了就报成功；但写完之后另一道检查会盯着「下次启动最多只能读 200 行或 25 KB」，超标就另发一条系统告警，催模型把细节拆去主题文件。等重启截断时，告警里还会顺带引用被切掉的第 201 行，所以光靠全文搜索很容易看走眼。
-
-**3. 为什么新建一个 Git linked worktree 能自动继承仓库的记忆索引，却可能因为多了一个空目录突然看不到主仓的 Skill？**
-因为两者的查找规则不一样：自动记忆按仓库归属，同一台机器上同一个仓库的所有 worktree 共用同一份记忆；但项目 Skill 会先看当前 worktree 根目录有没有 `.claude/skills/`，**没有才去借用主仓的，只要本地建了这个目录——哪怕里面空无一物——借用立刻断掉**。
-
-**4. 为什么 Skill 的正文在后续轮次还在对话里，它附带的 `allowed-tools` 免审批授权却已经过期了？**
-因为「说明文字」和「工具授权」的寿命是分开算的：调出来的 Skill 正文会一直留在聊天记录里，甚至压缩后还会尽量重新附上前面一部分；但 `allowed-tools` 给的免确认特权只管调用它的这一轮，只要你发出下一条新消息，授权立刻收回。
-
-<details>
-<summary>展开看：本地离线复现脚本与三组关键核对报文</summary>
-<div class="d-body">
-
-脚本只需 Python 标准库、Git 和本机 Claude Code CLI。它自动隔离配置目录与临时仓库，只向环回端口发送请求；接收端指定工具调用，所有读写均由真实 CLI 执行。[下载完整实验脚本](/experiments/claude-memory-trace.py)
-
-```bash title="运行并保留原始请求报文"
-claude --version
-python claude-memory-trace.py
-```
-
-脚本会打印临时目录（`requests/` 保留每次请求 JSON，`config/projects/` 保留落盘记忆文件），直接对照三组文件即可复核本文全部主结论：
-- `writer-4.json` vs `restart-1.json`：区分当前回合工具历史与新进程从磁盘重载；
-- `oversize-3.json` vs `truncation-1.json`：核对写后 `PostToolUse:Write` 系统告警与重启后 `EDGE_200 / EDGE_201 / EDGE_202` 截断；
-- `linked-1.json` vs `linked-empty-1.json`：核对空 `.claude/skills/` 目录切断主 checkout Skill 回退。
-
-私有历史快照只用于确定值得追查的分支；本文关于当前发布版的所有结论，均可由上述实验、固定版本公开源码或所引官方文档直接复核。
-
-</div>
-</details>
-
-### 同系列对照
-
-| Agent | 和 Claude Code 对照着看什么 |
-|---|---|
-| [Hermes Agent](/notes/hermes-memory-skills/) | 对比写入者：Claude Code 前台直接 `Edit`，Hermes 还能把后台复盘的删改暂存待批 |
-| [Codex CLI](/notes/codex-memory-skills/) | 对比 Claude Code 的即时文件索引 `MEMORY.md` 与 Codex 的两道 6 小时异步流水线 |
-| [Pi](/notes/pi-memory-skills/) | Pi 没有自动记忆也没有 5k/25k 压缩重附，只靠显式改 `AGENTS.md` / `SKILL.md` 与分支摘要 |
-| [OpenCode](/notes/opencode-memory-skills/) | OpenCode 的 Skill 清单按进程内存缓存，而 Claude Code 支持会话内热发现与重复调用去重 |
-| [DeepSeek Harness](/notes/dsh-memory-skills/) | DSH 把长期记忆外包给 MCP 并把历史全文留给子代理检索，与 Claude Code 的本地 `MEMORY.md` 索引完全不同 |
+1. **本地 `/dream` 的触发周期与覆盖策略。** 命令参考与帮助中心均未给出；Dreams API 是托管服务的协议，不能据此推定本机行为。
+2. **后台提取的触发时机。** 发布记录只披露了 v2.1.77 与 v2.1.273 两处修复；本次实验没有针对后台提取设计用例。
+3. **会话记录的存储格式与检索方式。** 本次实验与所引的 memory、skills 文档都没有涉及，二进制版本也无源码可查。

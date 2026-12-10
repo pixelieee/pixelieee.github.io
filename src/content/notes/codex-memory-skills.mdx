@@ -1,11 +1,11 @@
 ---
-title: "Codex CLI：两个六小时窗口、三层落盘，与一个「只查格式」的 done"
-titleEn: "Codex CLI: Two Six-Hour Clocks, Three Layers, and a Format-Only Done"
-dek: "跨会话记忆走挂在 App Server 后的两阶段异步流水线；提取行、磁盘来源文件、总摘要三层可以长期不同步，而写端验收只查结构格式。"
-summary: "用真实 Codex CLI 0.169.0 App Server 拆解两阶段记忆流水线、空结果撤回与 6 小时冷却、V1/V2 目录切换、项目 Skill 热重载，以及 debug 命令漏装记忆扩展的反例。"
-summaryEn: "Trace Codex CLI 0.169.0's two-phase memory pipeline in the real App Server: extraction, empty-result retraction, 6h cooldowns, V1 vs. V2 stores, skill reload, and why the prompt debugger omits memories."
+title: "Codex CLI：记忆、Skill 与后台整理"
+titleEn: "Codex CLI: Memory, Skills and Background Consolidation"
+dek: "跨会话记忆由 App Server 在后台分两阶段生成，要跨过两道 6 小时门槛；整理的验收只查格式，项目 Skill 则按工作目录即时发现。"
+summary: "依据 Codex CLI 0.169.0（openai/codex 固定提交 d32063f）的源码与 App Server 实测，说明记忆怎样提取、整理、读取和撤回，以及项目 Skill 怎样发现与刷新。"
+summaryEn: "From the Codex CLI 0.169.0 source (openai/codex at d32063f) and App Server experiments: how memories are extracted, consolidated, read and retracted, and how project skills are discovered and refreshed."
 date: "2026-11-18"
-updated: "2026-11-19"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "openai/codex @ d32063f"
@@ -18,40 +18,53 @@ import Infer from '../../components/Infer.astro';
 import FigCodexMemory from '../../components/FigCodexMemory.astro';
 import FigCodexRetention from '../../components/FigCodexRetention.astro';
 
-export const source = { repo: "openai/codex", rev: "d32063f96c2dff1dc96af839b3952abb6acfeda4" };
+export const source = { repo: 'openai/codex', rev: 'd32063f96c2dff1dc96af839b3952abb6acfeda4' };
 
-**一句话结论：** Codex CLI 把跨会话记忆做成挂在 App Server 后的两阶段异步流水线——旧会话先熬过 6 小时空闲被提取，再过 6 小时冷却整理进 `memory_summary.md`，而写端验收只查格式，不核对新事实是否真写进了摘要。<Src {...source} p="codex-rs/app-server/src/request_processors/turn_processor.rs" l="747-783" /> <Src {...source} p="codex-rs/memories/write/src/workspace.rs" l="103-130" />
+研究对象是 Codex CLI 0.169.0（固定提交 `d32063f`）的源码与本地 App Server 运行时，并参照[官方记忆说明](https://learn.chatgpt.com/docs/customization/memories)。跨会话记忆是挂在 App Server 后的两阶段异步流程：旧线程空闲满 6 小时才被提取，全局整理距上次成功满 6 小时才再次运行。<Src {...source} p="codex-rs/app-server/src/request_processors/turn_processor.rs" l="747-783" /> 提取行、磁盘来源文件和总摘要 `memory_summary.md` 三层因此可能长期不同步。整理的验收只检查摘要格式，不核对新事实是否写入。<Src {...source} p="codex-rs/memories/write/src/workspace.rs" l="103-130" /> 项目 Skill 走独立通道，按工作目录发现，不受记忆冷却影响。
 
-读完这篇，你能搞清四件事：
+## 全景
 
-1. 在仓库 A 纠正了测试命令、整理任务甚至报了 `done`，为什么在仓库 B 开新对话时仍只读到旧摘要？
-2. 为什么提取器返回**空结果**会删掉旧证据，而报错失败反而保留旧证据？
-3. 为什么一条记录被撤回后，数据库里已经变 0 行，磁盘上的 `rollout_summaries/` 却还要等 6 小时才消失？
-4. 为什么 `codex debug prompt-input` 查不到写好的摘要，正式 App Server 对话却能读到？
-
-本文固定 **Codex CLI 0.169.0**（提交 `d32063f`），覆盖本地 App Server 运行时（IDE 扩展共用所连主机本地记忆，ChatGPT 网页版则独立）。[官方记忆说明](https://learn.chatgpt.com/docs/customization/memories)
-
-## 一张图看懂：三层存储与两个六小时窗口
-
-在 Codex 里，「记住」一词背后其实有三层独立状态——**`stage1_outputs`**（SQLite 单线程证据行）、**`rollout_summaries/`**（同步到磁盘的来源副本）、**`memory_summary.md`**（新线程首读的总摘要），三者可以短暂不一致，甚至长期内容不同。项目 Skill 则完全独立，按当前工作目录即时发现：
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 记忆文件 | 新线程读取总摘要 `memory_summary.md`；干净的 `CODEX_HOME` 用 `memories_v2/`，已有 `memories/` 时沿用 V1 | `features.memories` 默认 `false`；读入时裁至 2,500 token | <Src {...source} p="codex-rs/core/src/config/mod.rs" l="3721-3735" /> |
+| 会话历史 | 活动线程把事件追加到 rollout；阶段一反向扫描空闲旧线程的 rollout，按证据等级取样 | 单条 1 MiB，总计 8 MiB；单线程产物截至 9,000 字节 | <Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="28-68" /> |
+| Skill | 沿 `cwd` 到项目根扫描 `.agents/skills`，目录进提示词，选用后读正文；`forceReload` 可不重启刷新 | 与记忆冷却无关 | <Src {...source} p="codex-rs/ext/skills/src/host_roots.rs" l="101-177" /> |
+| 写入与生效时机 | 有输入的新回合触发阶段一；阶段二同步来源文件，由临时 Agent 更新总摘要；验收只查格式 | 空闲 ≥ 6 小时、10 天内、每次 ≤ 2 个；全局冷却 6 小时；30 天内 ≤ 256 条 | <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="24-29" /> |
+| 作用域 | 提取不按 `cwd` 或项目过滤，同一 `CODEX_HOME` 下跨仓库共享；临时会话与子 Agent 不参与 | 只取交互来源：`Cli`、`VSCode`、`atlas`、`chatgpt` | <Src {...source} p="codex-rs/rollout/src/lib.rs" l="86-95" /> |
 
 <FigCodexMemory />
 
-| 对象 | 写在哪里 | 下一次怎么被读到 |
-|---|---|---|
-| **会话记录（rollout）** | 活动线程追加事件，索引记录来源与最后活动时间 | 阶段一挑中空闲旧线程后，反向扫描其 rollout |
-| **本地跨会话记忆** | 阶段一写 SQLite，阶段二写 `rollout_summaries/` 与 `memory_summary.md` | 新线程先读 `memory_summary.md`（裁至 2,500 token），需要证据再开来源文件 |
-| **本地项目 Skill** | `.agents/skills/<name>/SKILL.md` | 按当前 `cwd` 发现清单，模型选用后再读正文 |
+图中给出记忆的两阶段流程与独立的项目 Skill 通道。一条纠正要先跨过两道 6 小时门槛，再依次进入提取行、来源文件和总摘要三层。项目 Skill 则随工作目录立即生效，与记忆流程互不影响。
 
-开关也拆得很细：`features.memories` 默认 `false`；开启后，`generate_memories`（是否把新线程标为未来素材）和 `use_memories`（是否读取已有摘要）默认均为 `true`，可分别开关，交互里也能用 `/memories` 控当前对话。<Src {...source} p="codex-rs/features/src/lib.rs" l="1449-1454" /> <Src {...source} p="codex-rs/config/src/types.rs" l="330-338" /> <Src {...source} p="codex-rs/config/src/types.rs" l="382-391" />
+## 记忆文件：一份总摘要，读端只限长度
 
-## 阶段一：新回合触发扫描，按优先级取样，空结果即撤回
+记忆功能默认关闭，`features.memories` 的默认值为 `false`。<Src {...source} p="codex-rs/features/src/lib.rs" l="1449-1454" /> 开启后，`generate_memories` 决定是否把新线程标为日后的提取素材，`use_memories` 决定是否读取已有摘要。两者默认均为 `true`，可以分别关闭。<Src {...source} p="codex-rs/config/src/types.rs" l="330-338" /> <Src {...source} p="codex-rs/config/src/types.rs" l="382-391" /> 交互中还可以用 `/memories` 控制当前对话。
 
-记忆写入的触发点藏在 App Server 的 `turn/start` 之后——必须**带输入、开启新回合**（往进行中回合插话走 `Steered` 不触发），且跳过临时会话与子 Agent。<Src {...source} p="codex-rs/app-server/src/request_processors/turn_processor.rs" l="747-783" /> <Src {...source} p="codex-rs/memories/write/src/start.rs" l="24-99" />
+「记住」在 Codex 中对应三层独立的状态，三者可能短暂不一致，也可能长期内容不同：
 
-后台扫描**显式排除当前正在发言的线程**，按以下条件领取其他旧线程（不按 `cwd` 或项目过滤，因此跨仓库共用）：
-- **第一道 6 小时窗口**：空闲至少 **6 小时**、最近活动在 **10 天**内，每次最多领 **2** 个；仅限交互来源（`Cli`、`VSCode`、`atlas`、`chatgpt`），`codex exec` 批处理不算；若有额度快照，默认还要求剩余额度 ≥ 25%。<Src {...source} p="codex-rs/config/src/types.rs" l="57-62" /> <Src {...source} p="codex-rs/rollout/src/lib.rs" l="86-95" /> <Src {...source} p="codex-rs/memories/write/src/phase1.rs" l="127-143" /> <Src {...source} p="codex-rs/memories/write/src/guard.rs" l="42-80" />
-- **8 MiB 分级取样**：反向扫描旧 rollout（单条上限 1 MiB、总计 8 MiB），媒体换占位符，工具输出限长；预算不够时严格按下面顺序从新往旧挑，再还原时间顺序——所以用户的中途纠正比一屏工具日志更容易幸存，单线程 V2 产物经脱敏后再按 **9,000 字节**截断：<Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="28-68" /> <Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="239-304" /> <Src {...source} p="codex-rs/memories/write/src/phase1_output.rs" l="29-52" />
+- **`stage1_outputs`**：SQLite 中的单线程证据行，由阶段一写入。
+- **`rollout_summaries/`**：阶段二同步到磁盘的来源副本。
+- **`memory_summary.md`**：新线程首先读取的总摘要。
+
+### 目录版本：V1 与 V2
+
+干净的 `CODEX_HOME` 默认使用 `memories_v2/`；已有旧 `memories/` 目录时，继续使用 V1。<Src {...source} p="codex-rs/core/src/config/mod.rs" l="3721-3735" /> V1 的模板允许在记忆目录内部生成 `skills/`，但这些 Skill 不会自动装进项目的 `.agents/skills/`。写端对 V2 总摘要有格式要求：首行为 `v1`，含四个固定标题，小于 10,000 字节，见「写入与生效时机」一节。
+
+### 读取：裁至 2,500 token，不复查格式
+
+读端扩展只要求 `memory_summary.md` 是非空、可读的文本，并把它裁到 **2,500 token**。<Src {...source} p="codex-rs/ext/memories/src/extension.rs" l="45-76" /> 读端不复查 `v1` 首行和四个标题，因此比写端宽松得多。<Src {...source} p="codex-rs/ext/memories/src/prompts.rs" l="35-62" /> 新线程先读总摘要；需要核对细节时，再按摘要的指引打开 `rollout_summaries/` 中的来源文件。用户当场要求「记住」或「忘记」时，V2 模板先写入 `extensions/ad_hoc/notes/`，等待后续整理。<Src {...source} p="codex-rs/ext/memories/templates/memories/read_path_v2.md" l="3-20" />
+
+实测也证实了读端的宽松。一份只有 `v1` 与 `SUMMARY_7392` 两行、缺少四个标题的摘要，在 `use_memories` 开启时由 `thread/memory/read` 原样读出，关闭时返回 `null`。<Src {...source} p="codex-rs/app-server/tests/suite/v2/memory_read.rs" l="99-125" />
+
+### 调试命令：`prompt-input` 不含记忆
+
+只有经过 App Server 的线程才会装载记忆扩展。实测在临时 V2 目录中写好 `SUMMARY_7392` 后，无论 `features.memories` 是否开启，`codex debug prompt-input` 都显示用户输入 `INPUT_6185`，但始终不含 `SUMMARY_7392`。原因是这个调试命令绕过 App Server，自建扩展表时注册了 Skill，却没有注册 `codex_memories_extension`。<Src {...source} p="codex-rs/cli/src/main.rs" l="2186-2230" /> <Src {...source} p="codex-rs/app-server/src/extensions.rs" l="101-111" /> 因此，检查新线程实际拿到的记忆应使用 `thread/memory/read`。复现脚本为 [codex-prompt-input.py](/experiments/codex-prompt-input.py)。
+
+## 会话历史：只作提取素材，按证据等级取样
+
+会话记录（rollout）是活动线程逐条追加的事件日志，索引另外记录每个线程的来源和最后活动时间。rollout 是阶段一的提取素材，只有交互来源的线程会被选中：`Cli`、`VSCode`、`atlas` 和 `chatgpt`。`codex exec` 批处理产生的线程不在其中。<Src {...source} p="codex-rs/rollout/src/lib.rs" l="86-95" />
+
+阶段一挑中空闲的旧线程后，反向扫描其 rollout，单条记录上限 1 MiB，总计 8 MiB。<Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="28-68" /> 图片等媒体换成占位符，工具输出限长。预算不够时，严格按下面的证据等级从新到旧挑选，再还原时间顺序。<Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="239-304" />
 
 ```rust title="codex-rs/memories/write/src/rollout_input.rs · 269–277（证据分级优先顺序）"
     for tier in [
@@ -65,16 +78,37 @@ export const source = { repo: "openai/codex", rev: "d32063f96c2dff1dc96af839b395
         for (index, (row_tier, text)) in rows.iter().enumerate().rev() {
 ```
 
-- **空结果 vs 报错失败，语义完全相反**：带内容成功则写行并唤醒阶段二；**返回空字符串**则记录处理水位并**删除该线程原有的提取行**（确实删了行才通知阶段二撤回）；模型报错则扣重试、退避 1 小时，**旧产物继续留存**。<Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="860-873" /> <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="946-955" /> <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="1003-1029" /> 另外，开启 `disable_on_external_context` 后，特定外部工具/MCP 可把线程标为 `polluted` 并触发重新整理撤回。<Src {...source} p="codex-rs/core/src/mcp_tool_call.rs" l="1052-1068" /> <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="632-667" />
+这段代码给出了等级顺序：用户发言（`Human`）最先，其后是最终答复、其他 Agent、说明文字和上下文，工具输出（`Tool`）排在最后。因此，用户在对话中途的纠正比一屏工具日志更容易保留下来。单线程的 V2 提取产物经脱敏后，再按 **9,000 字节**截断。<Src {...source} p="codex-rs/memories/write/src/phase1_output.rs" l="29-52" />
 
-## 阶段二：第二道六小时冷却、格式验收与读写宽严反差
+## Skill：按工作目录发现，可不重启刷新
 
-阶段二从最近 **30 天**里按使用次数和更新时间挑出最多 **256 条**提取行，同步到 `rollout_summaries/`，用 Git 基线算差异交给临时整理 Agent 更新 `memory_summary.md`。<Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="440-491" /> <Src {...source} p="codex-rs/memories/write/src/phase2.rs" l="64-180" />
+项目 Skill 与记忆走两套独立通道，不受记忆冷却影响。Skill 存放在 `.agents/skills/<name>/SKILL.md`。Codex 沿当前 `cwd` 向上到项目根扫描 `.agents/skills`，另外扫描 `~/.agents/skills`、旧的 `$CODEX_HOME/skills`，以及系统、管理员和插件根目录。<Src {...source} p="codex-rs/ext/skills/src/host_roots.rs" l="101-177" /> <Src {...source} p="codex-rs/ext/skills/src/host_roots.rs" l="235-260" /> 扫描结果形成目录进入提示词，模型选用某个 Skill 后再读正文。
 
-这里藏着三个最关键的设计真相：
+Skill 目录可以在不重启 App Server 的情况下刷新。实测在同一连接上带 `forceReload: true` 依次执行四步：查询空目录，写入 `Marker alpha`，改为 `Marker beta`，查询相邻目录。App Server 每次都立即返回最新描述，且不泄露正文；相邻目录的结果为空，说明 Skill 不在项目之间串用。<Src {...source} p="codex-rs/app-server/src/request_processors/catalog_processor.rs" l="548-617" /> 复现脚本为 [codex-skill-refresh.py](/experiments/codex-skill-refresh.py)。
 
-1. **第二道 6 小时冷却**：距上次成功全局整理未满 6 小时，全局任务拿不到租约——即便数据库里刚删掉或新增了提取行，`rollout_summaries/` 和总摘要也要等冷却过完才同步。<Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="24-29" /> <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="1081-1102" />
-2. **写端 `done` 只查结构格式，不查内容是否更新**：V2 收尾验收只跑下面这个函数——首行 `v1`、四个标题齐全、小于 10,000 字节即算成功，**完全不检查新证据有没有写进正文**：<Src {...source} p="codex-rs/memories/write/src/workspace.rs" l="103-130" />
+## 写入与生效时机：两道 6 小时门槛，验收只查格式
+
+### 阶段一：新回合触发，空结果撤回旧证据
+
+写入由 App Server 的 `turn/start` 触发，条件是带输入并开启新回合。向进行中的回合插话属于 `Steered`，不触发写入；临时会话与子 Agent 也被跳过。<Src {...source} p="codex-rs/app-server/src/request_processors/turn_processor.rs" l="747-783" /> <Src {...source} p="codex-rs/memories/write/src/start.rs" l="24-99" />
+
+后台扫描显式排除当前正在发言的线程，再领取其他旧线程。第一道 6 小时窗口的条件是：线程空闲至少 **6 小时**，最近活动在 **10 天**内，每次最多领 **2** 个。<Src {...source} p="codex-rs/config/src/types.rs" l="57-62" /> <Src {...source} p="codex-rs/memories/write/src/phase1.rs" l="127-143" /> 存在额度快照时，默认还要求剩余额度不低于 25%。<Src {...source} p="codex-rs/memories/write/src/guard.rs" l="42-80" />
+
+提取结果分三种，处理方式各不相同：
+
+- **返回内容**时，写入提取行并唤醒阶段二。<Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="860-873" />
+- **返回空字符串**时，记录处理水位，并删除该线程原有的提取行；确实删除了行，才通知阶段二撤回。<Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="946-955" />
+- **模型报错**时，扣减重试次数，退避 1 小时，旧产物继续保留。<Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="1003-1029" />
+
+<Infer />空结果表示重新检查后该线程已无值得记住的内容，报错则只是临时故障，所以前者撤回旧证据，后者保留。开启 `disable_on_external_context` 后，特定外部工具或 MCP 可以把线程标为 `polluted`，并触发重新整理以撤回其证据。<Src {...source} p="codex-rs/core/src/mcp_tool_call.rs" l="1052-1068" /> <Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="632-667" />
+
+### 阶段二：全局冷却 6 小时，验收只查格式
+
+阶段二从最近 **30 天**内按使用次数和更新时间挑出最多 **256 条**提取行，同步到 `rollout_summaries/`。<Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="440-491" /> 随后用 Git 基线算出差异，交给临时整理 Agent 更新 `memory_summary.md`。<Src {...source} p="codex-rs/memories/write/src/phase2.rs" l="64-180" />
+
+第二道 6 小时窗口是全局冷却：距上次成功整理不满 6 小时，全局任务拿不到租约。<Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="24-29" /> 因此，即使数据库刚删掉或新增了提取行，`rollout_summaries/` 和总摘要也要等冷却结束才同步。<Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="1081-1102" />
+
+整理结束时，V2 的验收只运行下面这个函数。<Src {...source} p="codex-rs/memories/write/src/workspace.rs" l="103-130" />
 
 ```rust title="codex-rs/memories/write/src/workspace.rs · 118–129"
 pub fn is_valid_v2_summary(summary: &str) -> bool {
@@ -91,11 +125,11 @@ pub fn is_valid_v2_summary(summary: &str) -> bool {
 }
 ```
 
-3. **写端严、读端宽，且 V1 / V2 目录不同**：干净 `CODEX_HOME` 默认进 `memories_v2/`（已有旧 `memories/` 则继续走 V1；V1 允许在记忆目录内部生成 `skills/`，但不会自动装进项目的 `.agents/skills/`）。读端扩展只要求 `memory_summary.md` 是非空可读文本并裁到 **2,500 token**，根本不复查 `v1` 首行和四个标题；若用户当场要求「记住/忘记」，V2 模板会先写 `extensions/ad_hoc/notes/` 等后续整理。<Src {...source} p="codex-rs/core/src/config/mod.rs" l="3721-3735" /> <Src {...source} p="codex-rs/ext/memories/src/extension.rs" l="45-76" /> <Src {...source} p="codex-rs/ext/memories/src/prompts.rs" l="35-62" /> <Src {...source} p="codex-rs/ext/memories/templates/memories/read_path_v2.md" l="3-20" />
+这段代码只检查三件事：首行为 `v1`，四个标题齐全，总长小于 10,000 字节。它不检查新证据是否写进了正文。因此整理 Agent 没有修改文件时，只要旧摘要格式合法，任务同样记为 `done`。
 
-### 实测：整理报 `done`，新线程为什么仍读到旧摘要
+### 实测：整理报 `done`，新线程仍读到旧摘要
 
-在正式 `codex app-server` 上接本地回环服务：在目录 A 造两条合成历史并把临时库里活动时间拨早 8 小时，切到目录 B 触发扫描。让提取器对第一条返回命令 `check-atlas-47`、对第二条返回空；让整理器**只回复「已完成」、不改任何文件**，对比两种初始状态：
+实验在正式的 `codex app-server` 上进行，模型请求接到本地回环服务。步骤是：在目录 A 造两条合成历史，把临时库中的活动时间拨早 8 小时，再切到目录 B 触发扫描。提取器对第一条返回命令 `check-atlas-47`，对第二条返回空。整理器只回复「已完成」，不修改任何文件。下表对比两种初始状态。
 
 | 观察点 | 空目录起步 | 已有一份格式合法的旧摘要 |
 |---|---|---|
@@ -103,66 +137,49 @@ pub fn is_valid_v2_summary(summary: &str) -> bool {
 | 全局整理任务状态 | `error / failed_invalid_artifacts` | **`done`**（选中位 `selected_for_phase2 = 1`） |
 | 新线程 `thread/memory/read` | `null` | **旧标记 `PRIOR_ONLY_63`，没有新命令** |
 
-紧接着给原线程 A 追加一条消息让它重提取为空：数据库 `stage1_outputs` 立刻从 1 变 0、全局任务变 `pending`，但磁盘 `rollout_summaries/` 里**仍留着 1 个文件**；直到把临时库里上次整理完成时间拨早 7 小时、再开一轮新回合，磁盘文件才清成 0：
+有旧摘要时，任务状态为 `done`，新线程读到的却仍是旧标记 `PRIOR_ONLY_63`。这与上文的验收函数一致：格式合法的旧摘要原样通过检查。空目录起步时没有合法摘要，任务因此记为失败。
+
+### 实测：撤回分两步生效
+
+随后给线程 A 追加一条消息，使其重新提取的结果为空。数据库中的 `stage1_outputs` 立即从 1 行变为 0 行，全局任务变为 `pending`，但磁盘 `rollout_summaries/` 中仍留着 1 个文件。把临时库中上次整理完成的时间拨早 7 小时、再开一轮新回合后，磁盘文件才清为 0。
 
 <FigCodexRetention />
 
-## 项目 Skill 热发现，以及 `debug prompt-input` 反例
+撤回与清理分属两个阶段。阶段一立即删除提取行，并排入整理任务；阶段二受全局冷却限制，冷却结束前旧文件留在磁盘上。
 
-项目 Skill 走的是另一套独立通道：沿 `cwd` 向上到项目根扫描 `.agents/skills`（外加 `~/.agents/skills`、旧 `$CODEX_HOME/skills` 及系统/管理员/插件根），完全不看记忆冷却。<Src {...source} p="codex-rs/ext/skills/src/host_roots.rs" l="101-177" /> <Src {...source} p="codex-rs/ext/skills/src/host_roots.rs" l="235-260" />
+两组实验的复现脚本是 [codex-memory-lifecycle.py](/experiments/codex-memory-lifecycle.py)。参数 `blank` 和 `stale` 对应上表两种初始状态，`malformed` 检查畸形输出的局部容错。脚本需要 Python 3、Git 与 `codex-cli 0.169.0`；请求启用 Zstd 时，还需 Python 包 `zstandard`。所有运行都在临时目录中隔离，不改动本机默认的 `CODEX_HOME`。
 
-- **不重启 App Server 热刷新 Skill**：同一连接下带 `forceReload: true` 连续查空目录 → 写 `Marker alpha` → 改 `Marker beta` → 查相邻目录，App Server 立刻返回最新描述且不泄露正文，相邻目录为空（不串项目）；同时验证了仅有 `v1` + `SUMMARY_7392` 两行（缺 4 个标题）的摘要在 `thread/memory/read` 里开启即读出、关闭返 `null`。<Src {...source} p="codex-rs/app-server/src/request_processors/catalog_processor.rs" l="548-617" /> <Src {...source} p="codex-rs/app-server/tests/suite/v2/memory_read.rs" l="99-125" />
-- **排查陷阱：`codex debug prompt-input` 根本没装记忆扩展！** 给临时 V2 目录写好 `SUMMARY_7392`，无论开关 `features.memories`，`codex debug prompt-input` 都能看到用户输入 `INPUT_6185`，却**始终看不到 `SUMMARY_7392`**——因为这个调试命令绕过了 App Server，自建扩展表时注册了 Skills 却漏注册了 `codex_memories_extension`。<Src {...source} p="codex-rs/cli/src/main.rs" l="2186-2230" /> <Src {...source} p="codex-rs/app-server/src/extensions.rs" l="101-111" />
+## 作用域：记忆跨仓库共享，Skill 按目录隔离
 
-## 踩坑清单与落地建议
+阶段一的扫描不按 `cwd` 或项目过滤，因此同一 `CODEX_HOME` 下各仓库的线程共用一份记忆。在仓库 A 纠正的测试命令，之后可能出现在仓库 B 的新线程中。但几分钟内切换时，A 的线程尚未空闲满 6 小时，B 读不到这条纠正。
 
-<Infer /> 回到开头「仓库 A 纠正了测试命令、切到仓库 B」的问题，四条实战判断：
+记忆库的位置由 `CODEX_HOME` 与 `CODEX_SQLITE_HOME` 决定，再叠加 V1 / V2 的目录选择。<Src {...source} p="codex-rs/config/src/config_toml.rs" l="373-377" /> <Src {...source} p="codex-rs/state/src/runtime.rs" l="355-377" /> 三者任一不一致，两次启动读到的就不是同一份记忆库。
 
-1. **团队硬规范写进 `AGENTS.md` 或 `.agents/skills/`，别指望记忆流水线**：几分钟后切到 B，A 根本没过 6 小时空闲门槛；哪怕之后整理完成，也只共享同一 `CODEX_HOME` 的线索，没法像仓库文件那样审阅和回滚。
-2. **排查记忆没生效，按三层逐级查**：查提取看 `stage1_outputs` 与 `last_success_watermark`；查旧文件为何还在看全局任务状态与 6 小时冷却；查新线程实际拿到什么，直接看 `thread/memory/read`（**千万别用 `codex debug prompt-input` 下结论**）。
-3. **`done` 不等于「新事实一定进了总摘要」**：写端只验格式不验内容，整理模型如果偷懒未改文件，只要旧摘要合法一样报 `done`。
-4. **注意 `CODEX_HOME`、`CODEX_SQLITE_HOME` 与 V1/V2 版本**：三者任何一个没对齐，两次启动看到的就不是同一份记忆库。<Src {...source} p="codex-rs/config/src/config_toml.rs" l="373-377" /> <Src {...source} p="codex-rs/state/src/runtime.rs" l="355-377" />
+运行环境上，IDE 扩展共用所连主机的本地记忆，ChatGPT 网页版的记忆则独立存放。参与提取的只有交互来源的线程，临时会话和子 Agent 不触发写入。项目 Skill 按工作目录隔离，相邻目录看不到另一个项目的 Skill，见「Skill」一节的实测。
 
-## 回看开篇的四个问题
+## 设计评价
 
-**1. 在仓库 A 纠正了测试命令、整理任务甚至报了 `done`，为什么在仓库 B 开新对话时仍只读到旧摘要？**
-第一道坎是时间：仓库 A 刚聊完没多久就切去 B，它还没空闲满 6 小时，压根轮不到后台去提取。就算熬过了两道 6 小时窗口、整理任务也跑完了，验收程序也**只检查摘要的排版格式**（开头是不是 `v1`、四个标题齐不齐、有没有超字数），完全不核对新事实写没写进去——所以整理模型偷懒没改文件，只要旧摘要格式合法，照样会报 `done`。
+### 做得好的地方
 
-**2. 为什么提取器返回空结果会删掉旧证据，而报错失败反而保留旧证据？**
-在 Codex 眼里，这两件事的意思完全相反：返回空结果是明确表态「这段旧对话里已经没什么值得记住的了」，所以会顺手撤掉它以前提炼出来的旧记录；而调用报错只是临时出故障，系统会等 1 小时再重试，不会因为一次网络或模型抽风就把好好的旧证据删掉。
+1. **取样优先保留用户的话。** 预算不够时按 `Human` 到 `Tool` 的顺序挑选证据，用户的中途纠正比工具日志更容易保留。<Src {...source} p="codex-rs/memories/write/src/rollout_input.rs" l="239-304" />
+2. **空结果与报错区别处理。** 报错只退避重试、保留旧证据，一次临时故障不会删掉已有记忆。<Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="1003-1029" />
+3. **读写可以分别关闭。** `generate_memories` 与 `use_memories` 各自独立，用户可以只读不写，或只写不读。<Src {...source} p="codex-rs/config/src/types.rs" l="330-338" />
+4. **Skill 不受记忆流程拖累。** 项目 Skill 按目录即时发现，`forceReload` 不重启即可刷新，也不在项目之间串用。<Src {...source} p="codex-rs/app-server/src/request_processors/catalog_processor.rs" l="548-617" />
 
-**3. 为什么一条记录被撤回后，数据库里已经变 0 行，磁盘上的 `rollout_summaries/` 却还要等 6 小时才消失？**
-因为「撤回记录」和「清理磁盘文件」分属前后两个阶段。第一阶段发现该撤回时，会立刻把数据库里的提取行删成 0 并排个整理任务；但真正负责把变动同步到磁盘目录和总摘要的是第二阶段，它有自己的一道 6 小时全局冷却时间，冷却没过完，旧文件就得先留在磁盘上。
+### 代价与风险
 
-**4. 为什么 `codex debug prompt-input` 查不到写好的摘要，正式 App Server 对话却能读到？**
-因为这个调试命令走了捷径、绕开了正式的 App Server，自己拼扩展列表时装了 Skill，偏偏**漏装了记忆扩展**。所以拿它去验证记忆有没有生效，永远查不到，会误以为记忆坏了。
+以下各条依据代码路径与实测推断。
 
-<details>
-<summary>展开看：三套 App Server 离线复现脚本（生命周期 / Skill 刷新 / debug 反例）</summary>
-<div class="d-body">
+1. **`done` 不代表新事实已写入。** 验收只查格式，整理 Agent 未改文件时，合法的旧摘要照样通过。<Src {...source} p="codex-rs/memories/write/src/workspace.rs" l="103-130" />
+2. **三层状态可能长期不同步。** 受全局冷却影响，数据库已撤回的证据仍会在磁盘上保留至多 6 小时。<Src {...source} p="codex-rs/state/src/runtime/memories.rs" l="24-29" /> 排查时需要逐层检查：提取看 `stage1_outputs` 与 `last_success_watermark`，旧文件看全局任务状态与冷却，新线程实际所得看 `thread/memory/read`。
+3. **短时间内切换仓库读不到新纠正。** 第一道窗口要求线程空闲 6 小时，几分钟后的新线程只能读到旧摘要。<Src {...source} p="codex-rs/config/src/types.rs" l="57-62" /> <Infer />团队的固定规范更适合写进 `AGENTS.md` 或 `.agents/skills/`，这些文件可以审阅和回滚。
+4. **调试命令给出假阴性。** `codex debug prompt-input` 不装载记忆扩展，用它检查记忆会误以为记忆失效。<Src {...source} p="codex-rs/cli/src/main.rs" l="2186-2230" />
+5. **存储位置由多项设置共同决定。** `CODEX_HOME`、`CODEX_SQLITE_HOME` 与 V1 / V2 任一不一致，两次启动就指向不同的记忆库。<Src {...source} p="codex-rs/state/src/runtime.rs" l="355-377" />
 
-环境要求：Python 3、Git、`codex-cli 0.169.0`（若请求启用 Zstd 需安装 Python `zstandard`），所有脚本都在临时目录隔离运行，不改动本机默认 `CODEX_HOME`：
+## 文档与实现不一致之处
 
-- **两阶段提取、空结果撤回、6 小时冷却与畸形输出局部容错**：[下载 codex-memory-lifecycle.py](/experiments/codex-memory-lifecycle.py)
+未发现。
 
-```sh title="三组对照实验"
-python codex-memory-lifecycle.py blank
-python codex-memory-lifecycle.py stale
-python codex-memory-lifecycle.py malformed
-```
+## 未解决的问题
 
-- **不重启 App Server 热刷新 Skill 与宽松读端实测**：[下载 codex-skill-refresh.py](/experiments/codex-skill-refresh.py) → `python codex-skill-refresh.py`
-- **`codex debug prompt-input` 未装记忆扩展反例**：[下载 codex-prompt-input.py](/experiments/codex-prompt-input.py) → `python codex-prompt-input.py`
-
-</div>
-</details>
-
-### 同系列对照
-
-| Agent | 和 Codex CLI 对照着看什么 |
-|---|---|
-| [Hermes Agent](/notes/hermes-memory-skills/) | Hermes 在回合收尾立刻判断是否派后台复盘，Codex 等旧线程空闲 6 小时 + 全局 6 小时冷却 |
-| [Pi](/notes/pi-memory-skills/) | Pi 故意不做内置跨会话记忆，全靠显式改 `AGENTS.md` / `SKILL.md` |
-| [OpenCode](/notes/opencode-memory-skills/) | OpenCode 用 SQLite 留原始消息但不做跨会话自动提炼；Skill 缓存在进程内存里，与 Codex `forceReload` 不同 |
-| [DeepSeek Harness](/notes/dsh-memory-skills/) | DSH 把跨项目长期记忆外包给 MCP 服务，Codex 内置两阶段流水线且跨仓库共用 `CODEX_HOME` |
-| [Claude Code](/notes/claude-code-memory-skills/) | 对比 Claude Code 的即时文件索引 `MEMORY.md`（200 行/25 KB）与 Codex 的异步总摘要 |
+无。

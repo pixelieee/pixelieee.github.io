@@ -1,9 +1,9 @@
 ---
-title: "Skills, Plugins & MCP Across Five Harnesses: And How Code Mode Tames Tool Schema Bloat"
-dek: "Procedures belong in Skills, runtime hooks belong in in-process Plugins, external APIs belong in MCP—and once MCP servers expose 100+ tools, Code Mode and deferred search take over."
-summary: "Compare Codex, DeepSeek Harness, Hermes Agent, OpenCode, and Pi on skill dependencies, in-process plugin admission, MCP connection pooling and malware preflight, and Code Mode / tool_search against schema bloat."
+title: "Extensions in Five Coding Agents: Skills, Plugins and MCP"
+dek: "All five open-source coding agents split extension into skills, in-process plugins and MCP servers; as MCP tools multiply, they limit the size of tool definitions with byte caps, on-demand search and code mode."
+summary: "From pinned source of Codex, OpenCode, Pi, Hermes Agent and DeepSeek Harness: how skills declare dependencies, how in-process plugins are loaded and admitted, how MCP servers are started and shared, and how each agent limits the number of tool definitions sent to the model."
 date: "2026-12-07"
-updated: "2026-12-07"
+updated: "2026-12-10"
 topic: "Agent engineering"
 status: "published"
 pinned: "codex @ 6271f35 · dsh @ 2e39e70 · hermes @ 0d5fdd6 · opencode @ d33b578 · pi @ 653f332"
@@ -11,7 +11,6 @@ tags:
   - Skills
   - Plugins
   - MCP
-  - Code Mode
 ---
 import Src from '../../components/Src.astro';
 import Infer from '../../components/Infer.astro';
@@ -23,97 +22,83 @@ export const hermes = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153
 export const opencode = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
 export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
 
-**The short version:** Five open-source harnesses converge on a three-tier extension stack—Markdown Skills, in-process Plugins, and out-of-process MCP servers—plus schema caps, deferred tool search, and Code Mode to tame MCP schema bloat.
+The subject is the source of five open-source coding agents: Codex `6271f35`, OpenCode `d33b578`, Pi `653f332`, Hermes Agent `0d5fdd6` and DeepSeek Harness `2e39e70`. The scope is three ways of extending an agent (skills, in-process plugins and MCP servers) and the means of limiting tool definitions when there are too many. All five provide all three layers: a skill only describes a procedure, a plugin changes the runtime, and an MCP server connects an external system. They differ in two places: how plugins are kept from breaking the host process, and how MCP servers are started and shared safely. The size of tool definitions is controlled with byte caps, on-demand search and code mode.
 
-By the end you should be able to answer four questions:
+## Overview
 
-1. When does a new capability belong in a **Skill**, an **in-process Plugin**, or an **MCP Server**?
-2. How do DSH, Pi, Hermes, and OpenCode load in-process plugins without letting one bad extension break the host environment?
-3. When running a dozen MCP servers, how do these repos handle **malware preflight, resident `npx` RAM overhead, cross-workspace pooling, and exit-blocking timers**?
-4. When 150 MCP tools threaten to burn tens of thousands of tokens in `tools[]`, how do **schema caps, `tool_search`, and Code Mode** keep context lean?
-
-## One map: three extension tiers plus Code Mode
+| Mechanism | Codex | OpenCode | Pi | Hermes Agent | DeepSeek Harness |
+|---|---|---|---|---|---|
+| Skills | `SkillToolDependency` declares MCP dependencies and guides installation | Bodies cached at startup; calls pass a permission check | Index holds name and description only; bodies read fresh; no `skill` tool | Four discovery tiers, trusted-project check, curator archiving | Plugin provides `ctx.skills`; `tool-skill` reads bodies fresh |
+| Plugins | Native plugins; hooks carry trust fingerprints | Effect-scoped `PluginHost`; built-in and third-party plugins share one path | `jiti` loads TS extensions at runtime | `uv lock` checks dependency conflicts before enabling | Cordis plugin tree; the agent loop itself is replaceable |
+| MCP | Plugin MCP definitions shared across sessions by weak reference | `McpPool` shares connections across directories, keyed by config and secret fingerprint | Mounted by a built-in extension | OSV malware lookup before start, capped at 12 s; bypasses the resident `npx` parent | Servers owned by the plugin's Fiber; timeout timers call `unref()` |
+| Tool count control | 8,000 bytes per tool definition, 64,000 in total; built-in code mode | Built-in code mode; client layer turned off when the remote already has code mode | `codemode` and `tool_search` | Auxiliary code execution and on-demand toolsets | Separate PTC executor |
 
 <FigExtensionsMcp lang="en" />
 
-Suppose your agent needs to interact with an internal issue tracker. Teaching it CLI flags and conventions fits an 80-line `SKILL.md`. Intercepting tool calls for audit logs or rendering a status bar requires an in-process Plugin. Managing OAuth refresh tokens and sharing live connections across clients warrants an MCP server.
+One example shows the division of labour. Suppose the agent must work with an internal issue tracker. If it only needs to learn how to file tickets with existing `curl` or CLI tools, and which fields are mandatory, a `SKILL.md` of about 80 lines is enough. Writing an audit log on every tool call, or changing the terminal status bar, requires an in-process plugin. A separate MCP server is needed only for long-lived connections, OAuth token refresh, or sharing tracker tools across several clients.
 
-| Harness | Skills tier | In-process Plugins | MCP transport & hardening | Schema-bloat defense |
-|---|---|---|---|---|
-| **Codex** | Skills can declare `SkillToolDependency` for MCP servers | Native plugins + hook trust fingerprinting | **8 KB** per tool / **64 KB** total schema cap + `Weak` deduplication | Built-in `code_mode` + byte caps |
-| **DeepSeek Harness** | Plugin `ctx.skills` + fresh body reads | Cordis DI service tree (even the loop is swappable) | `McpClientHost` Fiber lifecycle + `timer.unref()` deadlines | Dedicated PTC executor |
-| **Hermes Agent** | 4-tier discovery + trusted-project gate + curator | Independent `uv lock` admission check before touching config/venv | **OSV malware check (12s)** + cached `npx` direct spawn (saves **~48 MB/server**) | Auxiliary code execution + scoped toolsets |
-| **OpenCode** | Startup-cached bodies + permission gate | Effect-scoped `PluginHost` + config transforms | `McpPool` shared by secret-fingerprinted key; legacy auto-unpools | Built-in Code Mode + `mcp-codemode-defaults` anti-nesting |
-| **Pi** | Index only; fresh body reads, no `skill` tool | `jiti` zero-build TS loader + virtual module aliases | Built-in MCP extension | **`codemode`** (JS calls through `ctx.executeTool`) + **`tool_search`** |
+## Skills: bodies load on demand; Codex can declare MCP dependencies
 
-## Tier 1: Skills now bridge directly into MCP dependencies
+A skill (`SKILL.md`) is a Markdown procedure file with a name and a description, which the agent reads and follows when needed. All five keep only the name and description in the index, and bring the body into context when it is used. They differ in when the body is read from disk: OpenCode caches bodies at startup, while Pi and DeepSeek Harness read them fresh each time. Discovery order and caching rules are covered in the single-agent notes: [Codex](/notes/codex-memory-skills/), [OpenCode](/notes/opencode-memory-skills/), [Pi](/notes/pi-memory-skills/), [Hermes Agent](/notes/hermes-memory-skills/), [DeepSeek Harness](/notes/dsh-memory-skills/).
 
-Beyond lazy `SKILL.md` loading (covered in our per-harness memory notes), Codex shows the next bridge: in `codex-rs/core/src/mcp_skill_dependencies.rs`, when a mentioned skill declares `SkillToolDependency` under `Feature::SkillMcpDependencyInstall`, Codex prompts the user to install the required MCP server and completes OAuth login before the turn proceeds.<Src {...codex} p="codex-rs/core/src/mcp_skill_dependencies.rs" l="33-60" /> Skills stay zero-code while declaratively pulling in authenticated MCP servers when needed.
+Codex additionally lets a skill declare the MCP servers it depends on. The dependency declaration (`SkillToolDependency`) lives in the skill and is gated by the feature flag `Feature::SkillMcpDependencyInstall`. When the user or the model mentions such a skill, Codex shows the install prompt `skill_mcp_dependency_install` before the turn starts. <Src {...codex} p="codex-rs/core/src/mcp_skill_dependencies.rs" l="33-60" /> The prompt guides the user through writing the MCP configuration and completing OAuth login.
 
-## Tier 2: In-process Plugins—frictionless loading vs. dependency safety
+A skill therefore still contains no executable code and keeps no process running. Capabilities that need authentication or long-lived connections are delegated to the MCP layer through the declaration. In the issue-tracker example, the skill describes how to file a ticket and declares the tracker's MCP server; on first use, Codex guides the installation.
 
-- **Pi (`jiti` zero-build loader)**: `packages/coding-agent/src/core/extensions/loader.ts` loads raw `.ts` files at runtime via `jiti` and virtual module aliases so a 30-line script can immediately register tools, hook `tool_call`, or customize the TUI.<Src {...pi} p="packages/coding-agent/src/core/extensions/loader.ts" l="1-75" />
-- **Hermes (`uv lock` admission gate)**: In Python, one incompatible plugin can corrupt the host virtualenv. `hermes_cli/plugins_admission.py` runs candidate plugin sets through an independent `uv lock` resolver under an install lock before writing any config—raising a clear `DependencyConflict` naming the offending plugin while leaving config and venv untouched.<Src {...hermes} p="hermes_cli/plugins_admission.py" l="8-65" />
-- **DSH (Cordis Fiber ownership)**: `McpClientHost` mounts every server instance, probe, and OAuth owner under its `ownerContext` Fiber so disposing the managing plugin cleanly tears down all child resources.<Src {...dsh} p="packages/mcp/mcp-client/src/host.ts" l="1-58" />
-- **OpenCode (Effect PluginHost)**: Both third-party and built-in plugins (such as `mcp-codemode-defaults`) mutate MCP and runtime behavior through the same Effect-scoped `PluginHost` pipeline.<Src {...opencode} p="packages/core/src/plugin/mcp-codemode-defaults.ts" l="18-41" />
+## Plugins: loaded in-process, isolated by scopes or dependency checks
 
-## Tier 3: Four production MCP traps and their source-level fixes
+An in-process plugin (plugin / extension) is code that runs in the same process as the agent. A skill cannot change the agent loop, add UI components or intercept tool permissions; these require a plugin. Because a plugin shares the process and its dependencies with the host, every agent must answer the same question: how to keep one plugin from bringing the host down. The three TypeScript implementations manage plugin lifecycles with scopes, while Hermes, written in Python, checks dependencies before installation.
 
-1. **Malicious community `npx`/`uvx` packages (Hermes OSV preflight)**: Before spawning a stdio MCP server, `tools/mcp_tool.py` runs `check_package_for_malware` on the **original, unrewritten argv** (12.0s cap, fail-open with warning on slow networks; raises `ValueError` on detected malware).<Src {...hermes} p="tools/mcp_tool.py" l="33-54" />
-2. **Resident `npx` parent wasting ~48 MB per server (Hermes cached binary bypass)**: Because `npx` forks and lingers as `npm exec`, Hermes resolves `_npx_cached_bin` after the OSV check and spawns the cached binary directly under its shared death supervisor.<Src {...hermes} p="tools/mcp_tool.py" l="55-70" />
-3. **Duplicate servers across workspaces (OpenCode `McpPool`)**: `packages/core/src/mcp/pool.ts` keys connections by URL/cwd, secret fingerprints, OAuth credential ID, and Code Mode flag (excluding local aliases), sharing live connections across Locations and auto-unpooling legacy or non-cooperative servers.<Src {...opencode} p="packages/core/src/mcp/pool.ts" l="30-68" />
-4. **Dangling timeout timers blocking process exit (DSH `withDeadline`)**: `packages/mcp/mcp-client/src/deadline.ts` enforces unified `MCP_TIMEOUT` startup/probe budgets and calls `timer.unref()` so timers never hold the Node event loop open.<Src {...dsh} p="packages/mcp/mcp-client/src/deadline.ts" l="14-31" />
+OpenCode manages plugins with Effect scopes. Built-in optimisations are implemented as ordinary plugins; for example, `mcp-codemode-defaults` (discussed below) modifies MCP server configuration through `ctx.mcp.transform`. <Src {...opencode} p="packages/core/src/plugin/mcp-codemode-defaults.ts" l="18-41" /> Built-in features and third-party plugins therefore go through the same assembly path.
 
-## Tier 4: Taming MCP schema bloat with caps, `tool_search`, and Code Mode
+Pi favours ease of writing plugins. The extension loader uses `jiti` to load `.ts` files directly at runtime, and maps imports of the host packages to the running instance through virtual modules. <Src {...pi} p="packages/coding-agent/src/core/extensions/loader.ts" l="1-75" /> A TypeScript file of about 30 lines placed in the extension directory can register tools, intercept `tool_call` or change the status bar. No `tsconfig` and no bundling step are required.
 
-Mounting five SaaS MCP servers easily exposes 120+ tools and burns 25,000+ tokens every turn. Three complementary defenses now appear across these codebases:
+DeepSeek Harness makes MCP, compaction, the tool registry and even the agent loop into Cordis plugins. Child services a plugin creates in its context belong to that plugin's `ownerContext` Fiber, for example the server instances, probes and OAuth holders created by `McpClientHost`. <Src {...dsh} p="packages/mcp/mcp-client/src/host.ts" l="1-58" /> When the plugin is unloaded, these services are cleaned up with it, so no dangling connections remain.
 
-- **Hard byte caps + weak deduplication (Codex)**: `codex-rs/core/src/mcp_tool_exposure.rs` enforces `MAX_AGENT_PLUGIN_MCP_SPEC_BYTES = 8_000` per tool and `MAX_AGENT_PLUGIN_MCP_TOTAL_BYTES = 64_000` total, sharing prepared specs across sessions via `Weak<McpHandlerDefinition>`.<Src {...codex} p="codex-rs/core/src/mcp_tool_exposure.rs" l="20-21" /> <Src {...codex} p="codex-rs/core/src/mcp_tool_exposure.rs" l="33-74" />
-- **Deferred activation (Pi `tool_search`)**: Keeps rare tools out of `tools[]` until the model searches and activates them on demand.<Src {...pi} p="packages/coding-agent/src/extensions/tool-search/index.ts" l="1-18" />
-- **Code Mode without bypassing safety (Pi & OpenCode)**:
-  - Pi's `codemode` tool (`packages/coding-agent/src/extensions/codemode/tool.ts`) lets the model write JavaScript calling `direct`, `codemode`, and `deferred` tools. Crucially, every nested call still routes through **`ctx.executeTool`**—preserving validation, `tool_call`/`tool_result` hooks, and permission checks—while intermediate payloads stay inside the script so only the final output reaches the model. Writes via `store(key, value)` append `codemode-store` custom entries to the JSONL session tree so each branch sees only its own values.<Src {...pi} p="packages/coding-agent/src/extensions/codemode/tool.ts" l="1-22" /> <Src {...pi} p="packages/coding-agent/src/extensions/codemode/tool.ts" l="46-52" />
-  - OpenCode's `mcp-codemode-defaults.ts` even solves **double-nested Code Mode**: it turns off client Code Mode for remote servers that are already Code Mode (`executor.sh`), and sends `x-posthog-mcp-mode: tools` to PostHog (using a header instead of `?mode=` so URL-keyed OAuth credentials stay valid).<Src {...opencode} p="packages/core/src/plugin/mcp-codemode-defaults.ts" l="6-41" />
+Hermes faces dependency conflicts in a Python environment. A plugin may upgrade `pydantic` or `httpx`, on which the host depends, to an incompatible version. `plugins_admission.py` runs `uv lock` under an install lock before any enable or disable change, to verify that the candidate plugin set can coexist with the core's locked dependencies. <Src {...hermes} p="hermes_cli/plugins_admission.py" l="8-65" /> On conflict it raises a `DependencyConflict` naming the plugin, and leaves both the configuration file and the virtual environment unchanged.
 
-## Decision table: where to put a new capability
+## MCP: packages checked before start, connections shared across directories
 
-| Requirement | Best tier | Why it belongs here | Cost of putting it in the wrong tier |
+An MCP server (Model Context Protocol server) is a program that runs outside the agent process and offers tools to the model over the protocol. Local servers usually start as stdio subprocesses; remote servers are reached over HTTP. Mounting a dozen community servers raises four problems: malicious packages, memory held by resident processes, duplicate connections, and timers that block process exit. These fall into three phases, start, run and exit, handled by Hermes, OpenCode and DeepSeek Harness respectively.
+
+At start, Hermes checks the package it is about to launch. Before spawning a stdio server, `tools/mcp_tool.py` sends the original command and arguments to a background thread that runs `check_package_for_malware` against the OSV malware database. <Src {...hermes} p="tools/mcp_tool.py" l="33-54" /> The check is bounded at 12.0 seconds, which a comment places just above the 10-second timeout of `osv_check` itself. A timeout is treated as a slow network: Hermes logs a warning and proceeds. A malware hit raises `ValueError` and the server does not start. The comment also requires the check to run before the command is rewritten; otherwise it would inspect a wrapper path and silently become a no-op.
+
+After the check, Hermes deals with the resident `npx` parent. Once `npx` has resolved the package, it forks the real server and stays in memory as an `npm exec` parent. The source comment records a measured cost of about 48 MB per server. <Src {...hermes} p="tools/mcp_tool.py" l="55-70" /> When a cached package exists locally (`_npx_cached_bin`), Hermes therefore starts the cached executable directly, and its own process supervisor manages the child. On a cache miss, `npx` is used unchanged.
+
+While servers run, OpenCode lets several directories reuse one connection. `McpPool` computes a deterministic sharing key for every local or remote connection, made of the URL or working directory, hashed fingerprints of request headers and `client_secret`, the OAuth credential ID and the code-mode flag. <Src {...opencode} p="packages/core/src/mcp/pool.ts" l="30-78" /> Server aliases chosen by each directory are excluded from the key. Directories that hit the same key share one connection, which closes only after the last user releases it. Servers that use an older protocol, or refuse sharing during the handshake, are marked unpooled and fall back to separate connections.
+
+At exit, DeepSeek Harness keeps timers from holding the process open. `withDeadline` gives every MCP startup and probe a common deadline and throws `MCP_TIMEOUT` when it passes. <Src {...dsh} p="packages/mcp/mcp-client/src/deadline.ts" l="14-31" /> It also calls `timer.unref()` explicitly, so a leftover timer does not keep the Node event loop running after the outer program finishes. If a server hangs during startup, for example, the timeout error is still thrown, and process exit does not wait for the timer to expire.
+
+## Tool count control: byte caps, on-demand search and code mode
+
+Every MCP tool carries a JSON Schema definition, which by default is sent to the model with every request. <Infer />After mounting a few services such as GitHub, Linear and Sentry, the tool count can exceed one hundred, and the definitions alone take tens of thousands of tokens per turn. This raises cost and also raises the chance that the model picks the wrong tool. The five agents use three complementary approaches: capping the total size of definitions, deferring rarely used tools, and letting the model write code that combines tool calls.
+
+**Byte caps.** Codex applies two caps to MCP tools provided by plugins: at most 8,000 bytes per tool definition and 64,000 bytes in total. <Src {...codex} p="codex-rs/core/src/mcp_tool_exposure.rs" l="20-21" /> Sizes accumulate in iteration order; a tool that exceeds either cap is registered as hidden (`ToolExposure::Hidden`) and left out of the registered set. <Src {...codex} p="codex-rs/core/src/mcp_tool_exposure.rs" l="212-235" /> Prepared definitions are shared between sessions by `SharedMcpDefinitions` through weak references (`Weak`); a comment notes that this does not keep completed sessions alive. <Src {...codex} p="codex-rs/core/src/mcp_tool_exposure.rs" l="33-74" />
+
+**On-demand search.** Deferred loading means that a tool definition is left out of the request until the model searches for it. Pi marks rarely used tools as `deferred`, so they are not in `tools[]` by default; when needed, the model calls `tool_search` to find and activate them. <Src {...pi} p="packages/coding-agent/src/extensions/tool-search/tool.ts" l="1-9" /> The equivalent mechanism in Codex is described in [Codex CLI: Tool Definitions, Command Execution and Output Truncation](/notes/codex-tools/).
+
+**Code mode.** Code mode is a way of working in which the model writes a piece of code that calls other tools. Codex, OpenCode and Pi all have a built-in code mode, and DeepSeek Harness implements the same idea with a separate PTC (Programmatic Tool Calling) executor. Pi's `codemode` lets the model write JavaScript that calls `tools.*`, `searchTools()` and `describeTool()`. <Src {...pi} p="packages/coding-agent/src/extensions/codemode/tool.ts" l="1-22" /> Every nested call goes through `ctx.executeTool`, so argument validation, the `tool_call` and `tool_result` hooks, and permission approval all still apply. Intermediate data stays in the script's memory; for example, 50 raw records are filtered before `return`, and only the final result enters the model's context.
+
+Pi's scripts can also keep JSON state across calls with `store(key, value)` and `load(key)`. <Src {...pi} p="packages/coding-agent/src/extensions/codemode/tool.ts" l="19-21" /> Writes are appended to the session tree as `codemode-store` custom entries. <Src {...pi} p="packages/coding-agent/src/extensions/codemode/tool.ts" l="46-52" /> As a result, after switching to another session branch, each branch sees only the script state on its own path.
+
+OpenCode handles the case of two code-mode layers stacked together. Some remote MCP servers already provide code mode on the server side, for example `executor.sh` and PostHog's MCP server. If the client adds another layer, the model has to assemble JavaScript inside JavaScript. `mcp-codemode-defaults.ts` recognises these endpoints: it turns client code mode off for `executor.sh` (`codemode: false`) and sends the request header `x-posthog-mcp-mode: tools` to PostHog. <Src {...opencode} p="packages/core/src/plugin/mcp-codemode-defaults.ts" l="6-41" /> It changes a header rather than the URL because OAuth credentials are stored by URL, and a changed URL would invalidate them.
+
+## Design trade-offs
+
+| Question | Options | Costs | Adopted by |
 |---|---|---|---|
-| Team workflows, CLI recipes, troubleshooting guides | **Skill (`SKILL.md`)** | Zero runtime code, portable across harnesses, tiny index footprint | Writing a plugin adds maintenance overhead and loses repo portability |
-| Permission interception, arg rewriting, UI widgets, loop swaps | **In-process Plugin** | Direct access to runtime hooks, session tree, and UI | MCP cannot reach internal loop or UI hooks |
-| External SaaS/DB/browser APIs needing OAuth or multi-client sharing | **Out-of-process MCP** | Standard protocol, process isolation, pooled connections | Embedding in-process drags dependency conflicts and crashes into the host |
-| 50+ MCP tools flooding context and hurting tool accuracy | **Code Mode + `tool_search` + schema caps** | Filters bulk intermediate data outside context while preserving hooks | Exposing every schema inline wastes tens of thousands of tokens per turn |
+| Which layer a new capability belongs to | Skill; in-process plugin; MCP server | A skill cannot intercept tool calls or change the UI; a plugin shares dependencies with the host, so its failures reach the host; an MCP server needs its own process, protocol and credential handling | All five support all three layers |
+| Plugin dependencies conflicting with the host | Lockfile check before installation; scope-managed lifecycle; direct loading | The check runs only on enable or disable; scopes release resources but do not check dependency versions; <Infer />direct loading is most convenient, but conflicts surface only at runtime | Hermes; OpenCode, DeepSeek Harness; Pi |
+| Safety of community MCP packages | Malware database lookup before start | The lookup waits at most 12 seconds and lets the server start unchecked on timeout | Hermes |
+| Several directories using the same server | Shared connection pool; one connection per directory | The sharing key must include secret fingerprints, and older-protocol servers still need separate connections; <Infer />separate connections start duplicate processes | OpenCode shares |
+| Too many tool definitions | Byte caps; deferred loading with search; code mode | Tools over the cap are hidden, first registered wins; the model needs an extra search step; intermediate data stays out of context, but the call chain gains a layer of code | Codex; Pi; Codex, OpenCode, Pi, DeepSeek Harness |
 
-## Answering the four opening questions
+Pure Agent's choices on skills, MCP and extensions are in sections 14–17 of [DESIGN.md](https://github.com/pixelieee/pure-agent/blob/main/DESIGN.md).
 
-**1. When does a capability belong in a Skill, a Plugin, or an MCP Server?**
-**Split by prompt vs. runtime vs. external boundary.** Put reusable instructions and CLI recipes in Skills; put loop/tool interception and UI customization in in-process Plugins; put stateful external APIs, OAuth flows, and cross-client integrations in out-of-process MCP servers.
+## Documentation and implementation discrepancies
 
-**2. How do harnesses load in-process plugins without corrupting the host environment?**
-**Python relies on lockfile admission; TypeScript relies on scoped lifecycles.** Hermes validates candidate plugin sets via `uv lock` before mutating config (`DependencyConflict`); DSH ties plugin services to Cordis Fiber teardown; OpenCode scopes hooks in Effect; Pi trades isolation for zero-build `jiti` TS loading.
+None found. Within the cited source ranges, comments agree with the code; for example, the Hermes comment requires the malware check to run before the command is rewritten, and the code follows that order. <Src {...hermes} p="tools/mcp_tool.py" l="33-70" />
 
-**3. How do these repos handle MCP malware checks, `npx` RAM overhead, pooling, and exit-blocking timers?**
-**Four concrete fixes appear directly in source.** Hermes runs a 12s OSV malware check on raw argv and bypasses resident `npx` parents (~48 MB saved per server); OpenCode shares connections across workspaces via secret-fingerprinted `McpPool` keys; DSH uses `withDeadline` with `timer.unref()`.
+## Open questions
 
-**4. How do schema caps, `tool_search`, and Code Mode tame 150+ MCP tools?**
-**Cap total bytes, activate rarely used tools lazily, and filter bulk data in scripts.** Codex caps plugin MCP specs at 8 KB/tool and 64 KB total; Pi combines `tool_search` with `codemode` (routing nested calls through `ctx.executeTool` so hooks still run); OpenCode negotiates `mcp-codemode-defaults` to prevent nested Code Mode.
-
-## Appendix
-
-<details>
-<summary>Pinned commits and verification commands</summary>
-<div class="d-body">
-
-| Harness | Repository | Pinned SHA | Core files |
-|---|---|---|---|
-| Codex | `openai/codex` | `6271f35f527b` | `codex-rs/core/src/mcp_tool_exposure.rs`, `mcp_skill_dependencies.rs` |
-| DeepSeek Harness | `deepseek-ai/deepseek-harness` | `2e39e70496aa` | `packages/mcp/mcp-client/src/host.ts`, `deadline.ts` |
-| Hermes Agent | `NousResearch/hermes-agent` | `0d5fdd60da58` | `tools/mcp_tool.py`, `hermes_cli/plugins_admission.py` |
-| OpenCode | `anomalyco/opencode` | `d33b5783338b` | `packages/core/src/mcp/pool.ts`, `packages/core/src/plugin/mcp-codemode-defaults.ts` |
-| Pi | `earendil-works/pi` | `653f332b6fe2` | `packages/coding-agent/src/extensions/codemode/tool.ts`, `tool-search/index.ts`, `core/extensions/loader.ts` |
-
-```bash title="Verify OpenCode anti-nested Code Mode defaults"
-git show d33b5783338b8b350aafc09f7dc2701eeba52a9a:packages/core/src/plugin/mcp-codemode-defaults.ts
-```
-
-</div>
-</details>
+1. **Under what conditions Hermes measured 48 MB.** The source comment says only "~48 MB per server, measured", without platform, Node and npm versions, or the number of servers. Lines 33–70 of `tools/mcp_tool.py` were checked; no measurement script or further explanation was found. <Src {...hermes} p="tools/mcp_tool.py" l="55-70" />

@@ -1,11 +1,11 @@
 ---
-title: "DeepSeek Harness：日志是真相，surface 是视图，记忆归插件"
-titleEn: "DeepSeek Harness: Append-Only Log, Derived Surface, and External Memory"
-dek: "模型看到的始终只是从只追加日志派生出的 surface 视图；压缩只遮蔽视图不删日志，文件一字未动也会在清单被遮蔽后自动重发。"
-summary: "拆解 DeepSeek Harness 的事件日志与 surface 遮蔽、双链 64 KB 指令预算、Skill 清单重发机制，以及外接 MCP 记忆和会话查询的作用域边界。"
-summaryEn: "Trace DeepSeek Harness's append-only log vs. derived surface, separate 64 KB instruction chains, why compaction republishes an unchanged skill catalog, and external MCP memory scopes."
+title: "DeepSeek Harness：记忆、Skill 与会话日志"
+titleEn: "DeepSeek Harness: Memory, Skills and the Session Log"
+dek: "DeepSeek Harness 没有内置记忆库；会话日志只追加，模型只看派生的 surface 视图，Skill 清单在被压缩遮蔽后自动重发。"
+summary: "依据 deepseek-harness 固定提交 2e39e70 的源码与两项实测，说明规则文件、会话日志、Skill 和外接 MCP 记忆怎样存储、何时进入模型，以及各自的作用域。"
+summaryEn: "From the deepseek-harness source at commit 2e39e70 and two experiments: how rule files, the session log, skills and external MCP memory are stored, when they reach the model, and how far each reaches."
 date: "2026-11-18"
-updated: "2026-12-07"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "deepseek-harness @ 2e39e70"
@@ -19,39 +19,52 @@ import FigDshArch from '../../components/FigDshArch.astro';
 import FigDshSurface from '../../components/FigDshSurface.astro';
 import FigDshCatalogHistory from '../../components/FigDshCatalogHistory.astro';
 
-export const source = { repo: "deepseek-ai/deepseek-harness", rev: "2e39e70496aa02986ca6a820c5d497e816b69d7e" };
+export const source = { repo: 'deepseek-ai/deepseek-harness', rev: '2e39e70496aa02986ca6a820c5d497e816b69d7e' };
 
-**一句话结论：** DeepSeek Harness 用 Cordis 把会话日志、指令预算、Skill 和外接 MCP 记忆拆成独立插件；模型看到的只是从只追加日志派生出的 `surface`（当前视图），压缩只遮蔽视图不删原日志，连 Skill 清单是否重发都以 `surface` 上还能否看到它为准。<Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="492-510" /> <Src {...source} p="packages/skill/tool-skill/src/index.ts" l="344-355" />
+研究对象是 DeepSeek Harness（DSH）在官方仓库固定提交 `2e39e70` 上的源码，默认关闭的可选插件单独标明。DSH 用 Cordis 插件分别组装会话日志、规则文件、Skill 和外接 MCP 记忆，没有单一的内置记忆库。模型看到的只是从只追加日志派生出的 `surface` 视图，压缩只遮蔽视图，不删除原日志。<Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="492-510" /> Skill 清单是否重发，也以旧清单是否仍在 `surface` 上为准。<Src {...source} p="packages/skill/tool-skill/src/index.ts" l="382-399" /> 源码中未见回合后自动复盘的机制，长期记忆交给外部 MCP 服务。
 
-读完这篇，你能搞清四件事：
+## 全景
 
-1. 为什么换了仓库还能搜到上次发布的记录，而 DSH 自带的会话查询工具却查不到？
-2. 会话压缩怎样在不删一行日志的前提下把旧对话换掉？为什么新消息在摘要生成期间进来，自动压缩和手动压缩的处理不同？
-3. 为什么给项目指令设 600 字节预算，加上用户规则后总输出反而变成 879 字节？
-4. 为什么磁盘上的 Skill 文件一字未动，压缩之后系统却会自动把相同的 Skill 清单再发一遍？
-
-本文固定官方仓库提交 `2e39e70`，涉及默认关闭的可选插件时单独标明。
-
-## 一张图看懂：一条经验的四种去向
-
-DSH 用 Cordis 组装能力，不存在单一内置记忆库。要判断它「记住了没有」，先分清部署加载了哪些插件，再沿着下面四条通道查：
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 记忆文件 | 无内置记忆库；`agent-instructions` 读取用户链与项目链规则文件；长期记忆交给默认关闭的 MCP 服务 | 每条规则链 65,536 字节 | <Src {...source} p="packages/context/agent-instructions/README.md" l="27-44" /> |
+| 会话历史 | 事件只追加，存为 JSONL（Zstd）或 SQLite；模型只看派生的 `surface`，压缩追加检查点遮蔽旧区间 | 摘要不短于原文即判失败 | <Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="492-510" /> |
+| Skill | 同名时先比作用域层，再比同层 rank；清单只含名称与简介，正文调用时读取 | rank 从 100（项目 `.dsh/skills`）到 600（随包） | <Src {...source} p="packages/skill/skill/src/index.ts" l="553-586" /> |
+| 写入与生效时机 | 无回合后自动复盘；清单在摘要变化或旧清单被遮蔽时重发；规则在相关文件操作后更新 | 外部编辑器保存不触发更新 | <Src {...source} p="packages/skill/tool-skill/src/index.ts" l="380-399" /> |
+| 作用域 | `tool-session-query` 跨会话要求 `cwd` 完全一致；外接记忆按图谱文件共享 | 同一 Git 仓库的不同子目录也不能互查 | <Src {...source} p="packages/experimental/tool-session-query/src/workspace-access.ts" l="74-112" /> |
 
 <FigDshArch />
 
-| 载体 | 谁来持有 | 下一次怎么进入模型 |
-|---|---|---|
-| **会话事件与检查点** | Session 追加事件，JSONL（Zstd）/ SQLite 持久化 | 恢复或继续该会话时，按当前 `surface` 派生消息序列 |
-| **用户与项目指令** | `agent-instructions` 读 `$DSH_HOME` 与项目链 | 首次请求注入基线；相关文件成功操作或切目录时更新 |
-| **Skill** | `ctx.skills` 聚合各提供方，正文留在文件或提供方 | 先发布清单消息，模型调 `skill` 或用户敲 `/<name>` 时现读正文 |
-| **外接长期记忆** | 默认关闭的 MCP 服务（如 Reference Memory） | 启用服务后由模型显式调工具读写，作用域归外部服务 |
+判断 DSH 是否「记住」了某件事，要先确认部署加载了哪些插件，再分别检查四条通道。会话事件与检查点由 Session 追加，恢复或继续会话时按当前 `surface` 派生消息序列。用户与项目规则由 `agent-instructions` 读取，首次请求注入，相关文件操作或切换目录时更新。Skill 先发布清单消息，正文在模型调用 `skill` 或用户输入 `/<name>` 时读取。外接长期记忆由启用的 MCP 服务持有，模型显式调用工具读写。
 
-有两个名字很像但完全不同的查询：`ctx.sessionQuery` 查的是 **DSH 自己的会话历史**；第三方 MCP 记忆查的是**独立维护的外部数据集**。<Src {...source} p="packages/session-query/session-query/README.md" l="28-49" /> <Src {...source} p="docs/user/guide/mcp-memory.md" l="5-21" />
+## 记忆文件：无内置记忆库，交由插件承担
 
-## 会话日志与 surface：压缩只遮蔽视图，不删原日志
+### 规则文件：用户链与项目链各有 64 KB 预算
 
-DSH 严格区分「原始事件日志」和「模型眼前的可见序列（`surface`）」：`readSession` 返回可回放的原始事件，`readSurface` 返回当前视图，读历史优先读内存中的活跃会话，否则冷读 JSONL（默认带校验 Zstandard 帧）或 SQLite。<Src {...source} p="docs/subsystems/persistence.md" l="341-346" /> <Src {...source} p="packages/session-query/session-query/README.md" l="9-13" />
+默认启用的 `agent-instructions` 在首次请求时读取两条规则链。用户链包括 `$DSH_HOME` 与共享 agents 根目录，项目链从项目根一直到 `cwd`。<Src {...source} p="packages/context/agent-instructions/README.md" l="27-44" /> 它兼容 `AGENTS.md`、`CLAUDE.md` 及 `.local.md`，同组文件去掉空白后内容相同时只留一份。<Src {...source} p="packages/context/agent-instructions/src/files.ts" l="430-450" />
 
-压缩时，基本压缩后端先写 `compaction/summary` 事件，再追加一条带 `surfaceOp: replace` 的检查点消息，把旧区间从 `surface` 上遮蔽掉：
+两条链**各自拥有 65,536 字节的预算**，互不挤占。同一条链超限时，先整份丢弃较宽泛的根目录规则，再截断更具体的子目录规则。为验证这一点，用真实渲染器把每链预算设为 600 字节，输入 240 字节用户规则、800 字节根规则和 240 字节子目录规则。复现脚本 [dsh-instruction-budget.mjs](/experiments/dsh-instruction-budget.mjs) 放在 DSH `2e39e70` 仓库根目录，用 `node dsh-instruction-budget.mjs` 运行。
+
+| 输入与每链预算 | 实际输出字节 | 被整份省略 | 被截断 |
+|---|---:|---|---|
+| 项目根 + 子目录，每链 600 | 600 | 根 `AGENTS.md` | `app/AGENTS.md` 留 186 字节正文 |
+| 再加用户规则，每链 600 | **879** | 根 `AGENTS.md` | 子目录仍留 186 字节（未被挤占） |
+| 三份文件，每链 2,000 | 1,659 | 无 | 无 |
+<Src {...source} p="packages/context/agent-instructions/src/render.ts" l="363-480" />
+
+第二行说明了预算的计法。预算不是所有规则合计的总额，而是两条链分别计算后再拼接，因此每链 600 字节时总输出可以超过 600 字节。两条链合计最多可达 1,200 字节。
+
+### 外接记忆：默认关闭，存储归 MCP 服务
+
+官方给出 Memorix、MCP Reference Memory、Engram 三套记忆配置，均默认关闭。DSH 只负责启动或连接 MCP 服务并暴露其工具，存储、去重和作用域都归外部服务所有。<Src {...source} p="docs/user/guide/mcp-memory.md" l="5-33" /> <Src {...source} p="apps/cli/config/examples/mcp-memory/mcp-reference-memory.cordis.yml" l="1-13" />
+
+两种查询名称相近，查的却是不同的数据。`ctx.sessionQuery` 查询 DSH 自己的会话历史，第三方 MCP 记忆查询的是独立维护的外部数据集。<Src {...source} p="packages/session-query/session-query/README.md" l="28-49" /> <Src {...source} p="docs/user/guide/mcp-memory.md" l="5-21" /> 外接记忆的检索方式和作用域见「作用域」一节的实验。
+
+## 会话历史：只追加日志，压缩只遮蔽视图
+
+DSH 严格区分原始事件日志与模型眼前的可见序列（`surface`）。`readSession` 返回可回放的原始事件，`readSurface` 返回当前视图。<Src {...source} p="docs/subsystems/persistence.md" l="341-346" /> 读取历史时优先读内存中的活跃会话，否则冷读 JSONL（默认带校验的 Zstandard 帧）或 SQLite。<Src {...source} p="packages/session-query/session-query/README.md" l="12-40" />
+
+压缩时，基本压缩后端先写一条 `compaction/summary` 事件。随后追加一条带 `surfaceOp: replace` 的检查点消息，把旧区间从 `surface` 上遮蔽：
 
 ```ts title="packages/compaction/compaction-basic/src/region.ts · 507–510"
   session.append('user/message', checkpointMessage, {
@@ -61,117 +74,91 @@ DSH 严格区分「原始事件日志」和「模型眼前的可见序列（`sur
 ```
 <Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="492-510" />
 
-注意 `startSeq` 和 `endSeq` 虽然是事件序号，切片时却按它们在**当前 `surface` 上的位置**截取闭区间——经历过多次替换后，新事件可能排在旧事件前面，直接按数字大小截取会抓错范围：
+这段代码中的 `startSeq` 和 `endSeq` 是事件序号，但切片时按它们在**当前 `surface` 上的位置**截取闭区间。经历多次替换后，序号较大的事件可能排在序号较小的事件前面，直接按数值截取会选错范围。
 
 <FigDshSurface />
 
-两个极见功力的工程边界：
-- **摘要生成期间来了新消息怎么办？** 正常入口会先排队等压缩完成；如果 `surface` 在等待模型写摘要期间真的变了，**自动压缩**要求整条可见序列和测量时完全一致才提交，而**手动压缩**只要求选中的那一段仍然连续且未变——追加在选区外的新消息可以和旧选区的摘要并存。<Src {...source} p="packages/compaction/compaction-basic/src/index.ts" l="398-454" /> <Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="431-469" />
-- **摘要没变短直接判失败；刷盘失败时内存视图可能已变。** 封装后的摘要若不小于原文，在替换发生前就报错退出；验证通过后先写内存事件再刷盘，若刷盘失败返回 `persistence` 错误，但内存中可能已可见新检查点。<Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="228-270" /> <Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="337-358" />
+压缩还有两处边界处理：
 
-至于**新会话能不能查旧会话**：实验性 `tool-session-query` 的 5 个只读工具可搜索当前、已遮蔽和仅存于日志的事件，但跨会话查询严格要求调用方与目标会话的 **`cwd` 完全一致**——哪怕同属一个 Git 仓库的不同子目录也不能互查。<Src {...source} p="packages/experimental/tool-session-query/README.md" l="9-14" /> <Src {...source} p="packages/experimental/tool-session-query/src/workspace-access.ts" l="74-112" /> <Src {...source} p="packages/session-query/session-query-sqlite/README.md" l="59-69" />
+- **摘要生成期间到达新消息。** 正常入口会先排队，等压缩完成。若 `surface` 在等待摘要期间确实发生变化，**自动压缩**要求整条可见序列与测量时完全一致才提交。**手动压缩**只要求选中的区间仍然连续且未变，选区外新追加的消息可以与摘要并存。<Src {...source} p="packages/compaction/compaction-basic/src/index.ts" l="398-454" /> <Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="431-469" />
+- **摘要未变短与刷盘失败。** 封装后的摘要若不小于原文，在替换前就报错退出。验证通过后先写内存事件再刷盘；刷盘失败时返回 `persistence` 错误，但内存中可能已能看到新检查点。<Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="415-423" /> <Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="234-273" />
 
-## 工作区规则：两条独立的 64 KB 预算链
+旧会话可以通过实验性插件 `tool-session-query` 查询。它提供 5 个只读工具，可以搜索当前可见、已被遮蔽和仅存于日志中的事件。<Src {...source} p="packages/experimental/tool-session-query/README.md" l="9-14" /> 跨会话查询的目录限制见「作用域」一节。
 
-默认启用的 `agent-instructions` 在首次请求时读取两条规则链：用户链（`$DSH_HOME` 与共享 agents 根）和项目链（项目根一路到 `cwd`），兼容 `AGENTS.md`、`CLAUDE.md` 及 `.local.md`（同组去空白内容相同只留一份）。<Src {...source} p="packages/context/agent-instructions/README.md" l="27-44" /> <Src {...source} p="packages/context/agent-instructions/src/files.ts" l="430-450" />
+## Skill：层级优先于排名，正文调用时读取
 
-关键在预算：**用户链和项目链各自拥有独立的 65,536 字节预算**，互不挤占；且同一链超限时，优先丢弃宽泛的根目录规则，再截断更具体的子目录规则。把真实渲染器设为每链 600 字节，实测 240 字节用户规则 + 800 字节根规则 + 240 字节子目录规则：
+DSH 解析 Skill 时有两条规则。第一条决定同名 Skill 的胜出者，第二条决定谁可以调用它。
 
-| 输入与每链预算 | 实际输出字节 | 被整份省略 | 被截断 |
-|---|---:|---|---|
-| 项目根 + 子目录，每链 600 | 600 | 根 `AGENTS.md` | `app/AGENTS.md` 留 186 字节正文 |
-| 再加用户规则，每链 600 | **879** | 根 `AGENTS.md` | 子目录仍留 186 字节（未被挤占） |
-| 三份文件，每链 2,000 | 1,659 | 无 | 无 |
-<Src {...source} p="packages/context/agent-instructions/src/render.ts" l="363-480" />
+1. **同名裁决：作用域层优先于同层排名。** 靠近当前 Agent 的作用域层直接压过外层，只有在**同一层内**才比较数值 rank。默认 rank 依次为：项目 `.dsh/skills` 100，项目 `.agents/skills` 200，自定义 300，用户 DSH 400，用户 agents 500，随包 600。<Src {...source} p="packages/skill/skill/src/index.ts" l="553-586" /> <Src {...source} p="packages/skill/skill-filesystem/README.md" l="44-58" />
+2. **两条独立的调用开关。** 每步开始前，`tool-skill` 把允许模型调用的条目（名称与简介）发布为带来源标记的清单消息。模型调用 `skill` 工具时，正文从磁盘现读；用户输入 `/<name>` 则走独立的 `userInvocable` 检查。因此可以只允许用户手动调用，而禁止模型自动调用。<Src {...source} p="packages/skill/tool-skill/src/index.ts" l="133-255" /> <Src {...source} p="packages/skill/skill-filesystem/src/index.ts" l="212-234" />
 
-会话运行中，外部编辑器改了文件不会自动推送消息；但模型自己通过工具成功改动或打开了相关目录文件，插件会在下一步补上新规则、替换或移除通知。<Src {...source} p="packages/context/agent-instructions/README.md" l="9-13" /> <Src {...source} p="packages/context/agent-instructions/src/index.ts" l="330-369" />
+发现与加载还有两项保护：
 
-## Skill：层级优先于排名，清单重发看 `surface`
+- **发现不完整时的告警。** 高优先级提供方暂时不可读时，清单明确标记「发现不完整」，且不缓存为权威结果。恢复完整后，即使名称列表没变，摘要也会变化，旧告警随之撤下。<Src {...source} p="docs/subsystems/skills.md" l="11-17" /> <Src {...source} p="docs/subsystems/skills.md" l="77-83" /> <Src {...source} p="packages/skill/tool-skill/tests/tool-skill.spec.ts" l="363-402" />
+- **改名时的防错配。** 注册表的缓存键包含 `cwd`、作用域链和修订号。加载正文时还会核对文件中声明的名称是否仍等于胜出的候选；不一致时返回空并清除缓存，避免改名瞬间读到别的 Skill。<Src {...source} p="packages/skill/skill/src/index.ts" l="502-550" /> <Src {...source} p="packages/skill/skill/tests/skill.spec.ts" l="796-891" />
 
-DSH 的 Skill 体系比多数框架更严谨，拆成三层判断：
+## 写入与生效时机：无自动复盘，清单按视图重发
 
-1. **同名裁决：作用域层 > 同层数值排名。** 靠近当前 Agent 的作用域层直接压过外层；只有**同一层内**才比数值 rank（默认项目 `.dsh/skills` 100 > 项目 `.agents/skills` 200 > 自定义 300 > 用户 DSH 400 > 用户 agents 500 > 随包 600）。<Src {...source} p="packages/skill/skill/src/index.ts" l="553-586" /> <Src {...source} p="packages/skill/skill-filesystem/README.md" l="44-58" />
-2. **两条独立调用开关。** 每步开始前，`tool-skill` 把允许模型调用的条目（名称 + 简介）发布为带来源标记的清单消息，调 `skill` 工具时现读磁盘正文；用户手敲 `/<name>` 则走独立的 `userInvocable` 检查。因此可以只允许人工 `/<name>` 而禁止模型自动调用。<Src {...source} p="packages/skill/tool-skill/src/index.ts" l="133-255" /> <Src {...source} p="packages/skill/skill-filesystem/src/index.ts" l="212-234" />
-3. **文件未动却重发清单的真相。** `tool-skill` 决定要不要发新清单，比较的是两样东西：**本次发现的摘要**（仅含名称、简介和发现是否完整——不含正文）与**上一条仍在 `surface.nodes` 里的清单消息**。所以只改 Skill 正文时清单保持安静；一旦压缩把旧清单遮蔽出 `surface`，即使文件一字未动，下一步也会自动把相同清单再发一遍：<Src {...source} p="packages/skill/tool-skill/src/index.ts" l="290-356" /> <Src {...source} p="packages/skill/tool-skill/src/index.ts" l="380-399" /> <Src {...source} p="packages/skill/tool-skill/tests/tool-skill.spec.ts" l="585-614" /> <Src {...source} p="packages/skill/tool-skill/tests/tool-skill.spec.ts" l="689-744" />
+### Skill 清单：旧清单被遮蔽后自动重发
+
+`tool-skill` 决定是否发布新清单时比较两样东西。一是本次发现的摘要，只含名称、简介和发现是否完整，不含正文。二是上一条仍在 `surface.nodes` 中的清单消息。<Src {...source} p="packages/skill/tool-skill/src/index.ts" l="344-356" /> <Src {...source} p="packages/skill/tool-skill/src/index.ts" l="380-399" /> 因此只改 Skill 正文时，清单不会重发。压缩一旦把旧清单遮蔽出 `surface`，即使文件未作任何修改，下一步也会自动重发相同的清单。<Src {...source} p="packages/skill/tool-skill/tests/tool-skill.spec.ts" l="585-614" /> <Src {...source} p="packages/skill/tool-skill/tests/tool-skill.spec.ts" l="689-744" />
 
 <FigDshCatalogHistory />
 
-<details>
-<summary>展开看：发现不完整告警、并发改名保护，以及官方 Skill 瘦身案例</summary>
-<div class="d-body">
+上图的两种情况各有上游回归测试。在 DSH `2e39e70` 根目录安装依赖后，可以运行 `pnpm exec vitest run` 并传入 `skill.spec.ts`、`tool-skill.spec.ts` 与 `manual-compaction.spec.ts` 三个测试文件。三者分别位于 `packages/skill/skill/tests/`、`packages/skill/tool-skill/tests/` 和 `packages/compaction/compaction-basic/tests/`。
 
-- **空清单的两种含义与掉线保护**：如果高优先级提供方暂时不可读，清单会明确标记「发现不完整」且不缓存为权威结果；等恢复完整时即使名字列表没变，摘要也会变化并撤下旧告警。<Src {...source} p="docs/subsystems/skills.md" l="11-17" /> <Src {...source} p="docs/subsystems/skills.md" l="77-83" /> <Src {...source} p="packages/skill/tool-skill/tests/tool-skill.spec.ts" l="363-402" />
-- **改名并发防错配**：注册表缓存键包含 `cwd`、作用域链和修订号；加载正文时还会再次核对文件里声明的名称是否仍等于获胜候选，不一致直接返回空并清缓存，防止改名瞬间张冠李戴。<Src {...source} p="packages/skill/skill/src/index.ts" l="502-550" /> <Src {...source} p="packages/skill/skill/tests/skill.spec.ts" l="796-864" />
-- **真实的 Skill 演进案例**：官方的 Cordis 插件开发 Skill 曾因正文太长被工具结果裁剪器截掉中段，维护者把细则拆到 `references/` 和 `templates/` 并补了长度回归测试——这属于**维护者驱动的显式修订**，不是后台自动进化。<Src {...source} p=".agents/notes/archived/architecture/2026-09-21-creator-skills-progressive-disclosure.md" l="8-26" /> 另：实验性 `ralph` 工具支持多轮新 Agent 靠有限交接报告接力，但子 Agent 自报完成即止，也不自动修订 Skill。<Src {...source} p="packages/experimental/tool-ralph/README.md" l="28-38" />
+### 规则文件：随工具操作更新
 
-</div>
-</details>
+会话运行期间，外部编辑器修改规则文件不会自动推送消息。<Src {...source} p="packages/context/agent-instructions/README.md" l="9-13" /> 但模型通过工具成功修改或打开相关目录中的文件后，插件会在下一步补上新规则，或发出替换、移除通知。<Src {...source} p="packages/context/agent-instructions/src/index.ts" l="330-369" />
 
-## 外接记忆：跨项目靠共享图谱，写入和查询有两处坑
+### 经验写回：由维护者或外部工具完成
 
-官方给出 Memorix、MCP Reference Memory、Engram 三套默认关闭的记忆配置——DSH 只管拉起或连接 MCP 服务、暴露工具，底层存储、去重和作用域完全归外部服务所有。<Src {...source} p="docs/user/guide/mcp-memory.md" l="5-33" /> <Src {...source} p="apps/cli/config/examples/mcp-memory/mcp-reference-memory.cordis.yml" l="1-13" />
+源码中未见回合后的自动复盘器。<Infer />热更新只说明磁盘改动之后下一次能读到；把经验写回文件或图谱，默认仍要靠人、私有插件或显式调用外接 MCP 工具。官方的 Cordis 插件开发 Skill 曾因正文过长，被工具结果裁剪器截掉中段。维护者把细则拆到 `references/` 和 `templates/`，并补了长度回归测试；这是维护者的显式修订，不是后台自动更新。<Src {...source} p=".agents/notes/archived/architecture/2026-09-21-creator-skills-progressive-disclosure.md" l="8-26" /> 实验性的 `ralph` 工具支持多轮新 Agent 依靠有限的交接报告接力，但子 Agent 自报完成即停止，也不修订 Skill。<Src {...source} p="packages/experimental/tool-ralph/README.md" l="28-38" />
 
-直接对官方示例锁定的 `@modelcontextprotocol/server-memory@2026.7.4` 跑跨项目实验（项目 A 写入实体 `release` 观察值 `refresh atlas` + 指向 `manifest` 的 `requires` 边 → 退出进程 → 切到项目 B 打开同一图谱文件），立刻显出三处必须留意的边界：
+外接记忆的写入另有一处静默去重。对已存在的实体 `release` 再次调用 `create_entities` 并附带新观察值 `SECOND_NOTE` 时，服务返回成功和空的新增列表，随后搜索不到新值。给已有实体补充事实，必须调用 `add_observations`。依据是[固定版本服务源码](https://unpkg.com/@modelcontextprotocol/server-memory@2026.7.4/dist/index.js)。
 
-| 在项目 B 新进程里的查询 | 命中实体 | 暴露的真实行为 |
+## 作用域：会话按 cwd 隔离，外接记忆按图谱共享
+
+### 会话查询：要求 cwd 完全一致
+
+`tool-session-query` 跨会话查询时，要求调用方与目标会话的 **`cwd` 完全一致**。即使两个目录同属一个 Git 仓库，子目录之间也不能互查。<Src {...source} p="packages/experimental/tool-session-query/src/workspace-access.ts" l="74-112" /> <Src {...source} p="packages/session-query/session-query-sqlite/README.md" l="59-69" />
+
+### 外接记忆：作用域取决于图谱文件
+
+为确定外接记忆的作用域，对官方示例锁定的 `@modelcontextprotocol/server-memory@2026.7.4` 做了一次跨项目实验。在项目 A 写入实体 `release`，观察值为 `refresh atlas`，并加一条指向 `manifest` 的 `requires` 边。随后退出进程，在项目 B 打开同一图谱文件查询。复现时在空目录运行 `npm install @modelcontextprotocol/server-memory@2026.7.4`，再把服务的 `dist/index.js` 路径传给脚本 [dsh-memory-graph.py](/experiments/dsh-memory-graph.py)。
+
+| 在项目 B 新进程里的查询 | 命中实体 | 说明的行为 |
 |---|---|---|
 | 同图谱，搜 `ATLAS` | `release` | 只要指向同一 `MEMORY_FILE_PATH` 就能跨仓库命中，但**不带邻居 `manifest` 的观察值** |
 | 同图谱，搜 `map` | 空 | 本服务只做大小写不敏感的**字面子串匹配**，不做语义检索 |
-| 同图谱，`open_nodes("manifest")` | `manifest` | 必须走第二跳工具调用，才能读到邻居的 `owner: ci` |
+| 同图谱，`open_nodes("manifest")` | `manifest` | 必须再调用一次工具，才能读到邻居的 `owner: ci` |
 | 同目录，换空图谱读全图 | 空 | 跨项目共享取决于打开哪份图谱文件，而非当前目录 |
 
-还有一个极易踩中的写入静默去重：对已存在的 `release` 再次调 `create_entities` 附带新观察值 `SECOND_NOTE`，服务**成功返回空新增列表**，随后搜索为空——给已有实体补事实必须调 `add_observations`。[固定版本服务源码](https://unpkg.com/@modelcontextprotocol/server-memory@2026.7.4/dist/index.js)
+实验说明，跨项目共享由图谱文件决定，而不由工作目录决定。`search_nodes` 只返回邻居的名称和关系，回答「谁维护它」这类问题，模型需要再调用一次 `open_nodes`。
 
-## 踩坑清单与进化边界
+## 设计评价
 
-<Infer /> 基于源码与实测的四个核心判断：
+### 做得好的地方
 
-1. **没有内建的回合后自动复盘器**：DSH 的热更新只证明「磁盘改了，下次能读到」；谁来把经验写回文件或图谱，默认仍靠人、私有插件或显式调用外接 MCP 工具。
-2. **「跨项目记忆」演示先看工具名**：用同一图谱文件的 MCP 服务天然跨仓库，而内置 `tool-session-query` 连同仓库子目录都严格按精确 `cwd` 隔离。
-3. **知识图谱查到边 ≠ 读到邻居属性**：Reference Memory 的 `search_nodes` 只给邻居名字和关系，回答「谁维护它」需要模型主动多走一跳 `open_nodes`。
-4. **规则缺席先看省略记录，再看路径**：单链 64 KB 预算满了会静默省略根 `AGENTS.md` 或截断子目录文件，文件存在不代表全文进去了。
+1. **原日志与模型视图分离。** 压缩只追加检查点并遮蔽旧区间，原始事件仍可回放和检索。<Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="492-510" /> <Src {...source} p="docs/subsystems/persistence.md" l="341-346" />
+2. **清单可见性以模型视图为准。** 清单是否重发取决于旧清单是否仍在 `surface` 上，压缩之后模型不会失去 Skill 清单。<Src {...source} p="packages/skill/tool-skill/src/index.ts" l="380-399" />
+3. **两条规则链互不挤占。** 用户规则再多，也不会挤掉项目规则的预算。<Src {...source} p="packages/context/agent-instructions/src/render.ts" l="363-480" />
+4. **Skill 解析有并发保护。** 缓存键含修订号，加载时再次核对名称，改名瞬间不会读错正文。<Src {...source} p="packages/skill/skill/src/index.ts" l="502-550" />
 
-## 回看开篇的四个问题
+### 代价与风险
 
-**1. 为什么换了仓库还能搜到上次发布的记录，而 DSH 自带的会话查询工具却查不到？**
-因为它们查的根本不是同一套东西。跨仓库能搜到，是因为外接的 MCP 记忆服务连着同一个知识图谱文件，不区分你在哪儿干活；而 DSH 自带的会话查询工具是按**完全一致的工作目录**严格隔离的，换个仓库甚至进到子文件夹，就完全查不到原来的会话。
+以下各条依据源码与实测推断。
 
-**2. 会话压缩怎样在不删一行日志的前提下把旧对话换掉？摘要期间进来新消息时，自动压缩和手动压缩有何不同？**
-DSH 的底层日志永远只往后追加、不删旧记录，压缩只是追加一条「替换标记」，在发给模型的当前视图里把旧对话遮住、换成一段摘要。如果在写摘要的半路上又来了新消息，自动压缩为了防过期会直接作废这次摘要、下轮再重算；手动压缩则是你主动点的，它会把摘要留下来，把新消息排在摘要后面接着聊。
+1. **没有内建的经验写回。** 源码中未见回合后的自动复盘器，经验写回依赖人、私有插件或外接 MCP 工具。<Src {...source} p="packages/experimental/tool-ralph/README.md" l="28-38" />
+2. **两种「跨会话」容易混淆。** 共用同一图谱文件的 MCP 服务天然跨仓库，而内置 `tool-session-query` 连同一仓库的子目录都按 `cwd` 隔离。演示「跨项目记忆」时，应先看用的是哪个工具。<Src {...source} p="packages/experimental/tool-session-query/src/workspace-access.ts" l="74-112" />
+3. **查到边不等于读到邻居属性。** Reference Memory 的 `search_nodes` 只给出邻居名称和关系，模型需要主动多调用一次 `open_nodes`。
+4. **规则缺席可能是预算所致。** 单链预算用满时，根 `AGENTS.md` 会被整份省略，子目录文件会被截断；文件存在不代表全文进入了上下文。<Src {...source} p="packages/context/agent-instructions/src/render.ts" l="363-480" />
+5. **刷盘失败时内存与磁盘可能不一致。** 刷盘失败返回 `persistence` 错误，但内存中可能已能看到新检查点。<Src {...source} p="packages/compaction/compaction-basic/src/region.ts" l="234-273" />
 
-**3. 为什么给项目指令设 600 字节预算，加上用户规则后总输出反而变成 879 字节？**
-因为指令预算不是把所有规则加在一起算总账，而是「项目规则链」和「用户规则链」**各自单独算一份预算**，算完再拼到一起。每条链设 600 字节，两条拼起来实际最多可以到 1,200 字节。
+## 文档与实现不一致之处
 
-**4. 为什么磁盘上的 Skill 文件一字未动，压缩之后系统却会自动把相同的 Skill 清单再发一遍？**
-因为系统判断要不要重发清单，不只看文件改没改，还会看**上次发过的清单现在模型还看不看得到**。压缩把包含旧清单的那段历史遮掉了，系统发现当前视图里已经没有这份清单，就会在下一轮自动补发一遍。
+未发现。
 
-<details>
-<summary>展开看：三套复现脚本与上游测试命令</summary>
-<div class="d-body">
+## 未解决的问题
 
-- **外接 MCP 图谱跨项目实验**：[下载 dsh-memory-graph.py](/experiments/dsh-memory-graph.py)
-
-```sh title="在空目录安装固定版本服务并运行"
-npm install @modelcontextprotocol/server-memory@2026.7.4
-python dsh-memory-graph.py node_modules/@modelcontextprotocol/server-memory/dist/index.js
-```
-
-- **双链指令预算实测（600 字节每链输出 879 字节）**：[下载 dsh-instruction-budget.mjs](/experiments/dsh-instruction-budget.mjs)，放到 DSH `2e39e70` 仓库根目录执行 `node dsh-instruction-budget.mjs`。
-- **Skill 清单重发与手动压缩上游测试**（在 DSH `2e39e70` 根目录安装依赖后运行）：
-
-```sh title="运行三套上游回归测试"
-pnpm exec vitest run packages/skill/skill/tests/skill.spec.ts packages/skill/tool-skill/tests/tool-skill.spec.ts packages/compaction/compaction-basic/tests/manual-compaction.spec.ts
-```
-
-</div>
-</details>
-
-### 同系列对照
-
-| Agent | 和 DeepSeek Harness 对照着看什么 |
-|---|---|
-| [Pi](/notes/pi-memory-skills/) | 同样基于只追加日志：Pi 用分支树 + `firstKeptEntryId` 截断，DSH 用线性日志 + `surfaceOp: replace` 遮蔽并据此自动重发 Skill 清单 |
-| [OpenCode](/notes/opencode-memory-skills/) | 同样保留底层原文（SQLite），对比 OpenCode 的 Skill 无界并发竞态与 DSH 的层级/修订号防错配 |
-| [Hermes Agent](/notes/hermes-memory-skills/) | Hermes 内建后台复盘自动改写受管 Skill；DSH 把记忆外包给 MCP，不内建自动演进维护器 |
-| [Codex CLI](/notes/codex-memory-skills/) | Codex 用内置两阶段流水线跨会话提炼全局记忆，DSH 用外接 MCP 服务承接跨项目知识 |
-| [Claude Code](/notes/claude-code-memory-skills/) | 对比 `CLAUDE.md` 与 Skill 在多目录与压缩下的可见性差异 |
+无。
