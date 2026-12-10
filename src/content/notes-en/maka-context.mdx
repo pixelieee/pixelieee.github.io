@@ -1,0 +1,325 @@
+---
+title: "Maka: Context Counting, Compaction and Caching"
+dek: "Maka never rewrites its event log: compaction only replaces what the model is sent, with a validated sectioned summary over the old prefix and the last full turn kept verbatim."
+summary: "From the M4n5ter/maka-agent source at commit b2b1b27: how Maka estimates context size, when it compacts, what survives compaction, and how rule-file budgets and prompt caching work."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "M4n5ter/maka-agent @ b2b1b27"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigMakaContext from '../../components/FigMakaContext.astro';
+
+export const MAKA = { repo: 'M4n5ter/maka-agent', rev: 'b2b1b279e93d33776497def10e522665c05f0c66' };
+
+The subject is the Maka source at pinned commit `b2b1b27`; the build evaluated is the npm package `maka-agent@0.2.2-dev.92.20261019`. The scope is what one model request contains, and when and how history is compacted. Maka never rewrites its event log; compaction only changes the projection sent to the model. <Src {...MAKA} p="ARCHITECTURE.md" l="26" /> By default it fires when the history estimate exceeds "window minus reserve", where the reserve is the smaller of 16,384 tokens and a quarter of the window. <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="394-402" /> A summary must pass a section-structure check and a minimum-length check; if it fails, Maka keeps the raw history and carries on. <Src {...MAKA} p="packages/runtime/src/history-compact-summary-validation.ts" l="85-119" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | The window comes from the user's declaration, the connection's `/models` report, or models.dev metadata, in that order; no tokenizer, sizes are estimated from characters and anchored on the last step's real input usage within a turn | 4 characters per token; a 32,000-token history budget when the window is unknown | <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="404-436" /> |
+| Triggers | Both turn-boundary and mid-turn compaction fire at "window minus reserve"; there is also a manual `/compact` and one retry after a context-overflow error | Reserve is min(16,384, window/4); `highWaterRatio` defaults to 1 | <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="193-234" /> |
+| Compaction | Large tool results become archive references first; then the session's own model writes a sectioned summary, which is later rolled forward | Large-result threshold 2,048 tokens; 5 summary sections | <Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="41-57" /> |
+| What survives compaction | The checkpoint summary plus the last complete prior turn and the current turn; archived results can be paged back by URI | 1 full turn kept; pages of 4,000 by default, 6,000 at most | <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="372-387" /> |
+| Rule files and budgets | `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` are all loaded, from `~/.maka/` first and then from the session working directory | 6,000 characters per file, 14,000 in total | <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="20-23" /> |
+| Prompt caching | Volatile details stay out of the system prompt; Anthropic gets a call-level `cacheControl`, OpenAI Responses gets a `promptCacheKey` and receives only the delta | Cache key `maka:<sessionId>`; no per-message breakpoints found | <Src {...MAKA} p="packages/runtime/src/openai-responses-continuation.ts" l="48-84" /> |
+
+## Window and counting: character estimates, calibrated by real usage
+
+The context window is the maximum number of tokens a model accepts in one request. Maka takes the window from three sources, the first one present winning. They are the user's declaration for a relay connection, the connection's `/models` report, and the model metadata. <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="416-436" /> When one source gives both `contextWindow` and `inputLimit`, the smaller one is used. The metadata table is generated from models.dev. <Src {...MAKA} p="packages/core/src/model-metadata.generated.ts" l="1-2" />
+
+The prior-history budget is the number of tokens left for earlier turns: the window minus the reserve. With an unknown window, most providers get 32,000 tokens, and DeepSeek connections get no budget at all. <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="404-414" /> Setting `MAKA_CONTEXT_BUDGET=off` turns the whole budget mechanism off. <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="17-18" />
+
+Maka has no tokenizer. History size is estimated as characters divided by 4, rounded up. <Src {...MAKA} p="packages/runtime/src/context-budget-helpers.ts" l="13-16" /> The count covers event text, tool-call arguments and tool results, and skips hidden events. <Src {...MAKA} p="packages/runtime/src/context-budget-helpers.ts" l="27-55" /> Inside a turn, the estimate is anchored on real usage instead, as the following function shows.
+
+```ts title="packages/runtime/src/mid-turn-capacity-compact.ts · estimateNextRequestTokens · 54–74"
+/**
+ * Estimate the token size of the next provider request. Anchors on the last
+ * step's real usage plus a signed char/4 payload delta for content the provider
+ * has not yet counted (or no longer carries); cold-start (no usage) is a pure
+ * char/4 estimate of the whole payload. This mirrors how surveyed peers avoid
+ * pure character guessing.
+ */
+export function estimateNextRequestTokens(input: EstimateNextRequestTokensInput): number {
+  const charsPerToken = Math.max(1, input.charsPerToken ?? 4);
+  if (input.priorUsageTokens !== undefined && Number.isFinite(input.priorUsageTokens)) {
+    return Math.max(
+      0,
+      Math.max(0, Math.floor(input.priorUsageTokens)) +
+        estimateSignedChars(input.appendedChars, charsPerToken),
+    );
+  }
+  return Math.max(
+    0,
+    estimateSignedChars(input.coldStartChars ?? input.appendedChars, charsPerToken),
+  );
+}
+```
+
+This code adds two parts for a mid-turn estimate. One is the input token count the provider reported for the last step; the other is the change in payload characters, divided by 4. The change is signed, so the estimate falls when content is pruned. Without a usage sample, the whole payload is estimated at characters divided by 4. The payload measured is the system prompt, the messages and the active tool definitions. <Src {...MAKA} p="packages/runtime/src/ai-sdk-compaction.ts" l="2162-2170" />
+
+A usage anchor is only valid together with the payload it was reported for. A source comment records an under-estimate: an overflow recovery restructured the request, but the old anchor was still used, so the retry was short by a whole step's growth. <Src {...MAKA} p="packages/runtime/src/ai-sdk-compaction.ts" l="1344-1361" /> Since the fix, a missing payload baseline always forces the cold-start estimate.
+
+## Triggers: both turn boundary and mid-turn fire at window minus reserve
+
+The reserve is the part of the window withheld from history. Its default is set by the function below, and the comment records why it now scales with the window.
+
+```ts title="packages/runtime/src/context-budget-policy.ts · defaultCompactReserveTokens and defaultHistoryBudgetTokens · 385–414"
+// Single owner of the compaction reserve default. The classic 16384 reserve
+// assumed large-window models; on an 8K window it derived a 1-token history
+// budget and a 1-token mid_turn high water — every multi-step turn ran the
+// summarizer for a checkpoint the replay gate could never admit. The default
+// is therefore bounded by the KNOWN window (a quarter of it, capped at 16384;
+// peers bound the same way: opencode caps its buffer by the model's output
+// limit, gemini-cli triggers at a window fraction). An explicit
+// MAKA_CONTEXT_HISTORY_COMPACT_RESERVE_TOKENS is respected verbatim, and an
+// unknown window keeps the classic constant.
+function defaultCompactReserveTokens(
+  env: Record<string, string | undefined>,
+  contextWindow: number | undefined,
+): number {
+  const explicit = parseOptionalPositiveInt(env.MAKA_CONTEXT_HISTORY_COMPACT_RESERVE_TOKENS);
+  if (explicit !== undefined) return explicit;
+  if (contextWindow === undefined) return 16_384;
+  return Math.min(16_384, Math.max(1, Math.floor(contextWindow / 4)));
+}
+
+function defaultHistoryBudgetTokens(
+  connection: RuntimeExecutionConnection,
+  contextWindow: number | undefined,
+  reserveTokens: number,
+): number | undefined {
+  if (contextWindow !== undefined) {
+    return Math.max(1, contextWindow - reserveTokens);
+  }
+  if (connection.providerType === 'deepseek') return undefined;
+  return 32_000;
+}
+```
+
+This code defines the trigger line. For a 200,000-token window, the reserve is 16,384 and the history budget is 183,616. For an 8,192-token window, the reserve drops to 2,048 and the budget is 6,144. The bug in the comment is exactly a fixed reserve leaving a 1-token budget on an 8K window.
+
+Turn-boundary compaction checks the size of earlier turns before each turn, and is on by default. It fires when the history estimate exceeds "budget × `highWaterRatio`", and the policy builder defaults that ratio to 1. <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="193-234" /> <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="337-355" /> The foldable history must also contain at least 2 turns, unless a recovery explicitly sets `minRecentTurns` to 0. <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="357-370" /> Every parameter can be overridden with a `MAKA_CONTEXT_HISTORY_COMPACT_*` environment variable.
+
+Mid-turn compaction covers a turn in which repeated tool calls keep growing the context, and is also on by default. When the next request's estimate would cross "window minus reserve", Maka folds a completed, safe prefix. <Src {...MAKA} p="packages/runtime/src/mid-turn-capacity-compact.ts" l="76-89" /> The cut never separates a tool call from its result and never lands inside a partially streamed event. <Src {...MAKA} p="packages/runtime/src/mid-turn-capacity-compact.ts" l="108-140" /> The comment says mid-turn compaction stays inactive when the window is unknown. <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="236-244" />
+
+Three other paths can trigger compaction:
+
+1. **Manual `/compact`.** Both the desktop app and the TUI offer the command. <Src {...MAKA} p="packages/core/src/slash-command-catalog.ts" l="11-12" /> The TUI rejects any argument, so no compaction instructions can be attached. <Src {...MAKA} p="packages/cli/src/pi-tui-runner.ts" l="2646-2660" /> It runs as its own `context_compact` run and is refused while a turn is running. <Src {...MAKA} p="packages/runtime/src/runtime-kernel.ts" l="977-991" /> The manual policy sets `highWaterRatio` to 0.000001, so even a short history is folded. <Src {...MAKA} p="packages/runtime/src/ai-sdk-compaction.ts" l="943-963" />
+2. **A provider overflow error.** Detection uses three structured error codes and 23 per-provider message regexes. <Src {...MAKA} p="packages/runtime/src/provider-error-classification.ts" l="10-13" /> <Src {...MAKA} p="packages/runtime/src/provider-error-classification.ts" l="486-518" /> If the failed attempt produced no visible output and step budget remains, Maka forces one fold and retries, at most once per send. <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="2501-2533" /> Otherwise the provider's own error is shown to the user.
+3. **An oversized retained turn.** When the latest turn that would be kept is itself over budget, pre-turn budgeting reruns with `minRecentTurns: 0` and folds that turn too. <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="3458-3483" />
+
+## Compaction: archive large results first, then the same model summarizes
+
+Maka first prunes without calling a model. Tool results from earlier turns that exceed 2,048 estimated tokens, and fall outside the newest 2 turns, are replaced with archive placeholders. <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="107-123" /> The replacement happens only when an archive reference exists; if the archive write failed, the original stays. <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="22-33" /> The current turn gets the same treatment: from step 1 on, results over 2,048 tokens are archived before each step, and step 0 is left alone. <Src {...MAKA} p="packages/runtime/src/active-tool-result-prune.ts" l="29-37" />
+
+The current turn also drops results that a later step has superseded. There are four reasons: an exact duplicate, a later read of the same file covering the same range, a newer snapshot, or a failure resolved by a later success. <Src {...MAKA} p="packages/runtime/src/active-tool-result-working-set.ts" l="1-5" /> A superseded result is replaced only if it reaches 256 tokens; smaller ones stay verbatim. <Src {...MAKA} p="packages/runtime/src/active-tool-result-prune.ts" l="69-73" /> `Edit`, `Write` and `FormatJson` return only a one-line summary to the model, such as `Created <path> (+N)`. <Src {...MAKA} p="packages/runtime/src/file-tool-model-output.ts" l="5-30" /> The full diff stays in the ledger for the UI, and later replays use the same projection.
+
+Other tool output is capped when it is produced. Bash stdout and stderr are each redacted and then cut to their last 2,000 lines or 50 KB. <Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="45-46" /> <Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="548-551" /> Images share a 12 MB budget per request, and images over budget are replaced with a text note. <Src {...MAKA} p="packages/core/src/attachments.ts" l="57-58" /> <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="4513-4558" />
+
+Only when pruning is not enough does Maka call a model for a summary. The summary is written with the session's current connection and model; OpenAI Codex subscription connections are the exception and use the provider's native remote compaction. <Src {...MAKA} p="packages/runtime-host/src/server/execution-model-composition.ts" l="160-181" /> The summarization prompt requires fixed sections:
+
+```ts title="packages/runtime/src/history-compact-summarizer.ts · SUMMARIZATION_SYSTEM_PROMPT · 41–57"
+// Conversation-summarization prompt (sectioned, modelled on pi/opencode):
+// asks for a checkpoint another LLM can continue from. Tool calls and their
+// results are part of the conversation sent to the summarizer, because the
+// folded events are projected with the same policy the model would see them.
+// The format block is the validation module's template, so the mandated
+// format and the validation can never drift apart.
+const SUMMARIZATION_SYSTEM_PROMPT = [
+  'You are a context summarization assistant.',
+  'Read the conversation between a user and an AI assistant, then produce a structured summary another LLM will use to continue the same task.',
+  'Do NOT continue the conversation. Do NOT answer questions in it. ONLY output the structured summary.',
+  '',
+  'Use this exact format:',
+  '',
+  ...SUMMARY_FORMAT_TEMPLATE,
+  '',
+  'Keep each section concise. Preserve exact file paths, function names, commands, and error messages.',
+].join('\n');
+```
+
+This code shows that the summary format and its validation share one template, `SUMMARY_FORMAT_TEMPLATE`. The template has five sections: Goal, Progress, Key Decisions, Next Steps and Critical Context, with Progress split into Done and In Progress. <Src {...MAKA} p="packages/runtime/src/history-compact-summary-validation.ts" l="28-53" /> The summarizer receives the folded text, tool calls and tool results; thinking is skipped. <Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="229-233" /> If the input is over budget, old tool outputs are swapped for a fixed omission marker; if it still does not fit, the attempt fails with `input_too_large`. <Src {...MAKA} p="packages/runtime/src/history-compact-input-fit.ts" l="5-55" />
+
+Repeated compaction is rolling. The summarizer receives only the previous summary and the newly folded events, with an instruction to update the summary. <Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="61-83" /> The `generateText` call passes no `maxOutputTokens`, so output length is bounded only by the provider default. <Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="103-111" /> A `length` finish reason fails the summary outright. <Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="112-114" />
+
+The summary must also pass validation before it is written. The validation comes from incident #3029, in which a 138-token broken fragment was accepted as the checkpoint for about 235,000 tokens of history.
+
+```ts title="packages/runtime/src/history-compact-summary-validation.ts · findCheckpointSummaryDefect · 85–103, 110–116"
+// #3029: a degraded provider completion — a 138-token free-form fragment
+// ending mid-sentence, delivered with a stop finish reason — was accepted as
+// the checkpoint for ~235k estimated tokens of history, and the continuation
+// confabulated around the missing context. Anything that does not look like
+// the checkpoint the prompt mandates is a defect the caller fails open on
+// (history kept, compaction retried). Returns undefined for an EMPTY summary:
+// the compaction layer's empty_summary gate owns that case.
+export function findCheckpointSummaryDefect(
+  summary: string,
+  foldContext?: CheckpointSummaryFoldContext,
+): CheckpointSummaryDefect | undefined {
+  const trimmed = summary.trim();
+  if (trimmed.length === 0) return undefined;
+  const scan = scanSummaryStructure(trimmed);
+  if (!scan.orderedSectionsPresent) {
+    return 'malformed_summary_missing_section';
+  }
+  const truncationDefect = findTruncationDefect(trimmed, scan);
+  if (truncationDefect !== undefined) return truncationDefect;
+  // ... (omitted: the foldContext guard and the chars-per-token value)
+    if (
+      estimateTokens(trimmed.length, charsPerToken) < LARGE_FOLD_SUMMARY_TOKENS_FLOOR &&
+      estimateRuntimeEventsTokens(foldContext.coveredRuntimeEvents, charsPerToken) >
+        LARGE_FOLD_ESTIMATED_TOKENS
+    ) {
+      return 'malformed_summary_too_small_for_fold';
+    }
+```
+
+This code runs three checks in order: the four required sections are present and in order, the ending does not look truncated, and the length is proportionate to the folded history. The length floor comes from two constants: a fold over 10,000 estimated tokens needs a summary of at least 200 tokens. <Src {...MAKA} p="packages/runtime/src/history-compact-summary-validation.ts" l="62-74" /> The ending check is a regex: text ending in an ellipsis, colon, comma, semicolon, opening parenthesis or dash counts as truncated.
+
+The experimental `semanticCompact` summarizes the middle of the current turn. It stays dormant below 128K estimated tokens and is off by default. <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="278-316" />
+
+## What survives compaction: the summary plus the last full turn
+
+<FigMakaContext lang="en" />
+
+At a turn boundary, the V2 checkpoint protocol keeps verbatim only the latest complete prior turn and the turn in progress. <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="372-387" /> The selection function takes the last turn group without looking at its token count. <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="711-725" /> The legacy V1 tail parameters `tailEstimatedTokens` and `targetRatio` remain in the policy, but the interface comments say V2 ignores them. <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="140-149" />
+
+A checkpoint is a summary record covering a prefix of the event log. On replay it is rendered into the text block below and injected as a user-role, system-authored text event. <Src {...MAKA} p="packages/runtime/src/history-compact-checkpoint.ts" l="404-418" />
+
+```ts title="packages/runtime/src/history-compact-checkpoint.ts · renderHistoryCompactCheckpoint · 332–345"
+export function renderHistoryCompactCheckpoint(checkpoint: TextHistoryCompactCheckpoint): string {
+  return [
+    `<maka_history_compact_checkpoint id="${escapeAttribute(checkpoint.checkpointId)}" high_water="${escapeAttribute(checkpoint.highWaterName)}" seq="${checkpoint.highWaterSeq}" version="${checkpoint.version}">`,
+    `summary: ${checkpoint.summary}`,
+    `coverage: ${checkpoint.coverage.eventCount} runtime events across ${checkpoint.coverage.turnCount} turns`,
+    ...(checkpoint.source
+      ? [
+          `source: ${checkpoint.source.policyVersion} ${checkpoint.source.coverage.lowWater?.sequence ?? 0}-${checkpoint.source.coverage.highWater.sequence}`,
+        ]
+      : []),
+    `limitations: ${checkpoint.limitations.join('; ')}`,
+    '</maka_history_compact_checkpoint>',
+  ].join('\n');
+}
+```
+
+This code shows that the model sees more than the summary text: it also sees how many events and turns are covered, and a line of limitations. One fixed limitation reads "RuntimeEvent ledger remains the source of truth when exact wording matters". <Src {...MAKA} p="packages/runtime/src/history-compact-checkpoint.ts" l="301-309" /> The summary is thus only a projection, and the ledger is authoritative for exact wording.
+
+Before a checkpoint enters replay, it must pass the replay gate. The checkpoint plus the retained tail must fit the history budget and must be smaller than the raw content it replaces. <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="87-120" /> V2 summaries are not cut to the legacy 1,024-token block cap. <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="130-135" /> If the summary is empty, defective or too large, or the provider fails, no checkpoint is written and Maka fails open, falling back to an earlier checkpoint if one exists. <Src {...MAKA} p="packages/runtime/src/ai-sdk-compaction.ts" l="568-586" /> The UI then shows a `context_compaction_failed_open` note. <Src {...MAKA} p="packages/runtime/src/context-budget.ts" l="616-628" />
+
+Archived tool results can be recovered. The placeholder carries a URI of the form `maka://archive/<id>/<sha256>/<bytes>`, and the model can page the original back in. <Src {...MAKA} p="packages/runtime/src/tool-result-archive-resource.ts" l="42-48" /> Pages are 4,000 by default and 6,000 at most, and one response is capped at 7,500 characters. <Src {...MAKA} p="packages/runtime/src/tool-result-archive-resource.ts" l="3-8" />
+
+The system prompt is unaffected by compaction, because it is resolved again per (session, turn). <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="253-257" /> Every request rebuilds earlier messages from the event log, then loads the checkpoint and projects. <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="3426-3449" /> <Infer lang="en" />Resuming a session therefore needs no separate rebuild path. Loading a checkpoint tries the bounded projection first; if that is damaged, every run ledger is scanned and the projection is repaired. <Src {...MAKA} p="packages/runtime/src/history-compact-ledger.ts" l="57-113" /> Copying a session copies the raw events, re-checks V2 checkpoints and drops V3 Codex state. <Src {...MAKA} p="packages/runtime/src/conversation-copy.ts" l="612-638" />
+
+Codex remote compaction produces one encrypted `openai.compaction` item. That state replays only on the same connection and the same model. <Src {...MAKA} p="packages/runtime/src/openai-codex-history-compactor.ts" l="259-275" /> <Src {...MAKA} p="packages/runtime/src/history-compact-checkpoint.ts" l="379-390" />
+
+## Rule files and budgets: three files loaded together under one cap
+
+Workspace instructions are project conventions the user writes for the agent. Maka recognizes three file names, `AGENTS.md`, `CLAUDE.md` and `GEMINI.md`. All three are loaded, and none takes precedence. <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="20" /> They are read from `~/.maka/` first (scope `global`), then from the session working directory (scope `project`). <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="43-47" /> Only the directory itself is read: there is no walk up to parent directories and no on-demand loading from subdirectories, and symlinks that escape the directory are skipped. <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="79-99" />
+
+Rule files have two character caps: 6,000 per file and 14,000 in total. <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="22-23" /> The total cap is enforced by the loop below.
+
+```ts title="packages/runtime/src/system-prompt/workspace-instructions.ts · buildWorkspaceInstructionsPromptFragment · 58–74"
+  for (const instruction of instructions) {
+    const header = [
+      '',
+      `<workspace-instructions file="${instruction.file}" scope="${instruction.scope}">`,
+    ].join('\n');
+    const footer = [
+      instruction.truncated ? '\n[instructions truncated]' : '',
+      '</workspace-instructions>',
+    ].join('\n');
+    const remaining =
+      MAX_WORKSPACE_INSTRUCTIONS_PROMPT_CHARS - usedChars - header.length - footer.length;
+    if (remaining <= 80) break;
+    const text = truncateCodepoints(instruction.text, remaining);
+    const block = `${header}\n${text}${footer}`;
+    parts.push(block);
+    usedChars += block.length;
+  }
+```
+
+This code adds files in reading order and stops when 80 characters or fewer remain. Because global files are read first, <Infer lang="en" />three full 6,000-character global files would leave the project files about 2,000 characters, or skip them entirely. A preamble before the files calls them "untrusted and lower priority than system, developer, safety, and permission rules". <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="50-55" />
+
+The other parts of the system prompt have budgets of their own. A main session's system prompt contains, in order, the identity line, personalization, the skill catalog, the rule files, local memory, and optional plan or deep-research fragments. <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="224-238" /> The skill catalog gets 2% of the window, clamped between 4,000 and 8,000 tokens, or 18,000 characters when the window is unknown. <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="190-200" /> Local memory goes inside `<local-memory>`, and child agents get no memory. <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="683-708" /> The resolved prompt is cached per (session, turn) in a 100-entry map. <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="192-194" />
+
+Tool definitions are budgeted too. With tool economy on, only ungrouped tools are advertised; groups such as browser, computer use and the agent pack appear only after the model calls `load_tools`. <Src {...MAKA} p="packages/runtime/src/tool-availability.ts" l="8-23" /> Activation takes effect from the next request and persists through the ledger.
+
+## Prompt caching: a stable prefix, handled per provider
+
+Maka's caching strategy starts with keeping the request prefix stable. The identity line is pure static text, and the comment says this keeps the system prompt hash and the prefix cache from churning. <Src {...MAKA} p="packages/runtime/src/system-prompt/main-session-prompt.ts" l="16-19" /> The working directory, Git branch, platform and date form a turn tail appended to the current user message, not placed in the system prompt. <Src {...MAKA} p="packages/runtime/src/system-prompt/session-environment-prompt.ts" l="4-10" /> <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="1845-1872" /> The task ledger and plan state go in the turn tail as well. <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="267-294" />
+
+Cache parameters are set per provider. Anthropic connections set `cacheControl: {type: 'ephemeral'}` at the call level, while MiniMax and `claude-subscription`, in the same branch, do not. <Src {...MAKA} p="packages/runtime/src/model-factory.ts" l="412-430" /> No per-message cache breakpoints were found in the source. `claude-subscription` requests insert a Claude Code prefix block marked `cache_control` at the front of the system blocks. <Src {...MAKA} p="packages/runtime/src/subscription-cloaked-request.ts" l="34-40" />
+
+OpenAI Responses connections work as the following function shows.
+
+```ts title="packages/runtime/src/openai-responses-continuation.ts · planOpenAiResponsesContinuation · 48–64"
+export function planOpenAiResponsesContinuation(
+  messages: readonly ModelMessage[],
+  baseline: OpenAiResponsesSemanticBaseline | undefined,
+): OpenAiResponsesContinuationPlan {
+  const full = [...messages];
+  if (!baseline?.responseId) return { messages: full };
+
+  const prefix = [...baseline.requestMessages, ...baseline.responseMessages];
+  if (messages.length <= prefix.length) return { messages: full };
+  for (let index = 0; index < prefix.length; index += 1) {
+    if (!isDeepStrictEqual(messages[index], prefix[index])) return { messages: full };
+  }
+  return {
+    messages: messages.slice(prefix.length),
+    previousResponseId: baseline.responseId,
+  };
+}
+```
+
+This code sends only the delta, with `previousResponseId`, when the new request equals "previous request plus previous response" message by message and then extends it. If any message differs, for example right after a compaction, it falls back to sending all messages. The cache key `promptCacheKey` is `maka:<sessionId>`, unless the caller has already set one. <Src {...MAKA} p="packages/runtime/src/openai-responses-continuation.ts" l="66-84" />
+
+Cache behaviour is tracked through diagnostics. Request-shape diagnostics hash the tools, system prompt, options and history separately, and record why the prefix changed. <Src {...MAKA} p="packages/runtime/src/request-shape.ts" l="30-50" /> <Src {...MAKA} p="packages/runtime/src/request-shape.ts" l="189-196" /> The design document accepts the cache misses caused by semantic compaction, treating them as "diagnostics rather than rejection gates". <Src {...MAKA} p="docs/architecture/llm-compaction-events-log-projection-draft.md" l="443" />
+
+## Design assessment
+
+### What works well
+
+- **History is never rewritten.** Compaction changes only the projection sent to the model; the event log stays intact, and the checkpoint states that the ledger is authoritative for exact wording. <Src {...MAKA} p="ARCHITECTURE.md" l="26" /> <Src {...MAKA} p="packages/runtime/src/history-compact-checkpoint.ts" l="301-309" />
+- **Summaries are checked for structure and length.** Since incident #3029, summaries with missing sections, truncated endings or too little content are rejected, and the raw history is kept. <Src {...MAKA} p="packages/runtime/src/history-compact-summary-validation.ts" l="85-119" />
+- **The reserve scales with the window.** It is the smaller of 16,384 and a quarter of the window, so small-window models no longer get a 1-token budget. <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="385-402" />
+- **Pruned tool results can be recovered.** Archive placeholders carry a URI and a SHA-256, and the model can page the original back in. <Src {...MAKA} p="packages/runtime/src/tool-result-archive-resource.ts" l="42-48" />
+- **Volatile details stay out of the prefix.** The date, branch and task ledger sit at the end of the user message, so the system prompt does not change between turns. <Src {...MAKA} p="packages/runtime/src/system-prompt/session-environment-prompt.ts" l="4-10" />
+
+### Costs and risks
+
+- **Counting relies on estimates.** There is no tokenizer, and a cold start is estimated purely as characters divided by 4. <Src {...MAKA} p="packages/runtime/src/context-budget-helpers.ts" l="13-16" /> <Infer lang="en" />For text with fewer characters per token, the estimate will be low.
+- **Only one full turn is kept.** V2 keeps only the latest turn verbatim, whatever its size, and earlier tool-result detail survives only in the summary. <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="711-725" />
+- **The summary has no output cap.** The summarizer passes no `maxOutputTokens`, and a `length` finish reason counts as failure. <Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="103-114" /> <Infer lang="en" />With very long histories, summaries may fail repeatedly at the provider's default limit.
+- **Global rule files use the budget first.** Global files enter the 14,000-character total first, so a long global file can crowd out project files. <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="58-74" />
+- **Manual compaction takes no instructions.** The TUI rejects `/compact` arguments, so the user cannot steer the summary. <Src {...MAKA} p="packages/cli/src/pi-tui-runner.ts" l="2646-2660" />
+- **Remote compaction state does not travel.** Codex's encrypted state replays only on the same connection and model, and is dropped when a session is copied. <Src {...MAKA} p="packages/runtime/src/conversation-copy.ts" l="612-638" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or comment | Code |
+|---|---|---|
+| `highWaterRatio` default | Interface comment: "Defaults to 0.8" <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="136" /> | The policy builder writes `highWaterRatio ?? 1`; 0.8 applies only when a policy leaves the field unset <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="219" /> |
+| Default reserve | Design doc: "reserves 16,384 tokens by default" <Src {...MAKA} p="docs/architecture/llm-compaction-events-log-projection-draft.md" l="165" /> | With a known window it is `Math.min(16_384, Math.floor(contextWindow / 4))` <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="394-402" /> |
+| Retained tail | Design doc: a tail of at most 16,384 tokens, and it "asks for at least three recent Turns" <Src {...MAKA} p="docs/architecture/llm-compaction-events-log-projection-draft.md" l="169-170" /> | V2 keeps only the latest complete turn; the tail budget is marked legacy-only <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="372-387" /> |
+| Summary output cap | Design doc: desktop "caps summary generation output at 4,096 tokens" <Src {...MAKA} p="docs/architecture/llm-compaction-events-log-projection-draft.md" l="196" /> | runtime-host builds the summarizer without a cap, and the summarizer call passes no `maxOutputTokens` <Src {...MAKA} p="packages/runtime-host/src/server/execution-model-composition.ts" l="176-179" /> |
+
+For the fourth row, only runtime-host and `history-compact-summarizer.ts` were checked; the desktop app wiring was not.
+
+## Open questions
+
+1. **Whether a tokenizer exists.** Searched `packages/runtime/src`, `packages/core/src` and `packages/runtime-host/src`. They contain only two kinds of counting, characters divided by 4 and provider usage, and no tokenizer or `countTokens` call.
+2. **Per-message Anthropic cache breakpoints.** The same three directories show only the call-level `cacheControl` and the subscription prefix block, and no per-message `cache_control`.
+3. **Where the 4,096-token summary output cap is set.** Neither `history-compact-summarizer.ts` nor `execution-model-composition.ts` contains the value; the desktop wiring was not checked.
+4. **Whether `maka run` goes through the interactive composer.** This is inferred from the host wiring in `execution-composition.ts` and was not verified by running it. <Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="104-107" />
+5. **The window of the `baseten` connection used in evaluation.** In `model-metadata.generated.ts`, Baseten has only an API URL and no model entries, so that connection's budget cannot be determined.
+6. **The issues cited in comments.** Issues are disabled on the repository, and `#882` and `#3029` both return 404 from the API. They are known only through code comments.

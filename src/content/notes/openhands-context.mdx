@@ -1,0 +1,427 @@
+---
+title: "OpenHands：上下文计数、压缩与缓存"
+titleEn: "OpenHands: Context Counting, Compaction and Caching"
+dek: "OpenHands 只用模型摘要压缩历史，按事件数先触发，而摘要模型读到的是每个事件 500 字符的显示预览。"
+summary: "依据 OpenHands/software-agent-sdk 固定提交 fb041e6 的源码，说明 OpenHands 怎样计算窗口、何时压缩、压缩后保留什么，以及规则文件与提示缓存的处理。"
+summaryEn: "From the OpenHands/software-agent-sdk source at commit fb041e6: how OpenHands sizes and counts the window, when it compacts, what survives, and how it handles rule files and prompt caching."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "OpenHands/software-agent-sdk @ fb041e6"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigOpenHandsContext from '../../components/FigOpenHandsContext.astro';
+
+export const SDK = { repo: 'OpenHands/software-agent-sdk', rev: 'fb041e668a8817cf43272ce52bd988932bbd35c9' };
+export const OH = { repo: 'OpenHands/OpenHands', rev: '576b3c77e14ec25d8fab94d730cde829976b9d5e' };
+
+研究对象是 OpenHands Agent SDK 的 v1.67.0，固定提交为 `fb041e6`。Agent Canvas 界面取自提交 `576b3c7`，它锁定的 agent-server 也是 1.67.0。<Src {...OH} p="config/defaults.json" l="3-7" /> 观察范围是窗口计数、压缩的触发与做法、压缩后保留的内容、规则文件和提示缓存。唯一的压缩策略是模型摘要：Canvas 默认在超过 240 个事件时压缩，token 要超过整个窗口才触发。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="140-177" /> 被遗忘的事件只以 500 字符的显示预览交给摘要模型，工具调用只留类名，不带参数。<Src {...SDK} p="openhands-sdk/openhands/sdk/event/llm_convertible/action.py" l="176-187" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口依次取用户配置、路由元数据与 LiteLLM 模型信息；压缩器用分词器对整个视图与工具定义计数 | 窗口下限 16,384 token；输出上限默认取 16,384 与模型声明值中的较小者 | <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3093-3109" /> |
+| 触发条件 | 显式请求、token 超过窗口、事件数超过 `max_size` 三种原因；溢出报错转为压缩请求 | Canvas 路径 `max_size=240`，SDK 预设 80；token 阈值为窗口的 100% | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="140-207" /> |
+| 压缩方式 | `LLMSummarizingCondenser` 用 Agent 的同一模型写摘要，输入是每个事件的显示预览 | 预览 500 字符；至少遗忘 10% 的事件；硬重置最多尝试 5 次 | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="228-280" /> |
+| 压缩后保留的内容 | 开头 `keep_first` 个事件与尾部事件原样保留，中段换成一条 user 角色的摘要；原事件留在日志中 | Canvas 默认保留开头 2 个、尾部 117 个事件；token 压力下降到窗口的 50% 以下 | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="301-356" /> |
+| 规则文件与预算 | `AGENTS.md` 等五种文件变为常驻的仓库 Skill，只查工作目录与 git 根；子目录文件变为路径规则 | 规则正文未见长度上限；两份 `MEMORY.md` 合计 6,000 字符 | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1110-1150" /> |
+| 提示缓存 | 静态系统块与最后一条 user 或 tool 消息各设一个缓存断点；OpenAI 模型另发 24 小时保留 | `caching_prompt` 默认开启；前缀过短时去掉标记重试 | <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3230-3258" /> |
+
+## 窗口与计数：分词器计数，不预留输出
+
+有效窗口（`effective_max_input_tokens`）是 OpenHands 实际采用的窗口大小。它依次取三处来源：用户配置、缓存的服务商路由元数据、LiteLLM 模型信息。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3093-3109" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3016-3029" /> 模型信息先查 OpenRouter，再查 LiteLLM 代理，最后查 LiteLLM 自带的表。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/utils/model_info.py" l="178-217" /> 其中代理结果缓存一小时。窗口小于 16,384 token 时直接报错，只有设置专门的环境变量才能跳过。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3047-3065" />
+
+压缩器不使用 API 返回的用量，而是自行计数。`get_total_token_count` 把视图中的全部事件转成消息，连同工具定义一起计数。
+
+<CodeTr>
+
+```python title="openhands-sdk/openhands/sdk/context/condenser/utils.py · get_total_token_count · 40–50"
+    messages = LLMConvertibleEvent.events_to_messages(list(events))
+    tools = next(
+        (event.tools for event in events if isinstance(event, SystemPromptEvent)),
+        None,
+    )
+    return llm.get_token_count(
+        messages,
+        tools=tools or None,
+        # Security-risk tokens are always included in real tool requests.
+        add_security_risk_prediction=bool(tools),
+    )
+```
+
+<div slot="tr">
+
+```python title="openhands-sdk/openhands/sdk/context/condenser/utils.py · get_total_token_count · 40–50"
+    messages = LLMConvertibleEvent.events_to_messages(list(events))
+    tools = next(
+        (event.tools for event in events if isinstance(event, SystemPromptEvent)),
+        None,
+    )
+    return llm.get_token_count(
+        messages,
+        tools=tools or None,
+        # 真实的工具请求总会带上安全风险字段，计数时一并计入。
+        add_security_risk_prediction=bool(tools),
+    )
+```
+
+</div>
+</CodeTr>
+<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/utils.py" l="40-50" />
+
+这段代码说明计数对象是整个视图加上工具定义，工具定义按带 `security_risk` 字段的形式计入。计数先尝试聊天模板，不可用时调用 LiteLLM 的 `token_counter`。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3495-3509" /> 计数抛出异常时，函数只记录错误并返回 0。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3510-3520" /> <Infer />因此分词器出错时 token 条件永远不成立，压缩只能靠事件数或溢出报错触发。
+
+Canvas 界面的上下文表使用另一个数。它显示 `per_turn_token`，即最近一次调用的输入 token 与输出 token 之和。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/utils/metrics.py" l="223-226" /> <Src {...OH} p="src/api/agent-server-adapter.ts" l="502-505" /> 前者来自服务商返回的用量，后者来自本地分词器。所以界面上的填充比例与压缩器的计数并非同一口径。
+
+压缩器不为输出预留空间，token 阈值就是完整的输入窗口。输出上限未配置时，取 16,384 与模型声明的最大输出两者中较小的值。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3034-3045" /> 只有 Bedrock 这类输入与输出共用一个窗口的服务商，才在每次请求时收紧 `max_tokens`。收紧后的值为剩余空间减 256，且不低于 1,024。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="210-218" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="2986-2987" />
+
+## 触发条件：按事件数，token 满窗才触发
+
+压缩器（condenser）是在每次调用模型前改写对话视图的组件。SDK 中真正实现压缩的只有 `LLMSummarizingCondenser`，它列出三种压缩原因。
+
+<CodeTr>
+
+```python title="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py · get_condensation_reasons · 152–177"
+        reasons = set()
+
+        # Reason 1: Unhandled condensation request. The view handles the detection of
+        # these requests while processing the event stream.
+        if view.unhandled_condensation_request:
+            reasons.add(Reason.REQUEST)
+
+        # Reason 2: Token limit is provided and exceeded.
+        max_tokens = self._effective_max_tokens(agent_llm)
+        if max_tokens is not None and agent_llm is not None:
+            total_tokens = get_total_token_count(view.events, agent_llm)
+            if total_tokens > max_tokens:
+                logger.info(
+                    "Condenser token limit exceeded: total_tokens=%d max_tokens=%d "
+                    "events=%d",
+                    total_tokens,
+                    max_tokens,
+                    len(view),
+                )
+                reasons.add(Reason.TOKENS)
+
+        # Reason 3: View exceeds maximum size in number of events.
+        if len(view) > self.max_size:
+            reasons.add(Reason.EVENTS)
+
+        return reasons
+```
+
+<div slot="tr">
+
+```python title="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py · get_condensation_reasons · 152–177"
+        reasons = set()
+
+        # 原因 1：有未处理的压缩请求。视图在处理事件流时负责检测这类请求。
+        # （同上）
+        if view.unhandled_condensation_request:
+            reasons.add(Reason.REQUEST)
+
+        # 原因 2：配置了 token 上限且已超过。
+        max_tokens = self._effective_max_tokens(agent_llm)
+        if max_tokens is not None and agent_llm is not None:
+            total_tokens = get_total_token_count(view.events, agent_llm)
+            if total_tokens > max_tokens:
+                logger.info(
+                    "Condenser token limit exceeded: total_tokens=%d max_tokens=%d "
+                    "events=%d",
+                    total_tokens,
+                    max_tokens,
+                    len(view),
+                )
+                reasons.add(Reason.TOKENS)
+
+        # 原因 3：视图的事件数超过上限。
+        if len(view) > self.max_size:
+            reasons.add(Reason.EVENTS)
+
+        return reasons
+```
+
+</div>
+</CodeTr>
+<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="152-177" />
+
+这段代码说明 token 条件用的是严格大于。上限取压缩器的 `max_tokens` 与 Agent 窗口中较小的一个，所以阈值就是窗口的 100%。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="119-138" /> 事件数条件只比较视图长度与 `max_size`，与事件的大小无关。显式请求则由视图在处理事件流时检测。
+
+三种原因的紧迫程度不同。token 超限与显式请求是硬性要求，只有事件数超限是软性要求。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="179-207" /> 软性要求在无法压缩时直接返回原视图，硬性要求则转入下文的硬重置。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/base.py" l="163-202" />
+
+默认参数有两套。SDK 预设 `get_default_agent` 使用 `max_size=80`、`keep_first=4`。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="556-566" /> <Src {...SDK} p="openhands-tools/openhands/tools/preset/default.py" l="99-105" /> 设置与配置文件路径默认启用压缩，取 `max_size=240`、`keep_first=2`。这条路径的 `max_tokens` 继承 Agent 模型的窗口。<Src {...SDK} p="openhands-sdk/openhands/sdk/settings/model.py" l="190-201" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/settings/model.py" l="307-326" /> Canvas 走的是这条路径，界面只开放 `enabled` 与 `max_size` 两项。<Src {...OH} p="src/api/cloud/settings-service.api.ts" l="85-92" /> Canvas 的规划 Agent 另设 `max_size: 100`、`keep_first: 6`。<Src {...OH} p="src/api/agent-server-adapter.ts" l="1467-1472" />
+
+直接构造 SDK 的 `Agent` 时，`condenser` 默认为 `None`，对话永远不会压缩。<Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="288-303" /> 服务商报上下文溢出时，Agent 发出压缩请求（`CondensationRequest`）并结束本步。下一步随即执行硬性压缩。<Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="1035-1048" /> 溢出按异常类型或报错文本识别。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/exceptions/classifier.py" l="105-119" /> 历史结构损坏的报错（如工具调用与结果不配对）走同一路径，只是先完整重建视图。<Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="1007-1034" /> 没有能处理请求的压缩器时，Agent 记录配置提示后重新抛出异常。
+
+手动压缩的入口是 `Conversation.condense()` 及对应的 HTTP 接口。它不接受摘要指令，并且只压缩等待确认的工具调用之前的部分。<Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="3855-3923" /> Canvas 的「Compact context」按钮调用这个接口。填充比例超过 70% 时按钮变为醒目样式，超过 90% 时上下文表显示危险色。<Src {...OH} p="src/components/features/conversation/usage-panel/compact-context-button.tsx" l="16-23" /> <Src {...OH} p="src/components/features/conversation/usage-panel/context-meter.tsx" l="7-10" />
+
+## 压缩方式：摘要模型只读 500 字符预览
+
+摘要由压缩器自己的 `llm` 生成。两套默认配置都复制 Agent 的模型，只改用量标识 `usage_id`。因此写摘要的是同一模型。<Src {...SDK} p="openhands-tools/openhands/tools/preset/default.py" l="103-105" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/settings/model.py" l="314" /> 摘要调用关闭流式输出。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="99-110" /> 摘要指令放在 system 角色，待摘要的事件放在 user 角色。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="209-226" />
+
+摘要提示词要求按固定栏目记录状态。必填栏目有五个，包括用户要求、任务跟踪、已完成、待完成与当前状态。代码任务另加代码状态、测试、改动、依赖与版本控制状态五栏。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/prompts/summarizing_system.j2" l="3-21" /> 其中任务跟踪栏（TASK_TRACKING）要求原样保留任务编号与状态。
+
+摘要模型看到的不是事件原文。压缩器对每个被遗忘的事件调用 `str(event)`，得到面向显示的预览。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="251-255" /> 动作事件的预览由下面的函数生成。
+
+```python title="openhands-sdk/openhands/sdk/event/llm_convertible/action.py · ActionEvent.__str__ · 176–187"
+    def __str__(self) -> str:
+        """Plain text string representation for ActionEvent."""
+        base_str = f"{self.__class__.__name__} ({self.source})"
+        thought_text = " ".join([t.text for t in self.thought])
+        thought_preview = (
+            thought_text[:N_CHAR_PREVIEW] + "..."
+            if len(thought_text) > N_CHAR_PREVIEW
+            else thought_text
+        )
+        if self.action:
+            action_name = self.action.__class__.__name__
+            return f"{base_str}\n  Thought: {thought_preview}\n  Action: {action_name}"
+```
+
+这段代码只输出思考文本与动作的类名，工具参数不在其中。因此一次文件编辑交给摘要模型时，文件路径与修改内容都已丢失。思考文本超过 `N_CHAR_PREVIEW` 时截断，这个常量是 500 字符。<Src {...SDK} p="openhands-sdk/openhands/sdk/event/base.py" l="18" /> 工具结果的预览同样只取前 500 字符。<Src {...SDK} p="openhands-sdk/openhands/sdk/event/llm_convertible/observation.py" l="83-92" /> 举例来说，一次测试输出 20,000 字符的日志，摘要模型只能看到开头 500 字符。
+
+改用完整事件内容的提议见 issue [#2744](https://github.com/OpenHands/software-agent-sdk/issues/2744)。它因长期无活动被自动关闭，标为「not planned」。除摘要外，SDK 没有不调用模型的削减手段。视图只按四条结构规则丢弃事件，例如同一工具调用的重复结果与不配对的工具调用。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/view/properties/__init__.py" l="14-19" /> 单个终端结果在存储前截到 30,000 字符，保留首尾。<Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="336-338" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="18" />
+
+压缩可能失败。没有可遗忘的事件、摘要调用出错，或遗忘的事件少于视图的 10% 时，压缩器报告无法压缩。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="411-443" /> 硬性要求下随后执行硬重置（hard context reset），即把系统提示之后的全部事件写成摘要，不保留原样的尾部。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="358-377" /> 硬重置最多尝试 5 次，每次失败后把单个事件字符串的上限缩小到原来的 80%。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="81-87" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="378-409" />
+
+## 压缩后保留的内容：首尾原样，中段换成摘要
+
+压缩不改写历史。压缩结果是一个 `Condensation` 事件，记录被遗忘事件的编号、摘要文本与插入位置，追加到事件日志末尾。<Src {...SDK} p="openhands-sdk/openhands/sdk/event/condenser.py" l="83-96" /> 生成视图时，先去掉被遗忘的事件，再把摘要作为一条 user 角色消息插到原位置。<Src {...SDK} p="openhands-sdk/openhands/sdk/event/condenser.py" l="120-132" /> 恢复会话时，按顺序重放全部事件与每个 `Condensation`，重建视图。<Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/state.py" l="685-712" />
+
+保留哪些事件由 `_get_forgotten_events` 决定。
+
+<CodeTr>
+
+```python title="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py · _get_forgotten_events · 301–336"
+        suffix_events_to_keep: set[int] = set()
+
+        if Reason.REQUEST in reasons:
+            target_size = len(view) // 2
+            suffix_events_to_keep.add(target_size - self.keep_first - 1)
+
+        if Reason.EVENTS in reasons:
+            target_size = self.max_size // 2
+            suffix_events_to_keep.add(target_size - self.keep_first - 1)
+
+        if Reason.TOKENS in reasons:
+            # ...（省略：计算降到窗口一半所需的尾部长度）
+            tokens_to_reduce = total_tokens - (max_tokens // 2)
+            # ...（省略：按 tokens_to_reduce 求出尾部事件数并加入集合）
+
+        # We might have multiple reasons to condense, so pick the strictest condensation
+        # to ensure all resource constraints are met.
+        events_from_tail = min(suffix_events_to_keep)
+
+        # Calculate naive forgetting end (without considering atomic boundaries)
+        naive_end = len(view) - events_from_tail
+```
+
+<div slot="tr">
+
+```python title="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py · _get_forgotten_events · 301–336"
+        suffix_events_to_keep: set[int] = set()
+
+        if Reason.REQUEST in reasons:
+            target_size = len(view) // 2
+            suffix_events_to_keep.add(target_size - self.keep_first - 1)
+
+        if Reason.EVENTS in reasons:
+            target_size = self.max_size // 2
+            suffix_events_to_keep.add(target_size - self.keep_first - 1)
+
+        if Reason.TOKENS in reasons:
+            # ...（省略：计算降到窗口一半所需的尾部长度）
+            tokens_to_reduce = total_tokens - (max_tokens // 2)
+            # ...（省略：按 tokens_to_reduce 求出尾部事件数并加入集合）
+
+        # 压缩原因可能不止一个，取最严格的方案，以满足全部资源约束。
+        # （同上）
+        events_from_tail = min(suffix_events_to_keep)
+
+        # 计算朴素的遗忘终点（暂不考虑原子边界）
+        naive_end = len(view) - events_from_tail
+```
+
+</div>
+</CodeTr>
+<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="301-336" />
+
+这段代码为每种原因各算一个尾部长度，再取最小值，即最严格的方案。显式请求保留视图的一半，事件数超限保留 `max_size // 2 - keep_first - 1` 个事件。token 压力下，尾部要短到让总数降至窗口的 50% 以下。以 Canvas 默认值计算，事件数触发时尾部保留 240 // 2 - 2 - 1 = 117 个事件。SDK 预设下为 35 个。
+
+开头受保护的部分是前 `keep_first` 个事件，并且总包含系统提示事件。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="338-344" /> 切点还要对齐到安全的操作下标（manipulation index），避免拆开一次工具调用与它的结果。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="346-353" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/utils.py" l="119-173" /> 以 Canvas 默认值为例，视图达到 241 个事件时，不计对齐，第 3 至第 124 个事件被遗忘。这约 122 个事件换成一条摘要，视图缩短到约 120 个事件。
+
+<FigOpenHandsContext />
+
+再次压缩时，上一份摘要紧跟在受保护的开头之后。下一次压缩会把它连同新事件一起遗忘，再重新摘要。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/README.md" l="8" /> `CondensationSummaryEvent` 没有自定义 `__str__`，沿用基类的通用实现。<Src {...SDK} p="openhands-sdk/openhands/sdk/event/condenser.py" l="120-132" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/event/base.py" l="83-101" /> <Infer />因此上一份摘要交给摘要模型时，也被截成 497 字符再加省略号。第二次及以后的压缩，只能从上一份摘要的前 500 字符左右出发。
+
+保留开头的规则还有一个副作用。默认的 `keep_first` 会固定保留第一条用户消息，后来的任务因此让位于最初的任务。这一问题见 issue [#19337](https://github.com/OpenHands/OpenHands/issues/19337)。摘要模型在输出上限处没有返回文本时，`summary` 为空，遗忘列表仍然生效。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="268-280" /> 这时被遗忘的事件不留任何摘要，见 issue [#6957](https://github.com/OpenHands/software-agent-sdk/issues/6957)。两者在 2026-12-10 查询时仍未关闭。
+
+## 规则文件与预算：按模型筛选规则文件
+
+规则文件以仓库 Skill（repo skill）的形式进入请求，即无需触发词、始终生效的 Skill。文件名共五种，按不区分大小写的方式匹配，例如 `AGENTS.md` 与 `.cursorrules`。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="351-357" /> 查找只在工作目录与 git 根两处进行，不逐级查找父目录。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1113-1135" /> Skill 按名字去重且先读工作目录，因此两处都有 `AGENTS.md` 时，git 根的那份被丢弃。`AGENTS.md` 与 `agent.md` 映射到同一个名字 `agents`。<Infer />所以两者在同一目录并存时，也只保留先找到的一份。
+
+规则文件还按模型族筛选。
+
+<CodeTr>
+
+```python title="openhands-sdk/openhands/sdk/context/agent_context.py · 构建提示上下文 · 409–426"
+        # Gate vendor-specific repo skills based on model family.
+        if llm_model or llm_model_canonical:
+            spec = get_model_prompt_spec(llm_model or "", llm_model_canonical)
+            family = (spec.family or "").lower()
+            if family:
+                filtered: list[Skill] = []
+                for s in repo_skills:
+                    n = (s.name or "").lower()
+                    if n == "claude" and not (
+                        "anthropic" in family or "claude" in family
+                    ):
+                        continue
+                    if n == "gemini" and not (
+                        "gemini" in family or "google_gemini" in family
+                    ):
+                        continue
+                    filtered.append(s)
+                repo_skills = filtered
+```
+
+<div slot="tr">
+
+```python title="openhands-sdk/openhands/sdk/context/agent_context.py · 构建提示上下文 · 409–426"
+        # 按模型族筛选厂商专用的仓库 Skill。
+        if llm_model or llm_model_canonical:
+            spec = get_model_prompt_spec(llm_model or "", llm_model_canonical)
+            family = (spec.family or "").lower()
+            if family:
+                filtered: list[Skill] = []
+                for s in repo_skills:
+                    n = (s.name or "").lower()
+                    if n == "claude" and not (
+                        "anthropic" in family or "claude" in family
+                    ):
+                        continue
+                    if n == "gemini" and not (
+                        "gemini" in family or "google_gemini" in family
+                    ):
+                        continue
+                    filtered.append(s)
+                repo_skills = filtered
+```
+
+</div>
+</CodeTr>
+<Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="409-426" />
+
+这段代码在能识别模型族时生效。`CLAUDE.md` 只在模型族含 anthropic 或 claude 时保留。`GEMINI.md` 只在模型族含 gemini 时保留。例如使用 GPT 系列模型时，仓库中的 `CLAUDE.md` 不会进入请求，`AGENTS.md` 则不受影响。识别不出模型族时，所有规则文件都保留。
+
+仓库 Skill 放在系统提示动态块的 `<REPO_CONTEXT>` 中。块首有一段 `<UNTRUSTED_CONTENT>` 警告，说明这些内容未经核实，可能含提示注入。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="49-76" /> 子目录中的规则文件（如 `server/AGENTS.md`）变为作用于 `server/**` 的路径规则。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1137-1150" /> Agent 第一次操作该目录下的文件时，规则以 `<EXTRA_INFO>` 块附在工具结果之后，只注入一次。<Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="753-767" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="570-613" />
+
+规则正文没有长度预算。Skill 的加载与渲染代码中，有上限的只是 Skill 描述，为 1,024 字符。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="238" /> 检查过的文件是 `skill.py`、`agent_context.py` 与 `dynamic.py`。其他 Skill 来自 `.agents/skills` 等三个目录，同名时先找到的生效。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1152-1163" /> 它们只在 `<SKILLS>` 块中列出，正文由模型调用 `invoke_skill` 加载。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="103-120" />
+
+记忆另有预算。开启 `load_memory` 时，用户级与项目级两份 `MEMORY.md` 合计不超过 6,000 字符。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="23-25" /> 超出时从顶部整行删除，保留较新的结尾。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="39-53" /> 同目录下按日期命名的日志不加载，由 Agent 按需读取。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="1-10" />
+
+## 提示缓存：静态块与末条消息两处断点
+
+系统提示分为静态与动态两块（cache tier / `CacheTier`）。静态块跨对话不变，动态块按对话生成。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/section.py" l="25-31" /> 动态块依次包含仓库上下文、记忆、项目上下文、Skill 列表、自定义后缀、密钥说明与日期时间。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/presets.py" l="180-190" /> 日期时间放在最后，使前面的内容保持为稳定前缀。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="32-46" /> 系统提示事件只在对话首次初始化时生成，恢复会话时沿用日志中的原事件。<Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="679-686" />
+
+<CodeTr>
+
+```python title="openhands-sdk/openhands/sdk/llm/llm.py · _apply_prompt_caching · 3239–3258"
+        if len(messages) > 0 and messages[0].role == "system":
+            sys_content = messages[0].content
+            if len(sys_content) >= 2:
+                # Two-block structure: static (index 0) + dynamic (index 1)
+                # Mark only the static block; ensure dynamic is unmarked
+                sys_content[0].cache_prompt = True
+                sys_content[1].cache_prompt = False
+            elif len(sys_content) == 1:
+                # Single block: mark it for caching
+                sys_content[0].cache_prompt = True
+
+        # Second breakpoint: mark the last user/tool message so the cached prefix
+        # extends every turn. Anthropic-only; Gemini is excluded from
+        # PROMPT_CACHE_MODELS because its cache can't extend this way.
+        for message in reversed(messages):
+            if message.role in ("user", "tool"):
+                message.content[
+                    -1
+                ].cache_prompt = True  # Last item inside the message content
+                break
+```
+
+<div slot="tr">
+
+```python title="openhands-sdk/openhands/sdk/llm/llm.py · _apply_prompt_caching · 3239–3258"
+        if len(messages) > 0 and messages[0].role == "system":
+            sys_content = messages[0].content
+            if len(sys_content) >= 2:
+                # 两块结构：静态（下标 0）+ 动态（下标 1）
+                # 只标记静态块；确保动态块不被标记
+                sys_content[0].cache_prompt = True
+                sys_content[1].cache_prompt = False
+            elif len(sys_content) == 1:
+                # 只有一块：标记它以便缓存
+                sys_content[0].cache_prompt = True
+
+        # 第二个断点：标记最后一条 user/tool 消息，使缓存前缀每轮向后延伸。
+        # 仅适用于 Anthropic；Gemini 的缓存不能这样延伸，
+        # 因此不在 PROMPT_CACHE_MODELS 中。
+        for message in reversed(messages):
+            if message.role in ("user", "tool"):
+                message.content[
+                    -1
+                ].cache_prompt = True  # 消息内容中的最后一项
+                break
+```
+
+</div>
+</CodeTr>
+<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3239-3258" />
+
+这段代码设置两个断点：系统消息的静态块，以及最后一条 user 或 tool 消息。动态块被显式设为不缓存，因此不同对话可以共享静态块的缓存。第二个断点每轮后移，缓存前缀随对话延长。断点以 Anthropic 风格的 `cache_control: ephemeral` 发出。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/message.py" l="203-204" />
+
+`caching_prompt` 默认开启，但只在模型支持提示缓存时生效。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="544-548" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3070-3079" /> 服务商报缓存内容过短时，去掉缓存标记重试一次，注释举的例子是 Vertex AI 要求至少 4,096 token。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="2062-2071" /> 对 OpenAI 的 GPT-4.1 与 GPT-5 及以后的模型，默认请求 24 小时的缓存保留期。模型支持时，还会附带 `prompt_cache_key`。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="631-639" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/options/chat_options.py" l="101-113" />
+
+压缩与缓存之间存在取舍。压缩器的说明文档承认压缩会破坏提示缓存，并以定期压缩控制重建缓存的成本。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/README.md" l="5-9" /> <Infer />由于摘要插在受保护的开头之后，压缩后静态系统块仍可命中缓存。从摘要所在位置起，后面的前缀都要重新写入缓存。
+
+## 设计评价
+
+### 做得好的地方
+
+- **历史只追加、不改写。** 压缩结果是一个记录遗忘编号的事件，原始事件仍在日志中，恢复时按顺序重放。<Src {...SDK} p="openhands-sdk/openhands/sdk/event/condenser.py" l="83-96" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/state.py" l="685-712" /> 分叉对话时可以从任意事件复制日志。<Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1034-1064" />
+- **软硬两级要求。** 事件数超限只是软性要求，压缩失败时继续运行；溢出报错自动转为压缩请求。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/base.py" l="163-202" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="1035-1048" />
+- **切点不拆工具调用。** 遗忘范围对齐到操作下标，手动压缩也避开等待确认的调用。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="346-353" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="3897-3917" />
+- **缓存前缀有意保持稳定。** 静态与动态分块，日期时间放在动态块末尾，系统提示事件在日志中冻结。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3239-3248" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="32-46" />
+- **仓库指令标为不可信，并按模型筛选。** `<UNTRUSTED_CONTENT>` 警告与模型族筛选都在构建提示时完成。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="63-69" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="409-426" />
+
+### 代价与风险
+
+- **摘要输入有损。** 每个事件只给 500 字符预览，动作不带参数。改进提议 [#2744](https://github.com/OpenHands/software-agent-sdk/issues/2744) 已被自动关闭。<Src {...SDK} p="openhands-sdk/openhands/sdk/event/llm_convertible/action.py" l="176-187" />
+- **早期信息逐次衰减。** <Infer />上一份摘要同样按 500 字符截断后再被摘要，多次压缩后最早的内容难以留存。<Src {...SDK} p="openhands-sdk/openhands/sdk/event/base.py" l="83-101" />
+- **token 阈值不留余量。** 阈值是窗口的 100%，且不为输出预留空间；超过时请求通常已无法发送，只能依赖溢出恢复。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="160-171" />
+- **计数失败时静默。** <Infer />分词器异常返回 0，token 条件随之失效，日志中只有一条错误记录。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3510-3520" />
+- **溢出循环无法识别。** 对应的卡死检测函数恒返回 `False`。反复压缩因此会持续到单次运行的迭代上限（[#6104](https://github.com/OpenHands/software-agent-sdk/issues/6104)，2026-12-10 仍未关闭）。<Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/stuck_detector.py" l="476-485" />
+- **两种计数口径。** 界面按服务商用量显示填充比例，压缩器按本地分词器计数，两者可能不一致。<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/utils/metrics.py" l="223-226" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/utils.py" l="40-50" />
+
+## 文档与实现不一致之处
+
+| 主题 | 说明或注释原文 | 代码实际 |
+|---|---|---|
+| 摘要是否保留早期信息 | 压缩器 README：「summaries are also summarized in future condensations, so important information stays in the context」<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/README.md" l="8" /> | 上一份摘要经通用 `__str__` 截成 497 字符加 `...` 后才交给摘要模型 <Src {...SDK} p="openhands-sdk/openhands/sdk/event/base.py" l="96-101" /> |
+| 后半段是否保持原样 | 压缩器 README：「the back half of the context is untouched」<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/README.md" l="9" /> | 硬重置把系统提示之后的全部事件写成摘要，不保留尾部 <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="370-377" /> |
+
+第一处的依据是摘要事件没有自定义 `__str__`，属于从代码推出的结论。第二处只在硬性要求且常规压缩失败时出现；常规压缩按事件数触发时，尾部约为 `max_size` 的一半。
+
+## 未解决的问题
+
+1. **默认系统提示渲染后的大小。** 静态部分的分节写在 `sections/static.py` 中，源文件约 29.6 KB。调研时没有实际渲染，因此没有 token 数。
+2. **Canvas 中 ACP Agent 使用哪种压缩器。** Claude Code、Codex 等以 ACP 接入时的压缩路径未追踪。`agent/base.py` 中有 `supports_condenser`，但未查到 Canvas 一侧的设置。
+3. **是否有带摘要指令的手动压缩。** `condense()` 不接受参数；在 Canvas 的 `src/` 中也未见 `/compact` 一类的文本命令。

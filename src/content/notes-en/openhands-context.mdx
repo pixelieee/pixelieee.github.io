@@ -1,0 +1,278 @@
+---
+title: "OpenHands: Context Counting, Compaction and Caching"
+dek: "OpenHands compacts history only with a model-written summary, usually triggered by event count, and the summarizer reads each event as a 500-character display preview."
+summary: "From the OpenHands/software-agent-sdk source at commit fb041e6: how OpenHands sizes and counts the window, when it compacts, what survives, and how it handles rule files and prompt caching."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "OpenHands/software-agent-sdk @ fb041e6"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigOpenHandsContext from '../../components/FigOpenHandsContext.astro';
+
+export const SDK = { repo: 'OpenHands/software-agent-sdk', rev: 'fb041e668a8817cf43272ce52bd988932bbd35c9' };
+export const OH = { repo: 'OpenHands/OpenHands', rev: '576b3c77e14ec25d8fab94d730cde829976b9d5e' };
+
+The subject is the OpenHands Agent SDK v1.67.0 at pinned commit `fb041e6`. The Agent Canvas UI comes from commit `576b3c7`, and it pins agent-server 1.67.0 as well. <Src {...OH} p="config/defaults.json" l="3-7" /> The scope is window counting, when and how compaction runs, what survives it, rule files and prompt caching. The only compaction strategy is a model-written summary: by default Canvas compacts once the view exceeds 240 events, while the token condition fires only above the whole window. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="140-177" /> Forgotten events reach the summarizer only as 500-character display previews, and a tool call keeps only its class name, without arguments. <Src {...SDK} p="openhands-sdk/openhands/sdk/event/llm_convertible/action.py" l="176-187" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | The window comes from user config, then route metadata, then LiteLLM model info; the condenser counts the whole view plus tool definitions with a tokenizer | Minimum window 16,384 tokens; output cap defaults to the smaller of 16,384 and the advertised maximum | <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3093-3109" /> |
+| Triggers | Three reasons: an explicit request, tokens above the window, events above `max_size`; an overflow error becomes a compaction request | Canvas path `max_size=240`, SDK preset 80; token threshold is 100% of the window | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="140-207" /> |
+| Compaction | `LLMSummarizingCondenser` writes the summary with the agent's own model; its input is a display preview of each event | 500-character previews; at least 10% of events must be forgotten; hard reset tries up to 5 times | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="228-280" /> |
+| What survives compaction | The first `keep_first` events and a tail stay verbatim; the middle becomes one user-role summary; raw events stay in the log | Canvas defaults keep the first 2 and last 117 events; under token pressure the view drops below 50% of the window | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="301-356" /> |
+| Rule files and budgets | Five file names such as `AGENTS.md` become always-on repo skills, searched only in the working dir and the git root; nested files become path rules | No length cap found on rule bodies; the two `MEMORY.md` files share 6,000 characters | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1110-1150" /> |
+| Prompt caching | One cache breakpoint on the static system block and one on the last user or tool message; OpenAI models also get 24-hour retention | `caching_prompt` on by default; retried without markers if the prefix is too small | <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3230-3258" /> |
+
+## Window and counting: a tokenizer count, no output reserve
+
+The effective window (`effective_max_input_tokens`) is the window size OpenHands actually uses. It comes from three sources in order: user config, cached provider route metadata, and LiteLLM model info. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3093-3109" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3016-3029" /> Model info is looked up in OpenRouter first, then a LiteLLM proxy, then LiteLLM's own table. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/utils/model_info.py" l="178-217" /> Proxy results are cached for an hour. A window below 16,384 tokens raises an error unless a dedicated environment variable is set. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3047-3065" />
+
+The condenser does not use the usage the API reports; it counts on its own. `get_total_token_count` converts every event in the view to messages and counts them together with the tool definitions.
+
+```python title="openhands-sdk/openhands/sdk/context/condenser/utils.py · get_total_token_count · 40–50"
+    messages = LLMConvertibleEvent.events_to_messages(list(events))
+    tools = next(
+        (event.tools for event in events if isinstance(event, SystemPromptEvent)),
+        None,
+    )
+    return llm.get_token_count(
+        messages,
+        tools=tools or None,
+        # Security-risk tokens are always included in real tool requests.
+        add_security_risk_prediction=bool(tools),
+    )
+```
+<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/utils.py" l="40-50" />
+
+This code shows that the count covers the whole view plus the tool definitions, and the tools are counted with their `security_risk` field. Counting tries the chat template first and falls back to LiteLLM's `token_counter`. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3495-3509" /> If counting raises, the function logs the error and returns 0. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3510-3520" /> <Infer lang="en" />So when the tokenizer fails, the token condition can never hold, and compaction depends on the event count or an overflow error.
+
+The Canvas context meter uses a different number. It shows `per_turn_token`, the input plus output tokens of the most recent call. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/utils/metrics.py" l="223-226" /> <Src {...OH} p="src/api/agent-server-adapter.ts" l="502-505" /> The meter's number comes from provider usage, while the condenser's comes from a local tokenizer. The fill percentage in the UI and the condenser's count are therefore not the same measure.
+
+The condenser reserves no room for output; its token threshold is the full input window. When no output cap is configured, the cap is the smaller of 16,384 and the model's advertised maximum. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3034-3045" /> Only providers that share one window between input and output, such as Bedrock, tighten `max_tokens` per request. The tightened value is the remaining room minus 256, and never below 1,024. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="210-218" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="2986-2987" />
+
+## Triggers: event count first, tokens only at a full window
+
+The condenser is the component that rewrites the conversation view before each model call. In the SDK only `LLMSummarizingCondenser` actually compacts, and it lists three reasons to do so.
+
+```python title="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py · get_condensation_reasons · 152–177"
+        reasons = set()
+
+        # Reason 1: Unhandled condensation request. The view handles the detection of
+        # these requests while processing the event stream.
+        if view.unhandled_condensation_request:
+            reasons.add(Reason.REQUEST)
+
+        # Reason 2: Token limit is provided and exceeded.
+        max_tokens = self._effective_max_tokens(agent_llm)
+        if max_tokens is not None and agent_llm is not None:
+            total_tokens = get_total_token_count(view.events, agent_llm)
+            if total_tokens > max_tokens:
+                logger.info(
+                    "Condenser token limit exceeded: total_tokens=%d max_tokens=%d "
+                    "events=%d",
+                    total_tokens,
+                    max_tokens,
+                    len(view),
+                )
+                reasons.add(Reason.TOKENS)
+
+        # Reason 3: View exceeds maximum size in number of events.
+        if len(view) > self.max_size:
+            reasons.add(Reason.EVENTS)
+
+        return reasons
+```
+<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="152-177" />
+
+This code shows that the token condition is a strict greater-than. The limit is the smaller of the condenser's `max_tokens` and the agent's window, so the threshold is 100% of the window. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="119-138" /> The event condition compares only the view length with `max_size`, regardless of event size. Explicit requests are detected by the view while it processes the event stream.
+
+The three reasons differ in urgency. Token pressure and explicit requests are hard requirements; event count alone is a soft one. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="179-207" /> When compaction is impossible, a soft requirement returns the view unchanged, while a hard one falls through to the hard reset described below. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/base.py" l="163-202" />
+
+There are two sets of defaults. The SDK preset `get_default_agent` uses `max_size=80`, `keep_first=4`. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="556-566" /> <Src {...SDK} p="openhands-tools/openhands/tools/preset/default.py" l="99-105" /> The settings and profile path enables compaction by default with `max_size=240`, `keep_first=2`. On this path `max_tokens` inherits the agent model's window. <Src {...SDK} p="openhands-sdk/openhands/sdk/settings/model.py" l="190-201" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/settings/model.py" l="307-326" /> Canvas takes this path and exposes only `enabled` and `max_size`. <Src {...OH} p="src/api/cloud/settings-service.api.ts" l="85-92" /> The Canvas planning agent sets its own `max_size: 100`, `keep_first: 6`. <Src {...OH} p="src/api/agent-server-adapter.ts" l="1467-1472" />
+
+A bare SDK `Agent` has `condenser=None` by default, so its conversation never compacts. <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="288-303" /> When the provider reports a context overflow, the agent emits a compaction request (`CondensationRequest`) and ends the step. The next step then runs a hard compaction. <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="1035-1048" /> Overflow is recognized by exception type or by message patterns. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/exceptions/classifier.py" l="105-119" /> A malformed-history error, such as broken tool-call pairing, takes the same route after a full rebuild of the view. <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="1007-1034" /> Without a condenser that handles requests, the agent logs a configuration hint and re-raises.
+
+Manual compaction goes through `Conversation.condense()` and the matching HTTP endpoint. It takes no summary instructions and only compacts history before tool calls still awaiting confirmation. <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="3855-3923" /> The Canvas "Compact context" button calls this endpoint. Above 70% fill the button becomes a prominent call to action, and above 90% the meter shows a danger color. <Src {...OH} p="src/components/features/conversation/usage-panel/compact-context-button.tsx" l="16-23" /> <Src {...OH} p="src/components/features/conversation/usage-panel/context-meter.tsx" l="7-10" />
+
+## Compaction: the summarizer reads 500-character previews
+
+The summary is written by the condenser's own `llm`. Both default configurations copy the agent's model and change only the usage label `usage_id`. The summary is therefore written by the same model. <Src {...SDK} p="openhands-tools/openhands/tools/preset/default.py" l="103-105" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/settings/model.py" l="314" /> Streaming is turned off for the summary call. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="99-110" /> The summary instructions go in the system role and the events in the user role. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="209-226" />
+
+The summary prompt asks for state under fixed headings. Five are required: user context, task tracking, completed, pending and current state. Code tasks add five more: code state, tests, changes, dependencies and version-control status. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/prompts/summarizing_system.j2" l="3-21" /> The task-tracking heading (TASK_TRACKING) must keep task IDs and statuses verbatim.
+
+The summarizer does not see the events themselves. The condenser calls `str(event)` on each forgotten event and gets a display-oriented preview. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="251-255" /> For action events the preview comes from the function below.
+
+```python title="openhands-sdk/openhands/sdk/event/llm_convertible/action.py · ActionEvent.__str__ · 176–187"
+    def __str__(self) -> str:
+        """Plain text string representation for ActionEvent."""
+        base_str = f"{self.__class__.__name__} ({self.source})"
+        thought_text = " ".join([t.text for t in self.thought])
+        thought_preview = (
+            thought_text[:N_CHAR_PREVIEW] + "..."
+            if len(thought_text) > N_CHAR_PREVIEW
+            else thought_text
+        )
+        if self.action:
+            action_name = self.action.__class__.__name__
+            return f"{base_str}\n  Thought: {thought_preview}\n  Action: {action_name}"
+```
+
+This code prints only the thought text and the action's class name; the tool arguments are not included. A file edit therefore reaches the summarizer without its path or its change. The thought text is cut at `N_CHAR_PREVIEW`, which is 500 characters. <Src {...SDK} p="openhands-sdk/openhands/sdk/event/base.py" l="18" /> Tool results are likewise previewed by their first 500 characters. <Src {...SDK} p="openhands-sdk/openhands/sdk/event/llm_convertible/observation.py" l="83-92" /> For example, if a test run prints a 20,000-character log, the summarizer sees only its first 500 characters.
+
+A proposal to use the full event content is issue [#2744](https://github.com/OpenHands/software-agent-sdk/issues/2744). It was closed automatically for inactivity and marked "not planned". Apart from the summary, the SDK has no reduction that avoids a model call. The view drops events only under four structural rules, for example a duplicate result for one tool call or an unmatched tool call. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/view/properties/__init__.py" l="14-19" /> A single terminal result is cut to 30,000 characters, head and tail kept, before it is stored. <Src {...SDK} p="openhands-tools/openhands/tools/terminal/terminal/terminal_session.py" l="336-338" /> <Src {...SDK} p="openhands-tools/openhands/tools/terminal/constants.py" l="18" />
+
+Compaction can fail. If there is nothing to forget, the summary call errors, or less than 10% of the view would be forgotten, the condenser reports that no compaction is available. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="411-443" /> Under a hard requirement a hard context reset follows: every event after the system prompt is summarized, with no verbatim tail. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="358-377" /> The hard reset tries up to 5 times, and after each failure it shrinks the per-event string limit to 80% of its previous value. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="81-87" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="378-409" />
+
+## What survives compaction: head and tail verbatim, the middle summarized
+
+Compaction does not rewrite history. Its result is a `Condensation` event that records the forgotten event IDs, the summary text and the insert position, appended to the end of the event log. <Src {...SDK} p="openhands-sdk/openhands/sdk/event/condenser.py" l="83-96" /> When the view is built, the forgotten events are removed and the summary is inserted at that position as a user-role message. <Src {...SDK} p="openhands-sdk/openhands/sdk/event/condenser.py" l="120-132" /> On resume, the view is rebuilt by replaying every event and every `Condensation` in order. <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/state.py" l="685-712" />
+
+Which events stay is decided by `_get_forgotten_events`.
+
+```python title="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py · _get_forgotten_events · 301–336"
+        suffix_events_to_keep: set[int] = set()
+
+        if Reason.REQUEST in reasons:
+            target_size = len(view) // 2
+            suffix_events_to_keep.add(target_size - self.keep_first - 1)
+
+        if Reason.EVENTS in reasons:
+            target_size = self.max_size // 2
+            suffix_events_to_keep.add(target_size - self.keep_first - 1)
+
+        if Reason.TOKENS in reasons:
+            # ... (omitted: compute the tail length needed to get under half the window)
+            tokens_to_reduce = total_tokens - (max_tokens // 2)
+            # ... (omitted: turn tokens_to_reduce into a tail event count and add it)
+
+        # We might have multiple reasons to condense, so pick the strictest condensation
+        # to ensure all resource constraints are met.
+        events_from_tail = min(suffix_events_to_keep)
+
+        # Calculate naive forgetting end (without considering atomic boundaries)
+        naive_end = len(view) - events_from_tail
+```
+<Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="301-336" />
+
+This code computes one tail length per reason and takes the minimum, the strictest option. An explicit request keeps half the view, and event pressure keeps `max_size // 2 - keep_first - 1` events. Under token pressure the tail must be short enough for the total to fall below 50% of the window. With the Canvas defaults an event-count compaction keeps a tail of 240 // 2 - 2 - 1 = 117 events; with the SDK preset it keeps 35.
+
+The protected head is the first `keep_first` events, and it always includes the system prompt event. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="338-344" /> Cut points are also snapped to safe manipulation indices, so a tool call is never separated from its result. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="346-353" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/utils.py" l="119-173" /> With the Canvas defaults, when the view reaches 241 events, events 3 to 124 are forgotten, ignoring the snapping. These 122 or so events become one summary, and the view shrinks to about 120 events.
+
+<FigOpenHandsContext lang="en" />
+
+On the next compaction, the previous summary sits right after the protected head. That compaction forgets it along with newer events and summarizes it again. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/README.md" l="8" /> `CondensationSummaryEvent` has no `__str__` of its own and uses the generic one from its base class. <Src {...SDK} p="openhands-sdk/openhands/sdk/event/condenser.py" l="120-132" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/event/base.py" l="83-101" /> <Infer lang="en" />The previous summary therefore reaches the summarizer cut to 497 characters plus an ellipsis. Every compaction after the first starts from roughly the first 500 characters of the last summary.
+
+Protecting the head has a side effect. The default `keep_first` pins the first user message, so a later task loses out to the original one. This is issue [#19337](https://github.com/OpenHands/OpenHands/issues/19337). When the summarizer returns no text at its output limit, `summary` is empty but the forget list still applies. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="268-280" /> The forgotten events then leave no summary at all, as issue [#6957](https://github.com/OpenHands/software-agent-sdk/issues/6957) reports. Both were still open when checked on 2026-12-10.
+
+## Rule files and budgets: rule files filtered by model
+
+Rule files enter the request as repo skills, skills that need no trigger word and are always active. There are five file names, matched case-insensitively, for example `AGENTS.md` and `.cursorrules`. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="351-357" /> They are searched only in the working dir and the git root, with no walk through parent directories. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1113-1135" /> Skills are deduplicated by name and the working dir is read first, so if both places have `AGENTS.md`, the git root copy is dropped. `AGENTS.md` and `agent.md` map to the same name, `agents`. <Infer lang="en" />If both sit in one directory, only the first one found is kept.
+
+Rule files are also filtered by model family.
+
+```python title="openhands-sdk/openhands/sdk/context/agent_context.py · building the prompt context · 409–426"
+        # Gate vendor-specific repo skills based on model family.
+        if llm_model or llm_model_canonical:
+            spec = get_model_prompt_spec(llm_model or "", llm_model_canonical)
+            family = (spec.family or "").lower()
+            if family:
+                filtered: list[Skill] = []
+                for s in repo_skills:
+                    n = (s.name or "").lower()
+                    if n == "claude" and not (
+                        "anthropic" in family or "claude" in family
+                    ):
+                        continue
+                    if n == "gemini" and not (
+                        "gemini" in family or "google_gemini" in family
+                    ):
+                        continue
+                    filtered.append(s)
+                repo_skills = filtered
+```
+<Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="409-426" />
+
+This code applies when the model family can be identified. `CLAUDE.md` is kept only if the family contains anthropic or claude. `GEMINI.md` is kept only if it contains gemini. With a GPT model, for example, the repository's `CLAUDE.md` never reaches the request, while `AGENTS.md` is unaffected. When the family cannot be identified, all rule files are kept.
+
+Repo skills go into the `<REPO_CONTEXT>` section of the dynamic system block. The section opens with an `<UNTRUSTED_CONTENT>` warning that the content is unverified and may contain prompt injection. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="49-76" /> A rule file in a subdirectory, such as `server/AGENTS.md`, becomes a path rule scoped to `server/**`. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1137-1150" /> The first time the agent touches a file under that directory, the rule is appended to the tool result as an `<EXTRA_INFO>` block, once only. <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="753-767" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="570-613" />
+
+Rule bodies have no length budget. In the skill loading and rendering code, the only cap is on skill descriptions, at 1,024 characters. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="238" /> The files checked were `skill.py`, `agent_context.py` and `dynamic.py`. Other skills come from three directories such as `.agents/skills`, and the first one found wins on a name clash. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1152-1163" /> They are only listed in a `<SKILLS>` block, and the model loads a body by calling `invoke_skill`. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="103-120" />
+
+Memory has its own budget. With `load_memory` on, the user-level and project-level `MEMORY.md` files together get at most 6,000 characters. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="23-25" /> Overflow is removed as whole lines from the top, keeping the newer end. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="39-53" /> Dated logs in the same directories are not loaded; the agent reads them on demand. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="1-10" />
+
+## Prompt caching: breakpoints on the static block and the last message
+
+The system prompt is split into a static and a dynamic block (`CacheTier`). The static block is the same across conversations, while the dynamic block is built per conversation. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/section.py" l="25-31" /> The dynamic block holds, in order, repo context, memory, project context, the skills list, a custom suffix, secret descriptions and the date and time. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/presets.py" l="180-190" /> The date and time go last so that everything before them stays a stable prefix. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="32-46" /> The system prompt event is created only when the conversation is first initialized, and a resumed session reuses the event from the log. <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="679-686" />
+
+```python title="openhands-sdk/openhands/sdk/llm/llm.py · _apply_prompt_caching · 3239–3258"
+        if len(messages) > 0 and messages[0].role == "system":
+            sys_content = messages[0].content
+            if len(sys_content) >= 2:
+                # Two-block structure: static (index 0) + dynamic (index 1)
+                # Mark only the static block; ensure dynamic is unmarked
+                sys_content[0].cache_prompt = True
+                sys_content[1].cache_prompt = False
+            elif len(sys_content) == 1:
+                # Single block: mark it for caching
+                sys_content[0].cache_prompt = True
+
+        # Second breakpoint: mark the last user/tool message so the cached prefix
+        # extends every turn. Anthropic-only; Gemini is excluded from
+        # PROMPT_CACHE_MODELS because its cache can't extend this way.
+        for message in reversed(messages):
+            if message.role in ("user", "tool"):
+                message.content[
+                    -1
+                ].cache_prompt = True  # Last item inside the message content
+                break
+```
+<Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3239-3258" />
+
+This code sets two breakpoints: the static block of the system message, and the last user or tool message. The dynamic block is explicitly left uncached, so different conversations can share the static block's cache. The second breakpoint moves forward every turn, so the cached prefix grows with the conversation. The breakpoints are sent as Anthropic-style `cache_control: ephemeral`. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/message.py" l="203-204" />
+
+`caching_prompt` is on by default, but it takes effect only for models that support prompt caching. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="544-548" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3070-3079" /> If the provider says the cached content is too small, the call is retried once without markers; the comment's example is Vertex AI's 4,096-token minimum. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="2062-2071" /> For OpenAI's GPT-4.1 and GPT-5-and-later models, a 24-hour cache retention is requested by default. Where the model supports it, a `prompt_cache_key` is sent as well. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="631-639" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/options/chat_options.py" l="101-113" />
+
+Compaction and caching pull against each other. The condenser README admits that compaction destroys the prompt cache, and keeps the cost of rebuilding it low by compacting regularly. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/README.md" l="5-9" /> <Infer lang="en" />Because the summary is inserted after the protected head, the static system block still hits the cache after compaction. Everything from the summary onward has to be written to the cache again.
+
+## Design assessment
+
+### What works well
+
+- **History is append-only.** Compaction is an event that records forgotten IDs, the raw events stay in the log, and resume replays them in order. <Src {...SDK} p="openhands-sdk/openhands/sdk/event/condenser.py" l="83-96" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/state.py" l="685-712" /> A conversation can be forked by copying the log from any event. <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1034-1064" />
+- **Soft and hard requirements.** Event pressure is only soft, so a failed compaction does not stop the run; an overflow error turns into a compaction request automatically. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/base.py" l="163-202" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="1035-1048" />
+- **Cuts never split a tool call.** The forget range snaps to manipulation indices, and manual compaction also stops before calls awaiting confirmation. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="346-353" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="3897-3917" />
+- **The cache prefix is kept stable on purpose.** Static and dynamic blocks are split, the date and time close the dynamic block, and the system prompt event is frozen in the log. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3239-3248" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="32-46" />
+- **Repo instructions are marked untrusted and filtered by model.** The `<UNTRUSTED_CONTENT>` warning and the model-family filter are both applied when the prompt is built. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="63-69" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="409-426" />
+
+### Costs and risks
+
+- **The summary input is lossy.** Each event gets a 500-character preview and actions carry no arguments. The proposal to change this, [#2744](https://github.com/OpenHands/software-agent-sdk/issues/2744), was closed automatically. <Src {...SDK} p="openhands-sdk/openhands/sdk/event/llm_convertible/action.py" l="176-187" />
+- **Early information decays with each compaction.** <Infer lang="en" />The previous summary is also cut to 500 characters before it is summarized again, so the earliest content rarely survives several compactions. <Src {...SDK} p="openhands-sdk/openhands/sdk/event/base.py" l="83-101" />
+- **The token threshold has no margin.** It is 100% of the window with no output reserve; once it is exceeded the request usually cannot be sent, and recovery depends on the overflow path. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="160-171" />
+- **Counting fails silently.** <Infer lang="en" />A tokenizer exception returns 0, the token condition stops working, and the only trace is one error log line. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/llm.py" l="3510-3520" />
+- **Overflow loops go undetected.** The matching stuck-detection function always returns `False`. Repeated compaction therefore continues until the per-run iteration limit ([#6104](https://github.com/OpenHands/software-agent-sdk/issues/6104), still open on 2026-12-10). <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/stuck_detector.py" l="476-485" />
+- **Two counting measures.** The UI shows fill from provider usage while the condenser counts with a local tokenizer, and the two can disagree. <Src {...SDK} p="openhands-sdk/openhands/sdk/llm/utils/metrics.py" l="223-226" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/utils.py" l="40-50" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or comment | Code |
+|---|---|---|
+| Whether summaries keep early information | Condenser README: "summaries are also summarized in future condensations, so important information stays in the context" <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/README.md" l="8" /> | The previous summary goes through the generic `__str__` and reaches the summarizer cut to 497 characters plus `...` <Src {...SDK} p="openhands-sdk/openhands/sdk/event/base.py" l="96-101" /> |
+| Whether the back half stays intact | Condenser README: "the back half of the context is untouched" <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/README.md" l="9" /> | A hard reset summarizes every event after the system prompt and keeps no tail <Src {...SDK} p="openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py" l="370-377" /> |
+
+The first row rests on the summary event having no `__str__` of its own, a conclusion drawn from the code. The second appears only under a hard requirement after a regular compaction has failed; an event-count compaction keeps a tail of about half of `max_size`.
+
+## Open questions
+
+1. **Rendered size of the default system prompt.** The static sections are written in `sections/static.py`, a 29.6 KB source file. It was not rendered during research, so there is no token count.
+2. **Which condenser ACP agents use inside Canvas.** The compaction path for Claude Code, Codex and other agents connected over ACP was not traced; `agent/base.py` has `supports_condenser`, but no matching Canvas setting was found.
+3. **Whether manual compaction can take summary instructions.** `condense()` takes no arguments, and no `/compact`-style text command was found in the Canvas `src/`.

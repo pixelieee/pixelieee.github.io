@@ -1,0 +1,366 @@
+---
+title: "MiniMax Code：上下文计数、压缩与缓存"
+titleEn: "MiniMax Code: Context Counting, Compaction and Caching"
+dek: "MiniMax Code 压缩时不保留任何近期轮次原文，整段历史换成八节检查点，生成检查点的请求复用主请求前缀以命中提示缓存。"
+summary: "依据 MiniMax-AI/minimax-code 固定提交 8928e54 的源码，说明本地运行时怎样计数、何时压缩、压缩后留下什么，以及压缩请求怎样复用提示缓存。"
+summaryEn: "From the MiniMax-AI/minimax-code source at commit 8928e54: how the local runtime counts context, when it compacts, what survives compaction, and how the compaction request reuses the prompt cache."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "MiniMax-AI/minimax-code @ 8928e54"
+tags:
+  - 上下文
+  - 上下文压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigMinimaxCodeContext from '../../components/FigMinimaxCodeContext.astro';
+
+export const MMX = { repo: 'MiniMax-AI/minimax-code', rev: '8928e540d8533886f13cb78687616591cc50fe4c' };
+
+研究对象是 MiniMax Code 在固定提交 `8928e54` 上的源码。范围是终端界面所依赖的本地运行时 `local-runtime-v2`。<Src {...MMX} p="packages/tui/package.json" l="28" /> 自动压缩在每次调用模型前检查，阈值先为输出预留至多四分之一窗口，再取余量的 95%。<Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="45-54" /> 压缩由模型写一份八个固定小节的检查点，替换全部历史，不保留任何近期轮次的原文。<Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="179-203" /> 宿主在检查点后附加最近两条用户原话和历史快照的文件路径，完整历史按代归档为 JSONL。<Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="150-161" /> 生成检查点的请求默认复用主请求的系统提示词、工具与历史，以读取主请求已写入的提示缓存。<Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-shared-prefix.ts" l="11-26" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 服务端报告的用量作锚点，其余部分用 `o200k_base` 分词估算；图片按实际尺寸计价 | BYOK 回退窗口 512,000，输出 16,384；硬输入上限取窗口 95% 等三者最小值 | <Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="36-44" /> |
+| 触发条件 | 每次调用模型前比较估算值与阈值；请求字节超限或服务端拒绝后也触发 | 预留 min(输出上限, 窗口/4)，取余量 95%；配置只能调低，不能关闭 | <Src {...MMX} p="packages/harness/src/compaction/automatic-context-compactor.ts" l="195-217" /> |
+| 压缩方式 | 整段历史交给模型生成检查点；输入过大时按五级候选逐步缩减 | 八个固定英文小节；输出预算 max(13,107, 窗口/8)，不超过模型输出上限 | <Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-prompt.ts" l="65-88" /> |
+| 压缩后保留的内容 | 检查点、最近两条用户原话、快照与工具输出目录路径、todo 与子 Agent 状态 | 近期轮次原文保留 0 条；旧历史每次压缩归档一份 JSONL | <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="115-161" /> |
+| 规则文件与预算 | 从项目根到工作目录逐层读取，每层取 `CLAUDE.md` 或 `AGENTS.md` 中第一个非空文件 | 项目与全局规则文件各 32 KiB；基础提示词约 11.6 KB | <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="11-13" /> |
+| 提示缓存 | Anthropic 路由在系统提示词、最后一个工具和最后一条用户消息上设断点；检查点请求共享主请求前缀 | 请求形状默认 `shared_prefix`；未知路由的缓存寿命按 3,600 s 计 | <Src {...MMX} p="packages/config/src/compaction-config.ts" l="21-28" /> |
+
+## 窗口与计数：实测用量为锚，余量按 BPE 估算
+
+窗口大小来自模型配置。自带密钥（BYOK）的模型缺少配置时，窗口回退为 512,000 token，输出上限回退为 16,384 token。Codex OAuth 路由的回退窗口是 282,000。<Src {...MMX} p="packages/local-runtime-v2/src/service/model-system/resolution/model-resolver-byok.ts" l="21-26" /> 自定义模型可以用 `--context-limit` 与 `--output-limit` 指定这两个值。<Src {...MMX} p="README.md" l="224" /> 仓库中还有一套沿用 Pi 做法的 `ContextManager`。代码注释说明它属于云端与旧路径，本地预算由 `provider-budget.ts` 计算。<Src {...MMX} p="packages/agent-modules/context-manager/src/manager.ts" l="157-165" /> 下文除特别说明外，均指本地路径。
+
+用量锚点（usage anchor / `ContextUsageAnchor`）是服务端上一次报告的输入用量。本地计数以它为起点。锚点按服务商、API、模型和前缀指纹分开存放，指纹由系统提示词与工具定义计算。<Src {...MMX} p="packages/harness/src/compaction/execution/usage-anchor.ts" l="34-49" />
+
+```ts title="packages/harness/src/compaction/execution/usage-anchor.ts · createContextUsageAnchorKey · 34–49"
+function createContextUsageAnchorKey(input: ContextUsageAnchorKeyInput): ContextUsageAnchorKey {
+  const context = JSON.stringify(
+    { systemPrompt: input.systemPrompt ?? '', tools: input.tools ?? [] },
+    sortKeys,
+  );
+  if (context === undefined) throw new TypeError('Context usage anchor input is not serializable.');
+  const key = {
+    scope: input.scope,
+    provider: input.provider,
+    api: input.api,
+    model: input.model,
+    contextFingerprint: createHash('sha256').update(context).digest('hex'),
+  };
+  if (!isValidKey(key)) throw new TypeError('Context usage anchor key is invalid.');
+  return key;
+}
+```
+
+这段代码把系统提示词和工具定义序列化后取 SHA-256，作为锚点键的一部分。因此前缀中任何一个字节变化，旧的锚点都不再适用，计数回到完全本地估算。没有锚点时，本地估算由三部分相加：固定的系统提示词、工具定义，以及投影后的消息。<Src {...MMX} p="packages/harness/src/compaction/execution/local-context-footprint.ts" l="65-118" />
+
+本地估算使用真实的 BPE 分词器，即 gpt-tokenizer 的 `o200k_base`。它不按每 4 个字符折 1 token 计算。注释给出的理由是，按字符折算会把中文低估 4 到 8 倍，使压缩触发点越过服务端拒绝请求的位置。<Src {...MMX} p="packages/agent-modules/context-manager/src/token-estimator.ts" l="1-47" /> 云端路径另有一个远程计数的回退公式：每个中日韩字符计 1 token，其余字符每 4 个计 1 token。<Src {...MMX} p="packages/agent-modules/context-manager/src/count-tokens-body.ts" l="186-201" />
+
+图片按实际尺寸计价。注释记录了改动的原因。共享估算器给每张图固定计 4,800 token。而 640×480 截图实际只占 414 token，因此高估约 11.6 倍。<Src {...MMX} p="packages/local-runtime-v2/src/service/model-system/resolution/dynamic-max-tokens.ts" l="33-42" /> 高估的后果是图片多的会话把输出上限压到 16,384 的下限，尽管真实上下文不到窗口的 10%。
+
+每次请求的 `max_tokens` 随上下文动态收缩。取值为 min(配置上限, max(下限, 窗口 − 估算值 − 2,048))。其中下限是 min(配置上限, 16,384)。<Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="7-17" /> <Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="88-90" /> 硬输入上限取三者最小值：窗口的 95%、窗口减 16,384、窗口减输出下限再减 2,048。<Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="36-44" /> 以 BYOK 回退值计算，三者分别是 486,400、495,616 与 493,568。因此硬上限为 486,400 token。
+
+本地估算与服务端用量之间存在偏差。issue [#600](https://github.com/MiniMax-AI/minimax-code/issues/600) 报告本地估算在每一轮都比服务端用量高 4% 到 28%。偏高使压缩提前触发，该 issue 处于打开状态。
+
+## 触发条件：调用前检查，阈值只能调低
+
+自动触发阈值由 `resolveCompactionTokenBudget` 计算。函数先为输出预留空间，预留量不超过窗口的四分之一，再取余量的 95%，并以硬输入上限为上界。
+
+<CodeTr>
+
+```ts title="packages/agent-modules/context-manager/src/provider-budget.ts · resolveCompactionTokenBudget · 36–54"
+  const effectiveOutput = outputFloor(configuredOutput);
+  const providerInputLimit = Math.max(
+    1,
+    Math.min(
+      Math.floor(input.contextWindow * PROVIDER_INPUT_RATIO),
+      input.contextWindow - reserveTokens,
+      input.contextWindow - effectiveOutput - safetyMarginTokens,
+    ),
+  );
+  // The automatic trigger reserves the configured output, capped at a quarter
+  // of the window, and compacts at 95% of the remainder. Large windows then
+  // start compaction while the main and checkpoint requests still have their
+  // configured output room; small windows are not collapsed by a large output
+  // limit. providerInputLimit stays the upper bound.
+  const outputReserve = Math.min(configuredOutput, Math.floor(input.contextWindow / 4));
+  const outputReservedTrigger = Math.floor(
+    ((input.contextWindow - outputReserve) * AUTOMATIC_TRIGGER_PERCENT) / 100,
+  );
+  const builtInTrigger = Math.min(providerInputLimit, Math.max(1, outputReservedTrigger));
+```
+
+<div slot="tr">
+
+```ts title="packages/agent-modules/context-manager/src/provider-budget.ts · resolveCompactionTokenBudget · 36–54"
+  const effectiveOutput = outputFloor(configuredOutput);
+  const providerInputLimit = Math.max(
+    1,
+    Math.min(
+      Math.floor(input.contextWindow * PROVIDER_INPUT_RATIO),
+      input.contextWindow - reserveTokens,
+      input.contextWindow - effectiveOutput - safetyMarginTokens,
+    ),
+  );
+  // 自动触发点先预留配置的输出量（至多窗口的四分之一），
+  // 再在余量的 95% 处压缩。大窗口因此在主请求与检查点请求
+  // 仍有配置输出空间时就开始压缩；小窗口不会被很大的输出
+  // 上限挤垮。providerInputLimit 仍是上界。
+  const outputReserve = Math.min(configuredOutput, Math.floor(input.contextWindow / 4));
+  const outputReservedTrigger = Math.floor(
+    ((input.contextWindow - outputReserve) * AUTOMATIC_TRIGGER_PERCENT) / 100,
+  );
+  const builtInTrigger = Math.min(providerInputLimit, Math.max(1, outputReservedTrigger));
+```
+
+</div>
+</CodeTr>
+
+这段代码给出了触发点的完整算法。以 BYOK 回退值为例，预留 16,384，余量为 495,616。余量的 95% 是 470,835 token，约为窗口的 92%。若窗口为 200,000 而输出上限为 128,000，预留被限制在 50,000。此时触发点是 142,500，约为 71%。文档据此写明触发点落在窗口的约 70% 到 95% 之间。<Src {...MMX} p="docs/tui-capabilities.md" l="113-121" />
+
+用户可以在 `config.yaml` 中设置 `contextManagement.compactionTriggerAt`。取值为 (0, 1] 时表示窗口比例，为大于 1 的整数时表示 token 数，其他值被忽略。<Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="55-86" /> 实际触发点取这个值与内置触发点中较小的一个，所以配置只能让压缩提前，不能推迟。文档还写明自动压缩不能关闭，`/compact` 始终可用。<Src {...MMX} p="docs/tui-capabilities.md" l="122-136" />
+
+检查发生在每次调用模型之前，满足三个条件之一即开始压缩。
+
+```ts title="packages/harness/src/compaction/automatic-context-compactor.ts · prepareAutomaticCompaction · 195–217"
+function prepareAutomaticCompaction(
+  input: AutomaticContextCompactionInput,
+  usageAnchor: ContextUsageAnchorState | undefined,
+  compactionTriggerAt: number | undefined,
+): AutomaticCompactionPreparation {
+  const measurer = createAutomaticFootprintMeasurer(input, usageAnchor);
+  const footprint = measurer.measureDetailed(input.messages);
+  const { providerInputLimit, automaticTriggerAt } = resolveCompactionTokenBudget({
+    contextWindow: input.model.contextWindow,
+    configuredMaxOutputTokens: input.maxTokens ?? input.model.maxTokens,
+    compactionTriggerAt,
+  });
+  return {
+    measurer,
+    footprint,
+    shouldStart:
+      input.recovery !== undefined ||
+      footprint.inputTokens > automaticTriggerAt ||
+      (!hasThinkingPrefixBinding(input.model) &&
+        serializedBytesExceed(input, footprint.serializedBytes)),
+    providerInputLimit,
+  };
+}
+```
+
+这段代码列出了三个条件：本次调用是被拒绝后的恢复调用；估算 token 数超过触发点；序列化后的请求字节数超过宿主上限。第三个条件不适用于思考内容与前缀绑定的模型，注释解释说这类模型的请求保留全部图片，按字节估算会在被拒绝之前就改写前缀。<Src {...MMX} p="packages/harness/src/compaction/automatic-context-compactor.ts" l="184-194" /> 恢复调用则不看计数，因为服务端的拒绝已经证明请求超出了宿主测不到的限制。
+
+服务端返回上下文溢出错误时，重试层不会原样重发，而是把它交给上下文管理处理。<Src {...MMX} p="packages/agent-core/src/pi-turn-runner/llm-retry.ts" l="2337-2338" /> `request-media` 扩展对溢出、图片数量超限与请求过大三类错误返回 `recover`。<Src {...MMX} p="packages/agent-modules/context-manager/src/request-media.ts" l="120-134" /> 每次调用只允许恢复一次，重发前先压缩。<Src {...MMX} p="packages/agent-core/src/pi-turn-runner/events.ts" l="274-287" /> 然而 issue [#539](https://github.com/MiniMax-AI/minimax-code/issues/539) 报告了不同的现象。在应用运行时上，MiniMax 返回的 2013 号溢出错误直接终止会话，恢复流程没有运行；该 issue 处于打开状态。
+
+手动压缩通过 `/compact [instructions]` 触发，附加说明是自由文本。<Src {...MMX} p="packages/tui/src/tui/commands/catalog.ts" l="290-298" /> 说明以转义后的 JSON 放进标为不可信的标签，只能影响摘要的写法，不能覆盖检查点协议。<Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-prompt.ts" l="9-12" /> 手动压缩跳过最终的大小检查，即使检查点比原历史还大也会提交。<Src {...MMX} p="packages/harness/src/compaction/local-context-compactor.ts" l="188-194" /> 云端与旧路径的 `ContextManager` 规则不同。例如 MiniMax-M3 在 512K 或 1M 窗口下固定在 90% 处触发。<Src {...MMX} p="packages/agent-modules/context-manager/src/settings.ts" l="13-37" />
+
+## 压缩方式：整段历史换成八节检查点
+
+自动压缩只有一种方式，即调用模型生成检查点（checkpoint / `llm_checkpoint`），替换全部历史。规范历史中不会逐条清空旧工具输出，注释说明这样做会破坏前缀缓存与思考签名。<Src {...MMX} p="packages/harness/src/compaction/automatic-context-compactor.ts" l="184-194" /> 在此之前，有三处不调用模型的削减，它们只作用于单条结果或请求副本：
+
+- **单条工具结果外置。** 文本超过 64 KiB（MCP 原始详情超过 32 KiB）的结果在进入历史前写入文件。<Src {...MMX} p="packages/config/src/tool-result-compaction-config.ts" l="1-11" /> 历史中只留一张回执，要求模型用 `rg` 或分段 `read` 取回内容。回执还写明「Do not treat this receipt as evidence」。<Src {...MMX} p="packages/agent-extension/src/tool-output-budget.ts" l="291-311" /> 写文件失败时改为保留 2 KiB 的首尾预览。<Src {...MMX} p="packages/agent-extension/src/tool-output-budget.ts" l="53-57" />
+- **请求副本中的图片。** 图片数量或字节超出预算时，从最旧的开始丢弃，直到两项都降到预算的一半，最新一张始终保留。<Src {...MMX} p="packages/agent-modules/context-manager/src/request-media.ts" l="69-118" /> 规范历史仍保留全部图片。
+- **切换模型后的裁剪。** 切换前的助手、工具与媒体内容超过目标模型触发点的 65% 时，在请求副本中裁到 50%，最近 5 轮工具调用不动。<Src {...MMX} p="packages/harness/src/compaction/execution/request-projection/cross-model-request-trim.ts" l="19-45" />
+
+检查点默认由本轮使用的模型生成。配置 `compaction.model` 后，由 `modelMode` 决定何时改用专用模型。`modelMode` 可取 `off`、`cache_expired` 或 `always`。<Src {...MMX} p="packages/config/src/compaction-config.ts" l="1-24" /> 其中 `cache_expired` 只在主请求的缓存已读不到时才换模型。具体情形有三种：请求本身是隔离形状、最近一次回答来自其他模型、空闲时间超过缓存寿命。<Src {...MMX} p="packages/harness/src/agent-host/compaction/model/compaction-model-selection.ts" l="55-136" />
+
+检查点提示词的第一句把任务定为写一份「loss-aware checkpoint」。它要求保留确切的路径、命令、错误、决定与未完成的请求，不写 todo 与计划状态，因为宿主另行保存。<Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-protocol.ts" l="6-14" /> 输出格式固定为八个小节。
+
+<CodeTr>
+
+```ts title="packages/harness/src/compaction/algorithm/checkpoint-protocol.ts · CHECKPOINT_SYSTEM_PROMPT · 16–24"
+Return only these eight Markdown sections, exactly once, in this order, with non-empty content. The headings are literal English protocol labels: do not translate, rename, or decorate them. If a section has no information, write \`(none)\` instead of leaving it empty:
+## Goal
+## Constraints & Preferences
+## Completed Work
+## Current State
+## Blockers
+## Key Decisions
+## Pending User Asks
+## Critical Context & Relevant Files`;
+```
+
+<div slot="tr">
+
+```ts title="packages/harness/src/compaction/algorithm/checkpoint-protocol.ts · CHECKPOINT_SYSTEM_PROMPT · 16–24"
+只返回以下八个 Markdown 小节，每节恰好一次，按此顺序，内容不得为空。标题是字面的英文协议标签：不要翻译、改名或修饰。某节没有信息时写 \`(none)\`，不要留空：
+## Goal
+## Constraints & Preferences
+## Completed Work
+## Current State
+## Blockers
+## Key Decisions
+## Pending User Asks
+## Critical Context & Relevant Files`;
+```
+
+</div>
+</CodeTr>
+
+这段提示词规定了检查点的结构。八节依次是目标、约束与偏好、已完成的工作、当前状态、阻碍、关键决定、待处理的用户请求、关键上下文与相关文件。小节标题必须是英文原文，而正文按提示词要求使用对话的主要语言书写。<Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-protocol.ts" l="10" /> 校验时，调用了工具、非正常结束、内容为空或超出输出预算的结果被拒绝。小节不完全匹配的结果仍被接受，标记为 `soft_fallback`。<Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="70-113" />
+
+检查点的输出预算是 max(16,384 × 80%, 窗口 / 8)，再以模型输出上限封顶。<Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-prompt.ts" l="65-88" /> 以 BYOK 回退值计算，前两项是 13,107 与 64,000，封顶后为 16,384 token。思考内容与检查点正文共用这一预算。
+
+历史太长、生成检查点的请求本身装不下时，输入按五级候选逐级缩减：<Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="389-405" /> <Src {...MMX} p="packages/harness/src/compaction/algorithm/history-reduction.ts" l="211-246" />
+
+1. `h0`：完整历史；
+2. `hall`：每个工具结果正文换成一行删除标记；
+3. `hvideo`：媒体换成文字；
+4. `hmid`：从中间向两端删除不含用户消息的段落，用二分法找最小删除量；
+5. `hmin`：只留最近一条用户消息。
+
+在这些候选中，图片在摘要输入中变成一行文字，写明其保存的文件。<Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="354-358" />
+
+失败的处理分两类。服务端报错时就地重试一次，第二次失败报 `CHECKPOINT_PROVIDER_FAILED`。<Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="233-241" /> 自动压缩失败时，本轮带着未压缩的历史继续执行；只有超时才中止本轮。<Src {...MMX} p="packages/harness/src/agent-host/compaction/context-compaction.ts" l="616-630" />
+
+## 压缩后保留的内容：检查点加两条用户原话
+
+压缩后的历史只有两项：检查点消息，以及一条可选的提醒。<Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="179-203" /> 近期轮次不以原文保留，这一点与保留最近若干 token 原文的做法不同。旧路径的 `ContextManager` 属于后者，默认保留最近 20,000 token。<Src {...MMX} p="packages/agent-modules/context-manager/src/settings.ts" l="3-11" />
+
+<FigMinimaxCodeContext />
+
+宿主在模型写的摘要之后附加几项内容。<Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="115-148" /> 第一项是两个路径：每次压缩前完整历史的 JSONL 快照，以及工具图片与超长工具输出的目录，并提示模型需要细节时去读。<Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="150-161" /> 第二项是最近两条用户原话，并附一段说明：后面各节记录的决定优先于这份列表。<Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="33-34" /> 第三项是 todo、后台任务与子 Agent 的状态。<Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="163-189" />
+
+```ts title="packages/harness/src/compaction/algorithm/checkpoint-format.ts · collectRecentUserQueries · 191–204"
+function collectRecentUserQueries(
+  messages: readonly AgentMessage[],
+  inherited: readonly CompactionUserQuery[],
+): CompactionUserQuery[] {
+  const collected = [...inherited];
+  messages.forEach((message) => {
+    if (message.role !== 'user' || Reflect.get(message, 'archonCompaction')) return;
+    const text = readGenuineUserQueryText(message);
+    if (!text?.trim() || /^\/compact(?:\s|$)/iu.test(text.trim())) return;
+    const timestampMs = readFiniteNumber(message, 'timestamp');
+    collected.push({ text, ...(timestampMs === undefined ? {} : { timestampMs }) });
+  });
+  return collected.slice(-2);
+}
+```
+
+这段代码从上一个检查点继承的原话开始，依次追加本段历史中的用户消息，最后只留两条。以 `/compact` 开头的消息被排除，所以手动压缩的命令本身不会占用名额。由于继承的原话排在前面，连续两次压缩之间用户只说过一句话时，上一段的最后一句仍会保留。
+
+多次压缩时，上一个检查点作为历史的一部分参与下一次摘要。提示词规定较晚的历史优先于较早的历史，包括先前的检查点。<Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-protocol.ts" l="12" /> 运行中的子 Agent 状态写入检查点，只有放不下时才被去掉。<Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="131-158" />
+
+旧历史不会丢失。每次压缩把当前历史按代号归档，再切换到替换后的历史，新历史的第一条记录标明下一代的代号。<Src {...MMX} p="packages/harness/src/engine/history/canonical/archive-plan.ts" l="28-36" /> 压缩前已加载的延后工具定义，可以在压缩后重新提供，上限 24 KiB，默认关闭。<Src {...MMX} p="packages/agent-tools/src/mcp-disclosure/catalog.ts" l="256-262" /> <Src {...MMX} p="packages/agent-tools/src/mcp-disclosure/options.ts" l="102-107" />
+
+压缩后能否接续当前请求，仍有公开的问题报告。issue [#480](https://github.com/MiniMax-AI/minimax-code/issues/480) 报告自动压缩丢掉了最新的用户请求，并保留了过时的 todo。结果是 Agent 在压缩后偏离任务，该 issue 处于打开状态。
+
+## 规则文件与预算：逐层读取，每份 32 KiB
+
+项目规则文件逐层读取。每一层目录先找 `CLAUDE.md`，再找 `AGENTS.md`，取第一个非空的文件，单个文件上限 32 KiB。<Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="183-193" /> 源码中 `CLAUDE.md` 以十六进制转义写成 `'\x43\x4c\x41\x55\x44\x45.md'`。对应的常量名为 `LEGACY_AGENT_INSTRUCTIONS_FILE`。<Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="11-13" />
+
+```ts title="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts · readProjectInstructions · 98–108"
+    async readProjectInstructions(workspaceDir, projectRoot) {
+      const directories = await instructionDirectories(workspaceDir, projectRoot);
+      const layers = (
+        await Promise.all(directories.map((dir) => readProjectInstruction(dir, options.logger)))
+      ).filter((layer) => layer !== undefined);
+      if (layers.length <= 1) return layers[0]?.content ?? '';
+      return [
+        'Project instructions apply from the Project root down to the working directory, root first; where they conflict, the deeper directory wins.',
+        ...layers.map((layer) => `[${layer.path}]\n${layer.content}`),
+      ].join('\n\n');
+    },
+```
+
+这段代码从项目根到工作目录逐层读取，根目录在前。只有一层时直接返回内容；多于一层时，前面加一句说明，冲突时较深的目录优先，每层前标出文件路径。项目根是任务所在的工作树或登记的项目目录，根之上的目录不读；没有项目根时只读工作目录。<Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="133-166" />
+
+全局规则文件是数据目录下的 `AGENTS.md`，同样以 32 KiB 为上限，排在项目规则之前。<Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="109-113" /> 子目录中的规则文件不会自动加载。对附加的项目文件夹，环境说明只要求模型在其中工作时自行读取当地规则。<Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/environment-prompt-facts.ts" l="89-101" />
+
+系统提示词按固定层次拼接。前四层是身份与运行规则、追加的覆盖内容、规则文件与 `# Environment`。其后依次是非交互界面的会话上下文、记忆、Skill 目录、子 Agent 目录与协调者记忆。<Src {...MMX} p="packages/harness/src/agent-host/preparation/system-prompt/compose-system-prompt.ts" l="28-66" /> 基础提示词由三个文件组成：`prompt-base-all.md`、Windows 专用层和 worker 层。按 `wc -c` 统计，三者分别为 8,725、549 与 2,312 字节。<Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="57-76" /> <Infer />加上身份层后，规则文件与记忆之前的固定文本约为 11 到 12 KB。
+
+其他部分各有约束。用户画像、规范记忆、旧版快照与每日摘要共用一个字符预算。<Src {...MMX} p="packages/harness/src/agent-host/preparation/system-prompt/memory-blocks.ts" l="23-39" /> 环境块只给出是否为 git 仓库，不含 git 状态；日期不在系统提示词中，而在 `<system-reminder>` 的环境块里。<Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/environment-prompt-facts.ts" l="58-87" /> <Src {...MMX} p="packages/agent-modules/system-reminder/src/blocks.ts" l="147-150" /> 轻量模式 `--mode lightweight` 去掉规则文件、Skill、记忆、MCP 定义与文件工具。<Src {...MMX} p="README.md" l="257" />
+
+## 提示缓存：压缩请求复用主请求前缀
+
+Anthropic 路由的缓存断点由内置的 Pi 服务商代码设置，共三处。三处分别是系统提示词、最后一个工具定义，以及最后一条用户消息的最后一个内容块。<Src {...MMX} p="third_party/pi-mono/packages/ai/src/providers/anthropic.ts" l="1037-1045" /> <Src {...MMX} p="third_party/pi-mono/packages/ai/src/providers/anthropic.ts" l="1271-1293" /> <Src {...MMX} p="third_party/pi-mono/packages/ai/src/providers/anthropic.ts" l="1338" /> 前两处缓存固定前缀，第三处让下一轮请求能读到截至上一轮的整段历史。
+
+共享前缀请求（shared-prefix request / `shared_prefix`）是生成检查点的默认请求形状。它原样发送主请求的系统提示词、工具和投影后的历史，只在末尾追加一条控制消息。<Src {...MMX} p="packages/config/src/compaction-config.ts" l="26-28" />
+
+<CodeTr>
+
+```ts title="packages/harness/src/compaction/execution/checkpoint-shared-prefix.ts · buildSharedPrefixCheckpointContext · 58–72"
+/**
+ * The main request's system prompt, tools, and projected history, followed by
+ * the one control message that carries the checkpoint protocol.
+ */
+export function buildSharedPrefixCheckpointContext(
+  prefix: CheckpointSharedPrefix,
+  projected: readonly Message[],
+  control: Message,
+): Parameters<StreamFn>[1] {
+  return {
+    systemPrompt: prefix.systemPrompt,
+    messages: [...projected, control],
+    tools: [...prefix.tools],
+  };
+}
+```
+
+<div slot="tr">
+
+```ts title="packages/harness/src/compaction/execution/checkpoint-shared-prefix.ts · buildSharedPrefixCheckpointContext · 58–72"
+/**
+ * 主请求的系统提示词、工具与投影后的历史，后接一条
+ * 携带检查点协议的控制消息。
+ */
+export function buildSharedPrefixCheckpointContext(
+  prefix: CheckpointSharedPrefix,
+  projected: readonly Message[],
+  control: Message,
+): Parameters<StreamFn>[1] {
+  return {
+    systemPrompt: prefix.systemPrompt,
+    messages: [...projected, control],
+    tools: [...prefix.tools],
+  };
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码说明检查点请求与主请求的差别只在最后一条消息。因此检查点协议不能放进系统提示词，而是写在这条控制消息里，前后各有一句「Do NOT call any tools」。<Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-prompt.ts" l="14-24" /> 工具定义仍随请求发送，只是为了让前缀逐字节一致。模型若仍调用工具，同一候选改用隔离形状重发。<Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-shared-prefix.ts" l="74-84" /> 本地设置或远程开关可以强制使用隔离形状。<Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/compaction-model/host-compaction-model-wiring.ts" l="35-41" />
+
+缓存寿命决定 `cache_expired` 模式何时换模型。Messages 协议路由按 5 分钟计。请求声明 `cacheRetention: long` 时按 1 小时计，其他路由寿命未知。<Src {...MMX} p="packages/harness/src/agent-host/execution/turn-state-layer/prefix-freeze.ts" l="8-31" /> 寿命未知的路由，压缩配置按默认 3,600 秒计算。<Src {...MMX} p="packages/config/src/compaction-config.ts" l="21-27" />
+
+多处设计用来保持前缀稳定。程序化工具调用（PTC）模式只在创建会话或压缩时切换，文档说明这是为了让会话的提示前缀在轮次之间保持不变。<Src {...MMX} p="docs/tui-capabilities.md" l="368-371" /> 延后工具目录的文本在两次压缩之间固定。<Src {...MMX} p="packages/agent-tools/src/mcp-disclosure/catalog.ts" l="54-57" /> 图片丢弃只取决于消息本身，较长的历史丢弃的图片是较短历史的超集，所以两次丢弃之间前缀逐字节一致。<Src {...MMX} p="packages/agent-modules/context-manager/src/request-media.ts" l="69-78" /> 但 issue [#638](https://github.com/MiniMax-AI/minimax-code/issues/638) 报告，系统提示词中的动态运行时上下文块会使工具部分的 KV 缓存失效。该 issue 处于打开状态。
+
+## 设计评价
+
+### 做得好的地方
+
+- **计数偏向高估。** 使用 `o200k_base` 分词并按尺寸给图片计价，注释说明选择高估方向是因为容量算错的代价是 4xx 错误。<Src {...MMX} p="packages/agent-modules/context-manager/src/token-estimator.ts" l="29-38" /> 中文为主的会话因此不会因低估而越过服务端上限。
+- **压缩请求读取已有缓存。** 共享前缀请求与主请求只差一条消息；`cache_expired` 模式只在缓存已冷时才换用专用模型。<Src {...MMX} p="packages/harness/src/agent-host/compaction/model/compaction-model-selection.ts" l="120-136" />
+- **旧历史可以取回。** 每次压缩归档一份 JSONL 快照，检查点写明路径，模型可以用 `read` 查到摘要遗漏的细节。<Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="150-161" />
+- **大输出不进历史。** 超过 64 KiB 的工具结果写入文件，回执要求分段读取，并声明回执本身不是证据。<Src {...MMX} p="packages/agent-extension/src/tool-output-budget.ts" l="291-311" />
+- **用户附加说明作为数据处理。** `/compact` 的说明经 JSON 转义后放入不可信标签，不能改变检查点协议或允许调用工具。<Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-prompt.ts" l="9-12" />
+
+### 代价与风险
+
+- **近期轮次全部依赖摘要。** 压缩后只剩检查点与两条原话，最近一次工具输出的细节要么写进摘要，要么回到快照文件中查找。<Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="179-203" /> issue [#480](https://github.com/MiniMax-AI/minimax-code/issues/480) 记录了压缩后偏离任务的情况。
+- **压缩失败时照常发送。** 自动压缩失败后本轮带着未压缩的历史继续，超限的请求随后可能被服务端拒绝。<Src {...MMX} p="packages/harness/src/agent-host/compaction/context-compaction.ts" l="616-630" />
+- **触发点不能推迟或关闭。** `compactionTriggerAt` 只能调低，自动压缩也不能关闭。<Src {...MMX} p="docs/tui-capabilities.md" l="122-136" /> 本地估算偏高时，压缩会更早发生（[#600](https://github.com/MiniMax-AI/minimax-code/issues/600)）。
+- **两套上下文管理并存。** 云端与旧路径仍使用保留 20,000 token 原文的 `ContextManager`，与本地路径的规则不同。<Src {...MMX} p="packages/agent-modules/context-manager/src/manager.ts" l="157-165" /> <Infer />同一产品在不同运行环境下压缩后的内容因此不一致。
+
+## 文档与实现不一致之处
+
+| 主题 | 文档原文 | 代码实际 |
+|---|---|---|
+| 大工具结果能否单独触发压缩 | 「Large tool results and the serialized request size can also start compaction on their own」<Src {...MMX} p="docs/tui-capabilities.md" l="113-121" /> | 自动压缩的开始条件只有恢复调用、token 估算超过触发点、序列化字节超限三项 <Src {...MMX} p="packages/harness/src/compaction/automatic-context-compactor.ts" l="195-217" />；单条大结果在进入历史前写入文件，配置注释称旧的累计压缩阈值「are ignored」<Src {...MMX} p="packages/config/src/tool-result-compaction-config.ts" l="15-19" /> |
+
+## 未解决的问题
+
+1. **重复文件读取是否去重。** 在 `harness/src/compaction` 与 `context-manager` 两个目录中未见去重代码。检查点候选只会整体清空工具结果正文。<Src {...MMX} p="packages/harness/src/compaction/algorithm/history-reduction.ts" l="43-46" />
+2. **子目录规则文件的按需加载。** `static-prompt-reader.ts` 中未见按需加载子目录规则文件的代码。只有提示词要求模型自行读取 `AGENTS.md` 或 `CLAUDE.md`。
+3. **系统提示词的实际长度。** 提示词由模板渲染，源码中没有渲染后长度的记录；上文的字节数只统计了基础提示词文件。
+4. **恢复会话时如何重建上下文。** 从归档代号推测，恢复时加载的活动历史从最近一个检查点开始，但未追踪到重新加载的代码路径。<Src {...MMX} p="packages/harness/src/engine/history/canonical/archive-plan.ts" l="28-36" />
+5. **多次摘要叠加后的偏移。** 除提示词中「较晚的历史优先」的规则外，源码中未见限制摘要逐次失真的机制。

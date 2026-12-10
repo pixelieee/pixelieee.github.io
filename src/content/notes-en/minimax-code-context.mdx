@@ -1,0 +1,283 @@
+---
+title: "MiniMax Code: Context Counting, Compaction and Caching"
+dek: "MiniMax Code keeps no recent turn verbatim when it compacts: the whole history becomes an eight-section checkpoint, and the request that writes it reuses the main request's prefix to hit the prompt cache."
+summary: "From the MiniMax-AI/minimax-code source at commit 8928e54: how the local runtime counts context, when it compacts, what survives compaction, and how the compaction request reuses the prompt cache."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "MiniMax-AI/minimax-code @ 8928e54"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigMinimaxCodeContext from '../../components/FigMinimaxCodeContext.astro';
+
+export const MMX = { repo: 'MiniMax-AI/minimax-code', rev: '8928e540d8533886f13cb78687616591cc50fe4c' };
+
+The subject is the MiniMax Code source at pinned commit `8928e54`, and the scope is context management in `local-runtime-v2`, the local runtime used by the terminal UI. <Src {...MMX} p="packages/tui/package.json" l="28" /> Automatic compaction is checked before every model call; the threshold first reserves output room of at most a quarter of the window, then takes 95% of the remainder. <Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="45-54" /> Compaction has a model write a checkpoint with eight fixed sections, which replaces the entire history; no recent turn is kept verbatim. <Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="179-203" /> The host appends the last two user messages and the paths of history snapshot files, and the full history is archived by generation as JSONL. <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="150-161" /> By default the checkpoint request reuses the main request's system prompt, tools and history, so it reads the prompt cache the main request already wrote. <Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-shared-prefix.ts" l="11-26" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Provider-reported usage is the anchor; the rest is estimated with the `o200k_base` tokenizer; images are priced by their real size | BYOK fallback window 512,000, output 16,384; hard input limit is the least of three values, one being 95% of the window | <Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="36-44" /> |
+| Triggers | The estimate is compared with the threshold before every model call; oversized request bytes or a provider rejection also trigger | Reserve min(output limit, window/4), take 95% of the rest; the setting can only lower it and cannot disable it | <Src {...MMX} p="packages/harness/src/compaction/automatic-context-compactor.ts" l="195-217" /> |
+| Compaction | The whole history goes to a model that writes a checkpoint; oversized input is reduced through five candidates | Eight fixed English sections; output budget max(13,107, window/8), capped at the model's output limit | <Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-prompt.ts" l="65-88" /> |
+| What survives compaction | Checkpoint, last two user messages, paths to snapshots and the tool-output folder, todo and subagent state | 0 recent turns kept verbatim; one JSONL archive per compaction | <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="115-161" /> |
+| Rule files and budgets | Read layer by layer from the project root to the working directory; each layer takes the first non-empty of `CLAUDE.md` and `AGENTS.md` | 32 KiB for each project and global rule file; base prompt about 11.6 KB | <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="11-13" /> |
+| Prompt caching | Anthropic routes set breakpoints on the system prompt, the last tool and the last user message; the checkpoint request shares the main prefix | Request shape `shared_prefix` by default; routes with unknown cache lifetime are assumed to keep 3,600 s | <Src {...MMX} p="packages/config/src/compaction-config.ts" l="21-28" /> |
+
+## Window and counting: provider usage as anchor, the rest by BPE
+
+The window size comes from the model configuration. A bring-your-own-key (BYOK) model without one falls back to a 512,000-token window and a 16,384-token output limit; the Codex OAuth route falls back to a 282,000-token window. <Src {...MMX} p="packages/local-runtime-v2/src/service/model-system/resolution/model-resolver-byok.ts" l="21-26" /> Custom models set both values with `--context-limit` and `--output-limit`. <Src {...MMX} p="README.md" l="224" /> The repository also has an older Pi-style `ContextManager`; a code comment says it belongs to the cloud and legacy path, and that the local runtime's budget is computed in `provider-budget.ts`. <Src {...MMX} p="packages/agent-modules/context-manager/src/manager.ts" l="157-165" /> Unless stated otherwise, everything below describes the local path.
+
+The usage anchor (`ContextUsageAnchor`) is the input usage the provider last reported, and local counting starts from it. Anchors are stored per provider, API, model and prefix fingerprint, where the fingerprint is computed from the system prompt and the tool definitions. <Src {...MMX} p="packages/harness/src/compaction/execution/usage-anchor.ts" l="34-49" />
+
+```ts title="packages/harness/src/compaction/execution/usage-anchor.ts · createContextUsageAnchorKey · 34–49"
+function createContextUsageAnchorKey(input: ContextUsageAnchorKeyInput): ContextUsageAnchorKey {
+  const context = JSON.stringify(
+    { systemPrompt: input.systemPrompt ?? '', tools: input.tools ?? [] },
+    sortKeys,
+  );
+  if (context === undefined) throw new TypeError('Context usage anchor input is not serializable.');
+  const key = {
+    scope: input.scope,
+    provider: input.provider,
+    api: input.api,
+    model: input.model,
+    contextFingerprint: createHash('sha256').update(context).digest('hex'),
+  };
+  if (!isValidKey(key)) throw new TypeError('Context usage anchor key is invalid.');
+  return key;
+}
+```
+
+This code serializes the system prompt and tool definitions and hashes them with SHA-256 as part of the anchor key. A change to any byte of the prefix therefore makes the old anchor inapplicable, and counting falls back to a fully local estimate. Without an anchor, the local estimate is the sum of three parts: the fixed system prompt, the tool definitions and the projected messages. <Src {...MMX} p="packages/harness/src/compaction/execution/local-context-footprint.ts" l="65-118" />
+
+The local estimate uses a real BPE tokenizer, gpt-tokenizer's `o200k_base`, rather than one token per four characters. The comment gives the reason: counting by characters under-counts Chinese by 4 to 8 times, which pushes the compaction trigger past the point where the provider rejects the request. <Src {...MMX} p="packages/agent-modules/context-manager/src/token-estimator.ts" l="1-47" /> The cloud path has a separate fallback for remote counting: one token per CJK character and one per four characters for everything else. <Src {...MMX} p="packages/agent-modules/context-manager/src/count-tokens-body.ts" l="186-201" />
+
+Images are priced by their real dimensions. A comment records why: the shared estimator charged a flat 4,800 tokens per image, while a 640×480 screenshot really costs 414, so it ran about 11.6 times high. <Src {...MMX} p="packages/local-runtime-v2/src/service/model-system/resolution/dynamic-max-tokens.ts" l="33-42" /> The result was that image-heavy sessions had their output limit clamped to the 16,384 floor even though their real context was under 10% of the window.
+
+Each request's `max_tokens` shrinks with the context. It is min(configured limit, max(floor, window − estimate − 2,048)), where the floor is min(configured limit, 16,384). <Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="7-17" /> <Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="88-90" /> The hard input limit is the least of three values: 95% of the window, the window minus 16,384, and the window minus the output floor minus 2,048. <Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="36-44" /> With the BYOK fallback values these are 486,400, 495,616 and 493,568, so the hard limit is 486,400 tokens.
+
+The local estimate and the provider's usage do not agree. Issue [#600](https://github.com/MiniMax-AI/minimax-code/issues/600) reports that the local estimate is 4% to 28% above provider usage on every turn, which makes compaction fire early; the issue is open.
+
+## Triggers: checked before each call, and only lowerable
+
+`resolveCompactionTokenBudget` computes the automatic threshold. It first reserves output room, at most a quarter of the window, then takes 95% of what remains, with the hard input limit as the upper bound.
+
+```ts title="packages/agent-modules/context-manager/src/provider-budget.ts · resolveCompactionTokenBudget · 36–54"
+  const effectiveOutput = outputFloor(configuredOutput);
+  const providerInputLimit = Math.max(
+    1,
+    Math.min(
+      Math.floor(input.contextWindow * PROVIDER_INPUT_RATIO),
+      input.contextWindow - reserveTokens,
+      input.contextWindow - effectiveOutput - safetyMarginTokens,
+    ),
+  );
+  // The automatic trigger reserves the configured output, capped at a quarter
+  // of the window, and compacts at 95% of the remainder. Large windows then
+  // start compaction while the main and checkpoint requests still have their
+  // configured output room; small windows are not collapsed by a large output
+  // limit. providerInputLimit stays the upper bound.
+  const outputReserve = Math.min(configuredOutput, Math.floor(input.contextWindow / 4));
+  const outputReservedTrigger = Math.floor(
+    ((input.contextWindow - outputReserve) * AUTOMATIC_TRIGGER_PERCENT) / 100,
+  );
+  const builtInTrigger = Math.min(providerInputLimit, Math.max(1, outputReservedTrigger));
+```
+
+This code is the whole trigger calculation. With the BYOK fallback values, the reserve is 16,384, and 95% of the remaining 495,616 is 470,835 tokens, about 92% of the window. With a 200,000-token window and a 128,000-token output limit, the reserve is capped at 50,000 and the trigger is 142,500, about 71%. The documentation accordingly says the trigger lands at about 70% to 95% of the window. <Src {...MMX} p="docs/tui-capabilities.md" l="113-121" />
+
+Users can set `contextManagement.compactionTriggerAt` in `config.yaml`. A value in (0, 1] is a ratio of the window, an integer above 1 is a token count, and any other value is ignored. <Src {...MMX} p="packages/agent-modules/context-manager/src/provider-budget.ts" l="55-86" /> The effective trigger is the lower of this value and the built-in one, so the setting can make compaction earlier but never later. The documentation also says automatic compaction cannot be turned off and `/compact` is always available. <Src {...MMX} p="docs/tui-capabilities.md" l="122-136" />
+
+The check runs before every model call, and any one of three conditions starts compaction.
+
+```ts title="packages/harness/src/compaction/automatic-context-compactor.ts · prepareAutomaticCompaction · 195–217"
+function prepareAutomaticCompaction(
+  input: AutomaticContextCompactionInput,
+  usageAnchor: ContextUsageAnchorState | undefined,
+  compactionTriggerAt: number | undefined,
+): AutomaticCompactionPreparation {
+  const measurer = createAutomaticFootprintMeasurer(input, usageAnchor);
+  const footprint = measurer.measureDetailed(input.messages);
+  const { providerInputLimit, automaticTriggerAt } = resolveCompactionTokenBudget({
+    contextWindow: input.model.contextWindow,
+    configuredMaxOutputTokens: input.maxTokens ?? input.model.maxTokens,
+    compactionTriggerAt,
+  });
+  return {
+    measurer,
+    footprint,
+    shouldStart:
+      input.recovery !== undefined ||
+      footprint.inputTokens > automaticTriggerAt ||
+      (!hasThinkingPrefixBinding(input.model) &&
+        serializedBytesExceed(input, footprint.serializedBytes)),
+    providerInputLimit,
+  };
+}
+```
+
+This code lists the three conditions: the call is a recovery after a rejection; the estimated token count is above the trigger; or the serialized request is larger than the host's byte cap. The third does not apply to models whose thinking is bound to the prefix; the comment explains that their requests keep every image, so a byte estimate would rewrite the prefix before any rejection. <Src {...MMX} p="packages/harness/src/compaction/automatic-context-compactor.ts" l="184-194" /> A recovery call ignores the count, because the provider's rejection already proves the request exceeds a limit the host could not measure.
+
+When the provider returns a context-overflow error, the retry layer does not resend the request unchanged and leaves it to context management. <Src {...MMX} p="packages/agent-core/src/pi-turn-runner/llm-retry.ts" l="2337-2338" /> The `request-media` extension answers `recover` for overflow, image-limit and request-too-large errors. <Src {...MMX} p="packages/agent-modules/context-manager/src/request-media.ts" l="120-134" /> Each call may recover once, and the repeated call compacts first. <Src {...MMX} p="packages/agent-core/src/pi-turn-runner/events.ts" l="274-287" /> However, issue [#539](https://github.com/MiniMax-AI/minimax-code/issues/539) reports that MiniMax's "context window exceeds limit (2013)" error ends the session on the app runtime and the recovery never runs; the issue is open.
+
+Manual compaction is `/compact [instructions]`, where the instructions are free text. <Src {...MMX} p="packages/tui/src/tui/commands/catalog.ts" l="290-298" /> They are escaped as JSON inside a tag marked untrusted, so they can shape the summary but cannot override the checkpoint protocol. <Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-prompt.ts" l="9-12" /> Manual compaction skips the final size admission and commits the checkpoint even when it is larger than the history it replaces. <Src {...MMX} p="packages/harness/src/compaction/local-context-compactor.ts" l="188-194" /> The cloud and legacy `ContextManager` has different rules: MiniMax-M3 at a 512K or 1M window triggers at a fixed 90%. <Src {...MMX} p="packages/agent-modules/context-manager/src/settings.ts" l="13-37" />
+
+## Compaction: the whole history becomes an eight-section checkpoint
+
+Automatic compaction has one method: a model writes a checkpoint (`llm_checkpoint`) that replaces the entire history. Old tool output is never cleared piece by piece in the canonical history; the comment says that would break prefix caches and thinking signatures. <Src {...MMX} p="packages/harness/src/compaction/automatic-context-compactor.ts" l="184-194" /> Before that point, three reductions run without a model, and each touches only a single result or the request copy:
+
+- **Large tool results are moved out.** A result over 64 KiB of text (32 KiB for raw MCP details) is written to a file before it enters history. <Src {...MMX} p="packages/config/src/tool-result-compaction-config.ts" l="1-11" /> History keeps only a receipt that tells the model to recover the content with `rg` or ranged `read`, and says "Do not treat this receipt as evidence". <Src {...MMX} p="packages/agent-extension/src/tool-output-budget.ts" l="291-311" /> If the file cannot be written, a 2 KiB head-and-tail preview is kept instead. <Src {...MMX} p="packages/agent-extension/src/tool-output-budget.ts" l="53-57" />
+- **Images in the request copy.** When the image count or bytes exceed the budget, the oldest images are dropped until both fall to half the budget, and the newest image is always kept. <Src {...MMX} p="packages/agent-modules/context-manager/src/request-media.ts" l="69-118" /> The canonical history keeps every image.
+- **Trimming after a model switch.** When pre-switch assistant, tool and media content exceeds 65% of the target model's trigger, the request copy is trimmed to 50%, and the last 5 tool rounds are left alone. <Src {...MMX} p="packages/harness/src/compaction/execution/request-projection/cross-model-request-trim.ts" l="19-45" />
+
+The turn's own model writes the checkpoint by default. When `compaction.model` is set, `modelMode` decides when to switch to it, with the values `off`, `cache_expired` and `always`. <Src {...MMX} p="packages/config/src/compaction-config.ts" l="1-24" /> `cache_expired` switches only when the main request's prompt cache can no longer be read: the request is already isolated, the latest answer came from another model, or the idle time exceeds the cache lifetime. <Src {...MMX} p="packages/harness/src/agent-host/compaction/model/compaction-model-selection.ts" l="55-136" />
+
+The checkpoint prompt opens with "You are creating a loss-aware checkpoint of a coding-agent conversation". It asks the model to keep exact paths, commands, errors, decisions and unfinished requests, and to leave out todo and plan state, which the host keeps separately. <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-protocol.ts" l="6-14" /> The output format is fixed at eight sections.
+
+```ts title="packages/harness/src/compaction/algorithm/checkpoint-protocol.ts · CHECKPOINT_SYSTEM_PROMPT · 16–24"
+Return only these eight Markdown sections, exactly once, in this order, with non-empty content. The headings are literal English protocol labels: do not translate, rename, or decorate them. If a section has no information, write \`(none)\` instead of leaving it empty:
+## Goal
+## Constraints & Preferences
+## Completed Work
+## Current State
+## Blockers
+## Key Decisions
+## Pending User Asks
+## Critical Context & Relevant Files`;
+```
+
+This prompt fixes the checkpoint's structure. The headings must stay in English, while the body is written in the conversation's primary language, as the prompt requires. <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-protocol.ts" l="10" /> Validation rejects a result that calls a tool, stops abnormally, is empty or exceeds the output budget; a result whose sections do not match exactly is still accepted and marked `soft_fallback`. <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="70-113" />
+
+The checkpoint's output budget is max(80% of 16,384, window / 8), capped at the model's output limit. <Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-prompt.ts" l="65-88" /> With the BYOK fallback values the first two terms are 13,107 and 64,000, and the cap brings the result to 16,384 tokens. Thinking and checkpoint text share this budget.
+
+When the history is too long for the checkpoint request itself, the input is reduced through a series of candidates. `h0` is the full history; `hall` replaces every tool-result body with "[Tool result removed by context compaction.]"; `hvideo` replaces media with text; `hmid` deletes segments without user messages from the middle outward, binary-searching the smallest deletion that fits; `hmin` keeps only the latest user message. <Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="389-405" /> <Src {...MMX} p="packages/harness/src/compaction/algorithm/history-reduction.ts" l="211-246" /> In the summary input, each image becomes a line naming the file it was saved to. <Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="354-358" />
+
+Failures are handled in two ways. A provider error gets one in-place retry, and a second failure raises `CHECKPOINT_PROVIDER_FAILED`. <Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="233-241" /> If automatic compaction fails, the turn continues with the uncompacted history; only a timeout aborts the turn. <Src {...MMX} p="packages/harness/src/agent-host/compaction/context-compaction.ts" l="616-630" />
+
+## What survives compaction: the checkpoint and two user messages
+
+After compaction the history holds two items: the checkpoint message and an optional reminder. <Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="179-203" /> Recent turns are not kept verbatim, which differs from approaches that keep the last N tokens as written. The legacy `ContextManager` takes that approach and keeps the last 20,000 tokens by default. <Src {...MMX} p="packages/agent-modules/context-manager/src/settings.ts" l="3-11" />
+
+<FigMinimaxCodeContext lang="en" />
+
+The host appends several items after the model's summary. <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="115-148" /> The first is two paths: the JSONL snapshot of the full history before each compaction, and the folder of tool images and oversized tool outputs, with a line telling the model to read them for details. <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="150-161" /> The second is the last two user messages, verbatim, with a note that decisions recorded in the sections take precedence over this list. <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="33-34" /> The third is the state of todos, background tasks and subagents. <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="163-189" />
+
+```ts title="packages/harness/src/compaction/algorithm/checkpoint-format.ts · collectRecentUserQueries · 191–204"
+function collectRecentUserQueries(
+  messages: readonly AgentMessage[],
+  inherited: readonly CompactionUserQuery[],
+): CompactionUserQuery[] {
+  const collected = [...inherited];
+  messages.forEach((message) => {
+    if (message.role !== 'user' || Reflect.get(message, 'archonCompaction')) return;
+    const text = readGenuineUserQueryText(message);
+    if (!text?.trim() || /^\/compact(?:\s|$)/iu.test(text.trim())) return;
+    const timestampMs = readFiniteNumber(message, 'timestamp');
+    collected.push({ text, ...(timestampMs === undefined ? {} : { timestampMs }) });
+  });
+  return collected.slice(-2);
+}
+```
+
+This code starts from the messages inherited from the previous checkpoint, appends the user messages in the current history, and keeps the last two. Messages starting with `/compact` are excluded, so the manual command does not take a slot. Because inherited messages come first, if the user spoke only once between two compactions, the last message from the earlier stretch is still kept.
+
+Across repeated compactions, the previous checkpoint is part of the history the next summary reads. The prompt says later history takes precedence over earlier history, including an earlier checkpoint. <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-protocol.ts" l="12" /> The state of running subagents is written into the checkpoint and dropped only if it does not fit. <Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="131-158" />
+
+Old history is not lost. Each compaction archives the active history under its generation number and switches to the replacement, whose first record marks the next generation. <Src {...MMX} p="packages/harness/src/engine/history/canonical/archive-plan.ts" l="28-36" /> Deferred tool definitions loaded before a compaction can be supplied again afterwards, up to 24 KiB; this is off by default. <Src {...MMX} p="packages/agent-tools/src/mcp-disclosure/catalog.ts" l="256-262" /> <Src {...MMX} p="packages/agent-tools/src/mcp-disclosure/options.ts" l="102-107" />
+
+Whether the current request survives compaction is still the subject of an open report. Issue [#480](https://github.com/MiniMax-AI/minimax-code/issues/480) says automatic compaction lost the latest user request and kept stale todos, so the agent drifted after compaction; the issue is open.
+
+## Rule files and budgets: layer by layer, 32 KiB each
+
+Project rule files are read layer by layer. In each directory the reader looks for `CLAUDE.md` and then `AGENTS.md`, takes the first non-empty file, and caps it at 32 KiB. <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="183-193" /> In the source, `CLAUDE.md` is spelled with hex escapes as `'\x43\x4c\x41\x55\x44\x45.md'`, in a constant named `LEGACY_AGENT_INSTRUCTIONS_FILE`. <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="11-13" />
+
+```ts title="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts · readProjectInstructions · 98–108"
+    async readProjectInstructions(workspaceDir, projectRoot) {
+      const directories = await instructionDirectories(workspaceDir, projectRoot);
+      const layers = (
+        await Promise.all(directories.map((dir) => readProjectInstruction(dir, options.logger)))
+      ).filter((layer) => layer !== undefined);
+      if (layers.length <= 1) return layers[0]?.content ?? '';
+      return [
+        'Project instructions apply from the Project root down to the working directory, root first; where they conflict, the deeper directory wins.',
+        ...layers.map((layer) => `[${layer.path}]\n${layer.content}`),
+      ].join('\n\n');
+    },
+```
+
+This code reads every directory from the project root down to the working directory, root first. With one layer it returns the content as is; with more, it adds a line saying the deeper directory wins on conflict and labels each layer with its path. The project root is the worktree a task runs in or the registered project directory; nothing above it is read, and without a root only the working directory is read. <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="133-166" />
+
+The global rule file is `AGENTS.md` in the data directory, also capped at 32 KiB and placed before the project rules. <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="109-113" /> Rule files in subdirectories are not loaded automatically. For additional project folders, the environment text only asks the model to read the local rules itself when it works there. <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/environment-prompt-facts.ts" l="89-101" />
+
+The system prompt is assembled in fixed layers: identity and runtime rules, the appended override, rule files, `# Environment`, session context for non-interactive surfaces, memory, the Skill catalog, the subagent catalog and coordinator memory. <Src {...MMX} p="packages/harness/src/agent-host/preparation/system-prompt/compose-system-prompt.ts" l="28-66" /> The base prompt is made of `prompt-base-all.md`, a Windows layer and a worker layer, which are 8,725, 549 and 2,312 bytes by `wc -c`. <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="57-76" /> <Infer lang="en" />With the identity layer, the fixed text before rule files and memory comes to about 11 to 12 KB.
+
+The other parts have their own limits. User profile, canonical memory, legacy snapshots and the daily digest share one character budget. <Src {...MMX} p="packages/harness/src/agent-host/preparation/system-prompt/memory-blocks.ts" l="23-39" /> The environment block says only whether the directory is a git repository, with no git status; the date is not in the system prompt but in the environment block of `<system-reminder>`. <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/environment-prompt-facts.ts" l="58-87" /> <Src {...MMX} p="packages/agent-modules/system-reminder/src/blocks.ts" l="147-150" /> Lightweight mode, `--mode lightweight`, drops rule files, Skills, memory, MCP definitions and file tools. <Src {...MMX} p="README.md" l="257" />
+
+## Prompt caching: the compaction request reuses the main prefix
+
+The vendored Pi provider code sets three cache breakpoints on Anthropic routes: the system prompt, the last tool definition, and the last content block of the last user message. <Src {...MMX} p="third_party/pi-mono/packages/ai/src/providers/anthropic.ts" l="1037-1045" /> <Src {...MMX} p="third_party/pi-mono/packages/ai/src/providers/anthropic.ts" l="1271-1293" /> <Src {...MMX} p="third_party/pi-mono/packages/ai/src/providers/anthropic.ts" l="1338" /> The first two cache the fixed prefix, and the third lets the next request read the whole history up to the previous turn.
+
+The shared-prefix request (`shared_prefix`) is the default shape of the checkpoint request: it sends the main request's system prompt, tools and projected history unchanged and appends one control message. <Src {...MMX} p="packages/config/src/compaction-config.ts" l="26-28" />
+
+```ts title="packages/harness/src/compaction/execution/checkpoint-shared-prefix.ts · buildSharedPrefixCheckpointContext · 58–72"
+/**
+ * The main request's system prompt, tools, and projected history, followed by
+ * the one control message that carries the checkpoint protocol.
+ */
+export function buildSharedPrefixCheckpointContext(
+  prefix: CheckpointSharedPrefix,
+  projected: readonly Message[],
+  control: Message,
+): Parameters<StreamFn>[1] {
+  return {
+    systemPrompt: prefix.systemPrompt,
+    messages: [...projected, control],
+    tools: [...prefix.tools],
+  };
+}
+```
+
+This code shows that the checkpoint request differs from the main request only in its last message. The checkpoint protocol therefore cannot go into the system prompt; it travels in that control message, with "Do NOT call any tools" before and after it. <Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-prompt.ts" l="14-24" /> The tool definitions are still sent only so that the prefix matches byte for byte. If the model calls a tool anyway, the same candidate is resent in the isolated shape. <Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-shared-prefix.ts" l="74-84" /> A local setting or a remote switch can force the isolated shape. <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/compaction-model/host-compaction-model-wiring.ts" l="35-41" />
+
+The cache lifetime decides when `cache_expired` switches models. Messages-protocol routes count 5 minutes, requests that ask for `cacheRetention: long` count 1 hour, and other routes have an unknown lifetime. <Src {...MMX} p="packages/harness/src/agent-host/execution/turn-state-layer/prefix-freeze.ts" l="8-31" /> For routes with an unknown lifetime, the compaction configuration assumes 3,600 seconds by default. <Src {...MMX} p="packages/config/src/compaction-config.ts" l="21-27" />
+
+Several design choices keep the prefix stable. Programmatic tool calling (PTC) mode changes only when a session is created or compacted, and the documentation says this keeps the session's prompt prefix unchanged between turns. <Src {...MMX} p="docs/tui-capabilities.md" l="368-371" /> The text of the deferred-tool catalog is fixed between compactions. <Src {...MMX} p="packages/agent-tools/src/mcp-disclosure/catalog.ts" l="54-57" /> Image dropping depends only on the messages, and a longer history drops a superset of what a shorter one dropped, so the prefix stays byte-identical between drops. <Src {...MMX} p="packages/agent-modules/context-manager/src/request-media.ts" l="69-78" /> However, issue [#638](https://github.com/MiniMax-AI/minimax-code/issues/638) reports that dynamic runtime context blocks in the system prompt invalidate the KV cache for the tools; the issue is open.
+
+## Design assessment
+
+### What works well
+
+- **Counting leans toward over-estimation.** It tokenizes with `o200k_base` and prices images by size, and the comment says it prefers over-estimating because a capacity miscalculation means a 4xx error. <Src {...MMX} p="packages/agent-modules/context-manager/src/token-estimator.ts" l="29-38" /> Mostly Chinese sessions therefore do not cross the provider's limit through under-counting.
+- **The compaction request reads the existing cache.** The shared-prefix request differs from the main request by one message, and `cache_expired` switches to a dedicated model only when the cache has gone cold. <Src {...MMX} p="packages/harness/src/agent-host/compaction/model/compaction-model-selection.ts" l="120-136" />
+- **Old history can be recovered.** Each compaction archives a JSONL snapshot, the checkpoint names its path, and the model can `read` details the summary left out. <Src {...MMX} p="packages/harness/src/compaction/algorithm/checkpoint-format.ts" l="150-161" />
+- **Large output stays out of history.** Tool results over 64 KiB are written to files, and the receipt asks for ranged reads and states that it is not evidence. <Src {...MMX} p="packages/agent-extension/src/tool-output-budget.ts" l="291-311" />
+- **User instructions are treated as data.** `/compact` instructions are JSON-escaped inside an untrusted tag and cannot change the checkpoint protocol or permit tool calls. <Src {...MMX} p="packages/harness/src/compaction/execution/checkpoint-prompt.ts" l="9-12" />
+
+### Costs and risks
+
+- **Recent turns depend entirely on the summary.** After compaction only the checkpoint and two user messages remain, so details of the latest tool output are either in the summary or must be looked up in the snapshot file. <Src {...MMX} p="packages/harness/src/compaction/algorithm/compact-context.ts" l="179-203" /> Issue [#480](https://github.com/MiniMax-AI/minimax-code/issues/480) records drift after compaction.
+- **A failed compaction still sends the request.** When automatic compaction fails, the turn continues with the uncompacted history, and an over-limit request may then be rejected by the provider. <Src {...MMX} p="packages/harness/src/agent-host/compaction/context-compaction.ts" l="616-630" />
+- **The trigger cannot be delayed or disabled.** `compactionTriggerAt` can only lower it, and automatic compaction cannot be turned off. <Src {...MMX} p="docs/tui-capabilities.md" l="122-136" /> When the local estimate runs high, compaction comes earlier still ([#600](https://github.com/MiniMax-AI/minimax-code/issues/600)).
+- **Two context managers coexist.** The cloud and legacy path still uses the `ContextManager` that keeps 20,000 tokens verbatim, with rules that differ from the local path. <Src {...MMX} p="packages/agent-modules/context-manager/src/manager.ts" l="157-165" /> <Infer lang="en" />What survives compaction therefore differs between runtimes of the same product.
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation | What the code does |
+|---|---|---|
+| Whether a large tool result can start compaction by itself | "Large tool results and the serialized request size can also start compaction on their own" <Src {...MMX} p="docs/tui-capabilities.md" l="113-121" /> | Automatic compaction starts only on a recovery call, a token estimate above the trigger, or serialized bytes over the cap <Src {...MMX} p="packages/harness/src/compaction/automatic-context-compactor.ts" l="195-217" />; a single large result is written to a file before it enters history, and the config comment says retired cumulative-compaction thresholds "are ignored" <Src {...MMX} p="packages/config/src/tool-result-compaction-config.ts" l="15-19" /> |
+
+## Open questions
+
+1. **Whether repeated file reads are deduplicated.** No deduplication code was found in `packages/harness/src/compaction` or `packages/agent-modules/context-manager`; checkpoint candidates only blank tool-result bodies wholesale. <Src {...MMX} p="packages/harness/src/compaction/algorithm/history-reduction.ts" l="43-46" />
+2. **On-demand loading of subdirectory rule files.** `static-prompt-reader.ts` has no code that loads `AGENTS.md` or `CLAUDE.md` from subdirectories on demand; only the prompt asks the model to read them.
+3. **The real length of the system prompt.** The prompt is rendered from templates and the source records no rendered length; the byte counts above cover only the base prompt files.
+4. **How context is rebuilt on resume.** The generation archive suggests that a resumed session loads the active history starting at the latest checkpoint, but the reload code path was not traced. <Src {...MMX} p="packages/harness/src/engine/history/canonical/archive-plan.ts" l="28-36" />
+5. **Drift across repeated summaries.** Apart from the prompt's rule that later history wins, the source has no mechanism that limits drift from summarizing summaries.

@@ -1,0 +1,458 @@
+---
+title: "Maka：上下文计数、压缩与缓存"
+titleEn: "Maka: Context Counting, Compaction and Caching"
+dek: "Maka 不改写事件日志，压缩只替换发给模型的投影：经过校验的分节摘要覆盖旧前缀，最近一个完整轮保留原文。"
+summary: "依据 M4n5ter/maka-agent 固定提交 b2b1b27 的源码，说明 Maka 怎样估算上下文、何时压缩、压缩后保留什么，以及规则文件预算与提示缓存。"
+summaryEn: "From the M4n5ter/maka-agent source at commit b2b1b27: how Maka estimates context size, when it compacts, what survives compaction, and how rule-file budgets and prompt caching work."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "M4n5ter/maka-agent @ b2b1b27"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigMakaContext from '../../components/FigMakaContext.astro';
+
+export const MAKA = { repo: 'M4n5ter/maka-agent', rev: 'b2b1b279e93d33776497def10e522665c05f0c66' };
+
+研究对象是 Maka 在固定提交 `b2b1b27` 上的源码。所评估的构建是 `maka-agent@0.2.2-dev.92.20261019`，范围是请求组成与压缩时机。Maka 不改写事件日志，压缩只改变发给模型的投影。<Src {...MAKA} p="ARCHITECTURE.md" l="26" /> 默认在历史估算超过「窗口减预留」时触发，预留取 16,384 token 与窗口四分之一中的较小值。<Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="394-402" /> 摘要须通过分节结构与最小长度校验，失败时保留原文继续运行。<Src {...MAKA} p="packages/runtime/src/history-compact-summary-validation.ts" l="85-119" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口取用户声明、连接的 `/models` 报告、models.dev 元数据三者中优先者；没有分词器，按字符数估算，轮内以上一步的实际输入用量为锚 | 每 4 字符折 1 token；窗口未知时历史预算 32,000 token | <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="404-436" /> |
+| 触发条件 | 轮间与轮内都以「窗口减预留」为线；另有手动 `/compact` 与上下文超限错误后的一次重试 | 预留为 min(16,384, 窗口/4)；`highWaterRatio` 默认 1 | <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="193-234" /> |
+| 压缩方式 | 先把大工具结果换成归档引用，再由会话所用的同一模型写分节摘要，之后滚动更新 | 大结果阈值 2,048 token；摘要分 5 节 | <Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="41-57" /> |
+| 压缩后保留的内容 | 检查点摘要加最近一个完整的历史轮与当前轮；归档结果可按 URI 分页取回 | 保留 1 个完整轮；分页默认 4,000，上限 6,000 | <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="372-387" /> |
+| 规则文件与预算 | `AGENTS.md`、`CLAUDE.md`、`GEMINI.md` 全部加载，先读 `~/.maka/`，再读会话工作目录 | 单文件 6,000 字符，合计 14,000 字符 | <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="20-23" /> |
+| 提示缓存 | 易变信息移出系统提示词；Anthropic 设调用级 `cacheControl`，OpenAI Responses 设 `promptCacheKey` 并只发增量 | 缓存键为 `maka:<sessionId>`；未见逐消息断点 | <Src {...MAKA} p="packages/runtime/src/openai-responses-continuation.ts" l="48-84" /> |
+
+## 窗口与计数：按字符估算，以实际用量校准
+
+上下文窗口（context window）是模型单次请求能接收的 token 上限。Maka 按三个来源确定窗口，前者优先。三者依次是用户对中转连接的声明、连接 `/models` 接口的报告与模型元数据。<Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="416-436" /> 同一来源同时给出 `contextWindow` 与 `inputLimit` 时，取较小的一个。元数据表由 models.dev 生成。<Src {...MAKA} p="packages/core/src/model-metadata.generated.ts" l="1-2" />
+
+历史预算（prior-history budget）是留给此前各轮的 token 数，等于窗口减去预留。窗口未知时，多数供应商使用 32,000 token；DeepSeek 连接则不设预算。<Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="404-414" /> 环境变量 `MAKA_CONTEXT_BUDGET=off` 关闭整个预算机制。<Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="17-18" />
+
+Maka 没有分词器，历史大小按字符数除以 4 估算，并向上取整。<Src {...MAKA} p="packages/runtime/src/context-budget-helpers.ts" l="13-16" /> 计入的内容包括事件文本、工具调用参数与工具结果，隐藏事件不计入。<Src {...MAKA} p="packages/runtime/src/context-budget-helpers.ts" l="27-55" /> 在一轮内部，估算改以实际用量为锚，做法见下面的函数。
+
+<CodeTr>
+
+```ts title="packages/runtime/src/mid-turn-capacity-compact.ts · estimateNextRequestTokens · 54–74"
+/**
+ * Estimate the token size of the next provider request. Anchors on the last
+ * step's real usage plus a signed char/4 payload delta for content the provider
+ * has not yet counted (or no longer carries); cold-start (no usage) is a pure
+ * char/4 estimate of the whole payload. This mirrors how surveyed peers avoid
+ * pure character guessing.
+ */
+export function estimateNextRequestTokens(input: EstimateNextRequestTokensInput): number {
+  const charsPerToken = Math.max(1, input.charsPerToken ?? 4);
+  if (input.priorUsageTokens !== undefined && Number.isFinite(input.priorUsageTokens)) {
+    return Math.max(
+      0,
+      Math.max(0, Math.floor(input.priorUsageTokens)) +
+        estimateSignedChars(input.appendedChars, charsPerToken),
+    );
+  }
+  return Math.max(
+    0,
+    estimateSignedChars(input.coldStartChars ?? input.appendedChars, charsPerToken),
+  );
+}
+```
+
+<div slot="tr">
+
+```ts title="packages/runtime/src/mid-turn-capacity-compact.ts · estimateNextRequestTokens · 54–74"
+/**
+ * 估算下一次供应商请求的 token 数。以上一步的实际用量为锚，加上
+ * 按「字符/4」计算的有符号增量，对应供应商尚未计入（或已不再携带）的内容；
+ * 冷启动（没有用量）时，对整个请求体按「字符/4」估算。
+ * 这与所调研的同类项目避免纯字符猜测的做法一致。
+ */
+export function estimateNextRequestTokens(input: EstimateNextRequestTokensInput): number {
+  const charsPerToken = Math.max(1, input.charsPerToken ?? 4);
+  if (input.priorUsageTokens !== undefined && Number.isFinite(input.priorUsageTokens)) {
+    return Math.max(
+      0,
+      Math.max(0, Math.floor(input.priorUsageTokens)) +
+        estimateSignedChars(input.appendedChars, charsPerToken),
+    );
+  }
+  return Math.max(
+    0,
+    estimateSignedChars(input.coldStartChars ?? input.appendedChars, charsPerToken),
+  );
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码说明，轮内估算由两部分相加。一部分是供应商上一步报告的输入 token 数，另一部分是请求体字符变化量除以 4。变化量带符号，因此内容被裁掉时估算会相应减少。没有用量样本时，整个请求体按字符数除以 4 估算。被测量的请求体包括系统提示词、消息与当前启用的工具定义。<Src {...MAKA} p="packages/runtime/src/ai-sdk-compaction.ts" l="2162-2170" />
+
+用量锚点必须与它所对应的请求体配对使用。源码注释记录过一次低估：超限恢复重组了请求，旧锚点却仍被沿用，导致重试被少算整整一步的增长。<Src {...MAKA} p="packages/runtime/src/ai-sdk-compaction.ts" l="1344-1361" /> 修复后，缺少请求体基线时一律退回冷启动估算。
+
+## 触发条件：轮间与轮内均以窗口减预留为线
+
+预留（reserve）是从窗口中扣下、不分给历史的 token 数。预留的默认值由下面的函数决定，注释同时记录了改为按窗口缩放的原因。
+
+<CodeTr>
+
+```ts title="packages/runtime/src/context-budget-policy.ts · defaultCompactReserveTokens 与 defaultHistoryBudgetTokens · 385–414"
+// Single owner of the compaction reserve default. The classic 16384 reserve
+// assumed large-window models; on an 8K window it derived a 1-token history
+// budget and a 1-token mid_turn high water — every multi-step turn ran the
+// summarizer for a checkpoint the replay gate could never admit. The default
+// is therefore bounded by the KNOWN window (a quarter of it, capped at 16384;
+// peers bound the same way: opencode caps its buffer by the model's output
+// limit, gemini-cli triggers at a window fraction). An explicit
+// MAKA_CONTEXT_HISTORY_COMPACT_RESERVE_TOKENS is respected verbatim, and an
+// unknown window keeps the classic constant.
+function defaultCompactReserveTokens(
+  env: Record<string, string | undefined>,
+  contextWindow: number | undefined,
+): number {
+  const explicit = parseOptionalPositiveInt(env.MAKA_CONTEXT_HISTORY_COMPACT_RESERVE_TOKENS);
+  if (explicit !== undefined) return explicit;
+  if (contextWindow === undefined) return 16_384;
+  return Math.min(16_384, Math.max(1, Math.floor(contextWindow / 4)));
+}
+
+function defaultHistoryBudgetTokens(
+  connection: RuntimeExecutionConnection,
+  contextWindow: number | undefined,
+  reserveTokens: number,
+): number | undefined {
+  if (contextWindow !== undefined) {
+    return Math.max(1, contextWindow - reserveTokens);
+  }
+  if (connection.providerType === 'deepseek') return undefined;
+  return 32_000;
+}
+```
+
+<div slot="tr">
+
+```ts title="packages/runtime/src/context-budget-policy.ts · defaultCompactReserveTokens 与 defaultHistoryBudgetTokens · 385–414"
+// 压缩预留默认值的唯一出处。经典的 16384 预留以大窗口模型为前提；
+// 在 8K 窗口上，它推出 1 token 的历史预算和 1 token 的 mid_turn 高水位，
+// 每个多步轮都会为一个回放闸门永远不会接受的检查点运行摘要器。
+// 因此默认值以「已知」窗口为界（取四分之一，上限 16384；
+// 同类项目同样设界：opencode 按模型输出上限限制缓冲，
+// gemini-cli 在窗口的一定比例处触发）。显式设置的
+// MAKA_CONTEXT_HISTORY_COMPACT_RESERVE_TOKENS 原样采用，
+// 窗口未知时沿用经典常量。
+function defaultCompactReserveTokens(
+  env: Record<string, string | undefined>,
+  contextWindow: number | undefined,
+): number {
+  const explicit = parseOptionalPositiveInt(env.MAKA_CONTEXT_HISTORY_COMPACT_RESERVE_TOKENS);
+  if (explicit !== undefined) return explicit;
+  if (contextWindow === undefined) return 16_384;
+  return Math.min(16_384, Math.max(1, Math.floor(contextWindow / 4)));
+}
+
+function defaultHistoryBudgetTokens(
+  connection: RuntimeExecutionConnection,
+  contextWindow: number | undefined,
+  reserveTokens: number,
+): number | undefined {
+  if (contextWindow !== undefined) {
+    return Math.max(1, contextWindow - reserveTokens);
+  }
+  if (connection.providerType === 'deepseek') return undefined;
+  return 32_000;
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码给出了触发线的计算方法。以 200,000 token 的窗口为例，预留为 16,384，历史预算为 183,616。以 8,192 token 的窗口为例，预留降为 2,048，历史预算为 6,144。注释记录的缺陷正是固定预留在 8K 窗口上留下 1 token 的预算。
+
+轮间压缩（turn-boundary compaction）在每轮开始前检查此前各轮的大小，默认开启。历史估算超过「预算 × `highWaterRatio`」时触发，策略构造函数把该比例默认设为 1。<Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="193-234" /> <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="337-355" /> 此外，可折叠的历史至少要有 2 个轮；只有恢复流程显式设 `minRecentTurns` 为 0 时才放宽。<Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="357-370" /> 所有参数都可以用 `MAKA_CONTEXT_HISTORY_COMPACT_*` 环境变量覆盖。
+
+轮内压缩（mid-turn compaction）针对一轮内连续调用工具、上下文持续增长的情况，同样默认开启。下一次请求的估算将越过「窗口减预留」时，Maka 折叠已经完成的安全前缀。<Src {...MAKA} p="packages/runtime/src/mid-turn-capacity-compact.ts" l="76-89" /> 切分点不会拆开一对工具调用与结果，也不会切在流式输出的半个事件上。<Src {...MAKA} p="packages/runtime/src/mid-turn-capacity-compact.ts" l="108-140" /> 注释说明，窗口未知时轮内压缩不会激活。<Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="236-244" />
+
+另有三种触发途径，列举如下：
+
+1. **手动 `/compact`。** 桌面端与 TUI 都提供该命令。<Src {...MAKA} p="packages/core/src/slash-command-catalog.ts" l="11-12" /> TUI 拒绝任何参数，因此不能附带压缩指令。<Src {...MAKA} p="packages/cli/src/pi-tui-runner.ts" l="2646-2660" /> 它作为独立的 `context_compact` 运行执行，在已有轮运行时被拒绝。<Src {...MAKA} p="packages/runtime/src/runtime-kernel.ts" l="977-991" /> 手动策略把 `highWaterRatio` 设为 0.000001，所以很短的历史也会被折叠。<Src {...MAKA} p="packages/runtime/src/ai-sdk-compaction.ts" l="943-963" />
+2. **供应商的超限错误。** 识别依据是三个结构化错误码与 23 条按供应商编写的消息正则。<Src {...MAKA} p="packages/runtime/src/provider-error-classification.ts" l="10-13" /> <Src {...MAKA} p="packages/runtime/src/provider-error-classification.ts" l="486-518" /> 失败的尝试没有产生可见输出、且步数预算未用完时，Maka 强制折叠一次后重试；每次发送至多一次。<Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="2501-2533" /> 其余情况直接把供应商的原始错误交给用户。
+3. **保留轮本身过大。** 按规则应保留的最近一轮本身超出预算时，轮前预算以 `minRecentTurns: 0` 重算，该轮也被折叠。<Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="3458-3483" />
+
+## 压缩方式：先归档大结果，再由同一模型写摘要
+
+Maka 先做不调用模型的裁剪。此前各轮中超过 2,048 估算 token 的工具结果，若不在最近 2 个轮内，会被替换成归档占位符。<Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="107-123" /> 替换只在归档引用存在时发生；归档写入失败时，原文保留。<Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="22-33" /> 当前轮也做同样的处理：从第 1 步起，每一步之前把超过 2,048 token 的结果归档，第 0 步不动。<Src {...MAKA} p="packages/runtime/src/active-tool-result-prune.ts" l="29-37" />
+
+当前轮还会移除被后续步骤取代的结果。取代理由有四种：内容完全重复、后一次读取覆盖了同一文件的同一范围、出现更新的快照、失败已被后续成功化解。<Src {...MAKA} p="packages/runtime/src/active-tool-result-working-set.ts" l="1-5" /> 被取代的结果达到 256 token 才替换，更小的保留原文。<Src {...MAKA} p="packages/runtime/src/active-tool-result-prune.ts" l="69-73" /> `Edit`、`Write` 与 `FormatJson` 只向模型返回一行摘要，例如 `Created <path> (+N)`。<Src {...MAKA} p="packages/runtime/src/file-tool-model-output.ts" l="5-30" /> 完整差异只留在账本中供界面显示，后续各轮回放时也使用同一投影。
+
+其余工具输出在产生时就有上限。Bash 的标准输出与标准错误在脱敏后各自保留末尾 2,000 行或 50 KB。<Src {...MAKA} p="packages/runtime/src/tool-output.ts" l="45-46" /> <Src {...MAKA} p="packages/runtime/src/shell-tools.ts" l="548-551" /> 图片按每次请求合计 12 MB 计算，超出的图片换成一段文字说明。<Src {...MAKA} p="packages/core/src/attachments.ts" l="57-58" /> <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="4513-4558" />
+
+裁剪之后仍超出时，才调用模型写摘要。摘要由会话当前的连接与模型生成；OpenAI Codex 订阅连接例外，改用供应商原生的远程压缩。<Src {...MAKA} p="packages/runtime-host/src/server/execution-model-composition.ts" l="160-181" /> 摘要提示词要求固定分节，原文如下。
+
+<CodeTr>
+
+```ts title="packages/runtime/src/history-compact-summarizer.ts · SUMMARIZATION_SYSTEM_PROMPT · 41–57"
+// Conversation-summarization prompt (sectioned, modelled on pi/opencode):
+// asks for a checkpoint another LLM can continue from. Tool calls and their
+// results are part of the conversation sent to the summarizer, because the
+// folded events are projected with the same policy the model would see them.
+// The format block is the validation module's template, so the mandated
+// format and the validation can never drift apart.
+const SUMMARIZATION_SYSTEM_PROMPT = [
+  'You are a context summarization assistant.',
+  'Read the conversation between a user and an AI assistant, then produce a structured summary another LLM will use to continue the same task.',
+  'Do NOT continue the conversation. Do NOT answer questions in it. ONLY output the structured summary.',
+  '',
+  'Use this exact format:',
+  '',
+  ...SUMMARY_FORMAT_TEMPLATE,
+  '',
+  'Keep each section concise. Preserve exact file paths, function names, commands, and error messages.',
+].join('\n');
+```
+
+<div slot="tr">
+
+```ts title="packages/runtime/src/history-compact-summarizer.ts · SUMMARIZATION_SYSTEM_PROMPT · 41–57"
+// 对话摘要提示词（分节，仿照 pi/opencode）：
+// 要求生成另一个 LLM 能接着工作的检查点。工具调用及其结果
+// 也包含在发给摘要器的对话中，因为被折叠的事件按模型所见的同一策略投影。
+// 格式块直接取自校验模块的模板，
+// 因此要求的格式与校验逻辑不会分叉。
+const SUMMARIZATION_SYSTEM_PROMPT = [
+  '你是上下文摘要助手。',
+  '阅读用户与 AI 助手之间的对话，生成一份结构化摘要，供另一个 LLM 继续同一任务。',
+  '不要继续对话，不要回答其中的问题，只输出结构化摘要。',
+  '',
+  '严格使用以下格式：',
+  '',
+  ...SUMMARY_FORMAT_TEMPLATE,
+  '',
+  '每节保持简洁。保留确切的文件路径、函数名、命令和错误消息。',
+].join('\n');
+```
+
+</div>
+</CodeTr>
+
+这段代码说明，摘要格式与校验共用同一份模板 `SUMMARY_FORMAT_TEMPLATE`。模板共五节。各节依次为 Goal、Progress、Key Decisions、Next Steps 与 Critical Context。其中 Progress 又分 Done 与 In Progress 两小节。<Src {...MAKA} p="packages/runtime/src/history-compact-summary-validation.ts" l="28-53" /> 发给摘要器的内容包括被折叠的文本、工具调用与结果，思考内容被跳过。<Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="229-233" /> 输入超出预算时，旧工具输出被换成固定的省略标记；仍放不下则以 `input_too_large` 失败。<Src {...MAKA} p="packages/runtime/src/history-compact-input-fit.ts" l="5-55" />
+
+再次压缩采用滚动方式。摘要器只收到上一份摘要和新折叠的事件，并被要求据此更新摘要。<Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="61-83" /> 调用 `generateText` 时不传 `maxOutputTokens`，输出长度由供应商默认值约束。<Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="103-111" /> 结束原因为 `length` 时，本次摘要直接判为失败。<Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="112-114" />
+
+摘要在写入前还要通过校验。校验源于编号 #3029 的事故。当时一段 138 token 的残缺片段，被当作约 235,000 token 历史的检查点接受。
+
+<CodeTr>
+
+```ts title="packages/runtime/src/history-compact-summary-validation.ts · findCheckpointSummaryDefect · 85–103、110–116"
+// #3029: a degraded provider completion — a 138-token free-form fragment
+// ending mid-sentence, delivered with a stop finish reason — was accepted as
+// the checkpoint for ~235k estimated tokens of history, and the continuation
+// confabulated around the missing context. Anything that does not look like
+// the checkpoint the prompt mandates is a defect the caller fails open on
+// (history kept, compaction retried). Returns undefined for an EMPTY summary:
+// the compaction layer's empty_summary gate owns that case.
+export function findCheckpointSummaryDefect(
+  summary: string,
+  foldContext?: CheckpointSummaryFoldContext,
+): CheckpointSummaryDefect | undefined {
+  const trimmed = summary.trim();
+  if (trimmed.length === 0) return undefined;
+  const scan = scanSummaryStructure(trimmed);
+  if (!scan.orderedSectionsPresent) {
+    return 'malformed_summary_missing_section';
+  }
+  const truncationDefect = findTruncationDefect(trimmed, scan);
+  if (truncationDefect !== undefined) return truncationDefect;
+  // ...（省略：折叠上下文判空与每 token 字符数的取值）
+    if (
+      estimateTokens(trimmed.length, charsPerToken) < LARGE_FOLD_SUMMARY_TOKENS_FLOOR &&
+      estimateRuntimeEventsTokens(foldContext.coveredRuntimeEvents, charsPerToken) >
+        LARGE_FOLD_ESTIMATED_TOKENS
+    ) {
+      return 'malformed_summary_too_small_for_fold';
+    }
+```
+
+<div slot="tr">
+
+```ts title="packages/runtime/src/history-compact-summary-validation.ts · findCheckpointSummaryDefect · 85–103、110–116"
+// #3029：一次降级的供应商输出——一段 138 token、在句中断开的自由文本，
+// 结束原因却是 stop——被当作约 235k 估算 token 历史的检查点接受，
+// 后续对话围绕缺失的上下文编造内容。凡是不像提示词所要求的检查点的，
+// 都是缺陷，调用方据此放行（保留历史，稍后重试压缩）。
+// 摘要为空时返回 undefined：该情况由压缩层的 empty_summary 闸门处理。
+export function findCheckpointSummaryDefect(
+  summary: string,
+  foldContext?: CheckpointSummaryFoldContext,
+): CheckpointSummaryDefect | undefined {
+  const trimmed = summary.trim();
+  if (trimmed.length === 0) return undefined;
+  const scan = scanSummaryStructure(trimmed);
+  if (!scan.orderedSectionsPresent) {
+    return 'malformed_summary_missing_section';
+  }
+  const truncationDefect = findTruncationDefect(trimmed, scan);
+  if (truncationDefect !== undefined) return truncationDefect;
+  // ...（省略：折叠上下文判空与每 token 字符数的取值）
+    if (
+      estimateTokens(trimmed.length, charsPerToken) < LARGE_FOLD_SUMMARY_TOKENS_FLOOR &&
+      estimateRuntimeEventsTokens(foldContext.coveredRuntimeEvents, charsPerToken) >
+        LARGE_FOLD_ESTIMATED_TOKENS
+    ) {
+      return 'malformed_summary_too_small_for_fold';
+    }
+```
+
+</div>
+</CodeTr>
+
+这段代码按顺序做三项检查：必需的四节是否齐全且有序，结尾是否像被截断，以及长度是否与被折叠的历史相称。长度下限由两个常量决定。折叠超过 10,000 估算 token 时，摘要不得少于 200 token。<Src {...MAKA} p="packages/runtime/src/history-compact-summary-validation.ts" l="62-74" /> 结尾判断用一条正则，以省略号、冒号、逗号、分号、左括号或破折号结尾的文本视为被截断。
+
+实验性的语义压缩（`semanticCompact`）对当前轮的中段写摘要。它在估算达到 128K token 前不工作，并且默认关闭。<Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="278-316" />
+
+## 压缩后保留的内容：摘要加最近一个完整轮
+
+<FigMakaContext />
+
+V2 检查点协议在轮边界只原样保留最近一个完整的历史轮，以及正在进行的当前轮。<Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="372-387" /> 选择函数只取轮分组的最后一项，不看 token 数。<Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="711-725" /> 旧版 V1 的尾部参数 `tailEstimatedTokens` 与 `targetRatio` 仍在策略中。接口注释写明 V2 忽略这两项。<Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="140-149" />
+
+检查点（checkpoint）是覆盖事件日志某个前缀的摘要记录。回放时它被渲染成下面的文本块，以用户角色、系统署名的文本事件注入请求。<Src {...MAKA} p="packages/runtime/src/history-compact-checkpoint.ts" l="404-418" />
+
+```ts title="packages/runtime/src/history-compact-checkpoint.ts · renderHistoryCompactCheckpoint · 332–345"
+export function renderHistoryCompactCheckpoint(checkpoint: TextHistoryCompactCheckpoint): string {
+  return [
+    `<maka_history_compact_checkpoint id="${escapeAttribute(checkpoint.checkpointId)}" high_water="${escapeAttribute(checkpoint.highWaterName)}" seq="${checkpoint.highWaterSeq}" version="${checkpoint.version}">`,
+    `summary: ${checkpoint.summary}`,
+    `coverage: ${checkpoint.coverage.eventCount} runtime events across ${checkpoint.coverage.turnCount} turns`,
+    ...(checkpoint.source
+      ? [
+          `source: ${checkpoint.source.policyVersion} ${checkpoint.source.coverage.lowWater?.sequence ?? 0}-${checkpoint.source.coverage.highWater.sequence}`,
+        ]
+      : []),
+    `limitations: ${checkpoint.limitations.join('; ')}`,
+    '</maka_history_compact_checkpoint>',
+  ].join('\n');
+}
+```
+
+这段代码说明，模型看到的不只是摘要正文，还有覆盖的事件数与轮数，以及一行局限说明。局限说明中有一句固定文字，声明需要确切措辞时以 RuntimeEvent 账本为准。<Src {...MAKA} p="packages/runtime/src/history-compact-checkpoint.ts" l="301-309" /> 即摘要只是投影，需要原话时仍以账本为准。
+
+检查点进入回放前要通过回放闸门（replay gate）。检查点加保留尾部必须放进历史预算，并且必须小于被替换的原始内容。<Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="87-120" /> V2 摘要不会被截到旧版每块 1,024 token 的上限。<Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="130-135" /> 摘要为空、有缺陷、放不下或供应商报错时，不写检查点，Maka 放行继续运行；已有旧检查点时退回旧检查点。<Src {...MAKA} p="packages/runtime/src/ai-sdk-compaction.ts" l="568-586" /> 界面随后显示一条 `context_compaction_failed_open` 提示。<Src {...MAKA} p="packages/runtime/src/context-budget.ts" l="616-628" />
+
+被归档的工具结果可以取回。占位符带有 `maka://archive/<id>/<sha256>/<bytes>` 形式的 URI，模型可以分页读回原文。<Src {...MAKA} p="packages/runtime/src/tool-result-archive-resource.ts" l="42-48" /> 每页默认 4,000，上限 6,000，单次响应不超过 7,500 字符。<Src {...MAKA} p="packages/runtime/src/tool-result-archive-resource.ts" l="3-8" />
+
+系统提示词不受压缩影响，因为它按（会话，轮）重新解析。<Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="253-257" /> 每次请求都从事件日志重建此前的消息，再加载检查点并投影。<Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="3426-3449" /> <Infer />因此恢复会话不需要单独的重建路径。加载检查点时先读有界投影，投影损坏则扫描全部运行账本并修复。<Src {...MAKA} p="packages/runtime/src/history-compact-ledger.ts" l="57-113" /> 复制会话时，原始事件照搬，V2 检查点重新校验，Codex 的 V3 状态被丢弃。<Src {...MAKA} p="packages/runtime/src/conversation-copy.ts" l="612-638" />
+
+Codex 远程压缩的结果是一个加密的 `openai.compaction` 条目。这类状态只能在同一连接、同一模型上回放。<Src {...MAKA} p="packages/runtime/src/openai-codex-history-compactor.ts" l="259-275" /> <Src {...MAKA} p="packages/runtime/src/history-compact-checkpoint.ts" l="379-390" />
+
+## 规则文件与预算：三种文件同时加载，共享上限
+
+规则文件（workspace instructions）是用户写给 Agent 的项目约定。Maka 认 `AGENTS.md`、`CLAUDE.md` 与 `GEMINI.md` 三种文件名。三者都会加载，没有哪一个优先。<Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="20" /> 读取顺序是先 `~/.maka/`（作用域 `global`），再会话工作目录（作用域 `project`）。<Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="43-47" /> 只读目录本身，不向上查找父目录，也不按需加载子目录；指向目录之外的符号链接被跳过。<Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="79-99" />
+
+规则文件有两级字符上限：单文件 6,000 字符，合计 14,000 字符。<Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="22-23" /> 合计上限由下面的循环执行。
+
+```ts title="packages/runtime/src/system-prompt/workspace-instructions.ts · buildWorkspaceInstructionsPromptFragment · 58–74"
+  for (const instruction of instructions) {
+    const header = [
+      '',
+      `<workspace-instructions file="${instruction.file}" scope="${instruction.scope}">`,
+    ].join('\n');
+    const footer = [
+      instruction.truncated ? '\n[instructions truncated]' : '',
+      '</workspace-instructions>',
+    ].join('\n');
+    const remaining =
+      MAX_WORKSPACE_INSTRUCTIONS_PROMPT_CHARS - usedChars - header.length - footer.length;
+    if (remaining <= 80) break;
+    const text = truncateCodepoints(instruction.text, remaining);
+    const block = `${header}\n${text}${footer}`;
+    parts.push(block);
+    usedChars += block.length;
+  }
+```
+
+这段代码按读取顺序逐个放入文件，剩余额度不超过 80 字符时停止。由于全局文件先读，<Infer />三个全局文件各写满 6,000 字符时，项目文件只剩约 2,000 字符，甚至被整体跳过。各文件之前有一段说明，称这些文件不可信，优先级低于系统、开发者、安全与权限规则。<Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="50-55" />
+
+系统提示词的其他部分也各有预算。主会话的系统提示词依次为身份行、个性化设置、Skill 目录、规则文件、本地记忆，以及可选的计划、深度研究等片段。<Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="224-238" /> Skill 目录占窗口的 2%，限制在 4,000 到 8,000 token 之间；窗口未知时为 18,000 字符。<Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="190-200" /> 本地记忆放在 `<local-memory>` 中，子 Agent 不注入记忆。<Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="683-708" /> 解析结果按（会话，轮）缓存在一个 100 项的表中。<Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="192-194" />
+
+工具定义也受预算约束。开启工具节约模式（tool economy）时，只公布未分组的工具。浏览器、计算机操作与 Agent 工具包等分组，要等模型调用 `load_tools` 后才出现。<Src {...MAKA} p="packages/runtime/src/tool-availability.ts" l="8-23" /> 激活从下一次请求起生效，并通过账本持久保存。
+
+## 提示缓存：前缀保持稳定，按供应商分别处理
+
+Maka 的缓存策略首先是保持请求前缀稳定。身份行是纯静态文本，注释说明这样做是为了不改变系统提示词哈希与前缀缓存。<Src {...MAKA} p="packages/runtime/src/system-prompt/main-session-prompt.ts" l="16-19" /> 工作目录、Git 分支、平台与日期构成轮尾片段（turn tail），附在当前用户消息之后，而不放进系统提示词。<Src {...MAKA} p="packages/runtime/src/system-prompt/session-environment-prompt.ts" l="4-10" /> <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="1845-1872" /> 任务账本与计划状态也放在轮尾。<Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="267-294" />
+
+各供应商的缓存参数分别设置。Anthropic 连接在调用级设置 `cacheControl: {type: 'ephemeral'}`。同一分支中的 MiniMax 与 `claude-subscription` 不设。<Src {...MAKA} p="packages/runtime/src/model-factory.ts" l="412-430" /> 源码中未见逐条消息设置的缓存断点。`claude-subscription` 请求在系统块最前面插入一个 Claude Code 前缀块。该块带有 `cache_control` 标记。<Src {...MAKA} p="packages/runtime/src/subscription-cloaked-request.ts" l="34-40" />
+
+OpenAI Responses 连接的做法见下面的函数。
+
+```ts title="packages/runtime/src/openai-responses-continuation.ts · planOpenAiResponsesContinuation · 48–64"
+export function planOpenAiResponsesContinuation(
+  messages: readonly ModelMessage[],
+  baseline: OpenAiResponsesSemanticBaseline | undefined,
+): OpenAiResponsesContinuationPlan {
+  const full = [...messages];
+  if (!baseline?.responseId) return { messages: full };
+
+  const prefix = [...baseline.requestMessages, ...baseline.responseMessages];
+  if (messages.length <= prefix.length) return { messages: full };
+  for (let index = 0; index < prefix.length; index += 1) {
+    if (!isDeepStrictEqual(messages[index], prefix[index])) return { messages: full };
+  }
+  return {
+    messages: messages.slice(prefix.length),
+    previousResponseId: baseline.responseId,
+  };
+}
+```
+
+这段代码只在新请求逐条等于「上次请求加上次响应」再向后延伸时，才改为只发增量并附上 `previousResponseId`。任何一条消息不同，例如刚刚发生过压缩，就回退为发送完整消息。缓存键 `promptCacheKey` 固定为 `maka:<sessionId>`，调用方已设置时不覆盖。<Src {...MAKA} p="packages/runtime/src/openai-responses-continuation.ts" l="66-84" />
+
+缓存命中情况通过诊断记录。请求形状诊断把工具、系统提示词、选项与历史分别哈希，并记录前缀变化的原因。<Src {...MAKA} p="packages/runtime/src/request-shape.ts" l="30-50" /> <Src {...MAKA} p="packages/runtime/src/request-shape.ts" l="189-196" /> 设计文档接受语义压缩造成的缓存失效，只把它们记入诊断，不作为拒绝的理由。<Src {...MAKA} p="docs/architecture/llm-compaction-events-log-projection-draft.md" l="443" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **历史不被改写。** 压缩只改变发给模型的投影，事件日志保持原样；检查点在局限说明中写明账本才是原文的依据。<Src {...MAKA} p="ARCHITECTURE.md" l="26" /> <Src {...MAKA} p="packages/runtime/src/history-compact-checkpoint.ts" l="301-309" />
+- **摘要有结构与长度校验。** #3029 事故之后，缺节、结尾截断和过短的摘要都被拒绝，失败时保留原文。<Src {...MAKA} p="packages/runtime/src/history-compact-summary-validation.ts" l="85-119" />
+- **预留随窗口缩放。** 预留取 16,384 与窗口四分之一中的较小值，小窗口模型不会得到 1 token 的预算。<Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="385-402" />
+- **被裁掉的工具结果可以取回。** 归档占位符带 URI 与 SHA-256，模型可以分页读回原文。<Src {...MAKA} p="packages/runtime/src/tool-result-archive-resource.ts" l="42-48" />
+- **易变信息不进前缀。** 日期、分支与任务账本放在用户消息尾部，系统提示词在轮与轮之间保持不变。<Src {...MAKA} p="packages/runtime/src/system-prompt/session-environment-prompt.ts" l="4-10" />
+
+### 代价与风险
+
+- **计数依赖估算。** 没有分词器，冷启动时完全按字符数除以 4 估算。<Src {...MAKA} p="packages/runtime/src/context-budget-helpers.ts" l="13-16" /> <Infer />对每个 token 对应字符较少的文本，估算会偏低。
+- **只保留一个完整轮。** V2 不论轮的大小都只留最近一轮原文，更早的工具结果细节只剩摘要。<Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="711-725" />
+- **摘要不设输出上限。** 摘要调用不传 `maxOutputTokens`，结束原因为 `length` 即判失败。<Src {...MAKA} p="packages/runtime/src/history-compact-summarizer.ts" l="103-114" /> <Infer />历史很长时，摘要可能反复因供应商默认上限而失败。
+- **全局规则文件先占预算。** 全局文件先放入 14,000 字符的合计额度，长的全局文件会挤掉项目文件。<Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="58-74" />
+- **手动压缩不能附带指令。** TUI 拒绝 `/compact` 的参数，用户无法指定摘要的侧重点。<Src {...MAKA} p="packages/cli/src/pi-tui-runner.ts" l="2646-2660" />
+- **远程压缩状态不可迁移。** Codex 的加密状态只能在同一连接与模型上回放，复制会话时被丢弃。<Src {...MAKA} p="packages/runtime/src/conversation-copy.ts" l="612-638" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或注释原文 | 代码实际 |
+|---|---|---|
+| `highWaterRatio` 默认值 | 接口注释：「Defaults to 0.8」<Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="136" /> | 策略构造函数写入 `highWaterRatio ?? 1`；0.8 只在策略未设该项时生效 <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="219" /> |
+| 默认预留 | 设计文档：「reserves 16,384 tokens by default」<Src {...MAKA} p="docs/architecture/llm-compaction-events-log-projection-draft.md" l="165" /> | 窗口已知时为 `Math.min(16_384, Math.floor(contextWindow / 4))` <Src {...MAKA} p="packages/runtime/src/context-budget-policy.ts" l="394-402" /> |
+| 保留的尾部 | 设计文档：尾部不超过 16,384 token，「asks for at least three recent Turns」<Src {...MAKA} p="docs/architecture/llm-compaction-events-log-projection-draft.md" l="169-170" /> | V2 只保留最近一个完整轮，尾部预算标为旧版专用 <Src {...MAKA} p="packages/runtime/src/history-compact.ts" l="372-387" /> |
+| 摘要输出上限 | 设计文档：桌面端「caps summary generation output at 4,096 tokens」<Src {...MAKA} p="docs/architecture/llm-compaction-events-log-projection-draft.md" l="196" /> | runtime-host 组装摘要器时不传上限，摘要器调用也不传 `maxOutputTokens` <Src {...MAKA} p="packages/runtime-host/src/server/execution-model-composition.ts" l="176-179" /> |
+
+第四处只核对了 runtime-host 与 `history-compact-summarizer.ts`。桌面端的接线未核对。
+
+## 未解决的问题
+
+1. **是否存在分词器。** 已检索 runtime、core 与 runtime-host 三个包的 `src` 目录。其中只有「字符数除以 4」与供应商用量两种计数，未见分词器或 `countTokens` 调用。
+2. **Anthropic 逐消息缓存断点。** 同样三个目录中只见调用级 `cacheControl` 与订阅前缀块，未见按消息设置的 `cache_control`。
+3. **4,096 token 的摘要输出上限在哪里设置。** `history-compact-summarizer.ts` 中未见该值。`execution-model-composition.ts` 中同样未见，桌面端接线未查。
+4. **`maka run` 是否走交互式组装器。** 这一点由 `execution-composition.ts` 的宿主接线推断，未运行验证。<Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="104-107" />
+5. **评测所用 `baseten` 连接的窗口。** `model-metadata.generated.ts` 中 Baseten 只有 API 地址，没有模型条目。因此无法确定该连接的预算。
+6. **注释中 issue 的内容。** 仓库关闭了 issue 功能，`#882` 与 `#3029` 经 API 查询均返回 404。这两个问题只能依据代码注释了解。

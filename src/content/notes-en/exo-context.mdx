@@ -1,0 +1,274 @@
+---
+title: "Exo: Context Counting, Compaction and Caching"
+dek: "Exo's runtime never compacts context and replays the full event log every round; its only limit swaps tool results over 8,000 characters for a preview."
+summary: "From the exoharness/exo source at commit 42add20: how Exo counts tokens, whether it compacts history, and how rule files, memory and prompt caching enter each request."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "exoharness/exo @ 42add20"
+tags:
+  - Context
+  - Event log
+  - Tool results
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigExoContext from '../../components/FigExoContext.astro';
+
+export const EXO = { repo: 'exoharness/exo', rev: '42add20fd1ce3c4ea0155a78d8dc684b6bcea26e' };
+
+The subject is the Exo source at pinned commit `42add20`. The scope covers the generic TypeScript harness library, the built-in Rust executors, and the example harness `self-improving-agent` that the leaderboard ran. Exo's runtime does no compaction at all: the spec assigns compaction to each harness as policy, and none of the bundled harnesses implements it. <Src {...EXO} p="exoharness/docs/spec.md" l="47" /> Every round reads all events again and sends them in full together with the instructions, with no window table, token check or cache key along the way. <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="754-762" /> The only limit applies when a tool result is written: a result over 8,000 characters keeps only a 4,000-character preview in history. <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | No window table; token counts come only from API usage, summed by `/cost` and `/usage` | The LiteLLM price table is parsed for price fields only; Anthropic defaults to 4,096 output tokens when unset | <Src {...EXO} p="crates/cost/src/table.rs" l="8-20" /> |
+| Triggers | No automatic or manual compaction in the generic harness, the example harness or the Rust basic executor | The only loop bound is `maxToolRoundTrips`, counted in rounds, not tokens | <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="110-120" /> |
+| Compaction | No summary; oversized tool results become a preview at write time, with the full result in an artifact | Over 8,000 characters keeps the first 4,000; the Codex adapter hands Codex 256,000-character chunks to compact | <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="156-182" /> |
+| What survives compaction | Nothing is compacted; all `messages`, `tool_requested` and `tool_result` events are replayed every round | Old tool output is never cleared or deduplicated; the Responses path drops `reasoning` items | <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="664-677" /> |
+| Rule files and budgets | `AGENTS.md` and `CLAUDE.md` are not loaded; the prompt asks the model to read them; all memory is injected every round | Memory holds at most 200 entries of 600 characters; the example harness's fixed text is about 9.4 KB | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="21-22" /> |
+| Prompt caching | No `cache_control` and no `prompt_cache_key`; stateless replay with `store: false` | Cached-token counts are recorded but not acted on; no cache breakpoints | <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="661-691" /> |
+
+## Window and counting: no window table, only billed usage
+
+Exo does not know the context window of any model. The cost module downloads LiteLLM's `model_prices_and_context_window.json`; despite "context_window" in the file name, the parsed structure keeps only provider and price fields. <Src {...EXO} p="exoharness/typescript/model-runtime/cost.ts" l="98-101" /> The same structure on the Rust side is below, and the window fields are ignored during deserialization.
+
+```rust title="crates/cost/src/table.rs · ModelEntry · 8–20"
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ModelEntry {
+    #[serde(default)]
+    pub litellm_provider: Option<String>,
+    #[serde(default)]
+    pub input_cost_per_token: Option<f64>,
+    #[serde(default)]
+    pub output_cost_per_token: Option<f64>,
+    #[serde(default)]
+    pub cache_read_input_token_cost: Option<f64>,
+    #[serde(default)]
+    pub cache_creation_input_token_cost: Option<f64>,
+}
+```
+
+This code shows that Exo reads the table only to compute cost. The structure has one provider field and four unit prices, and no window field such as `max_input_tokens`. The runtime therefore holds no limit against which a request's length could be compared.
+
+All token counts come from the API's responses. The input, output, cached and reasoning token counts of each response are written as a usage record attached to the `messages` event. <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="1020-1034" /> The terminal UI sums these records in `/cost` and `/usage`. <Src {...EXO} p="crates/cli/src/tui.rs" l="969" /> The prompt path has neither a tokenizer nor a character-based estimate. <Infer lang="en" />With no estimate and no limit, usage records can only report after the fact; they cannot stop an oversized request before it is sent.
+
+The output reservation is likewise passed through untouched. The frontmatter of agent.md may set `max_output_tokens`, and the runtime hands it to the API as is. <Src {...EXO} p="crates/managed-agents/src/lib.rs" l="38-39" /> When it is unset, the Responses API receives `null` and the Anthropic path uses a default of 4,096. <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="416-419" /> The figure is not subtracted from any input budget. The only loop bound in a turn is `maxToolRoundTrips`, which limits tool round trips, not tokens. <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="110-120" />
+
+## Triggers: the runtime never compacts
+
+Exo explicitly assigns compaction to the harness. Here the exoharness is the substrate that stores conversation events durably and orders writes; the harness (executor) is the layer that decides which history to send each round and which model to call. The architecture docs state that which slice of history to send and "when to compact" belong to the harness. <Src {...EXO} p="website/docs-src/architecture/harnesses.md" l="65-67" /> The spec adds that compaction need not be a first-class exoharness concept. An executor may write a custom event that points at a derived view or a summary. <Src {...EXO} p="exoharness/docs/spec.md" l="47" />
+
+None of the bundled harnesses implements this policy, however. The search covered the generic Responses harness, the example harness and the Rust basic executor. The search terms included `compact`, `summar`, `context_window` and `overflow`, and the only hits were display logic, docs and the Codex adapter. The terminal UI has no `/compact` command either. `/verbosity compact` only changes how much tool output is displayed, not what is sent to the model. <Src {...EXO} p="crates/cli/src/tui.rs" l="968" />
+
+A context overflow gets no special handling either. The turn loop calls `complete` or `completeStream` without a try/catch. <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="164-179" /> A streamed response that reports `response.failed` throws directly. <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="286-295" /> <Infer lang="en" />An oversized request therefore fails the turn; since the next turn sends the same full log, the failure repeats until the user forks the conversation or switches to another harness.
+
+## Compaction: no summary, large results move to artifacts
+
+Exo's only limit that needs no model call applies to individual tool results. The TypeScript tool registry defines two constants: an inline limit of 8,000 characters and a preview length of 4,000 characters. <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" /> Every result passes through the function below before it is written to history.
+
+```ts title="exoharness/typescript/harness/tools.ts · compactToolResult · 156–182"
+async function compactToolResult(
+  context: TurnContext,
+  args: CompactToolResultArgs,
+): Promise<ToolResult> {
+  const fullResultArtifact = await writeToolResultArtifact(
+    context,
+    args,
+    "result.json",
+    `${JSON.stringify(args.result, null, 2)}\n`,
+    "application/json",
+  );
+  const serialized = stringifyToolResult(args.result);
+  const shellArtifacts = await writeShellOutputArtifacts(context, args);
+  const value =
+    serialized.length <= TOOL_RESULT_INLINE_LIMIT_CHARS ? args.result : null;
+  return {
+    ok: resultOk(args.result),
+    toolName: args.toolName,
+    toolCallId: args.toolCallId,
+    source: args.source,
+    resultArtifact: fullResultArtifact,
+    artifacts: [fullResultArtifact, ...shellArtifacts],
+    truncated: serialized.length > TOOL_RESULT_INLINE_LIMIT_CHARS,
+    preview: previewText(serialized),
+    value,
+  };
+}
+```
+
+This code first writes the full result as an artifact and only then decides how much history keeps. An artifact is a file Exo stores outside the conversation, at a path such as `tool-results/<tool>/<callId>/result.json`; shell results also get `stdout.txt` and `stderr.txt`. <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="184-222" /> When the serialized result is 8,000 characters or less, `value` keeps the original; above that, `value` is `null` and only `preview` remains. `previewText` takes the first 4,000 characters and appends `...[truncated]`. <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="248-252" />
+
+This structure has a side effect. A result of 4,000 characters or less appears in full as `preview`, again as `value`, and with artifact metadata attached. <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="169-180" /> <Infer lang="en" />Judging from the object shape, a small result takes about twice its length in context; provider serialization was not traced, so the actual factor is unverified. The Rust basic executor has no comparable limit: it offers only a `shell` tool, and no cap on its output length was found. <Src {...EXO} p="crates/executor/src/basic.rs" l="556-579" />
+
+The only code in the repository that requests compaction is the Codex adapter, and Codex does the compacting. When the adapter replays Exo history into a fresh Codex thread, it first splits the history by JSON length into chunks of at most 256,000 characters. A call and its output never land in different chunks. <Src {...EXO} p="exoharness/typescript/codex/replay.ts" l="54-87" /> The handling between chunks is as follows.
+
+```ts title="exoharness/typescript/codex/replay.ts · replayCodexHistory · 89–102"
+export async function replayCodexHistory(
+  server: CodexReplayServer,
+  threadId: string,
+  items: CodexReplayItem[],
+): Promise<void> {
+  const chunks = codexReplayChunks(items);
+  for (let index = 0; index < chunks.length; index += 1) {
+    await server.request("thread/inject_items", {
+      threadId,
+      items: toJsonValue(chunks[index]),
+    });
+    if (index + 1 < chunks.length) await compactThread(server, threadId);
+  }
+}
+```
+
+This code asks Codex to run `thread/compact/start` after each injected chunk and before the next one. The wait for compaction times out after 600,000 ms, that is, 10 minutes. <Src {...EXO} p="exoharness/typescript/codex/replay.ts" l="104-122" /> A failed compaction throws, and the replay stops. <Src {...EXO} p="exoharness/typescript/codex/replay.ts" l="124-143" /> The summary prompt belongs to Codex and is not in this repository; the docs also note that Codex's remote compaction usage is excluded from token and cost totals. <Src {...EXO} p="exoharness/docs/coding-agent-harnesses.md" l="48-50" />
+
+The RLM executor offers an alternative to summarizing. The RLM (recursive language model) executor is one of the built-in Rust executors. It flattens the whole history and stores it in a JavaScript REPL variable named `context`. <Src {...EXO} p="crates/executor/src/native/rlm.rs" l="54-80" /> The prompt carries only the latest request, the history's character count and a 400-character preview; REPL output and subquery results are each clamped to 12,000 characters. <Src {...EXO} p="crates/executor/src/native/rlm.rs" l="30-32" /> A `subquery` opens a fresh window holding only the agent instructions, one fixed system line and the query itself, with no tools. <Src {...EXO} p="crates/executor/src/native/rlm.rs" l="336-386" />
+
+## What survives compaction: nothing is compacted, the log is replayed
+
+With no compaction, what survives each round is the whole history. Every round the turn loop calls `materializePromptMessages`, which puts the instructions first and then all messages rebuilt from the event log. <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="754-762" /> The request holds five fields: model, messages, tools, output limit and metadata. <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="150-162" /> The function that rebuilds the messages is below.
+
+```ts title="exoharness/typescript/harness/index.ts · materializeConversationMessages · 664–677"
+export async function materializeConversationMessages(
+  conversation: Conversation,
+): Promise<Message[]> {
+  const result = await conversation.getEvents({
+    direction: "asc",
+    types: [
+      "messages",
+      "tool_requested",
+      "tool_result",
+      "agent_runtime.frontend_tool_response",
+    ],
+  });
+  return materializeEventsToMessages(result.events);
+}
+```
+
+This code reads four event types in ascending order, with no `limit`, cursor or time range in the query. Old tool output is therefore never cleared, and a file read twice appears twice in history. The underlying store loads every event file when no `limit` is given. <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2738-2822" /> Issue [#275](https://github.com/exoharness/exo/issues/275) reports a conversation of about 12,500 events and 69 MB that is re-sent in full on every launch; it was still open when checked on 2026-12-10.
+
+<FigExoContext lang="en" />
+
+The gold segment in the figure is the history replayed in full every round. Replay makes only two rewrites, both so that the API accepts the request. The first concerns the OpenAI Responses API: every request carries `store: false`, so server-side item ids from earlier rounds can no longer be referenced.
+
+```ts title="exoharness/typescript/model-runtime/responses.ts · linguaMessagesToResponsesInput · 996–1013"
+export function linguaMessagesToResponsesInput(
+  messages: Message[] | undefined,
+): ResponseInput {
+  const items = linguaToResponsesMessages<ResponseInput>(messages ?? []);
+  // Requests are sent with `store: false`, so server-side item ids from prior
+  // rounds (rs_/fc_/msg_) don't resolve — replaying them 404s on reasoning
+  // models. Replay statelessly: drop reasoning items (lingua doesn't preserve
+  // encrypted_content, so a bare id is all we'd have) and strip item ids.
+  return items.flatMap((item) => {
+    if (!isRecord(item)) return [item];
+    if (item.type === "reasoning") return [];
+    if (typeof item.id === "string") {
+      const { id: _id, ...rest } = item;
+      return [rest as typeof item];
+    }
+    return [item];
+  }) as ResponseInput;
+}
+```
+
+This code shows that only reasoning items are dropped on the Responses path. All other messages, tool calls and tool results stay, minus their `id` field. The second rewrite concerns interrupted turns: a tool call without a result gets a synthetic error result on replay. The error text says the tool did not finish before the previous turn ended. <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="692-703" />
+
+Images are not dropped from the prompt path either. Only when messages are turned into a plain-text transcript, as the RLM executor uses, does an image become `[image]`. <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="849-856" /> To shorten history, the user can only fork the conversation: `exo conversation fork --up-to <event>` copies the record up to that event into a new thread. <Src {...EXO} p="crates/cli/src/main.rs" l="1652-1666" /> Forking does not rewind the sandbox's files. <Src {...EXO} p="website/docs-src/architecture/data-model.md" l="58-67" />
+
+The model can also page through its own log. `list_conversation_events` returns 50 events by default and at most 200, listing lifecycle kinds by default. <Src {...EXO} p="crates/executor/src/native/conversation_events.rs" l="24-43" /> The tool serves self-inspection; what it reads enters history as a new tool result and replaces nothing.
+
+## Rule files and budgets: no rule loading, all memory injected
+
+In the generic harness, the system prompt is the body of the agent definition file. `exo run agent.md` parses the text after the YAML frontmatter into `instructions` and wraps it as one system message. <Src {...EXO} p="crates/managed-agents/src/lib.rs" l="70-95" /> When agent tool creation is on, one more developer message explains how to write tools. <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="88-100" /> Beyond that, the generic harness injects no working directory, OS, date or git state. Each round carries only the agent, conversation and turn ids, as metadata. <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="469-480" />
+
+The example harness rebuilds a longer set of instructions every round, in this order: <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="57-135" />
+
+1. the agent.md instructions;
+2. `prompts/me.md`, 3,826 bytes, read once at module load; <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="22-25" />
+3. a display-name line and a runtime block covering scheduled tasks, sandbox snapshots, memory, todos, skills and other topics;
+4. a line pointing at the self-map of its own source;
+5. an optional local prompt file, from `EXO_LOCAL_PROMPT_FILE` or `.exo/exo-profile.md`; <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="137-144" />
+6. memory, open todos and the index of installed skills.
+
+`me.md` and the inline blocks come to about 9.4 KB. <Infer lang="en" />At 4 bytes per token that is about 2,400 tokens, before agent.md, memory and tool definitions.
+
+No code loads rule files. A search of `*.ts` and `*.rs` files for `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` finds no reading logic. The example harness's identity prompt only asks the model to read and follow any `AGENTS.md` or `CLAUDE.md` in scope. More deeply nested files take precedence, and explicit user instructions win over both. <Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="20" /> Finding and reading rule files is therefore left entirely to the model and its shell, and what it reads enters history as an ordinary tool result.
+
+The memory limits are written in code. In the example harness every memory entry is injected as a developer message every round. <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="190-218" /> The comment above the constants explains that the caps keep always-injected memory from growing without bound.
+
+```ts title="examples/self-improving-agent/tools/memory-tools.ts · constants · 19–22"
+const MEMORY_ARTIFACT_PATH = "memory/exo-memory.json";
+// Soft caps so always-injecting memory cannot grow the prompt without bound.
+const MAX_ENTRIES = 200;
+const MAX_TEXT_CHARS = 600;
+```
+
+This code sets two caps: at most 200 entries, each at most 600 characters. `remember` rejects text over 600 characters and asks the model to "summarize it first"; above 200 entries it keeps only the newest 200. <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="113-131" /> Multiplied out, the memory text tops out at about 120,000 characters.
+
+Todos and skills are injected differently. The todo list is injected only while some item is `pending` or `in_progress`, and then in full. <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="161-176" /> Skills contribute only their name and description; the body loads when the model calls `use_skill`. <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="507-535" /> On the Anthropic path, all system and developer messages are joined with blank lines into the top-level `system` field. <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="502-524" />
+
+## Prompt caching: no cache key, and the prefix shifts on writes
+
+Exo requests prompt caching from no provider. The Anthropic request body has only five fields, `model`, `max_tokens`, `system`, `messages` and `tools`, and no `cache_control`. <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="488-500" /> The OpenAI Responses request body is built as follows.
+
+```ts title="exoharness/typescript/model-runtime/responses.ts · buildNonStreamingBody · 661–675"
+function buildNonStreamingBody(
+  request: NativeResponsesRequest,
+): ResponseCreateParamsNonStreaming {
+  return {
+    model: request.model as ResponseCreateParamsNonStreaming["model"],
+    input: request.input ?? linguaMessagesToResponsesInput(request.messages),
+    tools:
+      request.responseTools ??
+      toolDefinitionsToResponsesTools(request.tools ?? []),
+    max_output_tokens: request.maxOutputTokens ?? null,
+    metadata: request.metadata ?? null,
+    stream: false,
+    store: false,
+  };
+}
+```
+
+This code has no `prompt_cache_key` and no `previous_response_id`, and `store` is fixed at `false`. The streaming version has the same fields, except that `stream` is `true`. <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="677-691" /> Every round is therefore a stateless full replay. The cached-token count from each response goes into the usage record, but no code adjusts requests based on it. <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="1028" /> Issue [#24](https://github.com/exoharness/exo/issues/24) reports that, because no `prompt_cache_key` is sent, the Responses API misses the cache on every request. It was still open when checked on 2026-12-10.
+
+The example harness's prefix is not stable either. Memory, todos and the skill index are appended to the end of the instruction block, ahead of history. <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="122-133" /> The tool registry is rebuilt every round and includes agent-created tools. <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="122-149" /> <Infer lang="en" />Every `todowrite` or `remember` therefore rewrites the prefix ahead of history, and installing a tool changes the tool list; even where a provider caches prefixes automatically, the cached range breaks at the change.
+
+History itself is append-only, which favors caching. The Rust basic executor keeps an incremental history cache per conversation, keyed by event cursor, and reads only new events each round. <Src {...EXO} p="crates/executor/src/basic.rs" l="80-133" /> This cache saves only local reads and does not change what is sent to the provider. The TypeScript harness has no such cache and rereads all events every round. <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="664-677" />
+
+## Design assessment
+
+### What works well
+
+- **The raw record is never lost.** A conversation is an append-only event log, and the spec notes that the raw conversation stays queryable, so a different compaction strategy can be tried later. <Src {...EXO} p="exoharness/docs/spec.md" l="75" /> A tool result replaced by a preview still has its full content in an artifact. <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="184-222" />
+- **Large results are limited at write time.** The 8,000-character inline limit applies before a result enters history, so every later round replays the shortened version. <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="156-182" />
+- **Always-injected memory is capped.** The caps of 200 entries and 600 characters sit next to their rationale, and overlong text must be summarized by the model first. <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="113-131" />
+- **Stateless replay is handled completely.** Reasoning items and item ids are dropped, which avoids dead ids under `store: false`; interrupted calls get an error result, so calls and results always pair up. <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="996-1013" /> <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="692-703" />
+
+### Costs and risks
+
+- **Long sessions will outgrow the window.** The runtime neither knows the window size nor compacts, so requests grow linearly with the conversation; #275 records a 69 MB conversation re-sent in full. <Src {...EXO} p="exoharness/typescript/model-runtime/shared.ts" l="328-339" />
+- **An overflow does not recover on its own.** The overflow error is thrown, and the next round sends the same full log. <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="164-179" /> <Infer lang="en" />The user can only fork the conversation by hand or switch harnesses.
+- **Prompt caching goes unused.** No cache key is sent and no breakpoints are set, so every round's input is billed at full price ([#24](https://github.com/exoharness/exo/issues/24)). <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="661-675" />
+- **The prefix changes with state writes.** Memory, todos and the skill index sit ahead of history, so any write changes the prefix. <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="122-133" />
+- **Small results take double space.** A result of 4,000 characters or less appears in both `preview` and `value`. <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="169-180" />
+- **Rule files can be missed.** <Infer lang="en" />Discovery depends on whether the model runs a read command, so the code does not guarantee that `AGENTS.md` reaches the context. <Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="20" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation | Code |
+|---|---|---|
+| Adapter state and compaction | Example harness docs: adapter identity, routing, message state and health "live outside conversation context and survive compaction" <Src {...EXO} p="examples/self-improving-agent/docs/tools-and-adapters.md" l="19-21" /> | The example harness replays all events every round; no compaction logic was found <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="664-677" /> |
+| Whether the model gets a slice | Spec: an executor "sends only a compacted slice, summary, or derived view", and usually keeps an incremental history cache <Src {...EXO} p="exoharness/docs/spec.md" l="75" /> | The TypeScript harness reads all events every round, sends them whole, and keeps no incremental cache <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="754-762" /> |
+
+The spec sentence describes a design space rather than the bundled executors. The Rust basic executor does keep an incremental history cache, but it also sends the full history. <Src {...EXO} p="crates/executor/src/basic.rs" l="80-133" />
+
+## Open questions
+
+1. **Each model's context window.** The runtime has no window table, and the window fields of the LiteLLM table are not parsed; searching `*.ts`, `*.rs` and `*.md` for `context_window`, `contextWindow` and `tokeniz` found no relevant implementation.
+2. **Handling of context-overflow errors.** Searching for `overflow` and `estimat` found no dedicated handling; the error paths of the turn loop and `responses.ts` only throw.
+3. **Whether the model can read tool-result artifacts.** Full results are written to `tool-results/` artifacts. Whether the artifact store is mounted into the sandbox, and whether the model can open those files from the shell, was not traced in `harness/tools.ts` or the example harness.
+4. **What the Codex adapter's summary contains.** The summary comes from Codex's `thread/compact/start`, whose prompt is not in this repository; `exoharness/typescript/codex/` holds only the chunking and waiting logic.
+5. **The real token count of the example harness's instructions.** The 9.4 KB figure is estimated from file sizes; the rendered prompt was not measured.

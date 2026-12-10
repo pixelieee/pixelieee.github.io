@@ -1,0 +1,319 @@
+---
+title: "Exo：上下文计数、压缩与缓存"
+titleEn: "Exo: Context Counting, Compaction and Caching"
+dek: "Exo 的运行时不压缩上下文，每轮重放完整事件日志；唯一的限量措施是把超过 8,000 字符的工具结果换成预览。"
+summary: "依据 exoharness/exo 固定提交 42add20 的源码，说明 Exo 怎样计数 token、是否压缩历史，以及规则文件、记忆和提示缓存怎样进入请求。"
+summaryEn: "From the exoharness/exo source at commit 42add20: how Exo counts tokens, whether it compacts history, and how rule files, memory and prompt caching enter each request."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "exoharness/exo @ 42add20"
+tags:
+  - 上下文
+  - 事件日志
+  - 工具结果
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigExoContext from '../../components/FigExoContext.astro';
+
+export const EXO = { repo: 'exoharness/exo', rev: '42add20fd1ce3c4ea0155a78d8dc684b6bcea26e' };
+
+研究对象是 Exo 在固定提交 `42add20` 上的源码。范围包括通用 TypeScript harness 库和 Rust 内置执行器。此外还包括排行榜所用的示例 harness `self-improving-agent`。Exo 的运行时不做任何压缩：规范把压缩定为 harness 自己的策略，而仓库自带的 harness 都没有实现。<Src {...EXO} p="exoharness/docs/spec.md" l="47" /> 每一轮请求都重新读取全部事件，连同指令整段发出，其间没有窗口表、token 检查或缓存键。<Src {...EXO} p="exoharness/typescript/harness/index.ts" l="754-762" /> 唯一的限量发生在工具结果写入时：超过 8,000 字符的结果在历史中只留 4,000 字符预览。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 没有窗口表；token 数只取 API 返回的用量，供 `/cost` 与 `/usage` 汇总 | LiteLLM 价格表只解析价格字段；Anthropic 未设输出上限时默认 4,096 | <Src {...EXO} p="crates/cost/src/table.rs" l="8-20" /> |
+| 触发条件 | 通用 harness、示例 harness 与 Rust 基础执行器都没有自动或手动压缩 | 唯一的循环上限是 `maxToolRoundTrips`，按轮数而非 token 计 | <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="110-120" /> |
+| 压缩方式 | 不做摘要；工具结果写入时把超长部分换成预览，完整内容写入工件 | 超过 8,000 字符只留开头 4,000 字符；Codex 适配器按 256,000 字符分块交给 Codex 压缩 | <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="156-182" /> |
+| 压缩后保留的内容 | 没有压缩，每轮重放全部 `messages`、`tool_requested` 与 `tool_result` 事件 | 旧工具输出不清除、不去重；Responses 路径丢弃 `reasoning` 项 | <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="664-677" /> |
+| 规则文件与预算 | 不加载 `AGENTS.md` 或 `CLAUDE.md`，只在提示词中要求模型自行读取；记忆每轮全部注入 | 记忆至多 200 条、每条 600 字符；示例 harness 的固定说明约 9.4 KB | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="21-22" /> |
+| 提示缓存 | 不设 `cache_control` 与 `prompt_cache_key`，以 `store: false` 无状态重放 | 缓存命中数只记录、不参与决策；未见缓存断点 | <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="661-691" /> |
+
+## 窗口与计数：没有窗口表，只记账单用量
+
+Exo 不知道任何模型的上下文窗口有多大。成本模块从 LiteLLM 下载 `model_prices_and_context_window.json`。文件名中虽有「context_window」，解析结构却只取服务商和价格字段。<Src {...EXO} p="exoharness/typescript/model-runtime/cost.ts" l="98-101" /> 下面是 Rust 一侧的同一结构，窗口相关字段在反序列化时被忽略。
+
+```rust title="crates/cost/src/table.rs · ModelEntry · 8–20"
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ModelEntry {
+    #[serde(default)]
+    pub litellm_provider: Option<String>,
+    #[serde(default)]
+    pub input_cost_per_token: Option<f64>,
+    #[serde(default)]
+    pub output_cost_per_token: Option<f64>,
+    #[serde(default)]
+    pub cache_read_input_token_cost: Option<f64>,
+    #[serde(default)]
+    pub cache_creation_input_token_cost: Option<f64>,
+}
+```
+
+这段代码说明 Exo 读取这张表只为算钱。结构中只有一个服务商字段和四个单价字段，没有 `max_input_tokens` 一类的窗口字段。因此运行时手里没有任何可以与请求长度比较的上限。
+
+token 数全部来自 API 的返回值。每次响应的输入、输出、缓存命中与推理 token 数被写成一条用量记录，附在 `messages` 事件上。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="1020-1034" /> 这些记录供终端界面的 `/cost` 与 `/usage` 汇总用量和费用。<Src {...EXO} p="crates/cli/src/tui.rs" l="969" /> 提示词路径上既没有分词器，也没有按字符数折算的估计。<Infer />由于没有估计值，也没有上限，用量记录只能事后汇报，不能在发送前拦下过长的请求。
+
+输出预留同样只做透传。agent.md 的 frontmatter 可以设置 `max_output_tokens`，运行时原样传给 API。<Src {...EXO} p="crates/managed-agents/src/lib.rs" l="38-39" /> 未设置时，Responses API 收到 `null`，Anthropic 路径则使用默认值 4,096。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="416-419" /> 这个数不从任何输入预算中扣除。一轮对话唯一的循环上限是 `maxToolRoundTrips`，它限制的是工具往返的轮数，而不是 token。<Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="110-120" />
+
+## 触发条件：运行时从不触发压缩
+
+Exo 把压缩明确划给 harness。这里的 exoharness 是持久保存对话事件、保证写入顺序的底层。harness（执行器 / executor）则是决定每轮发送哪段历史、调用哪个模型的一层。架构文档写明，发送哪段历史以及「when to compact」都属于 harness。<Src {...EXO} p="website/docs-src/architecture/harnesses.md" l="65-67" /> 规范也写明，压缩不必成为 exoharness 的一等概念（first-class concept）。执行器可以写一个自定义事件，指向派生视图或摘要。<Src {...EXO} p="exoharness/docs/spec.md" l="47" />
+
+然而仓库自带的 harness 都没有实现这一策略。检索范围是通用 Responses harness、示例 harness 和 Rust 基础执行器。检索词包括 `compact`、`summar`、`context_window` 与 `overflow`。命中的只有显示逻辑、文档和 Codex 适配器。终端界面也没有 `/compact` 命令。`/verbosity compact` 只改变工具输出的显示详略，不改变发给模型的内容。<Src {...EXO} p="crates/cli/src/tui.rs" l="968" />
+
+上下文溢出时也没有专门处理。轮次循环调用 `complete` 或 `completeStream` 时没有包在 try/catch 中。<Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="164-179" /> 流式响应收到 `response.failed` 时直接抛出错误。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="286-295" /> <Infer />因此超长请求会使本轮失败；由于下一轮仍然发送完整日志，失败会重复出现，直到用户分叉对话或换用别的 harness。
+
+## 压缩方式：不做摘要，大结果改存工件
+
+Exo 唯一不调用模型的限量措施作用于单个工具结果。TypeScript 工具注册表定义了两个常量：内联上限 8,000 字符，预览长度 4,000 字符。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" /> 每个结果在写入历史前都经过下面的函数。
+
+```ts title="exoharness/typescript/harness/tools.ts · compactToolResult · 156–182"
+async function compactToolResult(
+  context: TurnContext,
+  args: CompactToolResultArgs,
+): Promise<ToolResult> {
+  const fullResultArtifact = await writeToolResultArtifact(
+    context,
+    args,
+    "result.json",
+    `${JSON.stringify(args.result, null, 2)}\n`,
+    "application/json",
+  );
+  const serialized = stringifyToolResult(args.result);
+  const shellArtifacts = await writeShellOutputArtifacts(context, args);
+  const value =
+    serialized.length <= TOOL_RESULT_INLINE_LIMIT_CHARS ? args.result : null;
+  return {
+    ok: resultOk(args.result),
+    toolName: args.toolName,
+    toolCallId: args.toolCallId,
+    source: args.source,
+    resultArtifact: fullResultArtifact,
+    artifacts: [fullResultArtifact, ...shellArtifacts],
+    truncated: serialized.length > TOOL_RESULT_INLINE_LIMIT_CHARS,
+    preview: previewText(serialized),
+    value,
+  };
+}
+```
+
+这段代码先把完整结果写成工件，再决定历史中保留多少。工件（artifact）是 Exo 在对话之外保存的文件，路径形如 `tool-results/<工具名>/<callId>/result.json`。shell 结果另存 `stdout.txt` 与 `stderr.txt`。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="184-222" /> 序列化后不超过 8,000 字符时，`value` 保留原结果；超过时 `value` 为 `null`，只剩 `preview`。`previewText` 截取开头 4,000 字符，并在末尾加上 `...[truncated]`。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="248-252" />
+
+这一结构有一个副作用。不超过 4,000 字符的结果既作为 `preview` 全文出现，又作为 `value` 出现，还附带工件元数据。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="169-180" /> <Infer />按对象结构推断，小结果在上下文中约占两倍篇幅；本研究没有追踪服务商序列化环节，实际倍数未经验证。Rust 基础执行器则没有同类上限：它只提供 `shell` 工具，未见对标准输出长度的限制。<Src {...EXO} p="crates/executor/src/basic.rs" l="556-579" />
+
+仓库中真正调用压缩的只有 Codex 适配器，而压缩由 Codex 自己完成。适配器把 Exo 历史重放进新的 Codex 线程时，先按 JSON 长度分块，每块至多 256,000 字符。分块时，一次调用与它的输出不会被分到两块。<Src {...EXO} p="exoharness/typescript/codex/replay.ts" l="54-87" /> 分块之间的处理如下。
+
+```ts title="exoharness/typescript/codex/replay.ts · replayCodexHistory · 89–102"
+export async function replayCodexHistory(
+  server: CodexReplayServer,
+  threadId: string,
+  items: CodexReplayItem[],
+): Promise<void> {
+  const chunks = codexReplayChunks(items);
+  for (let index = 0; index < chunks.length; index += 1) {
+    await server.request("thread/inject_items", {
+      threadId,
+      items: toJsonValue(chunks[index]),
+    });
+    if (index + 1 < chunks.length) await compactThread(server, threadId);
+  }
+}
+```
+
+这段代码在每注入一块之后、注入下一块之前，请求 Codex 执行 `thread/compact/start`。等待压缩完成的超时是 600,000 ms，即 10 分钟。<Src {...EXO} p="exoharness/typescript/codex/replay.ts" l="104-122" /> 压缩失败时抛出错误，重放随之中止。<Src {...EXO} p="exoharness/typescript/codex/replay.ts" l="124-143" /> 摘要提示词属于 Codex，不在本仓库中；文档还说明，Codex 远程压缩的用量不计入 token 与费用总数。<Src {...EXO} p="exoharness/docs/coding-agent-harnesses.md" l="48-50" />
+
+RLM 执行器提供了摘要之外的另一种做法。RLM 执行器（recursive language model）是 Rust 内置的一种执行器。它把整段历史压平，存入 JavaScript REPL 中的变量 `context`。<Src {...EXO} p="crates/executor/src/native/rlm.rs" l="54-80" /> 提示词中只放最新请求、历史的字符数和 400 字符预览，REPL 输出与子查询结果各截到 12,000 字符。<Src {...EXO} p="crates/executor/src/native/rlm.rs" l="30-32" /> 子查询（`subquery`）开启一个全新的窗口，只含 agent 指令、一行固定系统提示与查询本身，不带工具。<Src {...EXO} p="crates/executor/src/native/rlm.rs" l="336-386" />
+
+## 压缩后保留的内容：没有压缩，日志每轮重放
+
+由于没有压缩，每一轮保留的就是全部历史。轮次循环每一轮都调用 `materializePromptMessages`，把指令放在前面，再接上从事件日志重建的全部消息。<Src {...EXO} p="exoharness/typescript/harness/index.ts" l="754-762" /> 请求结构只有模型、消息、工具、输出上限和元数据五项。<Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="150-162" /> 重建消息的函数如下。
+
+```ts title="exoharness/typescript/harness/index.ts · materializeConversationMessages · 664–677"
+export async function materializeConversationMessages(
+  conversation: Conversation,
+): Promise<Message[]> {
+  const result = await conversation.getEvents({
+    direction: "asc",
+    types: [
+      "messages",
+      "tool_requested",
+      "tool_result",
+      "agent_runtime.frontend_tool_response",
+    ],
+  });
+  return materializeEventsToMessages(result.events);
+}
+```
+
+这段代码按时间正序读取四类事件，查询中没有 `limit`、游标或时间范围。因此旧的工具输出从不清除，同一文件读两次也会在历史中出现两次。底层存储在未给出 `limit` 时加载全部事件文件。<Src {...EXO} p="crates/exoharness/src/basic.rs" l="2738-2822" /> issue [#275](https://github.com/exoharness/exo/issues/275) 报告了一个约 12,500 个事件、69 MB 的对话，每次启动都被整段重发。该 issue 在 2026-12-10 查询时仍为打开状态。
+
+<FigExoContext />
+
+图中金色段是每轮全量重放的历史。重放时只有两处改写，都是为了让请求能被 API 接受。第一处针对 OpenAI Responses API。由于请求一律带 `store: false`，上一轮的服务端条目编号不能再引用。
+
+<CodeTr>
+
+```ts title="exoharness/typescript/model-runtime/responses.ts · linguaMessagesToResponsesInput · 996–1013"
+export function linguaMessagesToResponsesInput(
+  messages: Message[] | undefined,
+): ResponseInput {
+  const items = linguaToResponsesMessages<ResponseInput>(messages ?? []);
+  // Requests are sent with `store: false`, so server-side item ids from prior
+  // rounds (rs_/fc_/msg_) don't resolve — replaying them 404s on reasoning
+  // models. Replay statelessly: drop reasoning items (lingua doesn't preserve
+  // encrypted_content, so a bare id is all we'd have) and strip item ids.
+  return items.flatMap((item) => {
+    if (!isRecord(item)) return [item];
+    if (item.type === "reasoning") return [];
+    if (typeof item.id === "string") {
+      const { id: _id, ...rest } = item;
+      return [rest as typeof item];
+    }
+    return [item];
+  }) as ResponseInput;
+}
+```
+
+<div slot="tr">
+
+```ts title="exoharness/typescript/model-runtime/responses.ts · linguaMessagesToResponsesInput · 996–1013"
+export function linguaMessagesToResponsesInput(
+  messages: Message[] | undefined,
+): ResponseInput {
+  const items = linguaToResponsesMessages<ResponseInput>(messages ?? []);
+  // 请求带 `store: false` 发送，前几轮的服务端条目编号
+  // （rs_/fc_/msg_）无法解析，在推理模型上重放会返回 404。
+  // 因此无状态重放：丢弃 reasoning 条目（lingua 不保留
+  // encrypted_content，只剩一个空编号），并去掉条目编号。
+  return items.flatMap((item) => {
+    if (!isRecord(item)) return [item];
+    if (item.type === "reasoning") return [];
+    if (typeof item.id === "string") {
+      const { id: _id, ...rest } = item;
+      return [rest as typeof item];
+    }
+    return [item];
+  }) as ResponseInput;
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码说明，Responses 路径上被丢掉的只有推理条目。其余消息、工具调用与工具结果全部保留，只是去掉了 `id` 字段。第二处改写针对被中断的轮次：一次工具调用若没有对应结果，重放时补上一条错误结果。错误文本说明该工具在上一轮结束前没有执行完毕。<Src {...EXO} p="exoharness/typescript/harness/index.ts" l="692-703" />
+
+图片在提示词路径上也不会被丢弃。只有在转成纯文本对话记录时，图片才写成 `[image]`，这一形式供 RLM 执行器使用。<Src {...EXO} p="exoharness/typescript/harness/index.ts" l="849-856" /> 想要缩短历史，用户只能分叉对话。命令 `exo conversation fork --up-to <事件编号>` 把截至该事件的记录复制到新线程。<Src {...EXO} p="crates/cli/src/main.rs" l="1652-1666" /> 分叉不回退沙箱的文件状态。<Src {...EXO} p="website/docs-src/architecture/data-model.md" l="58-67" />
+
+模型自己也可以翻阅日志。`list_conversation_events` 默认返回 50 条、至多 200 条，默认只列生命周期类事件。<Src {...EXO} p="crates/executor/src/native/conversation_events.rs" l="24-43" /> 这个工具用于自我检查，读到的内容作为新的工具结果进入历史，并不替换旧历史。
+
+## 规则文件与预算：不加载规则，记忆全量注入
+
+通用 harness 的系统提示词就是 agent 定义文件的正文。`exo run agent.md` 把 YAML frontmatter 之后的文本解析为 `instructions`。这段文本随后被包成一条系统消息。<Src {...EXO} p="crates/managed-agents/src/lib.rs" l="70-95" /> 打开 agent 自建工具功能时，再追加一条说明怎样编写工具的 developer 消息。<Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="88-100" /> 除此之外，通用 harness 不注入工作目录、操作系统、日期或 git 状态。每轮只附带 agent、对话与轮次的编号，作为元数据。<Src {...EXO} p="exoharness/typescript/harness/index.ts" l="469-480" />
+
+示例 harness 每轮重建一组更长的指令，顺序如下：<Src {...EXO} p="examples/self-improving-agent/harness.ts" l="57-135" />
+
+1. agent.md 的指令；
+2. `prompts/me.md`，3,826 字节，在模块加载时读入一次；<Src {...EXO} p="examples/self-improving-agent/harness.ts" l="22-25" />
+3. 显示名称一行，以及一段运行时说明，涉及定时任务、沙箱快照、记忆、待办与 Skill 等主题；
+4. 指向自身源码地图的一行；
+5. 可选的本地提示词文件，取 `EXO_LOCAL_PROMPT_FILE` 或 `.exo/exo-profile.md`；<Src {...EXO} p="examples/self-improving-agent/harness.ts" l="137-144" />
+6. 记忆、未完成的待办与已安装 Skill 的索引。
+
+`me.md` 与内联说明合计约 9.4 KB。<Infer />按每 4 字节折 1 token 估算，约为 2,400 token，尚未计入 agent.md、记忆与工具定义。
+
+规则文件不由代码加载。在 `*.ts` 与 `*.rs` 文件中检索 `AGENTS.md`、`CLAUDE.md` 与 `GEMINI.md`，没有任何读取逻辑。示例 harness 的身份提示词只要求模型阅读并遵守作用范围内的 `AGENTS.md` 或 `CLAUDE.md`。其中嵌套更深的文件优先，用户的明确指示又高于两者。<Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="20" /> 因此发现与读取规则文件完全交给模型和它的 shell，读到的内容作为普通工具结果进入历史。
+
+记忆的上限写在代码里。示例 harness 的每条记忆都作为 developer 消息在每轮注入。<Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="190-218" /> 常量上方的注释说明，设上限是为了让始终注入的记忆不会无限增长。
+
+<CodeTr>
+
+```ts title="examples/self-improving-agent/tools/memory-tools.ts · 常量 · 19–22"
+const MEMORY_ARTIFACT_PATH = "memory/exo-memory.json";
+// Soft caps so always-injecting memory cannot grow the prompt without bound.
+const MAX_ENTRIES = 200;
+const MAX_TEXT_CHARS = 600;
+```
+
+<div slot="tr">
+
+```ts title="examples/self-improving-agent/tools/memory-tools.ts · 常量 · 19–22"
+const MEMORY_ARTIFACT_PATH = "memory/exo-memory.json";
+// 软上限：记忆每轮都注入，因此不能让提示词无限增长。
+const MAX_ENTRIES = 200;
+const MAX_TEXT_CHARS = 600;
+```
+
+</div>
+</CodeTr>
+
+这段代码给出两个上限：至多 200 条，每条至多 600 字符。`remember` 收到超过 600 字符的文本时拒绝写入，并要求模型「summarize it first」。条目超过 200 条时，只保留最新的 200 条。<Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="113-131" /> 两者相乘，记忆正文最多约 120,000 字符。
+
+待办与 Skill 的注入方式不同。待办列表只在存在 `pending` 或 `in_progress` 项时注入，注入时给出完整列表。<Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="161-176" /> Skill 只注入名称与描述，正文要由模型调用 `use_skill` 载入。<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="507-535" /> 在 Anthropic 路径上，所有 system 与 developer 消息以空行连接。连接后的文本合并为顶层的 `system` 字段。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="502-524" />
+
+## 提示缓存：不设缓存键，前缀随写入变化
+
+Exo 不向任何服务商申请提示缓存。Anthropic 请求体只有五个字段：`model`、`max_tokens`、`system`、`messages` 与 `tools`。其中没有 `cache_control`。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="488-500" /> OpenAI Responses 请求体的构造如下。
+
+```ts title="exoharness/typescript/model-runtime/responses.ts · buildNonStreamingBody · 661–675"
+function buildNonStreamingBody(
+  request: NativeResponsesRequest,
+): ResponseCreateParamsNonStreaming {
+  return {
+    model: request.model as ResponseCreateParamsNonStreaming["model"],
+    input: request.input ?? linguaMessagesToResponsesInput(request.messages),
+    tools:
+      request.responseTools ??
+      toolDefinitionsToResponsesTools(request.tools ?? []),
+    max_output_tokens: request.maxOutputTokens ?? null,
+    metadata: request.metadata ?? null,
+    stream: false,
+    store: false,
+  };
+}
+```
+
+这段代码中没有 `prompt_cache_key`，也没有 `previous_response_id`。`store` 则固定为 `false`。流式版本的字段相同，只是 `stream` 为 `true`。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="677-691" /> 因此每一轮都是一次无状态的完整重放。响应中的缓存命中 token 数会写进用量记录，但没有代码据此调整请求。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="1028" /> issue [#24](https://github.com/exoharness/exo/issues/24) 报告，由于未发送 `prompt_cache_key`，Responses API 每次都未命中缓存。该 issue 在 2026-12-10 查询时仍为打开状态。
+
+示例 harness 的前缀也不稳定。记忆、待办与 Skill 索引追加在指令块末尾，位于历史之前。<Src {...EXO} p="examples/self-improving-agent/harness.ts" l="122-133" /> 工具注册表每轮重建，并包含 agent 自建的工具。<Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="122-149" /> <Infer />因此每次 `todowrite` 或 `remember` 都会改写历史之前的前缀，安装一个工具也会改变工具列表。即使服务商自动做前缀缓存，命中范围也会从改动处断开。
+
+历史本身只追加，这一点对缓存有利。Rust 基础执行器为每个对话维护一份增量历史缓存，以事件游标为键，每轮只读取新事件。<Src {...EXO} p="crates/executor/src/basic.rs" l="80-133" /> 这份缓存只减少本地读取，不影响发给服务商的内容。TypeScript harness 没有这类缓存，每轮重新读取全部事件。<Src {...EXO} p="exoharness/typescript/harness/index.ts" l="664-677" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **原始记录不丢失。** 对话是只追加的事件日志，规范说明原始对话始终可以查询，日后可以换用别的压缩策略。<Src {...EXO} p="exoharness/docs/spec.md" l="75" /> 被预览替代的工具结果，完整内容也保存在工件中。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="184-222" />
+- **大结果在写入时限量。** 8,000 字符的内联上限在结果进入历史之前生效，此后每一轮重放的都是已经截短的版本。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="156-182" />
+- **始终注入的记忆有上限。** 200 条、每条 600 字符的上限与其理由写在同一处，超长文本要求模型先行概括。<Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="113-131" />
+- **无状态重放处理完整。** 丢弃推理条目、去掉条目编号，避免 `store: false` 下引用失效的编号。中断的调用补上错误结果，消息序列始终成对。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="996-1013" /> <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="692-703" />
+
+### 代价与风险
+
+- **长会话必然超出窗口。** 运行时既不知道窗口大小，也不压缩，请求随对话线性增长；#275 记录了 69 MB 的对话被整段重发。<Src {...EXO} p="exoharness/typescript/model-runtime/shared.ts" l="328-339" />
+- **溢出后无法自行恢复。** 溢出错误直接抛出，下一轮发送同样的完整日志。<Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="164-179" /> <Infer />用户只能手动分叉对话或更换 harness。
+- **没有利用提示缓存。** 不发送缓存键、不设缓存断点，每轮输入按全价计费（[#24](https://github.com/exoharness/exo/issues/24)）。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="661-675" />
+- **前缀随状态写入变化。** 记忆、待办与 Skill 索引位于历史之前，任何一次写入都改变前缀。<Src {...EXO} p="examples/self-improving-agent/harness.ts" l="122-133" />
+- **小结果重复占用篇幅。** 不超过 4,000 字符的结果同时出现在 `preview` 与 `value` 中。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="169-180" />
+- **规则文件可能被忽略。** <Infer />规则文件的发现取决于模型是否执行读取命令，代码不保证 `AGENTS.md` 进入上下文。<Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="20" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档原文 | 代码实际 |
+|---|---|---|
+| 适配器状态与压缩 | 示例 harness 文档：适配器状态「live outside conversation context and survive compaction」<Src {...EXO} p="examples/self-improving-agent/docs/tools-and-adapters.md" l="19-21" /> | 示例 harness 每轮重放全部事件，未见任何压缩逻辑 <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="664-677" /> |
+| 发给模型的是否为切片 | 规范：执行器「sends only a compacted slice, summary, or derived view」，且通常维护增量历史缓存 <Src {...EXO} p="exoharness/docs/spec.md" l="75" /> | TypeScript harness 每轮读取全部事件并整段发送，也没有增量缓存 <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="754-762" /> |
+
+规范的这句话描述的是设计空间，而不是对现有执行器的说明。Rust 基础执行器确有增量历史缓存，但它同样发送完整历史。<Src {...EXO} p="crates/executor/src/basic.rs" l="80-133" />
+
+## 未解决的问题
+
+1. **各模型的上下文窗口。** 运行时没有窗口表，LiteLLM 表中的窗口字段未被解析。检索范围是 `*.ts`、`*.rs` 与 `*.md` 文件。检索词 `context_window`、`contextWindow` 与 `tokeniz` 均未找到相关实现。
+2. **上下文溢出错误的处理。** 检索 `overflow` 与 `estimat` 未见专门处理。轮次循环与 `responses.ts` 的错误路径只是抛出异常。
+3. **模型能否读取工具结果工件。** 完整结果写入 `tool-results/` 工件。工件存储是否挂载进沙箱，模型能否用 shell 打开这些文件，都没有追踪到。检查过的位置是 `harness/tools.ts` 与示例 harness。
+4. **Codex 适配器的摘要内容。** 摘要由 Codex 的 `thread/compact/start` 生成，提示词不在本仓库中。`exoharness/typescript/codex/` 下只有分块与等待逻辑。
+5. **示例 harness 指令的实际 token 数。** 9.4 KB 由文件字节数估算，渲染后的提示词未经实测。
