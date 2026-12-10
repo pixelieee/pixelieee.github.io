@@ -1,0 +1,220 @@
+---
+title: "Kimi Code: Editing, Command Timeouts and Output Truncation"
+dek: "Kimi Code's Bash timeout is in seconds and a timed-out command moves to the background by default; a tool result over 50,000 characters is saved to a file and the model gets only a head-and-tail preview."
+summary: "From the MoonshotAI/kimi-code source at commit b6e86fb: which tools Kimi Code gives the model, how it edits files by exact matching, how it runs commands, and where their output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "MoonshotAI/kimi-code @ b6e86fb"
+tags:
+  - Tools
+  - File editing
+  - Command execution
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigKimiCodeTools from '../../components/FigKimiCodeTools.astro';
+
+export const K = { repo: 'MoonshotAI/kimi-code', rev: 'b6e86fb582632926146e85138f12e37cb3cfacba' };
+
+The subject is the Kimi Code CLI source at pinned commit `b6e86fb`, and the scope is the built-in tools in `packages/agent-core-v2` that the model can call. Tool names and parameters follow Claude Code, and the default agent's list holds 27 named tools, including `Read`, `Write`, `Edit`, `Bash`, `Grep` and `Glob`. <Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="12-42" /> The `Bash` `timeout` is in seconds, 60 by default for foreground commands and at most 300, while the user docs say milliseconds. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="6-9" /> A foreground command that reaches its timeout moves to the background by default instead of being killed. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="291-318" /> When a tool result exceeds 50,000 characters, the full text is saved to a file, and the model gets the file path with a preview of the first 4,096 and last 1,024 characters. <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="24-27" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | Tool names listed per agent profile; `WebSearch`, `NotifyUser`, `WaitFor` and others are registered under conditions | 27 named tools for the default agent, plus `mcp__*` | <Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="12-42" /> |
+| Reading files | `Read` pages by a character budget and returns long lines in fragments | 100,000 characters both default and maximum, plus a limit of about 25,000 tokens | <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="8-11" /> |
+| Editing files | `Edit` matches exactly and requires a unique `old_string`; `Write` overwrites or appends | Line endings are converted only for pure CRLF files | <Src {...K} p="packages/agent-core-v2/src/app/edit/editService.ts" l="26-40" /> |
+| Running commands | A fresh `bash -c` per call, with pipes and stdin closed; timeouts move to the background by default | Foreground 60 s default, 300 s max; background 600 s default, 86,400 s max | <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="6-9" /> |
+| Output truncation | Over the threshold the result goes to a file; if it still does not fit after a per-line cut, only a head and tail preview remains | 50,000 characters; 2,000 per line; preview of 4,096 head and 1,024 tail characters | <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="24-27" /> |
+| Search | Dedicated `Grep` and `Glob` call ripgrep and always exclude secret files | `Grep` 250 entries, `Glob` 100 by default; ripgrep 15.0.0 is downloaded when missing | <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="34-53" /> |
+| Other tools | Background tasks, cron, goals, subagents, web and MCP tools | Cron and goal tools may be called only by the main agent | <Src {...K} p="packages/agent-core-v2/src/agent/tools/mainAgentOnly.ts" l="5-15" /> |
+
+## Tool list: assigned per profile, some registered under conditions
+
+Kimi Code has no YAML agent file; agent profiles are registered in TypeScript. The default profile is named `agent`, described as "Default agent", and takes its tools from the constant `AGENT_TOOLS`. <Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="86-93" /> That list names 27 tools, then spreads in the Tower feature's tool names, and ends with the wildcard `mcp__*`, which admits every MCP tool. <Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="12-42" /> Grouped by purpose:
+
+| Purpose | Tools |
+|---|---|
+| Read, write, edit | `Read`, `Write`, `Edit`, `ReadMediaFile` |
+| Commands and background tasks | `Bash`, `TaskList`, `TaskOutput`, `TaskStop`, `WaitFor` |
+| Search | `Grep`, `Glob` |
+| Web | `WebSearch`, `FetchURL` |
+| Subagents | `Agent`, `AgentSwarm` |
+| Plans and goals | `TodoList`, `ExitPlanMode`, `CreateGoal`, `GetGoal`, `SetGoalBudget`, `UpdateGoal` |
+| Scheduling | `CronCreate`, `CronList`, `CronDelete` |
+| User interaction | `AskUserQuestion`, `NotifyUser` |
+| Other | `Skill` and `mcp__*` |
+
+Tool names and parameter shapes follow Claude Code. `Edit` takes `old_string`, `new_string` and `replace_all`, `Bash` takes `run_in_background`, and the subagent tool is named `Agent`. <Src {...K} p="packages/agent-core-v2/src/agent/tools/agent/agentTool.ts" l="764-768" /> The migration guide says Kimi Code rewrites the Python kimi-cli in Node.js ([migration.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/guides/migration.md#L1-L4)). Unlike Claude Code, `Read`, `Write` and `Edit` name their path parameter `path`, not `file_path`. <Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/edit.ts" l="6-11" />
+
+Whether a listed tool is actually registered also depends on runtime conditions:
+
+- `WebSearch` is registered only when the current model has a search provider; <Src {...K} p="packages/agent-core-v2/src/features/web/webFeature.ts" l="23-30" />
+- `WaitFor` is gated by the experimental flag `wait_for`, whose environment variable is `KIMI_CODE_EXPERIMENTAL_WAIT_FOR`; <Src {...K} p="packages/agent-core-v2/src/agent/tools/task/task-wait/flag.ts" l="3-18" />
+- `NotifyUser` is registered only when session notifications are on; <Src {...K} p="packages/agent-core-v2/src/features/notify/notifyFeature.ts" l="14-18" />
+- when "read media merged" mode is on, `ReadMediaFile` is not registered and `Read` handles images and video instead. <Src {...K} p="packages/agent-core-v2/src/agent/media/mediaToolsRegistrar.ts" l="75-92" />
+
+Subagent profiles get different tools. `coder` is the only subagent with `Write` and `Edit`. <Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="44-65" /> `explore` has no file-writing tool but still has `Bash`, so its read-only rule rests on the prompt alone. <Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="67-76" /> The `plan` profile has no `Bash`. <Src {...K} p="packages/agent-core-v2/src/features/plan/profile/plan.ts" l="8-16" />
+
+## Reading files: paged by a character budget, long lines in fragments
+
+`Read` takes `path`, `line_offset`, `column_offset`, `n_lines` and `max_chars`. A negative `line_offset` counts from the end of the file; `-100`, for example, reads the last 100 lines. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="16-42" /> Each output line is "line number, tab, content", and a `<system>` status block may follow the content. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.md" l="9-11" />
+
+Pages are measured in characters, not lines. `max_chars` defaults to 100,000 characters and is capped at 100,000; both can be changed in the `[read]` section of the config file. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="8-9" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/configSection.ts" l="9-25" /> A token limit computed as `maxChars / 4`, about 25,000 tokens by default, applies as well. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="440-450" /> The user docs note that text with many non-ASCII characters, such as Chinese, therefore returns fewer characters per call ([tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L20)).
+
+The source shows no line-count cap and no per-line length cap. A line that does not fit on the current page is returned in fragments; the status block gives the column range and `Next Read` arguments, and the model continues with `column_offset`. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="28-30" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="567-599" /> A minified JavaScript file that is one 300,000-character line, for example, takes at least three reads at the default budget.
+
+Three kinds of file get special handling. UTF-16 files are transcoded for display, and above 10 MiB they are refused with a hint to convert them to UTF-8 first. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="409-418" /> A line containing a NUL byte makes the whole file unreadable. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="489-492" /> In files with mixed line endings, `\r` is shown as a visible escape and a notice is added. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="164-172" /> `Read` results are marked `spillExempt` and skip the generic truncation described below. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="295-300" />
+
+## Editing files: exact matching, CRLF converted only in pure CRLF files
+
+`Edit` has four parameters: `path`, `old_string` (at least one character), `new_string` and an optional `replace_all`. <Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/edit.ts" l="6-27" /> One call carries one old/new pair, and the source has no batch edit tool. The function below matches and replaces.
+
+```ts title="packages/agent-core-v2/src/app/edit/editService.ts · EditService.apply · 26–40"
+export class EditService {
+  apply(model: TextModel, input: EditApplyInput): EditApplyResult {
+    if (input.replace_all) {
+      const { text, count } = model.replaceAll(input.old_string, input.new_string);
+      if (count === 0) return { ok: false, error: notFoundMessage(input.path) };
+      return { ok: true, rawContent: model.materialize(text), count };
+    }
+
+    const count = model.countOccurrences(input.old_string);
+    if (count === 0) return { ok: false, error: notFoundMessage(input.path) };
+    if (count > 1) return { ok: false, error: notUniqueMessage(input.path, count) };
+
+    const text = model.replaceOnce(input.old_string, input.new_string);
+    return { ok: true, rawContent: model.materialize(text), count: 1 };
+  }
+}
+```
+
+This code shows a single matching pass: an exact comparison. With no match it returns "old_string not found" and asks the model to reload the file with Read; with several matches and no `replace_all` it returns "not unique" with the count. <Src {...K} p="packages/agent-core-v2/src/app/edit/editService.ts" l="14-24" /> Occurrences are counted with `indexOf` and do not overlap; the source has no whitespace- or indentation-tolerant matching. <Src {...K} p="packages/agent-core-v2/src/app/edit/textModel.ts" l="17-27" /> Identical `old_string` and `new_string` are rejected; on success the tool returns "Replaced N occurrence(s)" and tells the model there is no need to read the file back. <Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/editTool.ts" l="119-140" />
+
+Replacement concatenates string slices, and `replace_all` uses `split` followed by `join`; `String.prototype.replace` is never called. <Src {...K} p="packages/agent-core-v2/src/app/edit/textModel.ts" l="29-38" /> <Infer lang="en" />So `$&` or `$1` in `new_string` is written to the file literally and is not treated as a replacement pattern.
+
+Line endings are converted only for "pure CRLF" files. The tool classifies a file as `lf`, `crlf` or `mixed`; a file with both CRLF and LF, or with a lone CR, is `mixed`. <Src {...K} p="packages/agent-core-v2/src/_base/text/line-endings.ts" l="8-30" /> Only `crlf` files are converted to LF for matching and back to CRLF on write; `mixed` files are matched as they are. <Src {...K} p="packages/agent-core-v2/src/_base/text/line-endings.ts" l="32-47" /> The `old_string` description matches this: use LF for pure CRLF files, and real `\r` escapes where `Read` shows `\r`. <Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/edit.ts" l="12-17" />
+
+Encoding is UTF-8. `Edit` reads the file in strict mode, fails on invalid bytes, and keeps the byte order mark (BOM). <Src {...K} p="packages/agent-core-v2/src/app/edit/fileEditService.ts" l="20-34" /> The local backend always writes UTF-8. <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostFsService.ts" l="86-116" /> When `Read` transcodes a UTF-16 file for display, it warns "Edit and Write expect UTF-8". <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="606-608" />
+
+Line-number prefixes are handled only by instructions. The `Edit` description tells the model to drop the line number and tab, and the `Write` description says "NEVER include line prefixes". <Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/edit.md" l="1-5" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/write.md" l="6" /> The source has no code that strips the prefix, so a copied line number makes the match fail.
+
+Whole-file writes use `Write`, with `path`, `content` and an optional `mode`; `mode` defaults to `overwrite`, and `append` adds no newline. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/write.ts" l="6-23" /> Content is written as given, so `\r\n` stays CRLF; for new content too large for one call, the description says to overwrite with the first chunk and append the rest. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/write.md" l="7-8" /> If the parent directory is missing, the tool creates it and retries once. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/writeTool.ts" l="108-160" />
+
+## Running commands: timeouts in seconds, moved to the background by default
+
+`Bash` has six parameters: `command`, `cwd`, `timeout`, `description`, `run_in_background` and `disable_timeout`. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="19-53" /> `timeout` is in seconds: 60 by default and 300 at most in the foreground, 600 by default and 86,400 at most in the background; a value above the cap fails parameter validation. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="54-65" /> Only when the timer is set are seconds multiplied by 1,000 into milliseconds. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="69-73" />
+
+<FigKimiCodeTools lang="en" />
+
+The top row is the call direction, the bottom row the return direction, and the gold boxes are the two key behaviours: moving to the background on timeout, and a head-and-tail preview for long results. What happens at the timeout is decided by the function below.
+
+```ts title="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts · armTimeout · 291–318"
+const armTimeout = (duration: number | undefined): void => {
+  if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+  timeoutHandle = undefined;
+  if (duration === undefined || duration <= 0) return;
+  timeoutHandle = setTimeout(() => {
+    timeoutHandle = undefined;
+    if (this.allowBackground() && this.autoBackgroundOnTimeout() && !detached) {
+      detachScenario = 'foreground_detached';
+      detached = true;
+      const started = this.backgroundStartedResult(taskId, proc, description, {
+        title: 'Command timed out and moved to background',
+        brief: `Backgrounded ${taskId} after timeout`,
+      }, builder, 'foreground_detached');
+      detach?.(started.output, started.brief);
+      armTimeout(this.detachTimeoutMs());
+      return;
+    }
+    timedOut = true;
+    stopReason = 'Timed out';
+    void proc.kill('SIGTERM').catch(() => {});
+    const graceMs = resolveAgentTaskConfig(this.config)?.killGracePeriodMs ?? 5_000;
+    forceHandle = setTimeout(() => {
+      void forceStop();
+    }, graceMs);
+    forceHandle.unref?.();
+  }, duration);
+  timeoutHandle.unref?.();
+};
+```
+
+This code shows the two outcomes of a foreground timeout. If background execution is available and `bashAutoBackgroundOnTimeout` is not turned off (it is on by default), the command becomes a background task, the model immediately gets "Command timed out and moved to background", and the timer restarts with the background limit. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="106-114" /> Otherwise the process gets SIGTERM and is force-killed after a grace period of 5,000 ms by default. When a backgrounded command times out again, it takes the second branch of the same function, so it is eventually killed. For example, `npm test` that runs the full 60 seconds in the foreground moves to the background and may then run for up to 600 more seconds.
+
+Background execution is available only when `TaskList`, `TaskOutput` and `TaskStop` are all enabled. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="98-104" /> Setting `run_in_background` requires a `description`; without one the tool returns "description is required". <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="458-480" /> The background limit defaults to 600 seconds and can be changed with the setting `bash_task_timeout_s`, where 0 means no limit ([tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L53)).
+
+Every call starts a new shell: the command is wrapped as `cd '<cwd>' && <command>` and run with `<shellPath> -c`. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="185-205" /> The tool description accordingly tells the model that variables and `cd` do not carry over to the next call. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.md" l="10" /> All three standard streams of the child are pipes rather than a pseudo-terminal (PTY), the device that makes a program believe it is attached to a real terminal. <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostProcessService.ts" l="20-36" /> Standard input is closed right after spawn, so interactive programs such as `npm init` read end-of-input at once. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="573-578" />
+
+The child inherits every environment variable of the Kimi Code process, with a fixed set laid on top. <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostProcessService.ts" l="38-43" /> The set is `NO_COLOR=1`, `TERM=dumb`, `GIT_TERMINAL_PROMPT` (`0` unless already set), `SHELL`, `KIMI_CODE_SESSION_ID` and `KIMI_CODE_WORKSPACE_ID`. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="195-202" /> The source has no code that filters credentials by variable name.
+
+Not every command runs serially. `Bash` parses the command with tree-sitter and marks commands judged read-only as safe to run concurrently; on Windows, commands with risky arguments are not run concurrently. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="156-166" /> The tool description also asks the model to issue independent read-only commands as separate `Bash` calls in one response. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.md" l="14" />
+
+On Windows only Git Bash is used; the source has no PowerShell branch. The search order is `KIMI_SHELL_PATH`, paths derived from `git.exe` on PATH, and three common install directories such as `C:\Program Files\Git`; if none is found, the error is "Git Bash was not found". <Src {...K} p="packages/agent-core-v2/src/_base/execEnv/environmentProbe.ts" l="124-165" /> A `> NUL` redirect is rewritten to `> /dev/null`, and force-kill uses `taskkill /T /F`. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="592-596" /> <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostProcessService.ts" l="217-226" /> On macOS and Linux, bash is looked up in three common locations, with `/bin/sh` as the fallback. <Src {...K} p="packages/agent-core-v2/src/_base/execEnv/environmentProbe.ts" l="92-119" />
+
+## Output truncation: results over 50,000 characters go to a file
+
+Generic truncation applies to every tool result except `Read`. The threshold `DEFAULT_TOOL_RESULT_MAX_CHARS` is 50,000 characters, and the saved file keeps at most 10,000,000 characters. <Src {...K} p="packages/agent-core-v2/src/tool/toolContract.ts" l="7-9" /> Files are stored under the agent scope's `tool-results/` directory, named from the tool name, the call ID and a random UUID. <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="131-146" />
+
+A result over 50,000 characters is handled in two steps. <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="50-117" />
+
+1. Each line is cut to 2,000 characters, with `[...truncated]` at the cut. <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="177-196" /> If the result then fits within 50,000 characters, it is returned whole with the file path appended.
+2. If it still does not fit, the body is replaced by a note with the original character count, the `output_path`, and a preview of the first 4,096 and last 1,024 characters. <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="257-326" />
+
+In both cases the note says "Use Read with output_path to page through the saved output, or Grep to search it", pointing the model at the file. <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="284-287" /> <Infer lang="en" />Errors and test summaries usually sit at the end of the output, and the tail preview is only 1,024 characters, so the model often needs another read to see the full failure.
+
+`Bash` output follows three more rules. Standard output and standard error are combined. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.md" l="10" /> The accumulator keeps only the first 10,000,000 characters in memory. <Src {...K} p="packages/agent-core-v2/src/tool/output-accumulator.ts" l="32-43" /> A command whose output exceeds 16 MiB gets SIGTERM, and the error suggests redirecting large output to a file and reading it in slices. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="259-267" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="580-586" /> Above 50,000 characters, `Bash` writes no separate `tool-results` file; it points at the task's own output file instead and adds the `task_id`, the byte count and a hint to use `TaskOutput`. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="435-457" />
+
+## Search: dedicated tools call ripgrep, downloaded when missing
+
+`Grep` and `Glob` both call ripgrep. The `Grep` description tells the model not to run `grep` or `rg` in the shell, because that bypasses workspace policy, output limits and sensitive-file filtering. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.md" l="1-7" /> The `Bash` description likewise steers `cat`, `find` and `grep` towards `Read`, `Glob` and `Grep`. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.md" l="3-8" />
+
+`Grep` parameters follow ripgrep's names: `pattern`, `glob`, `type`, `-i`, `-A`, `-B`, `-C`, `head_limit`, `offset`, `multiline` and `include_ignored`, and the default output mode lists file names only. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.ts" l="6-91" /> `glob` is matched against each file's full absolute path, so a pattern anchored at a relative directory, such as `src/**/*.ts`, matches nothing; the description says so. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.ts" l="14-19" /> `head_limit` defaults to 250 and 0 means unlimited; outside `content` mode each line is capped at 500 columns. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grepTool.ts" l="45-46" /> When listing file names, results are sorted by modification time, newest first. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grepTool.ts" l="224-231" /> Each ripgrep run is limited to 20 seconds and a 10 MiB output buffer. <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/runRg.ts" l="6-8" />
+
+`Glob` runs `rg --files --hidden --sortr=modified`, lists files only, puts the most recently modified first, and returns 100 entries by default. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/glob/globTool.ts" l="398-411" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/glob/glob.ts" l="46" /> Both tools always exclude VCS directories such as `.git` and a set of sensitive files: `.env`, private keys such as `id_rsa`, and the `.aws` and `.gcp` credential files. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grepTool.ts" l="49-63" /> `include_ignored` lifts only `.gitignore`-style rules; sensitive files stay filtered. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.ts" l="85-90" />
+
+ripgrep is not bundled. The lookup order is `rg` on PATH, a path inside the package, and a cached copy in `~/.kimi-code/bin/rg`; the function for the package path simply returns `undefined`. <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="260-304" /> If all three are missing, ripgrep is downloaded on the spot; the version is pinned to 15.0.0, and each platform archive is checked against a SHA-256 digest. <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="34-53" /> The download host is `code.kimi.com` or `code.kimi.ai`, chosen by account region. <Src {...K} p="packages/oauth/src/region.ts" l="29-46" />
+
+## Other tools: cron and goal tools are main-agent only
+
+Background tasks are managed by `TaskList`, `TaskOutput` and `TaskStop`; if any of them is missing, `Bash` refuses background execution. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="98-104" /> `WaitFor` makes the current turn wait for background tasks, and the user docs say its `timeout` is in seconds with a maximum of 90 ([tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L170)).
+
+Cron tools (`CronCreate` and the rest) and goal tools (`CreateGoal` and the rest) may be called only by the main agent; a subagent gets "only supported by the main agent". <Src {...K} p="packages/agent-core-v2/src/agent/tools/mainAgentOnly.ts" l="5-15" /> The check runs at execution time rather than at registration: the `coder` profile still lists the three cron tools. <Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="44-65" />
+
+Deferred tool disclosure is implemented by `select_tools`. <Src {...K} p="packages/agent-core-v2/src/features/toolSelect/toolSelect.ts" l="8" /> Whether it is active ignores the profile's tool list and checks only the deny list `disallowedTools`. <Src {...K} p="packages/agent-core-v2/src/agent/toolActivation/toolActivationService.ts" l="120-124" /> `TowerExec` needs the `tower` flag and appears only in the main agent or the Tower worker. <Src {...K} p="packages/agent-core-v2/src/features/tower/towerFeature.ts" l="22-53" /> `AgentSwarm` is registered without a condition, but when swarm mode is off it returns "Swarm mode is off" at once and starts no subagents. <Src {...K} p="packages/agent-core-v2/src/features/swarm/swarmFeature.ts" l="24" /> <Src {...K} p="packages/agent-core-v2/src/features/swarm/tools/agent-swarm/agentSwarmTool.ts" l="29-32" /> Only the user can turn the mode on; the model cannot. <Src {...K} p="packages/agent-core-v2/src/features/swarm/agent/swarmService.ts" l="65" />
+
+## Design assessment
+
+### What works well
+
+- **A timeout does not throw away finished work.** A foreground command that times out moves to the background by default and keeps running, and the model can read the result later. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="291-318" />
+- **The full text of a long result can be recovered.** On truncation the full output goes to a file, and the returned text carries the `output_path` and how to read it. <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="257-291" />
+- **Long lines are not cut off.** `Read` returns a line that does not fit in fragments, with continuation arguments. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="567-599" />
+- **Replacement is predictable.** There is one exact matching pass, several matches are an error, and `$` is not interpreted. <Src {...K} p="packages/agent-core-v2/src/app/edit/textModel.ts" l="17-38" />
+- **Search does not expose secret files.** `.env`, private keys and cloud credentials are excluded whatever the parameters. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grepTool.ts" l="49-63" />
+- **The ripgrep version is pinned.** The downloaded version and the SHA-256 of each platform archive are written in the source. <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="34-53" />
+
+### Costs and risks
+
+- **The timeout unit lives only in the description.** The parameter name `timeout` carries no unit and the user docs say milliseconds; writing `30000` for 30 seconds, as the docs suggest, is rejected for exceeding the 300-second cap. <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="28-36" />
+- **The tail preview is short.** The preview holds the first 4,096 and the last 1,024 characters, so an error at the end often needs another read of the file. <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="24-25" />
+- **Exact matching is sensitive to whitespace and line endings.** Mixed-ending files require the model to write `\r` correctly, and line-number prefixes are kept out only by instructions. <Src {...K} p="packages/agent-core-v2/src/_base/text/line-endings.ts" l="32-47" /> Users have reported edits failing on multiple backslashes ([#601](https://github.com/MoonshotAI/kimi-code/issues/601)) and a "fail, re-read, fail again" loop that gradually emptied sections of a file ([#2427](https://github.com/MoonshotAI/kimi-code/issues/2427)); both were still open on 2026-12-10.
+- **All environment variables are inherited.** The child gets every environment variable of the Kimi Code process; the source shows no filtering. <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostProcessService.ts" l="38-43" />
+- **Windows depends on Git Bash.** Without Git for Windows no command can run; when the workspace is a WSL UNC path, `Bash` fails to spawn with ENOENT ([#2143](https://github.com/MoonshotAI/kimi-code/issues/2143), still open on 2026-12-10).
+- **The first search may need the network.** On a machine without `rg`, the first search downloads ripgrep; this mechanism resolved the earlier failure of grep on Ubuntu without `rg` ([#111](https://github.com/MoonshotAI/kimi-code/issues/111)). A separate issue, `Grep` passing an empty file type to ripgrep ([#3243](https://github.com/MoonshotAI/kimi-code/issues/3243)), was still open on 2026-12-10.
+
+## Where documentation and implementation disagree
+
+| Topic | Docs | Code |
+|---|---|---|
+| `Bash` timeout unit | "`timeout`: timeout in milliseconds; foreground default is 60 seconds, maximum is 5 minutes" ([tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L48)) | Parameter description: "Optional timeout in seconds"; constants `DEFAULT_TIMEOUT_S = 60`, `MAX_TIMEOUT_S = 5 * 60` <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="6-9" /> |
+| Read before edit | "The target file must have been read with `Read` earlier in the session, and the edit is rejected if the file changed on disk since that read" ([tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L28)) | `EditTool.execution` checks only that the old and new text differ, then reads the file and replaces; the `Write` description says only "Read before overwriting an existing file" <Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/editTool.ts" l="114-141" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/write.md" l="5" /> |
+
+For the second row, the search covered `editTool.ts`, `fileEditService.ts`, `editService.ts`, `writeTool.ts`, `permissionPolicy/policies/` and every TypeScript file in the repository, with terms including read before, not been read, changed on disk and mtime; none found such a check.
+
+## Open questions
+
+1. **Whether read-before-edit is enforced in another layer.** As "Where documentation and implementation disagree" notes, no matching code was found in `agent-core-v2` or the other packages; if it runs on a server or in a closed component, the pinned commit cannot confirm it.

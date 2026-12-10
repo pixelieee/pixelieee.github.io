@@ -1,0 +1,206 @@
+---
+title: "MiniMax Code: Editing, Auto-Backgrounding and Truncation"
+dek: "MiniMax Code wraps the pi source it vendors in an adapter layer: a failed edit is retried once without line-number prefixes, a command still running after 60 seconds moves to the background, and long output keeps about 22 KiB of head and tail."
+summary: "From the MiniMax-AI/minimax-code source at commit 8928e54: how MiniMax Code passes Claude Code-style tool parameters on to pi's implementations, how it runs commands, and how it truncates their output."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "MiniMax-AI/minimax-code @ 8928e54"
+tags:
+  - Tools
+  - File editing
+  - Command line
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigMinimaxCodeTools from '../../components/FigMinimaxCodeTools.astro';
+
+export const MM = { repo: 'MiniMax-AI/minimax-code', rev: '8928e540d8533886f13cb78687616591cc50fe4c' };
+
+The subject is the MiniMax Code 0.8.5 source at pinned commit `8928e54`, and the scope is the built-in tools the model can call in the local runtime. <Src {...MM} p="package.json" l="1-6" /> The repository carries a copy of the pi source in `third_party/pi-mono`, and the read, write, edit and bash tools are all executed by pi's implementations in the end. <Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="1-13" /> The local `edit` takes Claude Code-style parameters, the call is rewritten into pi's format, and a failed match is retried once with line-number prefixes removed. <Src {...MM} p="packages/agent-tools/src/core-tools/write-edit-tools.ts" l="98-113" /> The `bash` timeout is given in milliseconds, foreground commands default to 120 seconds, and a command still running after 60 seconds moves to the background. <Src {...MM} p="packages/agent-tools/src/desktop/local-bash-timing.ts" l="3-9" /> Long output reaches the model as about 22 KiB of head and tail, and the full output is written to a temporary file. <Src {...MM} p="packages/agent-tools/src/core-tools/pi-bash.ts" l="41-49" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | Six core tools, four of them backed by pi's implementations; `edit` and `bash` use Claude Code-style parameters | pi's `find` and `ls` are not offered | <Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="1-13" /> |
+| Reading files | pi reads the raw text; the outer layer adds `N→` line numbers and cuts by bytes | 2,000 lines; 24 KiB; 2,000 characters per line | <Src {...MM} p="packages/agent-tools/src/desktop/output-limit.ts" l="7-9" /> |
+| Editing files | Single replacements go to pi; `replace_all` counts on its own; a failure is retried once without line numbers | `write` requires a prior read, `edit` does not | <Src {...MM} p="packages/agent-tools/src/core-tools/write-edit-tools.ts" l="160-207" /> |
+| Running commands | `timeout_ms` is converted to seconds; foreground commands move to the background after 60 s; PowerShell comes first on Windows | Foreground 120 s default, 300 s max; background max 86,400 s | <Src {...MM} p="packages/agent-tools/src/desktop/local-bash-timing.ts" l="3-9" /> |
+| Output truncation | Head-and-tail cut, 45% head and 55% tail; full output goes to a temporary file | 22,528-byte preview; the command is stopped past 5 GiB in total | <Src {...MM} p="packages/agent-tools/src/desktop/output-limit.ts" l="9-13" /> |
+| Search | Dedicated `grep` and `glob`, whose descriptions forbid searching through the shell; bundled ripgrep | `grep` returns 100 results by default, `glob` 200; `rg` times out at 30 s | <Src {...MM} p="packages/agent-tools/src/desktop/local-rg-runner.ts" l="19-28" /> |
+| Other tools | `todowrite`, `task` and background-task tools; namespaced tools load on demand | `task_output` waits at most 30,000 ms per call | <Src {...MM} p="packages/agent-tools/src/desktop/builtin-defs.ts" l="500-517" /> |
+
+## Tool list: six core tools, backed by pi
+
+MiniMax Code puts the whole pi source into its repository. The ledger `MINIMAX_CHANGES.md` records where it came from: upstream tag `v0.79.1`, commit `28df940`, imported on 2026-06-16. <Src {...MM} p="third_party/pi-mono/MINIMAX_CHANGES.md" l="1-13" /> Every later local change to pi gets its own ledger entry, with the reason, the affected package and how it was validated. <Src {...MM} p="third_party/pi-mono/MINIMAX_CHANGES.md" l="16-23" />
+
+There are six core tools: `read`, `write`, `edit`, `bash`, `grep` and `glob`. <Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="1-13" /> The same comment says that pi's `find` and `ls` are not exposed to the model anywhere in the system. The first four share their names with pi built-ins and fall back to pi's native `createXxxTool` when not bound explicitly; `grep` and `glob` have no fallback and must be registered.
+
+The local runtime defines the six tools in `agent-tools/src/core-tools/defs.ts`, and their parameter names are not uniform:
+
+| Tool | Parameters | Source |
+|---|---|---|
+| `read` | `path`, `offset`, `limit`, `pages` | <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="19-55" /> |
+| `write` | `path`, `content` | <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="57-74" /> |
+| `edit` | `file_path`, `old_string`, `new_string`, `replace_all` | <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="76-105" /> |
+| `bash` | `command`, `description`, `timeout_ms`, `run_in_background` | <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="111-132" /> |
+| `grep` | `pattern`, `path`, `glob`, `output_mode`, `ignoreCase`, `literal`, `context`, `limit`, `offset` | <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="176-224" /> |
+| `glob` | `pattern`, `path`, `include_ignored`, `limit`, `offset`, `sort` | <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="225-256" /> |
+
+`edit` uses Claude Code's parameter names, while `read` and `write` keep pi's `path`. `agent-core` also holds a pi-shaped set of definitions, whose `edit` takes `path` plus `edits[]`. <Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="78-90" /> A comment there says the pi-shaped and Claude Code-shaped `edit` schemas cannot be unified, and the three descriptions are kept in step by hand. Both the `edit` and `bash` schemas set `additionalProperties: false`, so unknown parameters are rejected. <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="90" /> <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="131" />
+
+## Reading files: line numbers added outside, 24 KiB per call
+
+The `read` description says text reads return up to 2,000 lines, subject to byte limits, and that images, PDFs, Jupyter notebooks and videos can be read as well. <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="24-34" /> PDFs over 10 pages must be read in ranges through `pages`, at most 20 pages per call. Directories, missing files and unsupported binary files return an error or a system reminder.
+
+pi's read engine returns only the raw text; line numbers originally appeared only in the terminal UI's rendering. MiniMax adds them in an outer layer, in Claude Code's format: right-aligned to six places and followed by `→`, as in `    12→const x = 1`. <Src {...MM} p="packages/agent-tools/src/shared/read-postprocess.ts" l="1-15" /> <Src {...MM} p="packages/agent-tools/src/shared/read-postprocess.ts" l="61-75" /> Lines longer than 2,000 characters are cut, so that one line of minified JSON cannot fill the whole byte budget. <Src {...MM} p="packages/agent-tools/src/shared/read-contract.ts" l="8" /> Unlike Claude Code, MiniMax splits only on `\n`, so in a CRLF file each line keeps its trailing `\r`; the comment says this keeps the text the model copies into `edit` byte-identical to the file. <Src {...MM} p="packages/agent-tools/src/shared/read-postprocess.ts" l="26-30" />
+
+On the desktop a single read returns at most 24 KiB of text. <Src {...MM} p="packages/agent-tools/src/desktop/output-limit.ts" l="8" /> Beyond that the result is cut by lines and ends with a notice that gives the `offset` to continue from. <Src {...MM} p="packages/agent-tools/src/core-tools/read-tool.ts" l="414-420" /> For example, in a 3,000-line file of about 40 bytes per line, each line takes about 50 bytes with its number, so the first read reaches only about line 490.
+
+Child calls inside `run_code` are exempt from this cap. MiniMax made pi's hard-coded 2,000-line, 50 KB cut configurable, so reads issued by a program can return a whole file of up to 8 MiB. <Src {...MM} p="third_party/pi-mono/MINIMAX_CHANGES.md" l="16-23" /> <Src {...MM} p="packages/agent-tools/src/desktop/output-limit.ts" l="15-31" /> The ledger's reason is that such results go to the program, not into the model's context.
+
+## Editing files: single edits go to pi, failures are retried without line numbers
+
+The `edit` description requires `old_string` to be non-empty and to match the file exactly; without `replace_all`, it must also be unique. <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="97-102" /> At run time MiniMax rewrites the call into pi's format and hands it to pi's `createEditTool`.
+
+```ts title="packages/agent-tools/src/core-tools/write-edit-tools.ts · CoreEditTool.execute · 98–113"
+    // Translate the compatible style public schema (file_path + old_string +
+    // new_string + optional replace_all) into pi's internal
+    // { path, edits: [{ oldText, newText }] } shape so we still get
+    // pi's BOM strip / line-ending restore / unified-diff /
+    // withFileMutationQueue locking for free. The execution is then routed
+    // through the line-number-retry wrapper so a model that pasted read's
+    // `N→` prefixes into old_string still recovers (CR !4027 P1).
+    const capture = createCapturingEditOperations(this.host.fs);
+    const { piInput, piResult } = await executeWithFailurePath(input.file_path, async () => {
+      const prepared = await buildPiEditInput(input, this.workspaceRoot, this.host);
+      const tool = createEditTool(this.workspaceRoot, { operations: capture.operations });
+      return {
+        piInput: prepared,
+        piResult: await executeEditWithLineNumberRetry(tool, prepared, signal),
+      };
+    });
+```
+
+This code shows that MiniMax only rewrites the arguments and wraps the retry; reading, matching and writing back are all done by pi. `buildPiEditInput` turns a single replacement into an `edits` array with one entry; `replace_all` takes another path, described below. <Src {...MM} p="packages/agent-tools/src/core-tools/write-edit-tools.ts" l="160-207" />
+
+pi tries an exact match first and a fuzzy match second, and maps the fuzzy hit back onto the original text. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit-diff.ts" l="159-198" /> The fuzzy pass normalizes each line with NFKC, strips trailing whitespace, and folds curly quotes, the various dashes and special spaces to ASCII. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit-diff.ts" l="27-51" /> NFKC is Unicode compatibility normalization, which for example turns the full-width letter "Ａ" into "A". After mapping back, pi normalizes the original span again; if the mapping swallowed characters the model did not name, such as the ligature "ﬁ", the match is treated as not found. Every `oldText` must be unique in the file, and no two may overlap. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit.ts" l="34-43" />
+
+pi decodes the file as UTF-8, strips the BOM, records the line ending and converts to LF before matching; on write it puts the BOM back and restores the line ending. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit.ts" l="341-354" /> Only one line ending is restored, taken from the first line break in the file. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit-diff.ts" l="11-25" /> A file that starts with CRLF and has some LF lines further down therefore becomes all CRLF after a single edit.
+
+`replace_all` bypasses pi's matching. MiniMax reads the file itself as UTF-8, strips the BOM, converts to LF, then counts with `indexOf` and replaces every exact occurrence. <Src {...MM} p="packages/agent-tools/src/shared/replace-all-edit.ts" l="49-101" /> The result is packed into a single `edits` entry whose `oldText` is the whole file, and pi writes it back. pi's "Successfully replaced 1 block(s)" is then rewritten with the real count. <Src {...MM} p="packages/agent-tools/src/shared/replace-all-edit.ts" l="103-119" /> So a single replacement may match fuzzily, while `replace_all` accepts only exact matches.
+
+The line-number retry is MiniMax's own step. Models often copy the `N→` prefixes from `read` output into `old_string`, and neither of pi's passes can find such text. The retry conditions are strict: <Src {...MM} p="packages/agent-tools/src/shared/edit-line-number-retry.ts" l="1-12" /> <Src {...MM} p="packages/agent-tools/src/shared/edit-line-number-retry.ts" l="66-93" />
+
+1. it runs only after the first attempt fails, and only once;
+2. prefixes are stripped only when every non-empty line of the block carries one, and prefixes in `new_string` are stripped too;
+3. if the retry also fails, the first error is returned, the one for the text the model actually sent;
+4. running out of disk space (`ENOSPC`, `EDQUOT`) is never retried.
+
+`write` and `edit` treat prior reads differently. `write` refuses to overwrite a file this session has not read (`WRITE_NOT_READ`) or one changed since that read (`WRITE_STALE_READ`). <Src {...MM} p="packages/agent-tools/src/desktop/local-pi-tools.ts" l="317-339" /> <Src {...MM} p="packages/agent-tools/src/shared/file-read-ledger.ts" l="143-154" /> The reminder attached to the refusal asks the model to read first and says "Do not switch to shell commands". <Src {...MM} p="packages/agent-tools/src/shared/file-read-ledger.ts" l="156-159" /> `edit`, by contrast, explicitly does not require a read; it only refreshes the read record when that record still matches the file. <Src {...MM} p="packages/agent-tools/src/desktop/local-pi-tools.ts" l="370-388" />
+
+## Running commands: milliseconds in, background after 60 seconds
+
+The `bash` timeout parameter is named `timeout_ms`. A source comment explains that the unit is in the name because models read a bare `timeout` as milliseconds about as often as seconds. <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="107-110" /> On entry to the execution layer, `timeout_ms` is divided by 1,000 into seconds, the unit shared by the timing rules, the background task record and pi. <Src {...MM} p="packages/agent-tools/src/core-tools/bash-tool.ts" l="693-710" />
+
+```ts title="packages/agent-tools/src/desktop/local-bash-timing.ts · constants · 3–9"
+export const DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS = 120;
+export const MAX_FOREGROUND_BASH_TIMEOUT_SECONDS = 300;
+export const MAX_MANAGED_BASH_TIMEOUT_SECONDS = 3_600;
+export const MAX_BASH_TIMEOUT_SECONDS = 2_147_483;
+/** Most seconds an explicit background command runs; a longer request is capped and stated. */
+export const MAX_EXPLICIT_BACKGROUND_BASH_TIMEOUT_SECONDS = 86_400;
+export const DEFAULT_FOREGROUND_BASH_SOFT_YIELD_MS = 60_000;
+```
+
+This code sets the limits for the three ways a command can run. The timeout is chosen per mode: <Src {...MM} p="packages/agent-tools/src/desktop/local-bash-timing.ts" l="46-57" /> <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="117-122" />
+
+| Mode | Default | Maximum |
+|---|---|---|
+| Direct foreground | 120 s | 300 s |
+| Foreground with automatic backgrounding | 3,600 s | 3,600 s, foreground time included |
+| Explicit background | 1-hour runtime limit when unset | 86,400 s |
+
+A managed foreground command starts in the foreground and becomes a background task if it is still running at the deadline, without restarting the process. That deadline is `DEFAULT_FOREGROUND_BASH_SOFT_YIELD_MS`, 60 seconds. <Src {...MM} p="packages/agent-tools/src/core-tools/bash-tool.ts" l="320-339" /> This path needs three conditions: the session can receive background output, automatic promotion is not disabled, and the host offers managed execution. If any is missing, the command runs in direct foreground and the limits fall back to 120 and 300 seconds. The tool description tells the model that once it has a `task_id` the command is still running and must not be started again, and that backgrounding does not reset the timeout. <Src {...MM} p="packages/agent-tools/src/desktop/local-bash-contract.ts" l="33-47" /> For example, after 60 seconds of `npm install` the model gets a `task_id`, the install carries on, and the session is notified when it finishes.
+
+<FigMinimaxCodeTools lang="en" />
+
+The gold boxes are what MiniMax adds on top of pi. Each call starts a new shell in the session workspace, and neither the working directory nor shell variables survive between calls. <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="150-155" /> The shell is non-interactive, with no TTY and no way to wait on standard input. The description also tells the model to use the dedicated tools to read, write and search files, and to use `bash` for processes, git, package managers, builds and tests.
+
+On Windows, pi's `getShellConfig` looks for PowerShell first. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/utils/shell.ts" l="141-167" /> The order is `pwsh.exe` on `PATH`, pwsh under `C:\Program Files\PowerShell\7`, then the built-in Windows PowerShell 5.1. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/utils/shell.ts" l="64-95" /> Only if none is found does it use Git Bash, and finally any `bash.exe` on `PATH`. The tool is still called `bash`, but its description names the current dialect; for example, 5.1 does not support `&&` and `||`, and `-Encoding UTF8` writes a BOM. <Src {...MM} p="packages/agent-tools/src/desktop/local-bash-contract.ts" l="76-86" /> Another ledger entry lets PowerShell run commands under the ConstrainedLanguage mode that enterprise policy can enforce. <Src {...MM} p="third_party/pi-mono/MINIMAX_CHANGES.md" l="124-128" />
+
+The child process environment is cleaned in two layers. <Src {...MM} p="packages/agent-core/src/bash-subprocess-env.ts" l="1-26" /> The first is always on and removes the runtime's own session identifiers, profile directories, ports and similar variables, so that a child cannot impersonate the parent session. The second removes secrets and has three modes: `off` by default in interactive use; `scrub`, applied automatically in CI or non-interactive runs, which removes a blocklist; and opt-in `strict`, which removes names matching credential patterns. `GH_TOKEN`, `GITHUB_TOKEN` and `NPM_TOKEN` are deliberately left off the blocklist.
+
+## Output truncation: 45% head, 55% tail, full output in a file
+
+Foreground commands run through pi's `createBashTool` with MiniMax's own output settings. <Src {...MM} p="packages/agent-tools/src/core-tools/pi-bash.ts" l="41-49" /> The strategy is `head_tail`, and the preview limit is 24 KiB minus 2,048 bytes, that is 22,528 bytes; the 2,048 bytes are kept for the exit code, timing and the location of the output file. <Src {...MM} p="packages/agent-tools/src/desktop/output-limit.ts" l="9-13" /> The line limit is `Number.MAX_SAFE_INTEGER`, so only bytes count.
+
+```ts title="third_party/pi-mono/packages/coding-agent/src/core/tools/output-accumulator.ts · snapshot · 138–147"
+		if (this.strategy === "head_tail" && truncated) {
+			const marker = "\n\n[... output omitted ...]\n\n";
+			const budget = Math.max(0, this.maxBytes - byteLength(marker));
+			const headBudget = Math.floor(budget * 0.45);
+			const head = truncateHead(this.headText, { maxBytes: headBudget, maxLines: this.maxLines }).content
+				|| utf8Prefix(this.headText, headBudget);
+			const tail = truncateTail(this.tailText, { maxBytes: budget - headBudget, maxLines: this.maxLines }).content;
+			const content = utf8Prefix(head + marker + tail, this.maxBytes);
+			tailTruncation = { ...tailTruncation, content, outputBytes: byteLength(content), outputLines: content.split("\n").length };
+		}
+```
+
+This code gives 45% of the budget to the head and 55% to the tail, and replaces the middle with a `[... output omitted ...]` marker. The marker and its surrounding newlines take 28 bytes, so the head gets about 10,125 bytes and the tail about 12,375. pi's own default strategy is `tail`, which keeps only the end, with default limits of 2,000 lines and 50 KB. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/output-accumulator.ts" l="84" /> <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/truncate.ts" l="11-12" /> The head-and-tail cut is a MiniMax choice passed in as a parameter.
+
+The full output is written to a temporary file while the command runs, and the result gives the file's location. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/bash.ts" l="855-856" /> The tool description says "Large output preserves the beginning and end" and asks the model to follow the result's instructions to read what was left out. <Src {...MM} p="packages/agent-tools/src/desktop/local-bash-contract.ts" l="43" /> When total output passes 5 GiB, or the buffer waiting to be written to the file passes 4 MiB, pi stops the command with `BASH_OUTPUT_LIMIT` and says the saved output is incomplete. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/bash.ts" l="825-828" /> <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/bash.ts" l="876-889" />
+
+Other tools have smaller caps. `grep` content output is capped at 16 KiB and `read` at 24 KiB. <Src {...MM} p="packages/agent-tools/src/desktop/output-limit.ts" l="7-8" /> The transcript layer adds one more step: tool results over 64 KiB are replaced in the transcript by a receipt aimed at the model, and issue [#622](https://github.com/MiniMax-AI/minimax-code/issues/622) was still open on 2026-12-10.
+
+## Search: dedicated tools, no searching through the shell
+
+Unlike upstream pi, MiniMax offers dedicated `grep` and `glob` tools, both backed by ripgrep. The `grep` description says "NEVER invoke `grep`/`rg` via bash", because that would bypass filtering and permission review. <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="180" /> The `glob` description likewise forbids running `find` or `ls -R` through the shell. <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="229" /> Both exclude ignored files and dependency, build and cache directories by default; sensitive files such as `.env`, keys and SSH configs are always excluded.
+
+The `grep` `pattern` is a ripgrep regex by default and a literal string with `literal=true`; `output_mode` defaults to `files_with_matches`, which lists file paths only. <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="181-200" /> It returns 100 results by default and `glob` returns 200; both page with `offset`. <Src {...MM} p="packages/agent-tools/src/core-tools/grep-tool.ts" l="54" /> <Src {...MM} p="packages/agent-tools/src/core-tools/glob-tool.ts" l="40" />
+
+On the desktop the bundled `@vscode/ripgrep` binary runs, with `rg` on `PATH` as the fallback. <Src {...MM} p="packages/agent-tools/src/desktop/local-rg-runner.ts" l="41-55" /> Each search has a 30-second limit, after which SIGTERM is sent and SIGKILL follows 5 seconds later; standard output over 8 MiB ends the search early. <Src {...MM} p="packages/agent-tools/src/desktop/local-rg-runner.ts" l="19-28" /> The dependency is pinned exactly to 1.18.0. <Src {...MM} p="packages/agent-tools/package.json" l="117" />
+
+## Other tools: tasks, background runs and on-demand loading
+
+Besides the core tools, `agent-core` defines `todowrite` and `task`, which delegates to a sub-agent. <Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="170-214" /> The `task` description says each call is a stateless one-shot task, and the cloud runtime supports only synchronous calls. The desktop adds `skill`, `code_review`, `memory`, `web_fetch` and other tools. <Src {...MM} p="packages/agent-tools/src/desktop/builtin-defs.ts" l="119-211" />
+
+Two tools manage background commands. <Src {...MM} p="packages/agent-tools/src/desktop/builtin-defs.ts" l="500-517" /> `task_output` reads a background task's output, with `wait_ms` capped at 30,000 ms, and neither reading nor waiting stops the task. `task_stop` stops a task by `task_id`. When a background task finishes, its session is notified automatically.
+
+Namespaced desktop tools register with `loading: 'on_demand'`. <Src {...MM} p="packages/agent-tools/src/desktop/desktop-tool-factory.ts" l="44-49" /> On-demand loading means a tool definition is left out of the request until it is needed. `run_code` lets the model write a program that calls other tools, known as programmatic tool calling (PTC); the results of its child calls go to the program, not into the model's context. <Src {...MM} p="third_party/pi-mono/MINIMAX_CHANGES.md" l="16-23" />
+
+## Design assessment
+
+### What works well
+
+- **The line-number retry is conservative.** It runs once, only after a failure, only when every non-empty line has a prefix, and on failure it returns the original error; files whose content really looks line-numbered stay exactly editable. <Src {...MM} p="packages/agent-tools/src/shared/edit-line-number-retry.ts" l="1-12" />
+- **Whole-file overwrites check the read record.** `write` refuses files that were not read or changed after the read, and the reminder forbids switching to the shell to get around it. <Src {...MM} p="packages/agent-tools/src/shared/file-read-ledger.ts" l="143-159" />
+- **Long output can be recovered.** The preview keeps head and tail, and the full output in the temporary file can be read again. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/bash.ts" l="855-856" />
+- **Long commands need not be rerun.** After 60 seconds they move to the background without a restart, and the description says not to start them again. <Src {...MM} p="packages/agent-tools/src/desktop/local-bash-contract.ts" l="33-47" />
+- **The timeout unit is in the parameter name.** A call that writes `timeout` is rejected, so a mix-up between milliseconds and seconds is not silently accepted. <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="107-110" />
+- **Changes to pi are on record.** Each change states its reason, scope and validation. <Src {...MM} p="third_party/pi-mono/MINIMAX_CHANGES.md" l="1-23" />
+
+### Costs and risks
+
+- **`edit` can change a file that was never read.** The implementation does not check the read record, so the model can write `old_string` from memory. <Src {...MM} p="packages/agent-tools/src/desktop/local-pi-tools.ts" l="370-388" />
+- **The two replacement paths match differently.** A single replacement may match fuzzily; `replace_all` counts only exact occurrences. <Infer lang="en" />The same text can therefore be editable once but reported "not found" for replace-all.
+- **Every file is decoded as UTF-8.** pi and `replace_all` both read files with `toString('utf-8')`. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit.ts" l="341-344" /> Issue [#547](https://github.com/MiniMax-AI/minimax-code/issues/547) reports `edit` damaging non-UTF-8 files and a `replace_all` count mismatch; it was still open on 2026-12-10.
+- **Mixed line endings are unified.** Writing back uses only the style of the first line break, so untouched lines change too. <Src {...MM} p="third_party/pi-mono/packages/coding-agent/src/core/tools/edit-diff.ts" l="11-25" />
+- **Symlinks can reach outside the workspace.** The desktop `read`, `write` and `edit` resolve paths lexically; issue [#526](https://github.com/MiniMax-AI/minimax-code/issues/526) was still open on 2026-12-10.
+- **The Windows shell cannot be chosen.** PowerShell is the default and the model must write PowerShell; issue [#474](https://github.com/MiniMax-AI/minimax-code/issues/474), which asks for an explicit choice, is still open.
+- **Upstream merges are manual.** Of the ledger's 46 changes, 45 state that no upstream PR has been opened. <Src {...MM} p="third_party/pi-mono/MINIMAX_CHANGES.md" /> <Infer lang="en" />Upstream pi fixes have to be merged one by one and checked against the local changes.
+
+## Where documentation and implementation disagree
+
+| Topic | Description or comment | What the code does |
+|---|---|---|
+| Whether the tool parameters match pi | `builtin-defs.ts` header: the fields "mirror" pi's, "ensuring identical LLM-visible argument shapes" <Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="1-13" /> | The local `edit` uses `file_path` and `old_string`, and `bash` uses `timeout_ms`; a comment in the same file admits the three `edit` schemas "cannot be made identical" <Src {...MM} p="packages/agent-tools/src/core-tools/defs.ts" l="76-91" /> <Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="81-86" /> |
+| Whether `edit` needs a prior read | The `agent-core` `edit` description: "ALWAYS read the file with the read tool right before editing" <Src {...MM} p="packages/agent-core/src/tools/builtin-defs.ts" l="87-90" /> | The local implementation: "Edit does not require a read" <Src {...MM} p="packages/agent-tools/src/desktop/local-pi-tools.ts" l="375-377" /> |
+
+## Open questions
+
+1. **Which tools each surface offers by default.** The tool sets of the terminal UI, the desktop app and the cloud are assembled in packages such as `local-runtime-v2` and `harness`, which were not traced one by one; `agent-core/src/tools/builtin-defs.ts`, `agent-tools/src/desktop/builtin-defs.ts` and `desktop-tool-factory.ts` were checked.
+2. **The bundled ripgrep version.** `@vscode/ripgrep` 1.18.0 downloads a binary per platform, and the repository does not show the ripgrep version it maps to; `agent-tools/package.json` and `local-rg-runner.ts` were checked.

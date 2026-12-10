@@ -1,164 +1,286 @@
 ---
-title: "DeepSeek Harness 在 Windows 上，模型拿什么跑命令？"
-titleEn: "On Windows, What Does DeepSeek Harness Give the Model to Run Commands?"
-dek: "一个叫 pwsh 的工具，不是 bash。DeepSeek Harness 的每个工具都是配置里的一行插件，两个 shell 工具按系统二选一。"
-summary: "对照 DeepSeek Harness 的源码和它自动生成的工具目录，讲清楚工具怎么装配、edit 为什么只认精确匹配、命令超时后为什么不杀，以及输出太长时留哪一段。"
-summaryEn: "A tool called pwsh, not bash: every DeepSeek Harness tool is a plugin row that is switched on or off per platform. From the source and its generated tool catalog: how the tools are assembled, why edit accepts only exact matches, why a timed-out command is not killed, and which part of long output is kept."
+title: "DeepSeek Harness：插件、超时与截断"
+titleEn: "DeepSeek Harness: Plugins, Timeouts and Truncation"
+dek: "DeepSeek Harness 的每个工具都是一行可以单独关闭的插件配置，命令超时后转为后台任务，输出在执行器和结果策略两处截断，完整内容存入文件。"
+summary: "依据 deepseek-ai/deepseek-harness 固定提交 da0d984 的源码与随仓库生成的工具目录，说明 DeepSeek Harness 怎样装配工具、怎样读写文件和运行命令，以及输出在哪里被截断。"
+summaryEn: "From the deepseek-ai/deepseek-harness source at commit da0d984 and the tool catalog generated in the repository: how DeepSeek Harness assembles its tools, reads and edits files, runs commands, and where their output is truncated."
 date: "2026-12-10"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "deepseek-ai/deepseek-harness @ da0d984"
 tags:
   - 工具
   - 插件
+  - 输出截断
 ---
 import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
-import Keep from '../../components/fig/Keep.astro';
+import FigDeepseekHarnessTools from '../../components/FigDeepseekHarnessTools.astro';
 
 export const DSH = { repo: 'deepseek-ai/deepseek-harness', rev: 'da0d9842537f4ce472691d53ad9467eaa5a0b0a8' };
 
-**先说结论：** 一个叫 `pwsh` 的工具，不是 `bash`。DeepSeek Harness（下文简称 dsh）的共享基础配置在 Windows 上关掉 `bash`，在其他系统上关掉 `pwsh`，两个命令工具只会出现一个（<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="297-303" />、<Src {...DSH} p="docs/tool-catalog.md" l="30" />）。能这样切，是因为 dsh 的每个工具都装在一个插件包里，在配置里占一行，可以单独关掉。
+研究对象是 DeepSeek Harness（下称 dsh）在固定提交 `da0d984` 上的源码，范围是共享基础配置 `dsh-base` 给模型的内置工具。每个工具都由一个插件包提供，在基础配置中占一行，可以按平台或配置档单独关闭；例如 `bash` 只在非 Windows 平台启用，`pwsh` 只在 Windows 上启用。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="297-303" /> 命令超时后不被终止，而是转为后台任务，模型之后用 `job_output` 续取输出。<Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="52-67" /> 输出经过两处截断：执行器每路只留最后 64,000 字节，结果策略再把整段结果限制在约 12,500 token 并保留首尾；两处都把完整内容写入文件。<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="100-107" /> <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="442-445" />
 
-这篇按顺序讲：
+## 全景
 
-- 工具怎么装配，默认有哪些；
-- `edit` 怎么改文件、查什么；
-- `bash` 怎么跑命令，超时以后怎样；
-- 输出太长留哪一段，搜索用哪个 ripgrep；
-- 已知问题和取舍。
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 工具清单 | 每个工具包是基础配置中的一行插件，可按平台或配置档关闭 | 基础配置启用 14 个工具包；`run_code` 与先读策略默认关闭 | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="297-318" /> |
+| 读文件 | `read` 返回带行号的窗口，超出时提示用 `offset` 续读 | 默认与上限均为 2,000 行；每行 2,000 字符；合计 50 KiB | <Src {...DSH} p="packages/fs/tool-fs/src/read-render.ts" l="10-14" /> |
+| 改文件 | `edit` 只做精确替换；另有 `apply_patch` 与 `write` | `replace_all` 默认 `false`；先读检查默认关闭 | <Src {...DSH} p="packages/util/file-operations/src/index.ts" l="414-424" /> |
+| 执行命令 | 每次调用一个新的 `bash -c` 进程，用管道；超时转为后台任务 | 非 Windows 默认 60,000 ms，Windows 默认 120,000 ms；上限 600,000 ms | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="265-273" /> |
+| 输出截断 | 执行器保留每路结尾；结果策略保留整段结果的首尾；两处都写文件 | 每路 64,000 字节，文件每路至多 64 MiB；结果约 12,500 token | <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="34-38" /> |
+| 搜索 | 专用 `glob`、`grep`，直接启动随包的 ripgrep，不经 shell | `glob` 至多 100 个路径，`grep` 至多 250 条匹配 | <Src {...DSH} p="docs/tool-catalog.md" l="1520-1574" /> |
+| 其他工具 | 后台任务、子 Agent、任务板、目标、待办、网络与 MCP 资源工具 | `web_search` 超时 60,000 ms；`run_code` 默认关闭 | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="527-535" /> |
 
-## 工具是怎么装配起来的？
+## 工具清单：每个工具是一行插件配置
 
-工具都是插件包，放在 `packages/*/tool-*` 下。`dsh --profile` 启动时，在共享的 `dsh-base` 配置上一层层叠加补丁，拼出一套配置档（<Src {...DSH} p="packages/bundle/README.md" l="12" />）。<Infer /> 所以同一个 dsh，换一个配置档或换一个系统，模型拿到的工具表就可能不同。
+配置档（profile）是 dsh 启动时组装出的一整套插件。`dsh --profile` 在共享的 `dsh-base` 之上逐层叠加补丁文件，拼出 `web`、`headless`、`acp`、`sdk` 等配置档。<Src {...DSH} p="packages/bundle/README.md" l="12" /> 工具都放在 `packages/*/tool-*` 下的插件包里，在基础配置中各占一行，行上可以写 `disabled` 条件和 `config`。因此，同一版本的 dsh 在不同平台或不同配置档下，模型拿到的工具可能不同。
 
-仓库里有一份自动生成的工具目录 `docs/tool-catalog.md`。文件开头说，它由 CI 用默认配置逐个启动工具插件来生成，并检查有没有过期（<Src {...DSH} p="docs/tool-catalog.md" l="1-10" />）。下文不少出处来自这份目录。
+两个命令工具按平台二选一。下面这四行配置中，`disabled` 的值是一段在加载时求值的 JavaScript 表达式。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="297-303" />
 
-## 默认给哪些工具？
+```yaml title="packages/bundle/base/cordis.patch.yml · 基础配置的 shell 工具行 · 297–303"
+    - id: tool-bash
+      name: '@deepseek-ai/dsh-tool-bash'
+      disabled: !!js process.platform === 'win32'
 
-基础配置挂上的插件和它们提供的工具：
+    - id: tool-pwsh
+      name: '@deepseek-ai/dsh-tool-pwsh'
+      disabled: !!js process.platform !== 'win32'
+```
 
-| 插件 | 工具 | 做什么 |
+这段代码说明，模型在 Windows 上看到的是名为 `pwsh` 的工具，在 macOS 与 Linux 上看到的是 `bash`，两者不会同时出现。工具目录对 `pwsh` 的说明是，它逐项模仿 `bash` 工具，只是去掉了沙箱相关的参数。<Src {...DSH} p="docs/tool-catalog.md" l="30" />
+
+仓库附带一份自动生成的工具目录 `docs/tool-catalog.md`。目录开头写明，它由脚本逐个启动工具插件、读取实际注册的工具定义生成，并由 CI 检查是否过期。<Src {...DSH} p="docs/tool-catalog.md" l="1-10" /> 目录用的是各插件的默认配置，所以个别描述与基础配置的实际取值不同，见「文档与实现不一致之处」。
+
+基础配置启用的工具包与工具名如下表。工具名依据工具目录的总表。<Src {...DSH} p="docs/tool-catalog.md" l="16-56" />
+
+| 工具包 | 工具 | 出处 |
 |---|---|---|
-| `tool-bash` 或 `tool-pwsh` | `bash` 或 `pwsh` | 跑命令，按系统二选一 |
-| `tool-fs` | `read`、`read_image`、`write`、`edit`、`apply_patch` | 读写和修改文件 |
-| `tool-fs-search` | `glob`、`grep` | 找文件、搜内容 |
-| `tool-jobs` | `job_list`、`job_output`、`job_kill` | 管后台任务 |
-| 子 Agent 插件 | `subagent`、`subagent_fork` 和几个控制工具 | 派子 Agent |
-| `tool-web` | `web_fetch`、`web_search` | 上网 |
-| `tool-skill`、`tool-todo`、`tool-workflow` | `skill`、`todo_write`、`workflow` | Skill、待办、工作流 |
+| `tool-bash` 或 `tool-pwsh` | `bash` 或 `pwsh` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="297-303" /> |
+| `tool-jobs` | `job_list`、`job_output`、`job_kill` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="305-306" /> |
+| `tool-fs` | `read`、`read_image`、`write`、`edit`、`apply_patch` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="312-313" /> |
+| `tool-fs-search` | `glob`、`grep` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="315-318" /> |
+| `tool-skill`、`plan-mode` | `skill`、`exit_plan_mode` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="331-332" /> <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="354-355" /> |
+| `tool-agent-team` | `team_task_create` 等四个任务板工具 | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="389-390" /> |
+| `tool-subagent-control`、`tool-subagent`（两行） | `send_message` 等四个控制工具，`subagent`、`subagent_fork` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="404-424" /> |
+| `tool-workflow` | `workflow` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="433-434" /> |
+| `tool-todo`、`tool-goal` | `todo_write`；`create_goal` 等三个目标工具 | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="465-473" /> |
+| `tool-web`、`mcp-resources` | `web_fetch`、`web_search`；三个 MCP 资源工具 | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="527-535" /> |
 
-另外还挂了 `tool-goal` 和 `mcp-resources`。工具名对照的是工具目录（<Src {...DSH} p="docs/tool-catalog.md" l="27-56" />）。这些插件分在基础配置的五段里，前两段在这里（<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="305-318" />、<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="331-332" />）。第三、四段在这里（<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="404-434" />、<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="465-473" />）。第五段在这里（<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="527-535" />）。
+基础配置中也有三行被关闭。插件管理工具 `plugin_manager` 所在的行写有 `disabled: true`。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="15-18" /> 程序化工具调用（programmatic tool calling / `run_code`）是让模型写一段 TypeScript、在其中用 `await tools.name(args)` 调用其他工具的方式，提供它的 `tool-registry-ptc` 同样被关闭。<Src {...DSH} p="docs/tool-catalog.md" l="840-842" /> <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="545-547" /> 先读后改的检查插件 `fs-observation-policy` 也被关闭，影响见下文「改文件」一节。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="308-310" />
 
-`tool-fs` 里，`read`、`readImage`、`write`、`edit` 默认都开；`applyPatch` 没设时跟着 `edit` 走（<Src {...DSH} p="packages/fs/tool-fs/src/index.ts" l="52-71" />）。
+仓库还提供几套没有装进基础配置的替代工具。`str_replace_editor` 是 Anthropic 风格的查看、创建、替换与插入工具。<Src {...DSH} p="docs/tool-catalog.md" l="34" /> `tool-bash-persistent` 提供一个保持伪终端会话的 `bash`，伪终端（PTY）是让程序以为自己连着真实终端的设备。<Src {...DSH} p="docs/tool-catalog.md" l="32" /> `tool-terminal` 提供六个 `terminal_*` 工具。<Src {...DSH} p="docs/tool-catalog.md" l="38" />
 
-**基础配置里关着的：**
+## 读文件：每次最多 2,000 行、50 KiB
 
-- `run_code`：让模型写一段 TypeScript，在里面用 `await tools.name(args)` 调别的工具（<Src {...DSH} p="docs/tool-catalog.md" l="840-842" />）。基础配置把它关了（<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="545-547" />）。
-- 「先读后写」策略，同样关着（<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="308-310" />）。
+`read` 的参数是 `file_path`、`offset` 与 `limit`；`offset` 从 1 开始，`limit` 默认 2,000。<Src {...DSH} p="docs/tool-catalog.md" l="1438-1463" /> 2,000 同时也是单次读取的上限。<Src {...DSH} p="packages/fs/tool-fs/src/read.ts" l="15-16" /> 单行最多返回 2,000 个字符，超出部分换成 `... (line truncated to 2000 chars)`；选中的各行合计最多 50 KiB。<Src {...DSH} p="packages/fs/tool-fs/src/read-render.ts" l="10-14" /> <Src {...DSH} p="packages/fs/tool-fs/src/read-render.ts" l="70" /> 10 MiB 及以上的文件改为流式读取，不整体载入内存。<Src {...DSH} p="packages/fs/tool-fs/src/read.ts" l="19-22" />
 
-**另有几套没装进基础配置的工具：**
+返回内容包在 `<path>`、`<type>` 与 `<content>` 标签中，每行写成 `行号: 内容`。<Src {...DSH} p="packages/fs/tool-fs/src/read-render.ts" l="172-190" /> 末尾有一行提示，分三种情况：按字节截断时写明已显示的行号范围并给出下一次的 `offset`；行数未读完时写明总行数；读到末尾时写明文件共多少行。例如读一个 5,000 行的文件，第一次调用返回第 1–2,000 行，并提示用 `offset=2001` 继续。
 
-- `str_replace_editor`：Anthropic 风格的 view、create、str_replace、insert（<Src {...DSH} p="docs/tool-catalog.md" l="1276-1282" />）；
-- 一个常驻伪终端的 `bash`（<Src {...DSH} p="docs/tool-catalog.md" l="1222-1224" />）。伪终端（PTY）是让程序以为自己运行在真的终端窗口里；
-- 一组 `terminal_*` 工具（<Src {...DSH} p="docs/tool-catalog.md" l="38" />）。
+文件必须是 UTF-8。读取时检查开头 8,192 字节中有没有 NUL 字节，有则按二进制文件拒绝；解码使用 `fatal` 模式的 `TextDecoder`，不合法的 UTF-8 同样被拒绝。<Src {...DSH} p="packages/util/file-operations/src/index.ts" l="195" /> <Src {...DSH} p="packages/util/file-operations/src/index.ts" l="308-314" /> 图片用另一个工具 `read_image` 读取，支持 PNG、JPEG、WebP 与 GIF，大图自动缩小；当前模型不支持图像输入时拒绝执行。<Src {...DSH} p="docs/tool-catalog.md" l="1467-1469" /> <Src {...DSH} p="docs/tool-catalog.md" l="1514" />
 
-## edit 怎么改，查哪些东西？
+`read` 的结果不受下文「输出截断」中结果策略的约束。该策略在处理工具结果时直接跳过名为 `read` 的工具，因此读文件的大小只由上面三个上限决定。<Src {...DSH} p="packages/spill/spill-policy/src/index.ts" l="134-136" />
 
-**参数是 `file_path`、`old_string`、`new_string`、`replace_all`**，`replace_all` 默认是假（<Src {...DSH} p="docs/tool-catalog.md" l="1403-1436" />）。路径为空、`old_string` 为空、新旧两段一样，参数检查这一步就拒绝（<Src {...DSH} p="packages/fs/tool-fs/src/edit.ts" l="47-50" />）。
+## 改文件：只认精确匹配，默认不查先读
 
-**只认精确匹配，没有宽松匹配。** 文件先统一成 LF 换行，再用 `indexOf` 数 `old_string` 出现几次。0 次报 `FS_EDIT_NOT_FOUND`；不止一次又没设 `replace_all`，报 `FS_AMBIGUOUS_EDIT`，并带上次数。替换用 `split(old).join(new)`，所以新文字里的 `$&` 之类没有特殊含义（<Src {...DSH} p="packages/util/file-operations/src/index.ts" l="414-424" />）。
+`edit` 的参数是 `file_path`、`old_string`、`new_string` 与 `replace_all`，后者默认 `false`。<Src {...DSH} p="docs/tool-catalog.md" l="1403-1436" /> 参数检查拒绝三种输入：空白的路径、空的 `old_string`、以及新旧两段相同的修改。<Src {...DSH} p="packages/fs/tool-fs/src/edit.ts" l="40-57" /> 通过检查后，替换由下面的函数完成。
 
-<Flow
-  label="dsh 的 edit 从收到参数到写回文件"
-  maxWidth={560}
-  nodes={[
-    { id: 'a', label: '检查参数', sub: '路径、原文非空，新旧不同' },
-    { id: 'b', label: '换成 LF 后数原文', sub: '只认精确匹配', kind: 'key' },
-    { id: 'z', label: '报错：没找到', sub: 'FS_EDIT_NOT_FOUND', kind: 'bad' },
-    { id: 'm', label: '报错：不止一处', sub: 'FS_AMBIGUOUS_EDIT', kind: 'bad' },
-    { id: 'c', label: 'split / join 替换', sub: '$ 不当特殊符号' },
-    { id: 'd', label: '按原样还原换行', sub: 'CRLF 占多数就写 CRLF' },
-    { id: 'e', label: '写暂存文件再改名', kind: 'end' },
-  ]}
-  edges={[
-    { from: 'a', to: 'b' },
-    { from: 'b', to: 'z', label: '0 处', kind: 'bad' },
-    { from: 'b', to: 'c', label: '1 处' },
-    { from: 'b', to: 'm', label: '多处', kind: 'bad' },
-    { from: 'c', to: 'd' },
-    { from: 'd', to: 'e' },
-  ]}
-  caption="dsh 宁可报错，也不猜模型想改哪一段。"
-/>
+```ts title="packages/util/file-operations/src/index.ts · literalEdit · 414–424"
+const literalEdit = (content: string, edit: FsEditRequest, display: string): string => {
+  const oldString = normalize(edit.oldString)
+  if (oldString.length === 0) throw fail('FS_EDIT_NOT_FOUND', 'old_string must be a non-empty string')
+  let matches = 0
+  for (let index = content.indexOf(oldString); index !== -1; index = content.indexOf(oldString, index + oldString.length)) matches++
+  if (matches === 0) throw fail('FS_EDIT_NOT_FOUND', `old_string was not found in "${display}"`)
+  if (!edit.replaceAll && matches > 1) {
+    throw fail('FS_AMBIGUOUS_EDIT', `old_string matched ${matches} times in "${display}"; provide a more specific old_string or set replace_all to true`)
+  }
+  return content.split(oldString).join(normalize(edit.newString))
+}
+```
 
-<Infer /> 好处是不会改错位置；代价是模型抄错一个空格，就得重新读文件再试。
+这段代码说明 `edit` 只有一种匹配方式：在统一为 LF 换行的内容上用 `indexOf` 计数，没有忽略空白或按相似度查找的退路。找不到时报 `FS_EDIT_NOT_FOUND`；出现多次又没有设置 `replace_all` 时报 `FS_AMBIGUOUS_EDIT`，并写明出现次数。替换用 `split` 与 `join` 完成，所以 `new_string` 中的 `$&` 之类不会被当作替换模式。<Infer />由于 `read` 的每行带有 `行号: ` 前缀，模型若把前缀抄进 `old_string`，这次修改会报找不到。
 
-**换行符、编码和写入。** 匹配在 LF 文本上做；写回时，如果文件前 4096 个字符里 CRLF 比单独的 LF 多，就还原成 CRLF。文件必须是 UTF-8，不能含 NUL 字节。写入是原子的：先写一个同目录的暂存文件，刷到磁盘，再改名盖掉原文件（<Src {...DSH} p="packages/util/file-operations/src/index.ts" l="194-200" />、<Src {...DSH} p="packages/util/file-operations/src/index.ts" l="297-303" />）。不合法的 UTF-8 由一个 `fatal` 模式的 `TextDecoder` 拒掉（<Src {...DSH} p="packages/util/file-operations/src/index.ts" l="308-314" />）。测试里有一条用例，是拿 LF 的文字去改 CRLF 的文件（<Src {...DSH} p="packages/fs/fs-env/tests/edit-cases.spec.ts" l="51-52" />）。edit 会不会保留文件开头的 UTF-8 BOM，这次没有核实。
+换行符与写入方式由同一个模块处理。匹配在 LF 文本上进行；写回时，若文件前 4,096 个字符中 CRLF 多于单独的 LF，就把换行还原为 CRLF。<Src {...DSH} p="packages/util/file-operations/src/index.ts" l="297-303" /> 测试中有一条用例专门用 LF 的 `old_string` 修改 CRLF 文件，结果仍按 CRLF 存储。<Src {...DSH} p="packages/fs/fs-env/tests/edit-cases.spec.ts" l="50-53" /> 写入是原子的：先在同目录的私有暂存目录中写文件、刷入磁盘、保留原有权限，再改名覆盖目标。<Src {...DSH} p="packages/util/file-operations/src/index.ts" l="195-201" />
 
-**不要求先读，但挡住过期的写入。** 「先读后改」的检查插件 `dsh-fs-observation-policy` 是有的，自带的配置都没开它（<Src {...DSH} p="docs/tool-catalog.md" l="1514" />）。另有一道版本检查：文件在读过之后被改了，就报「file changed since it was read」（<Src {...DSH} p="packages/fs/fs-env/tests/edit-cases.spec.ts" l="63-64" />）。
+观察策略（observation policy / `fs-observation-policy`）是 dsh 用来要求「先读后改」的插件。启用时，修改一个当前会话没有读过的文件会被拒绝，报「edit requires reading … first」；读过的文件则以读取时的版本作为比较基准，文件在读取后被改过就报 `FS_STALE_VERSION`。<Src {...DSH} p="packages/fs/fs-observation-policy/src/index.ts" l="73-97" /> 基础配置关闭了这个插件，工具目录也写明各套配置都没有启用它，「so mutations are unconditional」。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="308-310" /> <Src {...DSH} p="docs/tool-catalog.md" l="1514" /> `edit` 的注释也说明，没有这个插件时不生成版本基准，修改是无条件的原子写入。<Src {...DSH} p="packages/fs/tool-fs/src/edit.ts" l="118-140" /> 因此在默认配置下，模型没有读过文件也能修改；剩下的保护只有精确匹配本身，以及 `edit` 自己读取与写回之间的版本比较。<Src {...DSH} p="packages/util/file-operations/src/index.ts" l="802-811" />
 
-**read 带行号。** `read` 把每一行写成 `N: text`，外面包一层 `<path>`、`<content>`（<Src {...DSH} p="packages/fs/tool-fs/src/read-render.ts" l="176-189" />）。<Infer /> edit 只做精确匹配，模型要是把 `12: ` 这样的前缀抄进 `old_string`，就会报没找到。
+另外两个写文件的工具各有分工。`apply_patch` 只有一个参数 `input`，内容是 Codex 格式的补丁，可以新建、修改、删除与移动文件。<Src {...DSH} p="docs/tool-catalog.md" l="1382-1401" /> 它的上下文匹配移植自 Codex，按原样、忽略行尾空白、忽略首尾空白、替换排版标点四档从严到松尝试，因此比 `edit` 宽松。<Src {...DSH} p="packages/fs/fs-patch/src/apply.ts" l="1-34" /> `write` 接收 `file_path` 与 `content`，新建或整体覆盖文件。<Src {...DSH} p="docs/tool-catalog.md" l="1488-1512" /> `tool-fs` 中 `read`、`readImage`、`write`、`edit` 默认都开，`applyPatch` 未设置时跟随 `edit`。<Src {...DSH} p="packages/fs/tool-fs/src/index.ts" l="52-71" />
 
-**另外两个写文件的工具。** `apply_patch` 只有一个参数 `input`，写 Codex 的补丁格式，以 `*** Begin Patch` 开头，支持新增、修改、删除、移动（<Src {...DSH} p="docs/tool-catalog.md" l="1382-1401" />）。`write` 收 `file_path` 和 `content`，整个覆盖（<Src {...DSH} p="docs/tool-catalog.md" l="1488-1512" />）。
+## 执行命令：超时后转为后台任务
 
-## bash 怎么跑命令？
+`bash` 的参数是 `description`、`command`、`timeoutMs`、`workdir` 与 `run_in_background`，前两个必填。<Src {...DSH} p="docs/tool-catalog.md" l="915-949" /> 工具说明要求模型先写 `description` 再写 `command`，删除或移动前核对解析后的绝对路径，并用 `${VAR:?}` 防止变量为空。<Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="132-141" /> 超时的单位写在参数名中，是毫秒。
 
-**参数有五个**：`description`（必填，排在第一个）、`command`、`timeoutMs`、`workdir`、`run_in_background`（<Src {...DSH} p="docs/tool-catalog.md" l="915-949" />）。
+执行器（executor）是真正启动子进程的插件，`bash` 工具只负责参数与结果。在基础配置中，非 Windows 平台挂的是 `bash-sandbox`，并把 `timeoutMs` 设为 60,000；Windows 上挂的是 `pwsh-sandbox`，没有覆盖超时。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="265-273" /> `bash-sandbox` 继承 `bash-local` 的配置项，后者的默认值是超时 120,000 ms、上限 600,000 ms。<Src {...DSH} p="packages/shell/bash-sandbox/src/index.ts" l="45-50" /> <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="100-107" /> 所以模型不传 `timeoutMs` 时，在 macOS 与 Linux 上等待 60 秒，在 Windows 上等待 120 秒；传入的值最多取到 600,000 ms。
 
-**超时单位是毫秒，写在名字里。** 默认 120,000，上限 600,000（<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="102-106" />）。
+<FigDeepseekHarnessTools />
 
-**超时不杀，转成后台任务。** 时间到了，命令被移到后台当作一个任务继续跑（<Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="504" />）。后台任务登记在 `ctx.jobs` 里，用 `job_output` 看输出、`job_kill` 停掉；`run_in_background` 走的也是这条路（<Src {...DSH} p="docs/tool-catalog.md" l="953" />）。真要杀进程时，先发 SIGTERM，等 3 秒再发 SIGKILL（<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="34-35" />）。
+图中上排是调用方向，下排是返回方向，金色框是两处截断。到了超时，命令是否被终止取决于下面这项配置。
 
-举个例子：模型跑 `npm test`，没写 `timeoutMs`。两分钟到了测试还没完，进程不会被杀，而是变成后台任务；模型之后用 `job_output` 去看结果。
+<CodeTr>
 
-**每次调用一个新 shell。** 每条命令都在一个新的 `bash -c` 里跑，工作目录不会延续到下一次（<Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="132-136" />、<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="188" />）。<Infer /> 上一条 `cd` 到子目录，下一条又回到原处，所以参数里有 `workdir`。
+```ts title="packages/shell/tool-bash/src/index.ts · Config · 52–67"
+  /**
+   * Keep a foreground command that reaches its timeout running as a
+   * background job instead of killing it (default true). Applies only while
+   * background execution is available: with `enableRunInBackground` false or
+   * no job registry, the executor's deadline kills the command. A foreground
+   * command the registry refuses at its start (admission or a missing
+   * controller) also runs under the deadline kill.
+   */
+  promoteOnTimeout?: boolean
+}
 
-**用管道，不用伪终端。** 没有传入数据时，标准输入是 `ignore`；标准输出和标准错误分开收，各自有字节上限，超出的写进文件（<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="150-175" />）。
+/** Runtime configuration schema for the bash tool plugin. */
+export const Config: z<Config> = z.object({
+  enableRunInBackground: z.boolean().default(true),
+  promoteOnTimeout: z.boolean().default(true),
+})
+```
 
-**环境变量。** 子进程里设了 `NO_COLOR=1`、`TERM=dumb`、`PAGER=cat`、`GIT_PAGER=cat`（<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="27-32" />）。分页器那两条让 `git log` 不会停下来等人按 q。另有一组 `$DSH_*` 变量，告诉命令关于 dsh 本身的信息（<Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="135" />）。
+<div slot="tr">
 
-## 输出太长，留哪一段？
+```ts title="packages/shell/tool-bash/src/index.ts · Config · 52–67"
+  /**
+   * 前台命令到达超时后，让它作为后台任务继续运行，
+   * 而不是终止它（默认 true）。仅在后台执行可用时生效：
+   * `enableRunInBackground` 为 false 或没有任务注册表时，
+   * 由执行器的截止时间终止命令。任务注册表在启动时拒收的前台命令
+   * （准入限制或缺少控制器）同样按截止时间终止。
+   */
+  promoteOnTimeout?: boolean
+}
 
-**命令输出只留结尾。** 标准输出和标准错误各自最多 64,000 字节，超出时截到结尾（<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="37-38" />、<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="102-106" />）。完整输出存进一个溢出文件，每路最多 64 MiB，结果里给出文件路径（<Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="136" />）。
+/** bash 工具插件的运行时配置模式。 */
+export const Config: z<Config> = z.object({
+  enableRunInBackground: z.boolean().default(true),
+  promoteOnTimeout: z.boolean().default(true),
+})
+```
 
-**读文件从开头读。** `read` 默认和最多都是 2000 行（<Src {...DSH} p="packages/fs/tool-fs/src/read.ts" l="15-16" />）。每行最长 2000 个字符，选中的行合计最多 50 KiB（<Src {...DSH} p="packages/fs/tool-fs/src/read-render.ts" l="10-14" />）。10 MiB 及以上的文件改成流式读取（<Src {...DSH} p="packages/fs/tool-fs/src/read.ts" l="19-22" />）。
+</div>
+</CodeTr>
 
-<Keep
-  legend={['模型看到的', '没放进这次结果的']}
-  rows={[
-    { name: 'bash', head: 0, tail: 1, note: '每路留最后 64,000 字节，完整输出写进溢出文件' },
-    { name: 'read', head: 1, tail: 0, note: '最多 2000 行、50 KiB，每行最多 2000 字符' },
-  ]}
-  caption="命令看结尾，读文件看开头。"
-/>
+这段代码说明「超时转后台」是默认行为，但有前提：必须同时挂有任务注册表与任务工具。基础配置挂了任务注册表 `jobs-local` 与 `tool-jobs`，前提成立。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="96-97" /> <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="305-306" /> 在这种配置下，每条前台命令一启动就登记为任务；按时结束的命令正常返回，任务记录随之删除，模型看不到任务编号。<Src {...DSH} p="packages/shell/tool-bash/README.md" l="66" /> 超时仍未结束的命令继续运行，结果是已有的输出加一行 `[still running after <timeoutMs>ms; moved to background job <id>]`。<Src {...DSH} p="packages/shell/tool-bash/src/render.ts" l="78-83" /> 模型之后用 `job_output` 从这次结果停下的位置续取输出，用 `job_kill` 停止任务。<Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="458-470" /> 真正终止进程时，先发 SIGTERM，3 秒后再发 SIGKILL。<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="34-35" />
 
-**搜索结果有条数上限。** `glob` 最多返回 100 个路径，`grep` 最多 250 条匹配；更多时，完整列表另存一份（<Src {...DSH} p="docs/tool-catalog.md" l="1522" />、<Src {...DSH} p="docs/tool-catalog.md" l="1547" />）。
+例如模型运行 `npm test`、不传 `timeoutMs`。在 Linux 上 60 秒后测试仍在运行，模型拿到前 60 秒的输出和一个任务编号，测试继续跑；模型再调用 `job_output` 读取后续输出。主动设置 `run_in_background: true` 时，调用立即返回任务编号，且「No timeout applies」，即后台任务没有运行时限。<Src {...DSH} p="docs/tool-catalog.md" l="939-942" />
 
-## 搜索用哪个 ripgrep？
+每次调用都启动一个新的 `bash -c` 进程。<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="187-189" /> 执行器的说明写明这是不读取 rc 文件的非登录 shell，调用之间不保留任何 shell 状态。<Src {...DSH} p="packages/shell/bash-local/README.md" l="12" /> 所以上一条命令的 `cd` 和 `export` 在下一条中失效，工具说明要求用 `workdir` 代替 `cd`。<Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="132-134" /> 子进程使用管道而不是伪终端：没有输入数据时标准输入为 `ignore`，标准输出与标准错误分别收集。<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="150-174" /> 同一处的注释写明，保持工作目录或伪终端会话的方案「when workflows require shell state」再评估。
 
-用随包带的，不用系统的。`glob` 和 `grep` 是专用工具，`grep` 的参数是 `pattern`、`path` 和一个 `include` 文件名模式（<Src {...DSH} p="docs/tool-catalog.md" l="1520-1572" />）。两个工具都直接启动 `@vscode/ripgrep` 包里的 ripgrep，不找系统里的 `rg`，也不经过 shell（<Src {...DSH} p="docs/tool-catalog.md" l="1574" />）。
+子进程的环境由两层组成。第一层是父进程环境去掉敏感变量：名字匹配 `KEY|PASSWORD|SECRET|TOKEN`（不区分大小写）或以 `DSH_` 开头的变量都不传给子进程，注释举的例子是 dsh 自己的 `DEEPSEEK_API_KEY`。<Src {...DSH} p="packages/subprocess/subprocess/src/index.ts" l="47-54" /> <Src {...DSH} p="packages/subprocess/subprocess-local/src/spawn.ts" l="44-46" /> 第二层是固定注入的 `NO_COLOR=1`、`TERM=dumb`、`PAGER=cat` 与 `GIT_PAGER=cat`，以及一组描述 dsh 当前状态的 `$DSH_*` 变量。<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="27-32" /> <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="169-172" /> <Infer />两个分页器变量使 `git log` 之类的命令不会停在分页器中等待按键。
 
-依赖写的是 `^1.18.0`，锁定在 1.18.0（<Src {...DSH} p="packages/fs/tool-fs-search/package.json" l="69" />、<Src {...DSH} p="pnpm-lock.yaml" l="28118" />）。这个包里装的是哪个版本的 ripgrep，没有核实。MiniMax Code 用的是同一个包（[MiniMax Code 的工具](/notes/minimax-code-tools)）。
+Windows 上的 `pwsh` 由 `pwsh-local` 执行器运行，命令行是 `pwsh -NoLogo -NoProfile -NonInteractive -Command`。<Src {...DSH} p="packages/shell/pwsh-local/src/index.ts" l="193-194" /> 未指定路径时，依次查找 PowerShell 7 的安装位置、PATH 中的条目和 Windows PowerShell 5.1。<Src {...DSH} p="packages/shell/pwsh-local/src/index.ts" l="71-77" /> 每条命令前都加一段把输出编码固定为 UTF-8 的语句，注释说明这是为了避免 Windows PowerShell 5.1 按控制台代码页输出、使非 ASCII 字符乱码。<Src {...DSH} p="packages/shell/pwsh-local/src/index.ts" l="40-49" /> 注入的环境变量去掉了 `TERM=dumb`，注释说明它是 POSIX 概念。<Src {...DSH} p="packages/shell/pwsh-local/src/index.ts" l="29-38" />
 
-## 已知有哪些问题？
+## 输出截断：两处截断，完整内容存文件
 
-dsh 的 GitHub 仓库关闭了 Issues（2026-12-10 用 GitHub API 查询，仓库的 `has_issues` 为 false），没有公开的问题报告可以引用。从源码看，有几处要留意：
+第一处截断在执行器中。标准输出与标准错误各有 64,000 字节的内存上限（`maxOutputBytes`）；超出时内存中只保留结尾，完整的流写入溢出文件，每路文件至多 64 MiB。<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="37-54" /> <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="100-107" /> 超过 64 MiB 的流只剩内存中的结尾。工具把被截断的流写成「结尾 + `[output truncated; full output: <路径>]`」，标准错误放在 `[stderr]` 标记之后，最后附上超时、信号或退出码标记。<Src {...DSH} p="packages/shell/tool-bash/src/render.ts" l="11-16" /> <Src {...DSH} p="packages/shell/tool-bash/src/render.ts" l="29-67" /> 非零退出码只作为标记写进结果，不当作工具错误。
 
-- **BOM 没有核实。** edit 会不会保留 UTF-8 BOM，上面说过，这次没能确认。
-- **默认不强制先读。** 检查插件存在但没开（<Src {...DSH} p="docs/tool-catalog.md" l="1514" />）。<Infer /> 模型没读过文件也能改，靠的是精确匹配和版本检查兜底。
-- **超时的命令不会自己停。** 它变成后台任务（<Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="504" />）。<Infer /> 模型要是忘了 `job_kill`，一个 `npm run dev` 会一直占着端口。
+第二处截断在结果策略中。溢出策略（spill policy / `spill-policy`）是一个处理所有工具结果的插件，基础配置给它的上限是 12,500 个估算 token（`maxInlineTokens`）。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="442-445" /> 它挂在工具执行之后，入口如下。
 
-## 取舍
+<CodeTr>
 
-| 问题 | 它的做法 | 代价 |
+```ts title="packages/spill/spill-policy/src/index.ts · apply 内的 tools/post-execute 处理 · 134–151"
+  ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
+    const decision = await next()
+    if (decision.kind !== 'accept' || Object.hasOwn(decision, 'value') || exec.name === 'read') return decision
+    const content = decision.content ?? result.content
+    const hasImages = content.some(block => block.type === 'image')
+    // Text-only PTC bindings retain their asynchronous log-only spill path.
+    if (exec.parent !== undefined && !hasImages) return decision
+    const retained = await bound(exec, content, exec.name, exec.callId, exec.parent === undefined ? 'result' : 'dispatch')
+    if (retained === undefined) return decision
+    const additionalContexts = [...decision.additionalContexts ?? []]
+    if (exec.parent !== undefined && !result.isError && hasImages && !retained.some(block => block.type === 'image')) {
+      additionalContexts.push(createUserMessage({ content: retained, source: { kind: 'ptc-mode' } }))
+    }
+    return {
+      kind: 'accept', content: retained,
+      ...additionalContexts.length > 0 ? { additionalContexts } : {},
+    }
+  }, { prepend: true })
+```
+
+<div slot="tr">
+
+```ts title="packages/spill/spill-policy/src/index.ts · apply 内的 tools/post-execute 处理 · 134–151"
+  ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
+    const decision = await next()
+    if (decision.kind !== 'accept' || Object.hasOwn(decision, 'value') || exec.name === 'read') return decision
+    const content = decision.content ?? result.content
+    const hasImages = content.some(block => block.type === 'image')
+    // 纯文字的 PTC 子调用保留其异步、只写日志的溢出路径。
+    if (exec.parent !== undefined && !hasImages) return decision
+    const retained = await bound(exec, content, exec.name, exec.callId, exec.parent === undefined ? 'result' : 'dispatch')
+    if (retained === undefined) return decision
+    const additionalContexts = [...decision.additionalContexts ?? []]
+    if (exec.parent !== undefined && !result.isError && hasImages && !retained.some(block => block.type === 'image')) {
+      additionalContexts.push(createUserMessage({ content: retained, source: { kind: 'ptc-mode' } }))
+    }
+    return {
+      kind: 'accept', content: retained,
+      ...additionalContexts.length > 0 ? { additionalContexts } : {},
+    }
+  }, { prepend: true })
+```
+
+</div>
+</CodeTr>
+
+这段代码说明，除 `read` 之外，模型直接调用的每个工具的结果都要经过 `bound` 的检查，`bash` 也不例外。`bound` 先估算整段结果的 token 数，未超过上限就原样放行。<Src {...DSH} p="packages/spill/spill-policy/src/index.ts" l="92-99" /> 超过时，完整结果先存入溢出存储，再按首尾各占一半预算保留两端，中间换成 `[...]`，末尾附上省略的字节数与文件位置。<Src {...DSH} p="packages/spill/spill-policy/src/index.ts" l="100-119" /> <Src {...DSH} p="packages/spill/spill-policy/src/retention.ts" l="39-58" /> 本地溢出存储默认放在系统临时目录下一个按进程创建、权限为 0700 的私有目录中，提示语是「Use read with offset/limit, or grep this path to search within it」。<Src {...DSH} p="packages/spill/spill-local/src/index.ts" l="33-38" /> <Src {...DSH} p="packages/spill/spill-local/src/index.ts" l="157-161" />
+
+两处截断保留的位置不同。执行器保留每路的结尾，结果策略保留整段结果的开头与结尾。以一次输出 200 KB 标准输出的构建为例：执行器只留最后 64,000 字节，并给出完整输出的文件路径；<Infer />按每 token 约 4 字节估算，64,000 字节约合 16,000 token，超过 12,500，于是结果策略再去掉中间一段，另存一份完整的格式化结果。被丢弃的内容在两个文件中都能找到，模型可以用 `read` 或 `grep` 取回。
+
+对话层面还有第三道处理，但它属于上下文管理。`tool-result-pruner` 把超过 8,192 字符的工具结果裁成开头 4,096 与结尾 1,024 字符，只在上下文用量已达压缩阈值时运行。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="453-458" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="367-380" />
+
+## 搜索：随包 ripgrep，不经 shell
+
+dsh 有两个专用搜索工具。`glob` 的参数是 `pattern` 与 `path`，`grep` 的参数是 `pattern`、`path` 与一个 `include` 文件名模式；`include` 只接受一个模式，不支持列表和取反。<Src {...DSH} p="docs/tool-catalog.md" l="1520-1572" /> 两者都直接启动 `@vscode/ripgrep` 包中的 ripgrep 程序，不调用系统中的 `rg`，也不经过 shell。<Src {...DSH} p="docs/tool-catalog.md" l="1574" /> 依赖声明为 `^1.18.0`，锁定在 1.18.0。<Src {...DSH} p="packages/fs/tool-fs-search/package.json" l="69" /> <Src {...DSH} p="pnpm-lock.yaml" l="28118" />
+
+两个工具对忽略规则的处理不同。`glob` 用 `--files --sort=modified --no-ignore --hidden` 列出文件，即按修改时间排序，包括被 `.gitignore` 忽略的文件和隐藏文件，只排除 `.git`、`.svn` 等版本库目录。<Src {...DSH} p="packages/fs/tool-fs-search/src/glob.ts" l="28-38" /> <Src {...DSH} p="packages/fs/tool-fs-search/src/glob.ts" l="105-118" /> `grep` 的参数只有 `--json`、`--regexp` 与可选的 `--glob`，没有 `--no-ignore`。<Src {...DSH} p="packages/fs/tool-fs-search/src/grep.ts" l="114-119" /> <Infer />因此 `grep` 沿用 ripgrep 的默认行为，跳过被忽略的文件；同一个文件可能被 `glob` 找到、却搜不到其中的内容。模型给出的模式以 `--flag=value` 形式传入，路径放在 `--` 之后，以 `-` 开头的值不会被当作选项。<Src {...DSH} p="packages/fs/tool-fs-search/src/grep.ts" l="105-109" />
+
+结果数量有上限。`glob` 至多返回 100 个路径，`grep` 至多返回 250 条匹配。<Src {...DSH} p="packages/fs/tool-fs-search/src/glob.ts" l="26" /> <Src {...DSH} p="packages/fs/tool-fs-search/src/grep.ts" l="30" /> 超出时完整列表存入溢出存储，结果中给出位置。<Src {...DSH} p="docs/tool-catalog.md" l="1574" /> 基础配置把 `sampleOverCapGlobResults` 设为 `false`，所以 `glob` 超限时保留按修改时间排在最前的 100 个路径，而不是在各个顶层目录间抽样。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="315-318" /> <Src {...DSH} p="packages/fs/tool-fs-search/src/glob.ts" l="245-254" />
+
+## 其他工具：子 Agent、任务与网络工具
+
+后台任务由 `tool-jobs` 的三个工具管理：`job_list`、`job_output` 与 `job_kill`。工具目录说明它们与命令种类无关，后台命令和伪终端输入都经由这三个工具读取、列出和停止，任务结束时向所属 Agent 发送通知。<Src {...DSH} p="docs/tool-catalog.md" l="50" />
+
+子 Agent 工具分两类。`tool-subagent` 在基础配置中挂了两行，分别以 `spawn` 和 `fork` 方式注册 `subagent` 与 `subagent_fork`；注释说明 fork 方式省去模型选择参数，以复用 KV 缓存。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="409-424" /> `tool-subagent-control` 提供 `list_agents`、`send_message`、`wait_agent` 与 `interrupt_agent`。<Src {...DSH} p="docs/tool-catalog.md" l="49" /> 任务板工具 `team_task_*` 只对团队模式中的成员 Agent 可用。<Src {...DSH} p="docs/tool-catalog.md" l="51" />
+
+其余工具的条件比较简单。`web_fetch` 与 `web_search` 由 `tool-web` 提供，基础配置打开 `fetch` 并把搜索超时设为 60,000 ms。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="527-532" /> `todo_write` 记录会话内的待办，基础配置允许多项同时处于进行中。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="465-468" /> `exit_plan_mode` 在规划模式之外也保留在工具列表中，配置注释说明这是为了让工具列表在模式之间保持不变、不破坏请求缓存。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="354-362" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **工具集合可以逐行调整。** 每个工具是一行插件配置，平台差异写成一个表达式，部署方可以只关掉某一个工具。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="297-303" />
+- **工具定义有生成的目录。** `docs/tool-catalog.md` 由实际启动的插件生成，CI 检查是否过期，模型看到的说明与参数可以直接核对。<Src {...DSH} p="docs/tool-catalog.md" l="1-10" />
+- **超时不丢失已完成的工作。** 超时的前台命令转为后台任务，`job_output` 从结果停下的位置续读。<Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="458-470" />
+- **被截掉的输出可以取回。** 执行器与结果策略都把完整内容写入文件，并在结果中给出路径。<Src {...DSH} p="packages/shell/tool-bash/src/render.ts" l="11-16" /> <Src {...DSH} p="packages/spill/spill-policy/src/index.ts" l="100-119" />
+- **凭据不进入子进程。** 名字含 `KEY`、`SECRET`、`TOKEN` 或 `PASSWORD` 的变量默认不传给子进程。<Src {...DSH} p="packages/subprocess/subprocess/src/index.ts" l="47-54" />
+- **写入是原子的。** 暂存文件写好并刷盘后再改名覆盖，写到一半失败不会留下残缺文件。<Src {...DSH} p="packages/util/file-operations/src/index.ts" l="195-201" />
+
+### 代价与风险
+
+- **默认不要求先读。** 观察策略在所有自带配置中关闭，模型可以修改从未读过的文件。<Src {...DSH} p="docs/tool-catalog.md" l="1514" />
+- **`edit` 对空白和标点不宽容。** 精确匹配没有任何退路，抄错一个空格或一个全角标点就要重读重试；同一工具集中的 `apply_patch` 却有四档宽松匹配。<Src {...DSH} p="packages/fs/fs-patch/src/apply.ts" l="21-34" />
+- **两处截断保留的位置不同。** 执行器留结尾，结果策略留首尾；命令开头打印的信息可能在第一处就被丢弃，只能去溢出文件中查找。<Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="48-51" />
+- **后台任务没有时限。** 超时转入后台的命令和主动放到后台的命令都不再受超时约束。<Src {...DSH} p="docs/tool-catalog.md" l="939-942" /> <Infer />模型忘记 `job_kill` 时，开发服务器之类的进程会一直运行。
+- **平台之间默认超时不同。** 同一模型在 Linux 上等待 60 秒，在 Windows 上等待 120 秒。<Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="265-273" />
+- **没有公开的问题跟踪。** 仓库关闭了 GitHub Issues（2026-12-10 经 GitHub API 查询，`has_issues` 为 `false`），无法引用用户报告的工具问题。
+
+## 文档与实现不一致之处
+
+| 主题 | 文档原文 | 基础配置的实际取值 |
 |---|---|---|
-| 给哪些工具 | 每个工具是一行插件配置，按系统、按配置档开关 | Windows 和 Linux 上，模型拿到的命令工具不一样 |
-| 改文件 | 只认精确匹配，多处必须设 `replace_all` | 抄错一个空格就要重读重试 |
-| 写入安全 | 暂存文件再改名，版本对不上就拒绝 | 默认不要求先读 |
-| 命令超时 | 毫秒，默认 2 分钟，超时转后台 | 模型得记得去取结果、去停任务 |
-| 输出太长 | 每路 64,000 字节，只留结尾，完整输出写文件 | 命令开头打印的信息要去文件里找 |
-| 搜索 | 专用 `glob`、`grep`，用随包带的 ripgrep | 多两个工具的说明书，ripgrep 版本没有核实 |
+| `bash` 的默认超时 | `bash-local` 的说明：`timeoutMs` 默认「120,000」<Src {...DSH} p="packages/shell/bash-local/README.md" l="45" /> | 非 Windows 平台挂 `bash-sandbox`，配置为 `timeoutMs: 60000` <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="265-269" /> |
+| `glob` 超限时的结果 | 工具目录：超出时「is sampled across top-level entries」<Src {...DSH} p="docs/tool-catalog.md" l="1522" /> | `sampleOverCapGlobResults: false`；此时代码选用「keeps the first paths」的说明 <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="315-318" /> <Src {...DSH} p="packages/fs/tool-fs-search/src/glob.ts" l="314" /> |
 
-几家 Agent 的工具横向对比，见[为什么 Claude Code 在 macOS 上默认关掉了自己的 Grep？](/notes/harness-tools/)。
+两处文档都按插件的默认配置写成，工具目录在第 1574 行也说明了它采用 `sampleOverCapGlobResults: true`。<Src {...DSH} p="docs/tool-catalog.md" l="1574" /> 基础配置覆盖了这些默认值，因此模型实际收到的说明与目录中的不同。
+
+## 未解决的问题
+
+1. **`edit` 是否保留 UTF-8 BOM。** 解码器使用默认的 BOM 处理，会去掉开头的 BOM，而 `restore` 只还原 CRLF。<Src {...DSH} p="packages/util/file-operations/src/index.ts" l="297-314" /> `packages/fs/fs-env/tests/edit-cases.spec.ts` 与 `packages/util/file-operations/` 中都没有涉及 BOM 的测试或说明。
+2. **随包 ripgrep 的版本。** `@vscode/ripgrep@1.18.0` 从按平台区分的可选依赖中取得 `rg`，仓库的 `package.json` 与 `pnpm-lock.yaml` 都没有记录其中 ripgrep 的版本号。

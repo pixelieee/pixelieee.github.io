@@ -1,190 +1,222 @@
 ---
-title: "Kimi Code 的 Bash 超时，到底按秒还是按毫秒？"
-titleEn: "Is Kimi Code's Bash Timeout in Seconds or Milliseconds?"
-dek: "Kimi Code CLI 的内置工具：默认给哪些、改文件查什么、命令怎么跑、输出太长留哪一段。"
-summary: "按秒：代码按秒算，用户文档却写着毫秒；超时的命令默认转到后台，不会被杀掉。这篇顺着源码把 Kimi Code 的读、改、跑、搜四类工具讲一遍。"
-summaryEn: "Seconds. The code counts seconds while the user docs say milliseconds, and a command that runs past its timeout moves to the background instead of being killed. This walks through Kimi Code's read, edit, shell and search tools from the source."
+title: "Kimi Code：编辑、命令超时与输出截断"
+titleEn: "Kimi Code: Editing, Command Timeouts and Output Truncation"
+dek: "Kimi Code 的 Bash 超时以秒计，超时后默认转入后台；工具结果超过 50,000 字符时写入文件，模型只拿到首尾预览。"
+summary: "依据 MoonshotAI/kimi-code 固定提交 b6e86fb 的源码，说明 Kimi Code 给模型哪些工具、怎样逐字匹配修改文件、怎样运行命令，以及输出在哪里被截断。"
+summaryEn: "From the MoonshotAI/kimi-code source at commit b6e86fb: which tools Kimi Code gives the model, how it edits files by exact matching, how it runs commands, and where their output is truncated."
 date: "2026-12-10"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "MoonshotAI/kimi-code @ b6e86fb"
 tags:
   - 工具
-  - shell
   - 文件编辑
+  - 命令执行
 ---
 import Src from '../../components/Src.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
-import Keep from '../../components/fig/Keep.astro';
+import FigKimiCodeTools from '../../components/FigKimiCodeTools.astro';
 
 export const K = { repo: 'MoonshotAI/kimi-code', rev: 'b6e86fb582632926146e85138f12e37cb3cfacba' };
 
-**先说结论：** 按秒。`Bash` 的 `timeout` 在代码里是秒，前台默认 60 秒，最多 300 秒（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="6-9" />）。用户文档却写着“timeout in milliseconds”（[tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L48)）。另外，前台命令到了时间默认不会被杀，而是转到后台接着跑（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="106-108" />）。
+研究对象是 Kimi Code CLI 在固定提交 `b6e86fb` 上的源码，范围是 `packages/agent-core-v2` 中模型可以调用的内置工具。工具的名字和参数仿照 Claude Code，默认 Agent 的清单含 `Read`、`Write`、`Edit`、`Bash`、`Grep`、`Glob` 等 27 个具名工具。<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="12-42" /> `Bash` 的 `timeout` 以秒计，前台默认 60 秒、上限 300 秒，用户文档却写成毫秒。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="6-9" /> 前台命令到了超时默认转入后台，而不是被终止。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="291-318" /> 工具结果超过 50,000 字符时，完整内容写入文件，模型拿到文件路径和开头 4,096、结尾 1,024 字符的预览。<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="24-27" />
 
-这篇按这个顺序讲：
+## 全景
 
-- 先回答标题：超时的单位，以及超时以后发生什么；
-- 默认给模型哪些工具；
-- 改文件时查什么；
-- 跑命令的其他规则，输出太长留哪一段；
-- 搜索和其他工具，已知的问题，最后是取舍。
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 工具清单 | 按 Agent 角色列出工具名；`WebSearch`、`NotifyUser`、`WaitFor` 等按条件注册 | 默认 Agent 27 个具名工具，另加 `mcp__*` | <Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="12-42" /> |
+| 读文件 | `Read` 按字符预算分页，长行分段返回 | 默认与上限均为 100,000 字符，另限约 25,000 token | <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="8-11" /> |
+| 改文件 | `Edit` 逐字匹配，`old_string` 须唯一；`Write` 覆盖或追加 | 只有纯 CRLF 文件做换行转换 | <Src {...K} p="packages/agent-core-v2/src/app/edit/editService.ts" l="26-40" /> |
+| 执行命令 | 每次调用新起 `bash -c`，管道，标准输入关闭；超时默认转入后台 | 前台默认 60 s、上限 300 s；后台默认 600 s、上限 86,400 s | <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="6-9" /> |
+| 输出截断 | 超过阈值写文件，逐行截断后仍超出则只给首尾预览 | 50,000 字符；每行 2,000 字符；预览首 4,096、尾 1,024 字符 | <Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="24-27" /> |
+| 搜索 | 专用 `Grep`、`Glob`，调用 ripgrep，始终排除密钥文件 | `Grep` 默认 250 条，`Glob` 默认 100 条；缺 `rg` 时下载 15.0.0 | <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="34-53" /> |
+| 其他工具 | 后台任务、定时、目标、子 Agent、网页与 MCP 工具 | 定时与目标工具只允许主 Agent 调用 | <Src {...K} p="packages/agent-core-v2/src/agent/tools/mainAgentOnly.ts" l="5-15" /> |
 
-Kimi Code 是 TypeScript 写的，命令行程序在 `apps/kimi-code`，npm 包名 `@moonshot-ai/kimi-code`，命令叫 `kimi`（<Src {...K} p="apps/kimi-code/package.json" l="2" />、<Src {...K} p="apps/kimi-code/package.json" l="25-27" />）。迁移文档说，它把老的 kimi-cli 从 Python 搬到了 Node.js（[migration.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/guides/migration.md#L1-L4)）。
+## 工具清单：按角色分配，部分按条件注册
 
-## 超时为什么是秒，超时以后又会怎样？
-
-`Bash` 有六个参数：`command`、`cwd`、`timeout`、`description`、`run_in_background` 和 `disable_timeout`（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="19-53" />）。`timeout` 按秒填：前台默认 60、最多 300，后台默认 600、最多 86,400，超过上限直接校验失败（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="28-36" />、<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="54-65" />）。设定计时器时，代码才把秒换成毫秒（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="69-73" />）。
-
-<Infer /> 文档和代码不一致，坑的是照文档写配置或提示词的人。比如有人按文档写 `30000`，想要 30 秒；代码当成 30,000 秒，超过 300 的上限，这次调用直接被拒。参数名里没写单位，模型只能看说明猜。
-
-时间到了以后，命令默认不会被杀。设置项 `bashAutoBackgroundOnTimeout` 不填就是开，超时的前台命令被挪到后台（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="106-108" />）。后台不可用时，才先发 SIGTERM，等一段宽限期（默认 5,000 毫秒）再发 SIGKILL（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="291-318" />）。
-
-<Flow
-  label="Kimi Code 前台命令超时以后的去向"
-  maxWidth={520}
-  nodes={[
-    { id: 'a', label: '前台命令跑满 timeout', sub: '默认 60 秒' },
-    { id: 'b', label: '后台能用吗', kind: 'key' },
-    { id: 'c', label: '转到后台接着跑', sub: '默认行为', kind: 'end' },
-    { id: 'd', label: '发 SIGTERM', kind: 'bad' },
-    { id: 'e', label: '宽限期后 SIGKILL', sub: '默认 5 秒', kind: 'bad' },
-  ]}
-  edges={[
-    { from: 'a', to: 'b' },
-    { from: 'b', to: 'c', label: '能' },
-    { from: 'b', to: 'd', label: '不能', kind: 'bad' },
-    { from: 'd', to: 'e', kind: 'bad' },
-  ]}
-  caption="超时默认不等于失败：命令换到后台继续跑，只有后台不可用时才会被杀。"
-/>
-
-主动放到后台，要设 `run_in_background` 并写 `description`，工具返回一个任务 ID（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="46-47" />）。只有 `TaskList`、`TaskOutput`、`TaskStop` 三个工具都在时，才允许这样做（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="98-104" />）。后台超时默认 600 秒，可以用 `bashTaskTimeoutS` 改（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="110-114" />）。
-
-## 默认给模型哪些工具？
-
-默认 Agent 叫 `agent`，它拿到的是 `AGENT_TOOLS` 这张清单（<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="86-93" />）。清单如下（<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="12-42" />）：
+Kimi Code 没有 YAML 形式的 Agent 配置文件，Agent 角色（profile）用 TypeScript 注册。默认角色名为 `agent`，描述为「Default agent」，工具取自常量 `AGENT_TOOLS`。<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="86-93" /> 这份清单列出 27 个具名工具，之后展开 Tower 功能的工具名，最后用通配符 `mcp__*` 放行全部 MCP 工具。<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="12-42" /> 按用途分组如下：
 
 | 用途 | 工具 |
 |---|---|
-| 读、写、改 | Read、Write、Edit、ReadMediaFile |
-| 跑命令 | Bash，以及管后台任务的 TaskList、TaskOutput、TaskStop、WaitFor |
-| 搜索 | Grep、Glob |
-| 网络 | WebSearch、FetchURL |
-| 子 Agent | Agent、AgentSwarm |
-| 计划和目标 | TodoList、ExitPlanMode、CreateGoal、GetGoal、SetGoalBudget、UpdateGoal |
-| 定时 | CronCreate、CronList、CronDelete |
-| 和用户沟通 | AskUserQuestion、NotifyUser |
-| 其他 | Skill，以及所有 MCP 工具（`mcp__*`） |
+| 读、写、改 | `Read`、`Write`、`Edit`、`ReadMediaFile` |
+| 执行命令与后台任务 | `Bash`、`TaskList`、`TaskOutput`、`TaskStop`、`WaitFor` |
+| 搜索 | `Grep`、`Glob` |
+| 网页 | `WebSearch`、`FetchURL` |
+| 子 Agent | `Agent`、`AgentSwarm` |
+| 计划与目标 | `TodoList`、`ExitPlanMode`、`CreateGoal`、`GetGoal`、`SetGoalBudget`、`UpdateGoal` |
+| 定时 | `CronCreate`、`CronList`、`CronDelete` |
+| 与用户交互 | `AskUserQuestion`、`NotifyUser` |
+| 其他 | `Skill` 与 `mcp__*` |
 
-名字和形状都向 Claude Code 看齐：`Read`、`Edit` 配 `old_string`/`new_string`/`replace_all`，`Bash` 配 `run_in_background`；老 kimi-cli 的 `ReadFile`、`StrReplaceFile`、`Shell` 不再出现（<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="12-42" />）。开子 Agent 的工具叫 `Agent`（<Src {...K} p="packages/agent-core-v2/src/agent/tools/agent/agentTool.ts" l="764-768" />）。
+工具的名字和参数形状仿照 Claude Code。`Edit` 使用 `old_string`、`new_string` 与 `replace_all`，`Bash` 使用 `run_in_background`，开启子 Agent 的工具名为 `Agent`。<Src {...K} p="packages/agent-core-v2/src/agent/tools/agent/agentTool.ts" l="764-768" /> 迁移文档说明，Kimi Code 由 Python 实现的 kimi-cli 改写为 Node.js 实现（[migration.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/guides/migration.md#L1-L4)）。与 Claude Code 不同的是，`Read`、`Write`、`Edit` 的路径参数名为 `path`，而不是 `file_path`。<Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/edit.ts" l="6-11" />
 
-清单里有几个要满足条件才出现：
+清单中的工具是否真正注册，还取决于运行条件：
 
-- `WebSearch` 只在当前模型有搜索服务时注册（<Src {...K} p="packages/agent-core-v2/src/features/web/webFeature.ts" l="23-30" />）。
-- `WaitFor` 要打开实验开关，环境变量是 `KIMI_CODE_EXPERIMENTAL_WAIT_FOR`（<Src {...K} p="packages/agent-core-v2/src/agent/tools/task/task-wait/flag.ts" l="3-18" />）。
-- `NotifyUser` 只在会话通知打开时注册（<Src {...K} p="packages/agent-core-v2/src/features/notify/notifyFeature.ts" l="14-18" />）。
-- 打开“合并读媒体”模式时，`ReadMediaFile` 不注册，图片和视频改由 `Read` 读（<Src {...K} p="packages/agent-core-v2/src/agent/media/mediaToolsRegistrar.ts" l="75-92" />）。
-- 定时和目标类工具，子 Agent 调用会直接报错（<Src {...K} p="packages/agent-core-v2/src/agent/tools/mainAgentOnly.ts" l="5-15" />）。
-- 用户文档说 `AgentSwarm` 只在 swarm 模式下运行（[tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L93)）；这个模式在代码里怎么判断，本文没有核实。
+- `WebSearch` 只在当前模型有搜索服务时注册；<Src {...K} p="packages/agent-core-v2/src/features/web/webFeature.ts" l="23-30" />
+- `WaitFor` 受试验开关 `wait_for` 控制，对应环境变量 `KIMI_CODE_EXPERIMENTAL_WAIT_FOR`；<Src {...K} p="packages/agent-core-v2/src/agent/tools/task/task-wait/flag.ts" l="3-18" />
+- `NotifyUser` 只在会话通知开启时注册；<Src {...K} p="packages/agent-core-v2/src/features/notify/notifyFeature.ts" l="14-18" />
+- 「合并读媒体」模式开启时，`ReadMediaFile` 不注册，图片和视频改由 `Read` 读取。<Src {...K} p="packages/agent-core-v2/src/agent/media/mediaToolsRegistrar.ts" l="75-92" />
 
-子 Agent 的工具各不相同。`coder` 是唯一能用 Write 和 Edit 的子 Agent（<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="44-65" />）。`explore` 只靠提示词要求只读，工具里仍然有 `Bash`（<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="67-76" />）。`plan` 没有 Bash（<Src {...K} p="packages/agent-core-v2/src/features/plan/profile/plan.ts" l="8-16" />）。
+子 Agent 角色的工具各不相同。`coder` 是唯一拥有 `Write` 和 `Edit` 的子 Agent。<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="44-65" /> `explore` 的工具中没有写文件工具，但仍有 `Bash`，因此只读要求只靠提示词约束。<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="67-76" /> `plan` 角色没有 `Bash`。<Src {...K} p="packages/agent-core-v2/src/features/plan/profile/plan.ts" l="8-16" />
 
-## 改文件时查什么？
+## 读文件：按字符预算分页，长行分段返回
 
-`Edit` 有四个参数：`path`、`old_string`（至少 1 个字符）、`new_string` 和可选的 `replace_all`（<Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/edit.ts" l="6-27" />）。注意路径叫 `path`，不叫 `file_path`。一次调用只有一组新旧文字，也没有批量编辑的工具（同上）。
+`Read` 的参数是 `path`、`line_offset`、`column_offset`、`n_lines` 与 `max_chars`。`line_offset` 为负数时从文件末尾倒数，例如 `-100` 读最后 100 行。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="16-42" /> 每行输出为「行号、制表符、内容」，内容之后可能跟一段 `<system>` 状态块。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.md" l="9-11" />
 
-查找是逐字的，用 `indexOf` 数不重叠的出现次数，没有任何宽松匹配（<Src {...K} p="packages/agent-core-v2/src/app/edit/textModel.ts" l="17-27" />）。结果分三种（<Src {...K} p="packages/agent-core-v2/src/app/edit/editService.ts" l="14-40" />）：
+分页以字符数为单位，而不是行数。`max_chars` 的默认值和上限都是 100,000 字符，可以在配置文件的 `[read]` 节中调整。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="8-9" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/configSection.ts" l="9-25" /> 此外还有一个按 `maxChars / 4` 计算的 token 上限，默认约 25,000 token。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="440-450" /> 用户文档说明，中文等非 ASCII 字符较多的文本，因此每次返回的字符数更少（[tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L20)）。
 
-- 0 处：报“old_string not found”，并让模型用 Read 重新读文件；
-- 多处且没开 `replace_all`：报“not unique”，附上出现了几次；
-- 开了 `replace_all`：全部替换，并报告替换了几处。
+源码中未见行数上限，也未见单行长度上限。一行放不进当前页时分段返回，状态块给出列范围和 `Next Read` 参数，模型用 `column_offset` 接着读。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="28-30" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="567-599" /> 例如一个 300,000 字符的单行压缩 JS 文件，按默认预算至少要读三次。
 
-`old_string` 和 `new_string` 一样时直接拒绝（<Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/editTool.ts" l="119-124" />）。成功时返回“Replaced N occurrence(s)”，还提醒模型不用再读一遍（<Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/editTool.ts" l="136-140" />）。
+有三类文件另行处理。UTF-16 文件先转码再显示，超过 10 MiB 则拒绝读取，并提示先转成 UTF-8。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="409-418" /> 含 NUL 字节的行使整个文件被判为无法读取。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="489-492" /> 换行符混用的文件，`\r` 显示为可见的转义，并附一条提示。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="164-172" /> `Read` 的结果标记为 `spillExempt`，不经过下文的通用截断。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="295-300" />
 
-替换用的是字符串切片拼接，全部替换用 `split` 再 `join`，没有用 `String.prototype.replace`（<Src {...K} p="packages/agent-core-v2/src/app/edit/textModel.ts" l="29-38" />）。<Infer /> 所以 `new_string` 里的 `$&`、`$1` 会原样写进文件，不会被当成特殊符号。
+## 改文件：逐字匹配，只转换纯 CRLF 文件
 
-**换行符只处理“纯 CRLF”的文件。** 工具把文件分成 `lf`、`crlf`、`mixed` 三类。只有整篇都是 CRLF 的文件，才先转成 LF 去匹配，写回时再转回 CRLF；混合的文件按原样匹配（<Src {...K} p="packages/agent-core-v2/src/_base/text/line-endings.ts" l="8-47" />）。对混合文件，Read 会把 `\r` 显示出来并加一句提示（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="164-172" />）。Edit 的参数说明也让模型照着写：纯 CRLF 文件写 LF，Read 显示 `\r` 的地方就写 `\r`（<Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/edit.ts" l="16-21" />）。
+`Edit` 有四个参数：`path`、`old_string`（至少 1 个字符）、`new_string` 与可选的 `replace_all`。<Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/edit.ts" l="6-27" /> 一次调用只能给一组新旧文本，源码中未见批量编辑工具。匹配与替换由下面的函数完成。
 
-**编码按 UTF-8，保留 BOM。** Edit 读文件时遇到非法字节就报错，并保留 BOM（<Src {...K} p="packages/agent-core-v2/src/app/edit/fileEditService.ts" l="20-34" />）。本地写回一律是 UTF-8（<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostFsService.ts" l="86-116" />）。Read 读到 UTF-16 文件时会转码，并警告“Edit and Write expect UTF-8”（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="606-608" />）。
+```ts title="packages/agent-core-v2/src/app/edit/editService.ts · EditService.apply · 26–40"
+export class EditService {
+  apply(model: TextModel, input: EditApplyInput): EditApplyResult {
+    if (input.replace_all) {
+      const { text, count } = model.replaceAll(input.old_string, input.new_string);
+      if (count === 0) return { ok: false, error: notFoundMessage(input.path) };
+      return { ok: true, rawContent: model.materialize(text), count };
+    }
 
-**行号前缀靠模型自己去掉。** Read 每行输出成“行号、Tab、内容”（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.md" l="9" />）。Edit 和 Write 的说明让模型别把行号抄进去，代码本身不剥离（<Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/edit.md" l="3" />、<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/write.md" l="6" />）。
+    const count = model.countOccurrences(input.old_string);
+    if (count === 0) return { ok: false, error: notFoundMessage(input.path) };
+    if (count > 1) return { ok: false, error: notUniqueMessage(input.path, count) };
 
-`Write` 有 `path`、`content` 和可选的 `mode`：默认覆盖，`append` 是追加且不补换行（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/write.ts" l="6-23" />）。内容太大写不进一次调用时，说明让模型先覆盖写第一段，再逐段追加（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/write.md" l="7-8" />）。上级目录不存在时，工具会建好目录再试一次（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/writeTool.ts" l="108-160" />）。
+    const text = model.replaceOnce(input.old_string, input.new_string);
+    return { ok: true, rawContent: model.materialize(text), count: 1 };
+  }
+}
+```
 
-用户文档说，改一个已存在的文件前必须先 Read，文件在那之后被改过就拒绝写入（[tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L26-L28)）。这项检查不在 Edit 和 Write 的实现文件里，它在哪里执行，本文没有核实。
+这段代码说明匹配只有一档，即原样比较。找不到时返回「old_string not found」，并要求模型用 Read 重新读取；出现多次而未设 `replace_all` 时返回「not unique」，并给出出现次数。<Src {...K} p="packages/agent-core-v2/src/app/edit/editService.ts" l="14-24" /> 计数用 `indexOf` 统计不重叠的出现次数，源码中未见忽略空白或缩进的宽松匹配。<Src {...K} p="packages/agent-core-v2/src/app/edit/textModel.ts" l="17-27" /> `old_string` 与 `new_string` 相同时直接拒绝；成功时返回「Replaced N occurrence(s)」，并提示模型不必回读确认。<Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/editTool.ts" l="119-140" />
 
-## 跑命令还有哪些规则？
+替换用字符串切片拼接，`replace_all` 用 `split` 后再 `join`，没有调用 `String.prototype.replace`。<Src {...K} p="packages/agent-core-v2/src/app/edit/textModel.ts" l="29-38" /> <Infer />因此 `new_string` 中的 `$&`、`$1` 会原样写入文件，不会被解释为替换模式。
 
-**每次都是新 shell。** 每次调用都起一个 `<shellPath> -c "cd '<cwd>' && <command>"`（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="185-205" />、<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.md" l="10" />）。<Infer /> 上一次 `export` 的变量，下一次就没了；要换目录，用 `cwd` 参数。
+换行符只对「纯 CRLF」文件做转换。工具把文件分为 `lf`、`crlf`、`mixed` 三类：同时含 CRLF 与 LF，或含单独的 CR，即为 `mixed`。<Src {...K} p="packages/agent-core-v2/src/_base/text/line-endings.ts" l="8-30" /> 只有 `crlf` 文件先转成 LF 再匹配，写回时转回 CRLF；`mixed` 文件按原文匹配。<Src {...K} p="packages/agent-core-v2/src/_base/text/line-endings.ts" l="32-47" /> `old_string` 的参数说明与此对应：纯 CRLF 文件写 LF，`Read` 显示 `\r` 的位置写真实的 `\r`。<Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/edit.ts" l="12-17" />
 
-**用管道，不用伪终端。** 伪终端（PTY）是让程序以为自己运行在真的终端窗口里。Kimi Code 用的是三个普通管道（<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostProcessService.ts" l="20-36" />），stdin 一启动就关掉（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="249" />）。<Infer /> 所以 `npm init` 这种要提问的程序没法用，会读到输入结束。stdout 和 stderr 合在一起返回（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.md" l="10" />）。
+编码按 UTF-8 处理。`Edit` 以严格模式读文件，遇到非法字节即报错，并保留字节序标记（BOM）。<Src {...K} p="packages/agent-core-v2/src/app/edit/fileEditService.ts" l="20-34" /> 本地后端写回时一律使用 UTF-8。<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostFsService.ts" l="86-116" /> `Read` 转码显示 UTF-16 文件时，会提示「Edit and Write expect UTF-8」。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="606-608" />
 
-**环境变量。** 在用户原有环境之上，加了 `NO_COLOR=1`、`TERM=dumb`、`GIT_TERMINAL_PROMPT=0`（已设置就不覆盖），以及 `SHELL` 和两个会话 ID（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="195-202" />、<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostProcessService.ts" l="38-43" />）。
+行号前缀只靠说明约束。`Edit` 的说明要求模型去掉行号和制表符，`Write` 的说明写着「NEVER include line prefixes」。<Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/edit.md" l="1-5" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/write.md" l="6" /> 源码中未见剥离行号前缀的代码，模型抄进行号时匹配会失败。
 
-**Windows 上只认 Git Bash。** 它按顺序找 `bash.exe`：先看 `KIMI_SHELL_PATH`，再从 PATH 上的 `git.exe` 推出路径，最后试几个常见安装目录；都没有就报“Git Bash was not found”（<Src {...K} p="packages/agent-core-v2/src/_base/execEnv/environmentProbe.ts" l="79-90" />、<Src {...K} p="packages/agent-core-v2/src/_base/execEnv/environmentProbe.ts" l="124-165" />）。模型写的 `> NUL` 会被改成 `> /dev/null`（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="592-596" />），强杀进程用 `taskkill /T /F`（<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostProcessService.ts" l="217-226" />）。在 macOS 和 Linux 上，依次找几个常见位置的 bash，找不到就用 `/bin/sh`（<Src {...K} p="packages/agent-core-v2/src/_base/execEnv/environmentProbe.ts" l="92-119" />）。
+整文件写入用 `Write`，参数为 `path`、`content` 与可选的 `mode`；`mode` 默认 `overwrite`，`append` 追加时不补换行。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/write.ts" l="6-23" /> 内容按原样写入，`\r\n` 保持为 CRLF；新内容太大时，说明要求先覆盖写第一段，再逐段追加。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/write.md" l="7-8" /> 上级目录不存在时，工具创建目录后重试一次。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/writeTool.ts" l="108-160" />
 
-Bash 的说明会劝模型：看文件用 Read，不用 `cat`、`head`、`tail`；找文件用 Glob，不用 `find`；搜内容用 Grep，不用 `grep` 或 `rg`（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.md" l="1-8" />）。
+## 执行命令：超时以秒计，默认转入后台
 
-## 输出太长，留哪一段？
+`Bash` 有六个参数：`command`、`cwd`、`timeout`、`description`、`run_in_background` 与 `disable_timeout`。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="19-53" /> `timeout` 以秒计：前台默认 60、上限 300，后台默认 600、上限 86,400；超过上限的值在参数校验阶段被拒绝。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="54-65" /> 设定计时器时，代码才把秒乘以 1,000 换成毫秒。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="69-73" />
 
-所有工具结果共用一个上限：5 万字符；超出的完整内容最多保留 1,000 万字符（<Src {...K} p="packages/agent-core-v2/src/tool/toolContract.ts" l="7-9" />）。超过 5 万时，完整内容存进 `tool-results/` 目录下的一个文件（<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="131-146" />）。
+<FigKimiCodeTools />
 
-裁剪分两步（<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="24-27" />、<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="50-117" />）：
+图中上排是调用方向，下排是返回方向，金色框是两处关键行为：超时后转入后台，以及超长结果只给首尾预览。超时后的处理由下面的函数决定。
 
-1. 先把每一行裁到 2,000 字符，末尾标上 `[...truncated]`。裁完能放进 5 万，就整段给模型，附上文件路径。
-2. 还是放不下，就只给开头 4,096 字符、结尾 1,024 字符，外加文件路径。
+```ts title="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts · armTimeout · 291–318"
+const armTimeout = (duration: number | undefined): void => {
+  if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+  timeoutHandle = undefined;
+  if (duration === undefined || duration <= 0) return;
+  timeoutHandle = setTimeout(() => {
+    timeoutHandle = undefined;
+    if (this.allowBackground() && this.autoBackgroundOnTimeout() && !detached) {
+      detachScenario = 'foreground_detached';
+      detached = true;
+      const started = this.backgroundStartedResult(taskId, proc, description, {
+        title: 'Command timed out and moved to background',
+        brief: `Backgrounded ${taskId} after timeout`,
+      }, builder, 'foreground_detached');
+      detach?.(started.output, started.brief);
+      armTimeout(this.detachTimeoutMs());
+      return;
+    }
+    timedOut = true;
+    stopReason = 'Timed out';
+    void proc.kill('SIGTERM').catch(() => {});
+    const graceMs = resolveAgentTaskConfig(this.config)?.killGracePeriodMs ?? 5_000;
+    forceHandle = setTimeout(() => {
+      void forceStop();
+    }, graceMs);
+    forceHandle.unref?.();
+  }, duration);
+  timeoutHandle.unref?.();
+};
+```
 
-<Keep
-  rows={[
-    { name: 'Kimi Code', head: 0.8, tail: 0.2, note: '超过 5 万字符时：开头 4,096 字符、结尾 1,024 字符，完整内容写进文件' },
-  ]}
-  caption="开头留得多，结尾留得少。条带长度只表示比例。"
-/>
+这段代码说明前台超时有两个去向。后台可用、且 `bashAutoBackgroundOnTimeout` 未关闭时（默认开启），命令转为后台任务，模型立即拿到「Command timed out and moved to background」，计时器按后台时限重新开始。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="106-114" /> 否则发送 SIGTERM，宽限期（默认 5,000 ms）后强制终止。转入后台的命令再次到时，走同一个函数的第二个分支，因此最终仍会被终止。例如 `npm test` 前台跑满 60 秒后转入后台，之后最多再跑 600 秒。
 
-<Infer /> 报错和汇总常在输出的最后，这里结尾只留 1,024 字符，模型可能要多读一次文件才看得到。
+后台可用的条件是 `TaskList`、`TaskOutput`、`TaskStop` 三个工具都处于启用状态。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="98-104" /> 主动设置 `run_in_background` 时必须给出 `description`，否则返回「description is required」。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="458-480" /> 后台时限默认 600 秒，可以用配置项 `bash_task_timeout_s` 修改，设为 0 表示不限时（[tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L53)）。
 
-Bash 另有几条：
+每次调用都启动一个新的 shell，命令被包装成 `cd '<cwd>' && <command>`，以 `<shellPath> -c` 运行。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="185-205" /> 工具说明据此告诉模型，变量和 `cd` 不会保留到下一次调用。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.md" l="10" /> 子进程的三个标准流都是管道，而不是伪终端（PTY），伪终端是让程序以为自己连着真实终端的设备。<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostProcessService.ts" l="20-36" /> 标准输入在启动后立即关闭，所以 `npm init` 这类需要交互的程序会直接读到输入结束。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="573-578" />
 
-- 内存里只攒前 1,000 万字符（<Src {...K} p="packages/agent-core-v2/src/tool/output-accumulator.ts" l="32-43" />）。
-- 一条命令输出超过 16 MiB，就被 SIGTERM（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="259-267" />）。
-- 超过 5 万字符时，指给模型的是这个任务自己的输出文件，附任务 ID 和大小，提示用 TaskOutput 去读（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="435-457" />）。
+子进程继承 Kimi Code 自身的全部环境变量，再叠加一组固定值。<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostProcessService.ts" l="38-43" /> 这组值是 `NO_COLOR=1`、`TERM=dumb`、`GIT_TERMINAL_PROMPT`（未设置时为 `0`）、`SHELL`，以及 `KIMI_CODE_SESSION_ID` 与 `KIMI_CODE_WORKSPACE_ID`。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="195-202" /> 源码中未见按变量名过滤凭据的代码。
 
-Read 不走这套裁剪（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="295-300" />）。它按字符分页：每次默认最多 10 万字符，配置里可以改（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/configSection.ts" l="9-25" />）。没有行数上限，也不截断长行；一行太长就分段返回，用 `column_offset` 接着读（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="22-41" />）。超过 10 MiB 的 UTF-16 文件不读（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/read.ts" l="11" />），含 NUL 字节的文件当作读不了（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="489-492" />）。
+并非所有命令都串行执行。`Bash` 用 tree-sitter 解析命令，判定为只读的命令标记为可并发执行；在 Windows 上，带有风险参数的命令不并发。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="156-166" /> 工具说明也要求模型把互不依赖的只读命令拆成同一回复中的多个 `Bash` 调用。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.md" l="14" />
 
-## 搜索用什么？ripgrep 从哪来？
+Windows 上只使用 Git Bash，源码中未见 PowerShell 分支。查找顺序是 `KIMI_SHELL_PATH`、由 PATH 上的 `git.exe` 推出的路径、`C:\Program Files\Git` 等三个常见安装目录；都找不到时报「Git Bash was not found」。<Src {...K} p="packages/agent-core-v2/src/_base/execEnv/environmentProbe.ts" l="124-165" /> 命令中的 `> NUL` 被改写为 `> /dev/null`，强制终止使用 `taskkill /T /F`。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="592-596" /> <Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostProcessService.ts" l="217-226" /> 在 macOS 与 Linux 上，依次查找三个常见位置的 bash，都没有时退回 `/bin/sh`。<Src {...K} p="packages/agent-core-v2/src/_base/execEnv/environmentProbe.ts" l="92-119" />
 
-`Grep` 和 `Glob` 都调 ripgrep。Grep 的说明要求模型别在 shell 里跑 `grep` 或 `rg`（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.md" l="1-7" />）。
+## 输出截断：超过 50,000 字符写入文件
 
-- **Grep** 的参数照着 rg 起名：`pattern`、`glob`、`type`、`-i`、`-A`/`-B`/`-C`、`head_limit`、`multiline` 等，默认只返回文件名（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.ts" l="6-91" />）。`glob` 匹配的是完整的绝对路径（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.ts" l="14-19" />）。`head_limit` 默认 250，写 0 不限（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grepTool.ts" l="45-46" />）。rg 本身有 20 秒超时（<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/runRg.ts" l="6-8" />）。
-- **Glob** 跑 `rg --files --sortr=modified`，只列文件，最新改过的排前面，默认 100 条（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/glob/globTool.ts" l="398-411" />、<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/glob/glob.ts" l="46" />）。
-- **密钥文件永远搜不到。** `.env`、`id_rsa` 之类的私钥、`.aws` 和 `.gcp` 凭据都被排除（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grepTool.ts" l="49-63" />），打开 `include_ignored` 也一样（<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.ts" l="85-90" />）。
+通用截断对 `Read` 以外的工具结果都生效。阈值 `DEFAULT_TOOL_RESULT_MAX_CHARS` 为 50,000 字符，写入文件的内容最多保留 10,000,000 字符。<Src {...K} p="packages/agent-core-v2/src/tool/toolContract.ts" l="7-9" /> 文件保存在 Agent 作用域下的 `tool-results/` 目录，文件名由工具名、调用编号和随机 UUID 组成。<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="131-146" />
 
-ripgrep 不随包附带。先用系统 PATH 上的 `rg`；“自带”那一项的函数直接返回空；再找 `~/.kimi-code/bin/rg` 里缓存的一份（<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="260-280" />、<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="302-304" />）。都没有，就现场下载（<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="283-300" />）。下载的版本固定为 15.0.0，每个包都核对 SHA-256（<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="34-53" />），地址在 `code.kimi.com` 或 `code.kimi.ai` 下，按地区选（<Src {...K} p="packages/oauth/src/region.ts" l="29-46" />）。
+结果超过 50,000 字符时，处理分两步。<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="50-117" />
 
-## 已经有人踩过哪些坑？
+1. 先把每行截到 2,000 字符，截断处标 `[...truncated]`。<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="177-196" /> 截完放得进 50,000 字符时，整段给出，末尾附文件路径。
+2. 仍然放不下时，正文换成一段说明：原始字符数、`output_path`，以及开头 4,096 字符和结尾 1,024 字符的预览。<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="257-326" />
 
-以下 issue 的状态截至 2026-12-10：
+两种情况的说明都写有「Use Read with output_path to page through the saved output, or Grep to search it」，提示模型去读文件。<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="284-287" /> <Infer />报错和测试汇总常在输出末尾，而结尾预览只有 1,024 字符，模型常需再读一次文件才能看到完整的失败信息。
 
-- **反斜杠多了，编辑就坏**（[#601](https://github.com/MoonshotAI/kimi-code/issues/601)，未关闭）。
-- **Edit 陷入“失败、重读、再失败”的循环，文件里的段落被逐渐清空**（[#2427](https://github.com/MoonshotAI/kimi-code/issues/2427)，未关闭）。
-- **工作区是 WSL 的 UNC 路径时，Bash 起不来，报 ENOENT**（[#2143](https://github.com/MoonshotAI/kimi-code/issues/2143)，未关闭）。
-- **Grep 给 ripgrep 传了一个空的文件类型**（[#3243](https://github.com/MoonshotAI/kimi-code/issues/3243)，未关闭）。
-- **Ubuntu 上没装 rg 时 grep 用不了**（[#111](https://github.com/MoonshotAI/kimi-code/issues/111)，已关闭）。现在的代码靠上一节的现场下载解决。
+`Bash` 的输出另有三条规则。标准输出与标准错误合并返回。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.md" l="10" /> 累积器在内存中只保留前 10,000,000 字符。<Src {...K} p="packages/agent-core-v2/src/tool/output-accumulator.ts" l="32-43" /> 一条命令的输出超过 16 MiB 时被发送 SIGTERM，错误信息建议把大输出重定向到文件后分段查看。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="259-267" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="580-586" /> 超过 50,000 字符时，`Bash` 不另写 `tool-results` 文件，而是指向该任务自己的输出文件，并附上 `task_id`、字节数和使用 `TaskOutput` 的提示。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="435-457" />
 
-## 取舍
+## 搜索：专用工具调用 ripgrep，缺失时下载
 
-<Infer /> 把上面的做法和它的代价并排放：
+`Grep` 与 `Glob` 都调用 ripgrep。`Grep` 的说明要求模型不要在 shell 中运行 `grep` 或 `rg`，理由是那样会绕过工作区策略、输出上限和敏感文件过滤。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.md" l="1-7" /> `Bash` 的说明同样把 `cat`、`find`、`grep` 等命令引向 `Read`、`Glob` 与 `Grep`。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.md" l="3-8" />
 
-| 问题 | 它的做法 | 代价 |
+`Grep` 的参数按 ripgrep 命名，包括 `pattern`、`glob`、`type`、`-i`、`-A`、`-B`、`-C`、`head_limit`、`offset`、`multiline` 与 `include_ignored`，默认输出模式是只列文件名。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.ts" l="6-91" /> `glob` 匹配的是文件的完整绝对路径，所以 `src/**/*.ts` 这样以相对目录开头的模式匹配不到任何文件，说明中写明了这一点。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.ts" l="14-19" /> `head_limit` 默认 250，设为 0 表示不限；非 `content` 模式下每行最多 500 列。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grepTool.ts" l="45-46" /> 只列文件名时，结果按修改时间从新到旧排序。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grepTool.ts" l="224-231" /> 每次 ripgrep 调用限时 20 秒，输出缓冲 10 MiB。<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/runRg.ts" l="6-8" />
+
+`Glob` 运行 `rg --files --hidden --sortr=modified`，只列文件，最近修改的排在前面，默认 100 条。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/glob/globTool.ts" l="398-411" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/glob/glob.ts" l="46" /> 两个工具都始终排除 `.git` 等版本库目录和一组敏感文件：`.env`、`id_rsa` 等私钥，以及 `.aws`、`.gcp` 的凭据文件。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grepTool.ts" l="49-63" /> 设置 `include_ignored` 只解除 `.gitignore` 等忽略规则，敏感文件仍被过滤。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grep.ts" l="85-90" />
+
+ripgrep 不随包附带。查找顺序是 PATH 上的 `rg`、包内自带的路径、`~/.kimi-code/bin/rg` 中缓存的副本；其中取包内路径的函数直接返回 `undefined`。<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="260-304" /> 三处都没有时现场下载，版本固定为 15.0.0，每个平台的压缩包都核对 SHA-256。<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="34-53" /> 下载地址按账号地区取 `code.kimi.com` 或 `code.kimi.ai`。<Src {...K} p="packages/oauth/src/region.ts" l="29-46" />
+
+## 其他工具：定时与目标工具只限主 Agent
+
+后台任务由 `TaskList`、`TaskOutput`、`TaskStop` 管理，三者缺一时 `Bash` 不允许后台运行。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="98-104" /> `WaitFor` 让当前回合等待后台任务结束，用户文档说明它的 `timeout` 以秒计、最大 90（[tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L170)）。
+
+定时工具（`CronCreate` 等）与目标工具（`CreateGoal` 等）只允许主 Agent 调用，子 Agent 调用时返回「only supported by the main agent」。<Src {...K} p="packages/agent-core-v2/src/agent/tools/mainAgentOnly.ts" l="5-15" /> 这一限制在执行时检查，而不是在注册时排除：`coder` 角色的清单中仍列有三个定时工具。<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="44-65" />
+
+延后披露工具由 `select_tools` 实现。<Src {...K} p="packages/agent-core-v2/src/features/toolSelect/toolSelect.ts" l="8" /> 它是否启用不看角色的工具清单，只看禁用列表 `disallowedTools`。<Src {...K} p="packages/agent-core-v2/src/agent/toolActivation/toolActivationService.ts" l="120-124" /> `TowerExec` 需要 `tower` 开关，并且只在主 Agent 或 Tower 工作进程中出现。<Src {...K} p="packages/agent-core-v2/src/features/tower/towerFeature.ts" l="22-53" /> `AgentSwarm` 注册时不设条件，但在 swarm 模式关闭时直接返回「Swarm mode is off」，不启动任何子 Agent。<Src {...K} p="packages/agent-core-v2/src/features/swarm/swarmFeature.ts" l="24" /> <Src {...K} p="packages/agent-core-v2/src/features/swarm/tools/agent-swarm/agentSwarmTool.ts" l="29-32" /> 这一模式只能由用户开启，模型不能自行打开。<Src {...K} p="packages/agent-core-v2/src/features/swarm/agent/swarmService.ts" l="65" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **超时不丢弃已完成的工作。** 前台命令超时后默认转入后台继续运行，模型稍后可以读取结果。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bashTool.ts" l="291-318" />
+- **超长结果的完整内容可以取回。** 截断时完整输出写入文件，返回内容中带 `output_path` 和读取方法。<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="257-291" />
+- **长行不被截掉。** `Read` 把放不下的长行分段返回，并给出续读参数。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/read/readTool.ts" l="567-599" />
+- **替换结果可预期。** 只有一档原样匹配，多处出现即报错，`$` 不被解释。<Src {...K} p="packages/agent-core-v2/src/app/edit/textModel.ts" l="17-38" />
+- **搜索不暴露密钥文件。** `.env`、私钥和云凭据在任何参数下都被排除。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/grep/grepTool.ts" l="49-63" />
+- **ripgrep 版本固定。** 下载的版本与各平台压缩包的 SHA-256 都写在源码中。<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/tools/rgLocator.ts" l="34-53" />
+
+### 代价与风险
+
+- **超时单位只写在说明里。** 参数名 `timeout` 不含单位，用户文档又写成毫秒；按文档填 `30000` 想要 30 秒，会因超过 300 秒的上限而被拒绝。<Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="28-36" />
+- **结尾预览较短。** 预览开头 4,096 字符、结尾 1,024 字符，位于末尾的报错常需再读文件。<Src {...K} p="packages/agent-core-v2/src/agent/toolResultTruncation/toolResultTruncationService.ts" l="24-25" />
+- **精确匹配对空白和换行敏感。** 混合换行的文件要求模型写对 `\r`，行号前缀也只靠说明约束。<Src {...K} p="packages/agent-core-v2/src/_base/text/line-endings.ts" l="32-47" /> 已有用户报告多个反斜杠导致编辑失败（[#601](https://github.com/MoonshotAI/kimi-code/issues/601)），以及「编辑失败、重读、再失败」的循环逐渐清空文件段落（[#2427](https://github.com/MoonshotAI/kimi-code/issues/2427)）；两者在 2026-12-10 仍未关闭。
+- **环境变量全部继承。** 子进程拿到 Kimi Code 进程的全部环境变量，源码中未见过滤。<Src {...K} p="packages/agent-core-v2/src/os/backends/node-local/hostProcessService.ts" l="38-43" />
+- **Windows 依赖 Git Bash。** 未安装 Git for Windows 时无法运行命令；工作区位于 WSL 的 UNC 路径时，`Bash` 启动失败并报 ENOENT（[#2143](https://github.com/MoonshotAI/kimi-code/issues/2143)，2026-12-10 仍未关闭）。
+- **首次搜索可能需要联网。** 机器上没有 `rg` 时，第一次搜索要下载 ripgrep；此前 Ubuntu 上未装 `rg` 时 grep 不可用的问题（[#111](https://github.com/MoonshotAI/kimi-code/issues/111)）已由这一机制解决。另有 `Grep` 向 ripgrep 传入空文件类型的问题（[#3243](https://github.com/MoonshotAI/kimi-code/issues/3243)）在 2026-12-10 仍未关闭。
+
+## 文档与实现不一致之处
+
+| 主题 | 文档原文 | 代码实际 |
 |---|---|---|
-| 超时单位 | 参数叫 `timeout`，按秒 | 名字里没有单位，用户文档又写成毫秒 |
-| 超时以后 | 默认转到后台，不杀 | 命令还在后台跑，模型得记得回来看结果或停掉它 |
-| 替换匹配 | 逐字匹配，多处就报错，`$` 原样写入 | 模型抄错一个空格就要重来 |
-| 换行符 | 只转换纯 CRLF 文件 | 混合换行的文件，模型得自己写对 `\r` |
-| 行号前缀 | 只在说明里让模型去掉 | 模型抄进去了，工具不会替它纠正 |
-| 长输出 | 开头 4,096、结尾 1,024，完整内容存文件 | 结尾的报错可能落在文件里，要多读一次 |
-| 搜索 | 专用 Grep、Glob，rg 按需下载 | 没装 rg 的机器，第一次搜索要联网下载 |
-| Windows | 只用 Git Bash | 没装 Git 就跑不了命令 |
+| `Bash` 的超时单位 | 「`timeout`: timeout in milliseconds; foreground default is 60 seconds, maximum is 5 minutes」（[tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L48)） | 参数说明：「Optional timeout in seconds」；常量 `DEFAULT_TIMEOUT_S = 60`、`MAX_TIMEOUT_S = 5 * 60` <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/bash/bash.ts" l="6-9" /> |
+| 编辑前须先读 | 「The target file must have been read with `Read` earlier in the session, and the edit is rejected if the file changed on disk since that read」（[tools.md](https://github.com/MoonshotAI/kimi-code/blob/b6e86fb582632926146e85138f12e37cb3cfacba/docs/en/reference/tools.md#L28)） | `EditTool.execution` 只检查新旧文本是否相同，随后直接读文件并替换；`Write` 的说明只写「Read before overwriting an existing file」<Src {...K} p="packages/agent-core-v2/src/agent/tools/edit/editTool.ts" l="114-141" /> <Src {...K} p="packages/agent-core-v2/src/agent/tools/os/write/write.md" l="5" /> |
 
-和其他 Agent 的对照，见[工具横评](/notes/harness-tools)。
+第二处的检索范围是 `editTool.ts`、`fileEditService.ts`、`editService.ts`、`writeTool.ts`、`permissionPolicy/policies/` 与全仓库的 TypeScript 文件，检索词包括 read before、not been read、changed on disk 与 mtime，均未找到这项检查。
+
+## 未解决的问题
+
+1. **「先读后改」是否在其他层实现。** 如「文档与实现不一致之处」所述，`agent-core-v2` 与其余包中都未找到对应代码；若它在服务端或未开源的组件中执行，固定提交中无法确认。

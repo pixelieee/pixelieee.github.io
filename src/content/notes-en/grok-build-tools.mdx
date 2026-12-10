@@ -1,0 +1,255 @@
+---
+title: "Grok Build: Editing, Backgrounded Commands and Output Truncation"
+dek: "Grok Build's edit tool never checks at runtime whether the model has read the file, a foreground command moves to the background at its deadline instead of being killed, and long output keeps its head and tail while the full text goes to a log file."
+summary: "From the xai-org/grok-build source at commit 2bdd1d6: which tools Grok Build gives the model by default, how it replaces text in files, how it runs commands, and where their output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "xai-org/grok-build @ 2bdd1d6"
+tags:
+  - Tools
+  - File editing
+  - Command line
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigGrokBuildTools from '../../components/FigGrokBuildTools.astro';
+
+export const GB = { repo: 'xai-org/grok-build', rev: '2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8' };
+
+The subject is the Rust source of xAI's Grok Build (the `grok` CLI) at pinned commit `2bdd1d6` of `xai-org/grok-build`, and the scope is the built-in tools the model can call. The repository is a periodic mirror of the SpaceXAI monorepo, committed on 2026-09-29; by 2026-12-06 npm's `@xai-official/grok` had reached 1.0.106 ([npm](https://www.npmjs.com/package/@xai-official/grok), checked 2026-12-10), so the shipped program may differ from this source. <Src {...GB} p="README.md" l="28-32" /> The edit tool `search_replace` replaces bytes exactly and never checks at runtime whether the model has read the file; a code comment says that habit is taught through the tool description and RL grading. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="835-853" /> A command waits 30,000 ms by default; if it is still running then, it moves to the background and keeps running, up to 10 hours. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1508-1512" /> Output over 20,000 characters keeps its first and last halves, and the full output is written to a log file in the session folder whose path is handed to the model. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="362-370" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | The core tools of the default `grok_build` toolset; `write`, web and plan-mode tools are injected by configuration when the agent is built | 19 core tools; `write` injected by default | <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="256-289" /> |
+| Reading files | `read_file` reads a line window and numbers only the first line and lines whose number is a multiple of 10 | 1,000 lines by default; a window over 25,000 tokens is an error | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="65-74" /> |
+| Editing files | `search_replace` does an exact byte-wise replacement; no runtime read check | Fuzzy fallback off; an empty `old_string` overwrites the whole file by default | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="103-127" /> |
+| Running commands | `run_terminal_command` advertises only `block_until_ms` and backgrounds at the deadline; pipes, no PTY | 30,000 ms wait by default; 10-hour background cap | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1219-1233" /> |
+| Output truncation | Keeps the first and last halves by character count; full output goes to a log file | 20,000 characters by default; the command is killed when the log reaches 5 GiB | <Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="388-414" /> |
+| Search | A dedicated `grep` tool runs ripgrep; in the shell, `find` and `grep` become the bundled bfs and ugrep | 200 content lines by default; ripgrep 15.0.0 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/mod.rs" l="162-180" /> |
+| Other tools | MCP tools are found with `search_tool` and called with `use_tool`; the `explore` subagent's toolset has no command tool | MCP descriptions cut at 2,048 characters | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/search_tool/mod.rs" l="1-32" /> |
+
+## Tool list: 19 core tools, with more injected at build time
+
+The default toolset (`default_grok_build_toolset`) is the tool list the main Grok Build agent uses. It is defined as `grok_build_core_toolset_with(true, true)`, which adds `workflow` and `send_feedback` to the core tools. <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="242-244" /> The core list follows.
+
+```rust title="crates/codegen/xai-grok-agent/src/config.rs · grok_build_core_toolset_with · 256–284"
+fn grok_build_core_toolset_with(
+    include_workflow: bool,
+    include_send_feedback: bool,
+) -> ToolServerConfig {
+    let mut tools = vec![
+        bash_tool_config(),
+        (&grok_build::ReadFileTool).into(),
+        (&grok_build::SearchReplaceTool).into(),
+        (&grok_build::ListDirTool).into(),
+        (&grok_build::GrepTool).into(),
+        kill_task_tool_config(),
+        (&grok_build::TodoWriteTool).into(),
+        task_output_tool_config(),
+        wait_tasks_tool_config(),
+        task_tool_config(),
+        (&grok_build::SchedulerCreateTool).into(),
+        (&grok_build::SchedulerDeleteTool).into(),
+        (&grok_build::SchedulerListTool).into(),
+        (&grok_build::MonitorTool).into(),
+        (&search_tool::SearchTool).into(),
+        (&use_tool::UseTool).into(),
+        (&grok_build::UpdateGoalTool).into(),
+    ];
+    if include_workflow {
+        tools.push((&grok_build::WorkflowTool).into());
+    }
+    if include_send_feedback {
+        tools.push((&grok_build::SendFeedbackTool).into());
+    }
+```
+
+This code lists 17 fixed tools; with the two switched-on extras, the main agent has 19 core tools. The five entries built by `_config()` helpers are renamed before the model sees them: the command tool `run_terminal_cmd` becomes `run_terminal_command`, and the subagent tool `task` becomes `spawn_subagent`. <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="118-128" /> The three background-task tools become `get_command_or_subagent_output`, `wait_commands_or_subagents` and `kill_command_or_subagent`. <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="129-140" />
+
+| Name the model sees | Purpose | Source |
+|---|---|---|
+| `run_terminal_command` | Run a command | <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="118-122" /> |
+| `read_file`, `search_replace`, `list_dir`, `grep` | Read, replace text, list a directory, search | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/mod.rs" l="264-265" /> |
+| `spawn_subagent` and the three background-task tools | Start a subagent; read, wait for or kill background commands and subagents | <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="123-140" /> |
+| `todo_write` | To-do list | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/todo/mod.rs" l="279-280" /> |
+| `scheduler_create`, `scheduler_delete`, `scheduler_list`, `monitor` | Scheduled tasks and monitoring | <Src {...GB} p="crates/codegen/xai-grok-tools-api/src/slash_commands.rs" l="8" /> |
+| `search_tool`, `use_tool` | Find and call MCP tools | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/search_tool/mod.rs" l="1-14" /> |
+| `update_goal`, `workflow`, `send_feedback` | Update the goal, run a workflow, send feedback | <Src {...GB} p="crates/codegen/xai-grok-tools-api/src/slash_commands.rs" l="155-157" /> |
+
+More tools are injected by configuration when the agent is built. A configured memory backend adds `memory_search` and `memory_get`; enabled features add `web_search`, `web_fetch`, `lsp` and the image and video generation tools. <Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="783-823" /> If the toolset has an edit-kind tool but no write tool, the whole-file writer `write` is injected; its switch `write_file_enabled` defaults to `true`. <Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="824-836" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="327" /> The main agent also always gets `enter_plan_mode`, `exit_plan_mode` and `ask_user_question`. <Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="103-126" />
+
+Besides the default, the source defines named presets such as `grok-build-concise`, `codex`, `explore` and `plan`. <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="199-209" /> The `codex` preset replaces `search_replace` with a port of `apply_patch`. <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="340-356" /> File tools have their own switch, `[toolset] file_toolset`: the standard `read_file`, `search_replace` and `grep`, or the hashline `hashline_read`, `hashline_edit` and `hashline_grep`. <Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="323-345" /> When the local value is the default, remote settings can switch it to hashline. <Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="257-271" /> Which file tools production actually serves therefore cannot be read from the source.
+
+Tool and parameter names appear in descriptions as template variables, for example `${{ tools.by_kind.read }}` and `${{ params.edit.old_string }}`. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="53-62" /> When a preset renames a tool, the names in descriptions and error messages change with it. Other vendors' tool names in an agent's `tools:` allowlist, such as Claude Code-style names, are mapped to the matching Grok tool kinds. <Src {...GB} p="crates/codegen/xai-grok-agent/src/tool_list.rs" l="13-17" />
+
+## Reading files: over 25,000 tokens is an error
+
+`read_file` takes `target_file`, `offset` and `limit`; PDFs also take `pages` and `format`, a PDF over 10 pages requires `pages`, and one call reads at most 20 pages. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="131-165" /> The description says it also reads PowerPoint files, Jupyter notebooks and images. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="125-126" /> By default one call reads at most 1,000 lines, capped at 25,000 tokens; tokens are estimated at 4 bytes each, so the cap is about 100,000 bytes. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="65-74" /> <Src {...GB} p="crates/codegen/xai-token-estimation/src/lib.rs" l="11" />
+
+Over the cap, `read_file` returns an error instead of truncating. When the window exceeds 25,000 tokens, the tool returns `FileTooLarge` and tells the model to shrink `limit`, move `offset`, or use the search tool. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="654-700" /> When the window is a single line, the error also suggests `jq`, `python3` or `cut -c`, because line-based paging cannot narrow it further. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="668-676" /> A 200 KB single-line JSON file, for example, is about 51,000 tokens, and `read_file` fails on it however it is paged.
+
+Sparse line anchors are `read_file`'s output format: only the first returned line and lines whose number is a multiple of 10 carry a `LINE_NUMBER→` prefix; the rest show content only. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="124" /> <Infer lang="en" />This spends fewer tokens on line numbers and makes the model less likely to copy a prefix into `old_string`. The source shows no per-line length cap; the places checked were the constants in `read_file/mod.rs` and `ReadFileParams`.
+
+## Editing files: exact replacement, no runtime read check
+
+`search_replace` takes `file_path`, `old_string`, `new_string` and `replace_all`, which defaults to `false`. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="69-89" /> The description requires `old_string` to match exactly one place and reminds the model that the read tool's `LINE_NUMBER→` prefix is not part of the file. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="56-62" />
+
+A read-before-edit check is a runtime constraint: record which files the model has read, and refuse edits to the others. Grok Build has no such check; it only requires, when the toolset is assembled, that the set contain a read-kind tool.
+
+```rust title="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs · requires_expr · 835–853"
+fn requires_expr(&self) -> Expr<ToolRequirement> {
+    Expr::And(vec![
+        // Unless `skip_read_before_edit` is set, require a Read tool in the toolset
+        // (read-before-edit is encouraged via description and RL grading, not runtime-enforced).
+        Expr::Value(ToolRequirement::if_params(
+            Expr::Not(Box::new(Expr::Value(ToolParamsRequirement::new(
+                "skip_read_before_edit",
+                true,
+            )))),
+            ToolRequirement::tool_kind(ToolKind::Read),
+        )),
+        // ... (omitted: keep old_string, new_string and replace_all visible)
+    ])
+}
+```
+
+This code is the only constraint in `search_replace` that concerns reading, and it applies to how the toolset is assembled, not to any single call. The comment says read-before-edit is encouraged through the description and RL grading and is not enforced at runtime. The `skip_read_before_edit` parameter is a runtime no-op kept so old configs still parse, and it gates only this assembly requirement. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="99-102" />
+
+<FigGrokBuildTools lang="en" />
+
+The gold boxes are the two places with no runtime guard; besides read-before-edit, the other is the empty `old_string`: by default it replaces the whole content of a non-empty file with `new_string`. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="103-107" /> The guard switch `empty_old_string_does_not_override` is off by default, and while it is off the description's sentence "cannot overwrite an existing non-empty file" is stripped, so the description matches the behaviour. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="794-817" /> <Infer lang="en" />If the model means to create a file but points at an existing path by mistake, the old content is replaced, and no step notices that the model never read that file.
+
+The search itself is an exact byte-wise match. The file is decoded with `String::from_utf8_lossy`, CRLF is turned into LF if present, and `match_indices` finds every position of `old_string`. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="568-578" /> With no match the tool returns `NoMatchesFound`, adding the nearest fragment, any look-alike Unicode characters, and the hint "The user may have changed the file since you last read it." <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="621-670" /> With several matches and no `replace_all`, it returns `MultipleMatchesFound`. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="671-677" />
+
+The normalized fallback (`unicode_normalized_fallback`) is a second attempt after the exact match fails: it unifies typographic characters such as curly quotes and dashes and searches again. It is off by default, and the comment says it stays off until the Stage 1 diagnostics are stable; ambiguous results are refused. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="108-127" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="580-620" /> Under the default config, then, a file containing `“hello”` and a model writing `"hello"` produce a failed edit.
+
+Writing back follows three rules. The new text is spliced in by position with `push_str`; Rust has no replacement patterns such as `$&`, so `$` in `new_string` is written literally. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/helpers.rs" l="84-109" /> If the original file had CRLF, every LF in the result is turned back into CRLF. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="703-707" /> Edits to the same path are locked on `file_path` and run one at a time. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="788-790" /> The source shows no byte-order-mark handling; <Infer lang="en" />because decoding is lossy, invalid bytes in a non-UTF-8 file become replacement characters and the file changes when it is written back.
+
+Whole-file writes go through `write`, which takes `file_path` and `content` and is borrowed from the opencode namespace in the source. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/opencode/write/mod.rs" l="27-35" /> Its description asks the model to read an existing file before overwriting it, but its assembly requirement is `Expr::True`, so it has no runtime check either. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/opencode/write/mod.rs" l="20-23" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/opencode/write/mod.rs" l="66-68" />
+
+Hashline editing (`hashline_edit`) is an alternative that has to be selected. It takes `file_path` and a list of operations, `replace`, `insert_after` and `write`, applied from the bottom of the file upwards. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build_hashline/edit/types.rs" l="7-78" /> Anchors look like `"22:abc:rst"`, and `"0:"` and `"EOF"` insert at the start and end of the file. The hash is 3 characters by default (1–4 allowed) and the chunk size 8. <Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="278-321" /> <Infer lang="en" />The model names lines by number and hash instead of copying the original text, and a hash mismatch shows that the file has changed.
+
+## Running commands: one advertised wait knob, backgrounding at the deadline
+
+The input of `run_terminal_command` has five fields: `command`, `description`, `timeout`, `is_background` and `block_until_ms`. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="220-274" /> A tool contract is a versioned, pinned tool behaviour; the `current` contract advertises only `block_until_ms`, while `is_background` and `timeout` are still accepted but no longer described. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="458-487" /> How long one call actually waits is decided by the function below.
+
+```rust title="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs · resolve_block_until_ms · 1221–1233"
+fn resolve_block_until_ms(input: &BashToolInput, params: &BashParams) -> u64 {
+    let requested = match (input.block_until_ms, input.is_background, input.timeout) {
+        (Some(block), _, _) => block,
+        (None, true, _) => 0,
+        (None, false, Some(timeout)) => timeout,
+        (None, false, None) => Self::effective_default_block_until_ms(params),
+    };
+    if requested == 0 {
+        0
+    } else {
+        requested.min(Self::block_until_ceiling_ms(params))
+    }
+}
+```
+
+This code shows that `block_until_ms` wins over the other two; when none is given, the default is 30,000 ms. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/editor_infra/mod.rs" l="6" /> Zero means background at once. Positive values are clamped to a ceiling, which is 36,000,000 ms, or 10 hours, when nothing is configured. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1204-1218" /> Under the current contract Grok Build also turns on auto-backgrounding and turns off the 15-second short budget, so the command moves to the background exactly when `block_until_ms` runs out. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1235-1243" />
+
+A command still running at the deadline is not killed. The description says that once backgrounded it runs until it exits, with a 10-hour background cap, and that the model gets a task id to wait on later. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1508-1512" /> The cap is the local terminal constant `BACKGROUND_MAX_RUNTIME`, and the remote terminal's exit watcher uses the same value. <Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="45-46" /> <Src {...GB} p="crates/codegen/xai-grok-shell-terminal/src/exit_watcher.rs" l="19-20" /> Stopping a background command sends SIGTERM to the whole process group on Unix and SIGKILL about 1 second later; on Windows it terminates the child's Job Object. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1512" /> If the model runs `npm run dev` with no parameters, for example, it gets a task id after 30 seconds and the dev server keeps running.
+
+A pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal, and Grok Build's tools do not use one. Every spawn connects stdin to the null device and stdout to a pipe, then detaches from the controlling terminal. <Src {...GB} p="crates/codegen/xai-grok-tools/src/sandbox_launch.rs" l="200-212" /> The repository has a PTY component built on alacritty_terminal, `ptyctl`, but only `ptyctl-cli` and the pager test harness depend on it, not the tools crate. <Src {...GB} p="crates/codegen/ptyctl/Cargo.toml" l="1-7" /> No tool writes to the stdin of a running command.
+
+Shell state carries over between calls. The local backend records the working directory, environment variables and aliases, and restores them before the next command to emulate a persistent shell; other backends may start a fresh session each time. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1-11" /> After `cd src`, therefore, the next command still runs in `src`.
+
+The child's environment is layered: the policy's base environment, then the login environment, the fixed overrides, the request's own variables and the pager variables, and finally `GROK_AGENT`. <Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="3309-3323" /> The fixed overrides are `TERM=dumb`, `NO_COLOR=1`, `FORCE_COLOR=0` and `GROK_AGENT=1`. <Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/shell_state.rs" l="45-59" /> `PAGER`, `GIT_PAGER`, `GH_PAGER` and the other pagers become a pass-through, `GIT_EDITOR` becomes a no-op, and `GIT_TERMINAL_PROMPT` is 0. <Src {...GB} p="crates/codegen/xai-tty-utils/src/lib.rs" l="976-990" /> <Infer lang="en" />So `git log` does not stop in a pager and `git rebase` does not open an editor and wait. When `SUDO_ASKPASS` is set, `sudo` is aliased to `sudo -A`. <Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/shell_state.rs" l="61-69" />
+
+On Windows the shell is looked up in the order `pwsh`, `powershell.exe`, Git Bash, falling back to `powershell.exe`; the `GROK_SHELL` variable overrides it. <Src {...GB} p="crates/codegen/xai-grok-config/src/shell.rs" l="1-9" /> The comment's reason is that MSYS2 path translation mangles arguments that start with `/`, such as MSBuild's `/t:Build`. <Src {...GB} p="crates/codegen/xai-grok-config/src/shell.rs" l="66-97" /> When the shell lacks Unix utilities, the description tells the model that `grep`, `head`, `sed`, `find` and the like are unavailable. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1518-1520" /> The meaning of `&` also depends on the shell: in bash a bare `&` anywhere backgrounds, in PowerShell only a trailing `&` does, and in cmd `&` is a sequential separator. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1941-1944" />
+
+## Output truncation: half head, half tail, full text in a log
+
+The default output cap is 20,000 characters, which a source comment equates to about 5,000 tokens. <Src {...GB} p="crates/codegen/xai-grok-tools/src/lib.rs" l="11-13" /> Over the cap, the terminal truncates by characters, not bytes.
+
+```rust title="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs · maybe_truncate · 389–414"
+fn maybe_truncate(&mut self) {
+    let s = String::from_utf8_lossy(&self.output_buffer);
+    let char_count = s.chars().count();
+    if char_count <= self.output_byte_limit {
+        return;
+    }
+    let half = self.output_byte_limit / 2;
+
+    if self.front_buffer.is_none() {
+        let front_end = s
+            .char_indices()
+            .nth(half)
+            .map(|(i, _)| i)
+            .unwrap_or(s.len());
+        self.front_buffer = Some(s.get(..front_end).unwrap_or("").as_bytes().to_vec());
+    }
+
+    let tail_start_char = char_count.saturating_sub(half);
+    let tail_start_byte = s
+        .char_indices()
+        .nth(tail_start_char)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    self.output_buffer = s.get(tail_start_byte..).unwrap_or("").as_bytes().to_vec();
+    self.truncated = true;
+}
+```
+
+This code freezes the first 10,000 characters as `front_buffer` the first time the cap is exceeded, and from then on keeps only the latest 10,000 characters as the tail. <Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="388-414" /> The field `output_byte_limit` says "byte" but counts characters; 20,000 Chinese characters are therefore not truncated, although they take about 60,000 bytes.
+
+The dropped middle can be recovered. The full output of the command is written to `terminal/<tool call id>.log` in the session folder. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="2004-2006" /> A truncated result carries the note `[truncated: showing first/last X of Y - full output at: …]`, giving the amount shown, the total and the log path. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="362-370" /> The description also tells the model it can read or search that log. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1513" /> When the log reaches 5 GiB the command is killed; `GROK_MAX_OUTPUT_FILE_BYTES` changes the limit. <Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="59-68" />
+
+## Search: a grep tool plus bundled bfs and ugrep
+
+The `grep` tool runs ripgrep, and its parameters map to rg options: `pattern`, `path`, `glob`, `output_mode`, `-A`, `-B`, `-C`, `-i`, `type`, `head_limit` and `multiline`. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/mod.rs" l="60-137" /> Output has four limits: content mode returns 200 lines by default and 2,000 at most; file lists and counts return 500 entries by default and 10,000 at most; each line is cut at 1,000 characters; and a search times out after 20 seconds, or 60 on WSL. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/mod.rs" l="162-180" /> The default toolset has no glob tool for matching file names; files are found with `list_dir` or shell commands. <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="256-289" />
+
+The build script pins three search programs: ripgrep 15.0.0, bfs 4.1 and ugrep 7.7.0. <Src {...GB} p="crates/codegen/xai-grok-tools/build.rs" l="10-12" /> With the `bundle_rg` build flag, rg is embedded zstd-compressed, extracted before use and checked against its SHA-256; otherwise the tool tries `RG_BIN_PATH`, the Bazel runfiles and then `rg` on PATH. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/ripgrep.rs" l="5-72" />
+
+The shell's own commands are replaced too. Inside `run_terminal_command`, `find` points to the bundled bfs and `grep` to ugrep by default; `GROK_TOOLS_FIND_BFS`, `GROK_TOOLS_GREP_UGREP`, `DISABLE_EMBEDDED_SEARCH_TOOLS` or the `[toolset.bash]` config turn this off. <Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/embedded_search_tools.rs" l="1-28" /> If the binary is not executable, the shadow falls back to the system `find` or `grep` (same source).
+
+## Other tools: MCP on demand, read-only subagents
+
+MCP tools are not all listed for the model up front. `search_tool` finds connected MCP tools by BM25 keyword search, `use_tool` calls the one found, and descriptions in the results are cut at 2,048 characters. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/search_tool/mod.rs" l="1-32" /> BM25 is a ranking method that scores documents by how often the query terms occur in them. Under an agent's `tools:` allowlist these two tools are always kept, and only `disallowed_tools` can remove them. <Src {...GB} p="crates/codegen/xai-grok-agent/src/tool_list.rs" l="104-109" />
+
+Read-only subagents are constrained by their toolset. The `explore` subagent has only `read_file`, `list_dir` and `grep`, and the comment says the toolset, not just the prompt, enforces read-only. <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="357-369" /> The plan-mode toolset likewise has no command or edit tool. <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="370-380" />
+
+Tool behaviour is pinned by version. A behaviour preset is a list binding each tool to a contract version, and the source has three: `current`, `legacy-0.4.10` and `release-0.1.157`. <Src {...GB} p="crates/codegen/xai-grok-tools/src/versions.rs" l="205-245" /> `release-0.1.157`, for example, binds `run_terminal_cmd` to `pre-block-until-ms`, the two-knob version from before `block_until_ms` (same source).
+
+## Design assessment
+
+### What works well
+
+- **Long commands are not killed.** A command moves to the background at its deadline, the model keeps working with a task id, and the background cap is 10 hours. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1508-1512" />
+- **Truncated output can be recovered.** The full output is in a log file whose path is in the result, so the model can read or search it. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="362-370" />
+- **The description follows the config.** With the empty-`old_string` guard off, the sentence promising that guard is removed from the description. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="794-817" />
+- **The command environment is predictable.** `TERM=dumb`, `NO_COLOR` and the pager and editor variables are always set, so interactive programs do not hang a command. <Src {...GB} p="crates/codegen/xai-tty-utils/src/lib.rs" l="976-990" />
+- **Read-only is enforced by the toolset.** The `explore` subagent has no command tool, so read-only does not depend on the model following the prompt. <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="357-369" />
+- **The Windows shell choice has a stated reason.** PowerShell comes first so that MSYS2 does not rewrite `/flag` arguments. <Src {...GB} p="crates/codegen/xai-grok-config/src/shell.rs" l="1-9" />
+
+### Costs and risks
+
+- **Read-before-edit depends on training.** Nothing records which files were read at runtime. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="835-853" /> <Infer lang="en" />With a model not trained for this habit, the protection is gone.
+- **An empty `old_string` overwrites the file by default.** The guard has to be switched on. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="103-107" /> A wrong path replaces the existing content.
+- **No fuzzy matching by default.** Curly quotes or dashes that differ make the edit fail, and the model has to re-read and retry. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="108-127" />
+- **Non-UTF-8 files may be rewritten.** Files are decoded lossily and then written back. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="568" />
+- **The production toolset cannot be determined from the source.** Remote settings can switch the file tools to hashline. <Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="257-271" /> The repository is a periodic mirror, and the shipped program may be newer. <Src {...GB} p="README.md" l="28-32" />
+- **No public issue tracker.** GitHub Issues are disabled on the repository (`has_issues` was `false` via the GitHub API on 2026-12-10), so no tool bug reports can be cited.
+
+## Where documentation and implementation disagree
+
+| Topic | Description or comment text | What the code does |
+|---|---|---|
+| Time limit on background commands | Comment on `PRODUCTION_MAX_TIMEOUT_SECS`: "background tasks are always unbounded" <Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="7-10" /> | `BACKGROUND_MAX_RUNTIME` is 36,000 seconds, and the tool description names a 10-hour "background cap" <Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="45-46" /> |
+| Line numbers in read output | `search_replace` description: the read tool "prefixes each line with "LINE_NUMBER→"" <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="59" /> | `read_file` description: anchors appear only "on the first returned line and on every 10th line" <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="124" /> |
+| Short foreground budget | `[toolset.bash]` config docs: an unset `foreground_block_budget_ms` "uses the server default of 15s" <Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="23-26" /> | Under the current contract `apply_single_knob_params` sets it to `Some(0)`, so the short budget does not apply <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1235-1243" /> |
+
+The third row holds only under the current contract; older contracts such as `pre-block-until-ms` still use the 15-second short budget. <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1912-1918" />
+
+## Open questions
+
+1. **Whether the shipped program matches the source.** Version 1.0.106 on npm was published on 2026-12-06, more than two months after the pinned commit; the repository records only the monorepo commit `559751f`, with no matching version number. <Src {...GB} p="SOURCE_REV" />
+2. **Which file tools production uses.** `resolve_file_toolset` lets remote settings switch to hashline, but the served value is not in the source; checked `xai-grok-shell/src/tools/config.rs` and `xai-grok-agent/src/config.rs`.
+3. **When the fuzzy fallback will be turned on by default.** The comment says only "disabled until Stage 1 diagnostics are stable"; `search_replace/mod.rs` and `versions.rs` give no condition or date.

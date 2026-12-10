@@ -1,0 +1,229 @@
+---
+title: "ZCode: Edit Matching, Command Execution and Output Truncation"
+dek: "ZCode's Edit tries seven looser matches after an exact match fails, a command that hits its timeout moves to the background, and failed commands keep only the head and tail of their output, with nothing written to a file."
+summary: "From the zai-org/ZCode source at commit 82a618d: how ZCode's Claude Code-style built-in tools read files, locate edits through eight matching passes, run commands and truncate their output, and hand search to bundled binaries."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "zai-org/ZCode @ 82a618d"
+tags:
+  - Tools
+  - File editing
+  - Command line
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigZcodeTools from '../../components/FigZcodeTools.astro';
+
+export const Z = { repo: 'zai-org/ZCode', rev: '82a618d43999f50b22115cfba5d602ec2c6b9e8b' };
+
+The subject is the open-source coding agent ZCode (`zai-org/ZCode`, v4.2.0) at pinned commit `82a618d`, and the scope is the built-in tools the model can call. Tool names, parameter names and error messages follow Claude Code, for example `old_string` and "File has not been read yet". <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/edit.ts" l="18-42" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="66-69" /> Unlike the exact replacement that Claude Code's docs describe, ZCode's `Edit` goes on to try seven looser matches after an exact match fails ([Claude Code docs](https://code.claude.com/docs/en/tools-reference#edit-tool-behavior), fetched 2026-12-10). <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="43-71" /> A foreground command that reaches its timeout moves to the background by default, except one that starts with `sleep`. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-background-policy.ts" l="3-9" /> Long output from a successful command is written to a file, while a failed command keeps only 10,000 characters of head and tail and nothing is saved. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-model-content.ts" l="70-81" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | Built-in tools are registered in one array with Claude Code's names; the patch tool exists but is not registered | The `applyPatchToolEntry` line is commented out | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="89-101" /> |
+| Reading files | `Read` returns line-numbered content; a whole-file read over the token cap is cut to a partial view | 256 KiB file cap without `limit`; 25,000-token output cap | <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/read.ts" l="19-21" /> |
+| Editing files | `Edit` tries an exact match, then seven looser passes; read before edit; encoding is preserved | Eight passes; similarity threshold 0.8; 1 GiB file cap | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="27-32" /> |
+| Running commands | One child process per command over pipes; a foreground timeout moves the command to the background | 120,000 ms by default, 600,000 ms maximum | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/bash-timeout-policy.ts" l="6-35" /> |
+| Output truncation | Successful output over the limit goes to a file with a preview; failed output keeps head and tail | 30,000 bytes inline; 2,000-character preview; 10,000 characters on failure | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/result-persistence-format.ts" l="61-86" /> |
+| Search | With Bash present, `Glob` and `Grep` are removed and shell `find`/`grep` go to bundled binaries | bfs 4.1.1, ripgrep 14.1.1, ugrep 7.8.4 | <Src {...Z} p="scripts/native-search-tools-config.mjs" l="40-44" /> |
+| Other tools | `ToolSearch` and `DeferredToolCall` load tools on demand; `js` is a deferred Node REPL | `ToolSearch` returns 5 results by default | <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/tool-search.ts" l="4-15" /> |
+
+## Tool list: modelled on Claude Code, with the patch tool unregistered
+
+The built-in tools are listed in the `builtInTools` array, starting with `SearchPlugins`, `ToolSearch`, `DeferredToolCall`, `Read`, `Write`, `Edit`, `Bash`, `Glob` and `Grep`. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="89-101" /> Further down come `WebFetch`, `WebSearch`, `TodoRead`, `TodoWrite`, plan mode, `AskUserQuestion`, `TaskOutput`, `TaskStop`, `Agent`, `Task`, `Skill` and `js`. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="102-132" /> The array also holds scheduled tasks (`Cron*`), off-peak tasks (`OffPeak*`) and a group of workflow tools. Names and parameters map one to one onto Claude Code, so a model trained on Claude Code can call them directly.
+
+| Purpose | Tools | Source |
+|---|---|---|
+| Reading and writing files | `Read`, `Write`, `Edit` | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="95-97" /> |
+| Running commands | `Bash`, `TaskOutput`, `TaskStop` | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="124-125" /> |
+| Search | `Glob`, `Grep`, removed by default | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="268-273" /> |
+| Web | `WebFetch`, `WebSearch` | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="102-103" /> |
+| On-demand loading | `ToolSearch`, `DeferredToolCall` | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="93-94" /> |
+| Subagents and skills | `Agent`, `Task`, `Skill` | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="129-131" /> |
+
+The patch tool is written but not registered. The `applyPatchToolEntry` line in the array is commented out. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="98" /> The patch parser is still in the repo and recognises markers such as `*** Begin Patch`, `*** Update File:` and `*** Move to:`. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/patch-parser.ts" l="13-19" /> The model can therefore change files only with `Edit` and `Write`.
+
+The array is a list of candidates, filtered entry by entry at registration. Session-control tools have separate implementations for the standalone CLI and the desktop app, and a tool without an implementation for the current host is skipped; `allowedTools` and `disallowedTools` filter next. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="260-279" /> Many tools are also gated by `include*` options, and the source has no single table of what the desktop app and the CLI finally show the model.
+
+## Reading files: an oversized whole-file read becomes a partial view
+
+`Read` takes `file_path`, `offset` and `limit`, plus `pages` for PDFs. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/read.ts" l="69-102" /> Before validation it fixes range arguments that models often get wrong: `limit: -1` or `0` is dropped, `"50"` and `[50]` become numbers, and `length` is renamed to `limit`. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/read.ts" l="109-133" /> The comment says the intent of such input is clear, so reading it directly saves the model a retry.
+
+Each returned line is prefixed with its line number and a tab, in the form `number\tcontent`. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read-text.ts" l="110-121" /> The contract defines three limits: 2,000 lines by default, a 256 KiB file and 25,000 output tokens. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/read.ts" l="19-21" /> The 256 KiB cap applies only when no `limit` is given; past it, the tool returns an error that suggests `offset` and `limit`. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read-text.ts" l="52-62" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/text-range-reader.ts" l="38-43" /> The 2,000-line default appears only in the tool description; the `Read` handler never passes it down as `limit`, as the section on documentation and implementation explains.
+
+A partial view (`isPartialView`) is a read result that the tool cut to the beginning of the file because it exceeded the token cap. Only a whole-file read from the start without `limit` becomes a partial view; any other read over 25,000 tokens is an error. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read-text.ts" l="132-155" /> The number of lines kept is estimated as "total lines × cap ÷ file tokens × 0.85"; if that still does not fit, it shrinks to 70% at a time, at most 6 times. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read-text.ts" l="186-215" /> The notice gives the line range shown and the `offset` of the next page, and tells the model "Do NOT answer from this page alone". <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read-text.ts" l="234-241" /> The notice is not part of the tool result; it is sent as an attachment after the current batch of tool calls. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read-text.ts" l="73-80" />
+
+A partial view does not count as having read the file. The read state sets `isPartialView` only when the token cap cut the content; a range view read with `offset` and `limit` is not a partial view. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read.ts" l="365-367" /> So a 40,000-token file cannot be edited right after a whole-file read; it becomes editable once it has been read page by page with explicit ranges.
+
+Repeated reads are stopped. When the file, the range, the modification time and the size are all unchanged, `Read` returns no content, only "Wasted call — file unchanged since your last Read". <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read.ts" l="210-216" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read-text.ts" l="15-17" /> Files with a binary extension (such as `.zip`, `.exe` or `.wasm`) and device paths such as `/dev/stdin` and `/dev/zero` are refused before the call runs. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/read.ts" l="33-67" />
+
+## Editing files: seven more passes after the exact match fails
+
+`Edit` takes `file_path`, `old_string`, `new_string` and `replace_all`. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/edit.ts" l="18-42" /> Before matching, the file content and both strings have CRLF turned into LF. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="195-197" /> `findEditMatch` locates `old_string`:
+
+```ts title="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts · findEditMatch · 43–71"
+export function findEditMatch(input: {
+  content: string;
+  search: string;
+  replaceAll: boolean;
+}): EditMatchResult {
+  const exact = collectExactCandidates(input.content, input.search);
+  if (exact.length > 0) {
+    return toMatchResult("exact", exact);
+  }
+
+  const strategies: EditMatchStrategy[] = [
+    "quote_normalized",
+    "line_number_prefix_stripped",
+    "escape_normalized",
+    "unicode_escape_normalized",
+    "line_trimmed",
+    "indentation_flexible",
+    "block_anchor",
+  ];
+
+  for (const strategy of strategies) {
+    if (input.replaceAll && BROAD_MATCHERS.has(strategy)) continue;
+    const candidates = collectCandidates(strategy, input.content, input.search);
+    if (candidates.length === 0) continue;
+    return toMatchResult(strategy, candidates);
+  }
+
+  return { status: "not_found" };
+}
+```
+
+This code shows that matching goes pass by pass: a pass runs only if the one before found no candidates, and the first pass with candidates ends the search. `BROAD_MATCHERS` holds the last three passes, `line_trimmed`, `indentation_flexible` and `block_anchor`, which are skipped when `replace_all` is set. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="27-32" /> If the winning pass finds candidates with different text, the result is `ambiguous`. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="134-146" />
+
+<FigZcodeTools lang="en" />
+
+The first four passes correct formatting differences from the model's copying, and each changes only `old_string`:
+
+1. **Curly quotes unified.** Curly single and double quotes in both the file and `old_string` become straight quotes before comparison. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="343-349" />
+2. **Line-number prefixes stripped.** When every line of `old_string` starts with `number: ` or `number\t`, the prefixes are removed; if any line does not, the pass does nothing. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="255-265" />
+3. **Backslash escapes undone.** `\n`, `\t` and `\r` become control characters, and `\"`, `\'`, `` \` ``, `\\` and `\$` become the characters themselves. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="267-286" />
+4. **`\uXXXX` escapes undone.** Four-digit hex escapes become the characters they name, unless preceded by a double backslash. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="288-293" />
+
+The last three passes loosen the comparison line by line and apply only to a multi-line `old_string`. `line_trimmed` compares lines with leading and trailing whitespace removed. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="177-189" /> `indentation_flexible` needs at least two lines and compares them with the common indentation removed, so a block the model indented by 4 spaces still matches one indented by 8. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="191-204" /> `block_anchor` needs at least three lines: the first and last lines must match after trimming, and the middle lines must average a similarity of at least 0.8. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="206-222" /> Similarity is 1 minus the edit distance divided by the length of the longer line. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="325-341" /> The edit distance (Levenshtein distance) is the least number of single-character insertions, deletions and substitutions that turn one string into the other.
+
+Once the text is found, three more steps follow. First, without `replace_all`, the matched text must occur only once in the file; otherwise the edit fails and asks for more context. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="254-261" /> Second, `new_string` follows the winning pass: escapes are undone when the backslash-escape pass matched, and straight quotes become curly when the original text has curly quotes. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="263-265" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="84-107" /> Third, the replacement is passed as a function rather than a string, so `$&` and `$$` in `new_string` are written literally. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="686-696" /> In addition, when `new_string` is empty and the text is followed by a newline, the newline is deleted too, so removing a whole line leaves no blank line. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="669-684" />
+
+The file must be read before it is edited. With no read on record, or when the last read was a partial view, the edit fails with "File has not been read yet". <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="452-462" /> If the file changed after the read, the edit fails with "modified since read", unless the last read was a full whole-file read whose content still matches. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="464-470" /> `Write` applies the same check when it overwrites an existing file. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/write.ts" l="46-57" /> `Edit` accepts files up to 1 GiB, and an empty `old_string` can only create a file or fill an existing file whose content is blank. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="143-176" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="199-205" />
+
+The file is written back in its original encoding and line endings. Detection first checks for a UTF-8 or UTF-16LE byte-order mark, then rules out binary content and checks for valid UTF-8. If none fits, iconv-lite tries GB2312, GBK and GB18030 in turn. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/text-metadata.ts" l="10-49" /> The write reuses the encoding and line endings detected at read time. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="549-575" /> A C project whose Chinese comments are stored in GBK, for example, stays GBK with CRLF after the edit. Other encodings and binary content are refused, and the error suggests a shell command such as `iconv` that keeps the encoding, or asking the user about converting to UTF-8. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="74-77" />
+
+Writes are atomic by default. An atomic write first writes a temporary file and then renames it over the target, so the target is never left half written. ZCode names the temporary file `<path>.tmp.<pid>.<random>`, copies the original permission bits, calls `fsync`, and then renames. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/index.ts" l="701-736" /> It refuses to write through a symbolic link; if writing or renaming the temporary file fails, it falls back to truncating and writing the target directly. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/index.ts" l="737-756" />
+
+## Running commands: timeouts move to the background, and Windows falls back to cmd
+
+`Bash` takes `command`, `timeout`, `description`, `run_in_background` and `dangerouslyDisableSandbox`; `timeout` is in milliseconds and unknown fields are rejected. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/bash.ts" l="34-76" /> The timeout defaults to 120,000 ms with a maximum of 600,000 ms, adjustable through `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/bash-timeout-policy.ts" l="6-35" /> The maximum is the larger of the configured value and the default, so raising the default to 900,000 ms raises the maximum with it.
+
+A foreground command that reaches its timeout is not killed but moved to the background. The handler runs a command on one of three paths: explicit background, background on timeout (`auto_on_timeout`) and plain foreground. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash.ts" l="229-245" /> Every command takes the background-on-timeout path except those with `run_in_background` set and those that start with `sleep`. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-background-policy.ts" l="3-9" /> Once the process starts, a timer is armed, and when it fires the task moves to the background. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/node-execution-adapter-lifecycle.ts" l="236-241" /> The model is told that the command did not finish within its timeout and was moved to the background, with a task ID and the path of the output file. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-model-content.ts" l="160-163" />
+
+When a process is actually stopped, it gets SIGTERM and then SIGKILL 1.5 seconds later. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/process-tree.ts" l="5" /> On Windows, `taskkill /T /F` ends the whole process tree. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/node-execution-adapter-process.ts" l="173-181" /> Child processes do not get a pseudo-terminal (PTY): stdin is `ignore` unless input is supplied, and stdout and stderr are pipes. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/node-execution-adapter-process.ts" l="151-163" /> The environment gains `GIT_EDITOR=true` and `SHELL`. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/bash-shell-provider.ts" l="117-139" /> <Infer lang="en" />The effect is that commands such as `git commit`, which would open an editor, return at once instead of waiting in the editor.
+
+The working directory carries over between commands under conditions. When a foreground command in the main session exits with code 0 inside the workspace, its directory becomes the working directory of the next command. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-cwd-policy.ts" l="36-58" /> When a command leaves the workspace, the directory is reset to the workspace root and "Shell cwd was reset to …" is appended to stderr. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-cwd-policy.ts" l="60-64" /> The source does not say whether other shell state, such as variables set with `export`, carries over.
+
+On Windows ZCode uses only Git Bash or cmd, never PowerShell. If the user configuration names Git Bash or cmd, that shell is used; otherwise ZCode looks for Git Bash and, failing that, uses the `cmd.exe` that `ComSpec` points to. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/bash-shell-provider.ts" l="169-244" /> The cmd fallback carries a fix comment. It says this branch used to return a generic "system shell"; the model saw the tool name `Bash`, wrote bash commands such as `ls`, `cat` and `head`, and cmd rejected them. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/bash-shell-provider.ts" l="228-231" /> The comment puts this at 36–42% of next steps in frozen Windows replays. The selection layer now settles on cmd, so the model, the permission check and the executor all read the same selection.
+
+When cmd is selected, the environment section also gains a rule. It tells the model not to use Unix commands such as `ls`, `cat` and `grep`, and to use the dedicated file tools or `dir`, `type` and `findstr` instead. <Src {...Z} p="apps/zcode-cli/packages/core/src/context/sections/env-info.ts" l="12-17" /> The design doc records that the Chinese original of this rule brought the rate down to 1.3% in frozen replays of real Windows sessions, and to 0.3% on the held-out set. <Src {...Z} p="apps/zcode-cli/docs/design/v2/loop/meta-user-context.md" l="594-601" /> The same passage says the English translation and its placement in the prompt are product decisions that were not tested.
+
+## Output truncation: a file on success, head and tail on failure
+
+`Bash` keeps up to 30,000 bytes inline, adjustable through `BASH_MAX_OUTPUT_LENGTH` up to 150,000. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash.ts" l="90-91" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/bash-output-policy.ts" l="1-19" /> Past that limit, successful and failed results are handled differently:
+
+| Result | What the model gets | Full output | Source |
+|---|---|---|---|
+| Success | The file path and a 2,000-character preview, wrapped in `<persisted-output>` | Written to a file under `~/.zcode/cli/exec/`, up to 5 GiB | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/result-persistence-format.ts" l="7" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/execution-utils.ts" l="9-21" /> |
+| Failure | The first 30,000 bytes collected inline, then cut to 5,000 characters of head and 5,000 of tail | Not saved | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-model-content.ts" l="70-81" /> |
+
+The success preview is produced by `formatPersistedOutputEnvelope`, whose first line gives the original size and the path of the full output. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/result-persistence-format.ts" l="46-59" /> The storage root can be moved with `ZCODE_STORAGE_DIR`. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/execution-utils.ts" l="18-21" /> Persisted output from tools other than Bash is capped at 50 MiB. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/execution-utils.ts" l="10" />
+
+Failed output is cut by the function below:
+
+```ts title="apps/zcode-cli/packages/core/src/tool/result-persistence-format.ts · truncateMiddleForModel · 69–86"
+export function truncateMiddleForModel(text: string): string {
+  const maxChars = MIDDLE_TRUNCATION_MAX_CHARS;
+  if (text.length <= maxChars + MIDDLE_TRUNCATION_SLACK_CHARS) return text;
+  const headChars = Math.floor(maxChars / 2);
+  const tailChars = maxChars - headChars;
+  const head = dropTrailingHighSurrogate(text.slice(0, headChars));
+  const tail = dropLeadingLowSurrogate(text.slice(text.length - tailChars));
+  let truncatedChars = text.length - head.length - tail.length;
+  for (const match of text
+    .slice(headChars, text.length - tailChars)
+    .matchAll(MIDDLE_TRUNCATION_MARKER_PATTERN)) {
+    const recorded = match[1]!.length <= 15 ? Number(match[1]) : Number.NaN;
+    if (Number.isSafeInteger(recorded) && recorded >= match[0].length) {
+      truncatedChars += recorded - match[0].length;
+    }
+  }
+  return `${head}\n\n... [${truncatedChars} characters truncated] ...\n\n${tail}`;
+}
+```
+
+This code shows that failed output up to 11,024 characters is returned as is. Beyond that, the first and last 5,000 characters are kept and the middle becomes "[N characters truncated]". <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/result-persistence-format.ts" l="61-63" /> The cut never splits a UTF-16 surrogate pair, so an emoji is never cut in half. When the middle already holds a truncation marker, N adds the count recorded in that marker and so reflects the length of the original text.
+
+Failure is decided by the exit code. A result whose status is failed or timed out with a non-zero exit code is a failure, but exit code 1 is not a failure for a set of commands: `grep`, `egrep`, `fgrep`, `rg`, `find`, `diff`, `test`, `[`, `git grep` and `git diff`. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-semantics.ts" l="262-303" /> Only the last command on the line counts, so when `rg foo; test -f x` exits with 1, the code is read as coming from `test`.
+
+Head-and-tail truncation of failed output came from a fix. The fix comment says failed output over 30,000 bytes used to be written to a file with only a 2 KB head shown, so the model could not see an error near the end. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-model-content.ts" l="70-73" /> The same comment states the cost: anything past the first 30,000 bytes is not visible. Timed-out commands take this path too, with the timeout message placed before the output. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-model-content.ts" l="74-81" />
+
+## Search: Glob and Grep removed, shell commands mapped to bundled binaries
+
+The embedded search branch is ZCode's default way of searching: `Glob` and `Grep` are not offered, and Bash does the searching. The branch is on whenever the session has Bash, and the global switch `ENABLE_EMBEDDED_SEARCH_BRANCH` is `true`. <Src {...Z} p="apps/zcode-cli/packages/core/src/embedded-search/capability.ts" l="1-4" /> With the branch on, `Glob` and `Grep` are skipped at registration and unregistered when tools refresh. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/index.ts" l="268-273" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/embedded-search-branch.ts" l="25-30" />
+
+The model writes `find`, `grep` and `rg` as usual, and shell functions injected ahead of the command route them to bundled binaries. bfs is a file finder compatible with `find`, and ugrep is a text searcher compatible with `grep`. When `grep` goes to ugrep, it gets `--ignore-files --hidden -I`, and version-control directories such as `.git`, `.svn` and `.hg` are excluded. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/embedded-search-prelude.ts" l="19-32" /> ugrep's `-z` and `-Z` differ from GNU grep's, so calls with such flags go back to the system `grep`. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/embedded-search-prelude.ts" l="15-17" /> `rg` is defined as a function only when the system has no `rg`. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/embedded-search-prelude.ts" l="151-176" />
+
+These functions have platform limits. They are injected only into POSIX shells and Git Bash, not cmd; under Git Bash `find` is left alone because bfs is not shipped for Windows. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/embedded-search-prelude.ts" l="43-71" /> Whether `Glob` and `Grep` are removed, however, does not depend on the shell. A comment in `capability.ts` says the tools the model sees must not change just because the current shell cannot take function injection. <Src {...Z} p="apps/zcode-cli/packages/core/src/embedded-search/capability.ts" l="1-3" /> So on a Windows machine that fell back to cmd, the model has no `Glob` or `Grep`, and cmd has no mapped `grep` either.
+
+The bundled binaries are pinned at bfs 4.1.1, ripgrep 14.1.1 and ugrep 7.8.4. <Src {...Z} p="scripts/native-search-tools-config.mjs" l="40-44" /> They are embedded as assets in a single executable application (SEA, Node's way of packaging an app as one executable), under the prefix `zcode-runtime-tools/`. <Src {...Z} p="apps/zcode-cli/packages/cli/scripts/sea-runtime-tool-assets.mjs" l="11-18" />
+
+With the branch off, `Grep` and `Glob` appear as dedicated tools. `Grep` copies Claude Code's parameters, including `-n`, `-i`, `-A`, `-B`, `type`, `head_limit` and `multiline`. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/grep.ts" l="22-110" /> Its result to the model is capped at 20,000 bytes, and a search times out after 30 seconds by default. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/grep.ts" l="23-24" /> `Glob` returns at most 100 results. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/glob.ts" l="20-21" /> The ripgrep underneath is the WASI build from the npm package `ripgrep` 0.3.1, run in a worker thread. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/index.ts" l="96-110" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/package.json" l="131" /> WASI is the standard that lets WebAssembly programs reach system interfaces such as the file system. If it fails at runtime, search falls back to a JavaScript implementation. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/index.ts" l="464-483" />
+
+## Other tools: on-demand loading and a Node REPL
+
+Deferred loading means that a tool's definition is left out of the request until the model searches for it. ZCode searches deferred tools with `ToolSearch`, which has four modes, `auto`, `native`, `local` and `off`, and returns 5 results by default. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/tool-search.ts" l="4-15" /> The model then calls the target tool through `DeferredToolCall` with `name` and `input`; unknown fields are rejected. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/tools/deferred-tool-call.ts" l="4-10" />
+
+`js` is a persistent Node REPL whose state lives on `globalThis` across calls. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/node-repl.ts" l="364-372" /> It is marked for deferred loading, so it is not in the model's tool list by default and must first be found through `ToolSearch`. Its permission reason says it can run arbitrary JavaScript with full Node privileges, like Bash. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/node-repl.ts" l="388" />
+
+## Design assessment
+
+### What works well
+
+- **Matching loosens step by step and tightens under `replace_all`.** The first four passes correct only copying differences in quotes, line numbers and escapes, and the three broad passes are not used for bulk replacement, which avoids several wrong edits at once. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="43-71" />
+- **Legacy Chinese encodings are preserved.** GBK-family files keep their encoding after an edit, and encodings that cannot be identified are refused rather than silently converted to UTF-8. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/text-metadata.ts" l="30-49" />
+- **Writes are atomic and keep permission bits.** A script's executable bit survives a rewrite. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/fs/index.ts" l="726-730" />
+- **A timeout does not throw away finished work.** A foreground command that times out moves to the background, and the model can read its output file later. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-model-content.ts" l="160-163" />
+- **Failed output keeps its end.** Errors tend to come at the end of the output, and head-and-tail truncation shows them in the same result without another file read. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-model-content.ts" l="70-73" />
+- **The reasons for fixes sit next to the code.** The repo has Issues turned off, and Chinese comments that begin with "修复原因" (reason for the fix) record why code changed, for example the cmd fallback and failed-output truncation. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/bash-shell-provider.ts" l="228-231" />
+
+### Costs and risks
+
+- **Broad matches can land elsewhere.** `block_anchor` requires only matching first and last lines and an average middle similarity of 0.8, so in repetitive code it may hit a block the model did not mean. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="206-222" /> The result only says "updated successfully", and the model does not learn which pass matched. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="82-97" />
+- **Large files must be paged before editing.** A whole-file read cut to a partial view does not count as a read, so the model has to read again with `offset` and `limit`. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="452-462" />
+- **Failed output past 30,000 bytes is lost.** That part is neither written to a file nor included in the head-and-tail excerpt. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/bash-model-content.ts" l="70-73" />
+- **Search is thin on Windows with cmd.** `Glob` and `Grep` are gone, and cmd gets no injected `grep` function. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/exec/embedded-search-prelude.ts" l="67-71" />
+- **No PowerShell.** The only shell dialects are `cmd`, `posix` and `git-bash`, so a Windows machine without Git Bash can only use cmd. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/interfaces/execution.port.ts" l="30" />
+- **No public issue record.** `zai-org/ZCode` has `has_issues` set to `false` (checked through the GitHub API on 2026-12-10), so problems reported by outside users cannot be checked.
+
+## Where documentation and implementation disagree
+
+ZCode has no separate tool documentation, so the table uses the tool descriptions sent to the model as the documentation side.
+
+| Topic | Tool description | What the code does |
+|---|---|---|
+| How `Edit` matches | "`old_string` must match the file exactly, including indentation", and the model is told to strip line-number prefixes itself <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="57-63" /> | After the exact match fails, seven more passes run, including automatic prefix stripping and indentation-insensitive matching <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/edit-matchers.ts" l="53-61" /> |
+| `Read`'s default line count | "Reads up to 2000 lines by default" <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read.ts" l="69-80" /> | The handler passes the model's `limit` through unchanged; without one there is no line limit, only the 256 KiB and 25,000-token caps <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read.ts" l="219-229" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/read-text.ts" l="52-62" /> |
+
+In the second row, the constant `READ_DEFAULT_MAX_LINES` is actually used for files attached to the conversation: when such a file exceeds 256 KiB, the attachment reads only its first 2,000 lines. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/attachments.ts" l="282-292" /> The 2,000-line limit therefore binds attachments, not the `Read` tool.
+
+## Open questions
+
+1. **The default tool set on each host.** Registration is filtered by `include*` options, session-control implementations and allow lists together; neither `core/src/tool/handlers/index.ts` nor `core/src/runtime/methods/` has a summary by desktop app and CLI.
+2. **The conditions behind 36–42% and 1.3%.** `bash-shell-provider.ts`, `env-info.ts` and the design doc `meta-user-context.md` say only "frozen replays of real Windows sessions", with no model, sample size or replay method.
+3. **The upstream version of the WASI ripgrep.** `adapters/package.json` pins only the npm package `ripgrep` at 0.3.1, and the shallow clone at the pin does not contain that package's source.
+4. **Which shell state carries over between commands.** The working-directory rule is in `bash-cwd-policy.ts`; whether environment variables and shell functions carry over is not stated anywhere in `adapters/src/exec/`.

@@ -1,156 +1,282 @@
 ---
-title: "Grok Build 为什么不拦「没读就改」？"
-titleEn: "Why Doesn't Grok Build Stop the Model from Editing a File It Hasn't Read?"
-dek: "xAI 的 grok 命令行：默认给哪些工具、改文件查什么、命令怎么跑、输出太长留哪一段。"
-summary: "Grok Build 的编辑工具不在运行时检查模型有没有先读文件，代码注释说这靠工具说明和强化学习的评分来教。这篇顺着源码讲它的读、改、跑、搜四类工具，以及这种选择的代价。"
-summaryEn: "Grok Build's edit tool never checks at runtime whether the model read the file first; a code comment says that habit is taught through the tool description and RL grading. This walks through its read, edit, shell and search tools from the source, and what that choice costs."
+title: "Grok Build：编辑、命令转后台与输出截断"
+titleEn: "Grok Build: Editing, Backgrounded Commands and Output Truncation"
+dek: "Grok Build 的编辑工具不在运行时检查模型是否读过文件，前台命令到点转入后台而不终止，长输出保留首尾并把全文写入日志文件。"
+summary: "依据 xai-org/grok-build 固定提交 2bdd1d6 的源码，说明 Grok Build 默认给模型哪些工具、怎样替换文件内容、怎样运行命令，以及输出在哪里被截断。"
+summaryEn: "From the xai-org/grok-build source at commit 2bdd1d6: which tools Grok Build gives the model by default, how it replaces text in files, how it runs commands, and where their output is truncated."
 date: "2026-12-10"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "xai-org/grok-build @ 2bdd1d6"
 tags:
   - 工具
   - 文件编辑
-  - shell
+  - 命令行
 ---
 import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
 import Infer from '../../components/Infer.astro';
-import Flow from '../../components/fig/Flow.astro';
+import FigGrokBuildTools from '../../components/FigGrokBuildTools.astro';
 
 export const GB = { repo: 'xai-org/grok-build', rev: '2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8' };
 
-**先说结论：** 因为 xAI 选择在训练里教，而不是在运行时拦。编辑工具 `search_replace` 的代码注释写明，先读再改是“via description and RL grading, not runtime-enforced”：靠工具说明和强化学习的评分来鼓励，运行时不强制（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="835-853" />）。运行时只要求工具集里有一个读文件的工具（同上）。
+研究对象是 xAI 的 Grok Build（`grok` 命令行）在 `xai-org/grok-build` 固定提交 `2bdd1d6` 上的 Rust 源码，范围是模型可以调用的内置工具。这个仓库是 SpaceXAI 内部仓库的定期镜像，提交日期为 2026-09-29；npm 上的 `@xai-official/grok` 在 2026-12-06 已发布到 1.0.106 版（[npm](https://www.npmjs.com/package/@xai-official/grok)，2026-12-10 查询），实际程序可能与这份源码不同。<Src {...GB} p="README.md" l="28-32" /> 编辑工具 `search_replace` 按字节精确替换，运行时不检查模型是否读过文件，代码注释说明这一习惯靠工具说明和强化学习评分培养。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="835-853" /> 命令默认等待 30,000 ms，到点仍未结束就转入后台继续运行，后台运行上限为 10 小时。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1508-1512" /> 命令输出超过 20,000 字符时保留首尾各一半，完整输出写入会话目录下的日志文件，路径随结果交给模型。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="362-370" />
 
-这篇按这个顺序讲：
+## 全景
 
-- 先回答标题：不拦会怎样，它靠什么兜底；
-- 默认给模型哪些工具；
-- 改文件的每一步查什么；
-- 命令怎么跑、输出太长留哪一段；
-- 搜索和其他工具，最后是取舍。
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 工具清单 | 默认工具集 `grok_build` 的核心工具，组装 Agent 时再按配置注入 `write`、联网与计划模式工具 | 核心 19 个；`write` 默认注入 | <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="256-289" /> |
+| 读文件 | `read_file` 按行窗口读取，只在首行与行号为 10 的倍数的行上标行号 | 默认 1,000 行；窗口超过 25,000 token 时报错 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="65-74" /> |
+| 改文件 | `search_replace` 逐字节精确替换；运行时不检查是否读过 | 宽松匹配默认关；空 `old_string` 默认覆盖整个文件 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="103-127" /> |
+| 执行命令 | `run_terminal_command` 只公开 `block_until_ms`，到点转入后台；管道运行，不用伪终端 | 默认等待 30,000 ms；后台上限 10 小时 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1219-1233" /> |
+| 输出截断 | 按字符保留首尾各一半，完整输出写入日志文件 | 默认 20,000 字符；日志达 5 GiB 时终止命令 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="388-414" /> |
+| 搜索 | 专用 `grep` 工具调用 ripgrep；shell 中 `find`、`grep` 换成随包的 bfs 与 ugrep | 内容默认 200 行；ripgrep 15.0.0 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/mod.rs" l="162-180" /> |
+| 其他工具 | MCP 工具经 `search_tool` 检索、`use_tool` 调用；`explore` 子 Agent 的工具集不含命令工具 | MCP 说明截到 2,048 字符 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/search_tool/mod.rs" l="1-32" /> |
 
-先交代版本。代码来自 GitHub 上的 `xai-org/grok-build`，README 说它“synced periodically from the SpaceXAI monorepo”，也就是内部仓库的定期镜像（<Src {...GB} p="README.md" l="28-32" />）。这里对照的提交是 2026-09-29 的，内部仓库的对应版本记在根目录的 `SOURCE_REV` 文件里（<Src {...GB} p="SOURCE_REV" />）。<Infer /> 镜像是定期同步的，实际发布的程序可能比这份代码新。
+## 工具清单：19 个核心工具，组装时再注入
 
-## 不检查先读，靠什么兜底？
+默认工具集（default toolset / `default_grok_build_toolset`）是 Grok Build 主 Agent 使用的工具列表，定义为 `grok_build_core_toolset_with(true, true)`，即在核心工具之外再加 `workflow` 与 `send_feedback`。<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="242-244" /> 核心列表如下。
 
-<Infer /> 运行时的检查，通常是记下模型读过哪些文件、读的时候文件长什么样，编辑时再比一次。Grok Build 不做这件事，等于押注模型在训练里已经养成了先读的习惯。换一个没受过这种训练的模型，这层保护就没了。
+```rust title="crates/codegen/xai-grok-agent/src/config.rs · grok_build_core_toolset_with · 256–284"
+fn grok_build_core_toolset_with(
+    include_workflow: bool,
+    include_send_feedback: bool,
+) -> ToolServerConfig {
+    let mut tools = vec![
+        bash_tool_config(),
+        (&grok_build::ReadFileTool).into(),
+        (&grok_build::SearchReplaceTool).into(),
+        (&grok_build::ListDirTool).into(),
+        (&grok_build::GrepTool).into(),
+        kill_task_tool_config(),
+        (&grok_build::TodoWriteTool).into(),
+        task_output_tool_config(),
+        wait_tasks_tool_config(),
+        task_tool_config(),
+        (&grok_build::SchedulerCreateTool).into(),
+        (&grok_build::SchedulerDeleteTool).into(),
+        (&grok_build::SchedulerListTool).into(),
+        (&grok_build::MonitorTool).into(),
+        (&search_tool::SearchTool).into(),
+        (&use_tool::UseTool).into(),
+        (&grok_build::UpdateGoalTool).into(),
+    ];
+    if include_workflow {
+        tools.push((&grok_build::WorkflowTool).into());
+    }
+    if include_send_feedback {
+        tools.push((&grok_build::SendFeedbackTool).into());
+    }
+```
 
-它留下的兜底有三处：
+这段代码列出 17 个固定工具，加上两个开关打开的工具，主 Agent 共有 19 个核心工具。其中五个带 `_config()` 后缀的条目会改名后再交给模型：运行命令的 `run_terminal_cmd` 改为 `run_terminal_command`，开子 Agent 的 `task` 改为 `spawn_subagent`。<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="118-128" /> 另外三个管理后台任务的工具分别改为 `get_command_or_subagent_output`、`wait_commands_or_subagents` 与 `kill_command_or_subagent`。<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="129-140" />
 
-1. **找不到原文时提醒模型。** 一处都没匹配上时，返回最接近的一处、可能混进来的形近 Unicode 字符，并提示“The user may have changed the file since you last read it.”（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="621-677" />）。模型据此重读文件再试。
-2. **同一个文件一次只让一个编辑进行。** 编辑按 `file_path` 加锁（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="788-790" />）。
-3. **说明里要求先读。** 工具说明让模型只匹配一处、忽略读文件工具加的行号前缀（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="56-62" />）。
-
-有一处没兜住：`old_string` 留空时，默认会把一个非空文件整个覆盖掉；防止这样做的开关 `empty_old_string_does_not_override` 要手动打开（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="103-107" />、<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="298-319" />）。<Infer /> 模型想新建文件却写错了路径，指到一个已有的文件，内容就没了，中间没有任何一步会发现它从没读过这个文件。
-
-## 默认给模型哪些工具？
-
-默认工具集是 `grok_build` 这一套（<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="242-244" />）。有几个工具给模型看的名字和代码里的不一样，比如跑命令的 `run_terminal_cmd` 对模型叫 `run_terminal_command`（<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="118-122" />、<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="123-140" />）。核心清单如下（<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="256-289" />）：
-
-| 模型看到的名字 | 做什么 |
-|---|---|
-| `run_terminal_command` | 跑命令 |
-| `read_file`、`search_replace`、`list_dir`、`grep` | 读文件、替换文字、列目录、搜索 |
-| `spawn_subagent` | 开子 Agent，原名 `task` |
-| `get_command_or_subagent_output`、`wait_commands_or_subagents`、`kill_command_or_subagent` | 管后台命令和子 Agent |
-| `todo_write` | 待办清单 |
-| `scheduler_create`、`scheduler_delete`、`scheduler_list`、`monitor` | 定时和监视 |
-| `search_tool`、`use_tool` | 找 MCP 工具、调用它 |
-| `update_goal`、`workflow`、`send_feedback` | 其他 |
-
-组装 Agent 时还会按配置加几个：记忆搜索、`web_search` 和 `web_fetch`、`lsp`、图片和视频生成（<Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="783-840" />）。整文件写入的 `write` 默认也会加上（<Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="327" />），它借的是 opencode 那套的实现，参数是 `file_path` 和 `content`（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/opencode/write/mod.rs" l="27-41" />）。主 Agent 一定有进出计划模式和向用户提问的工具（<Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="103-126" />）。
-
-**代码里其实有好几套工具。** 除了默认这套，还有说明更短的 `grok-build-concise`、用行哈希编辑的 hashline、移植 Codex 的 `apply_patch` 的一套，以及仿 opencode 的一套（<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="290-356" />）。配置项 `[toolset] file_toolset` 在标准和 hashline 之间选；本地保持默认时，远端设置可以把它切到 hashline（<Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="323-345" />）。线上实际下发的是哪一套，源码里看不出来。
-
-工具名和参数名在说明里都是模板变量，比如 `${{ params.edit.old_string }}`，换一套名字时说明和报错跟着变（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="53-62" />）。Agent 配置里写 Claude 风格的工具名，也会被映射到对应的 Grok 工具（<Src {...GB} p="crates/codegen/xai-grok-agent/src/tool_list.rs" l="13-17" />）。
-
-## 改文件的每一步查什么？
-
-`search_replace` 的参数是 `file_path`、`old_string`、`new_string`、`replace_all`，后者默认关（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="69-89" />）。整个过程如下：
-
-<Flow
-  label="search_replace 一次替换的过程"
-  maxWidth={560}
-  nodes={[
-    { id: 'a', label: '读文件', sub: '非法 UTF-8 字节被替换' },
-    { id: 'b', label: 'CRLF 先转成 LF' },
-    { id: 'c', label: '逐字查找 old_string', kind: 'key' },
-    { id: 'z', label: '报错：没找到', sub: '附最接近的一处', kind: 'bad' },
-    { id: 'm', label: '报错：不止一处', sub: '除非 replace_all', kind: 'bad' },
-    { id: 'd', label: '按位置拼接', sub: '$ 原样写入' },
-    { id: 'e', label: '写回', sub: '原来有 CRLF 就转回', kind: 'end' },
-  ]}
-  edges={[
-    { from: 'a', to: 'b' },
-    { from: 'b', to: 'c' },
-    { from: 'c', to: 'z', label: '0 处', kind: 'bad' },
-    { from: 'c', to: 'm', label: '多处', kind: 'bad' },
-    { from: 'c', to: 'd', label: '1 处' },
-    { from: 'd', to: 'e' },
-  ]}
-  caption="每一步都不看模型读没读过这个文件。"
-/>
-
-- **解码和换行。** 文件按 UTF-8 宽松解码，含 CRLF 就先转成 LF，再用 `match_indices` 逐字节查找；代码里没有处理 BOM（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="568-578" />）。<Infer /> 宽松解码会把非法字节换成替换字符，写回后，非 UTF-8 的文件就被改了。
-- **写回时的换行。** 原文件有 CRLF，结果里每个 LF 都转回 CRLF（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="703-707" />）。
-- **`$` 原样写入。** 新文字按位置用 `push_str` 拼进去，Rust 没有 `$&` 这类替换符号（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/helpers.rs" l="84-109" />）。
-- **宽松匹配默认关。** 开关 `unicode_normalized_fallback` 打开后，会把弯引号、各种破折号统一后再找一次；统一后对上多处就拒绝（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="108-127" />、<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="580-620" />）。
-
-**hashline 是另一种改法，要手动选。** 这一套用 `hashline_read`、`hashline_edit`、`hashline_grep` 代替默认的读、改、搜（<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="290-356" />）。`hashline_edit` 收一组操作，从文件底部往上应用（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build_hashline/edit/types.rs" l="7-78" />）。操作有三种：`replace` 给出起止锚点，`insert_after` 在某行后插入，`write` 整个写入（同上）。锚点长得像 `"22:abc:rst"`；哈希长度默认 3，`chunk_size` 默认 8（<Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="278-321" />）。<Infer /> 模型不用把原文抄一遍，只要指出是哪几行；哈希对不上，就说明文件变了。
-
-## 读文件给多少？
-
-`read_file` 的参数是 `target_file`、`offset`、`limit`；读 PDF 时还有 `pages` 和 `format`，一次最多 20 页（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="131-165" />）。默认最多读 1,000 行，每次不超过 25,000 token，按 4 字节一个 token 估算（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="65-74" />、<Src {...GB} p="crates/codegen/xai-token-estimation/src/lib.rs" l="11" />）。
-
-**行号只标一部分。** 只有返回的第一行和此后每第 10 行带 `N→` 行号（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="119-126" />）。<Infer /> 行号少了，省 token，模型也更少把行号抄进 `old_string`。
-
-## 命令怎么跑？
-
-**参数单位是毫秒，而且只主推一个。** 参数有 `command`、`description`、`timeout`、`is_background` 和 `block_until_ms`（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="220-274" />）。`block_until_ms` 是最多等多久，默认 30,000 毫秒，写 0 就立刻转到后台（同上）。当前版本的工具说明只介绍 `block_until_ms`，另外两个仍然接受，但不再告诉模型（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="458-487" />）。
-
-**到时间不杀，转后台。** 设置项 `auto_background_on_timeout` 默认开（<Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="7-35" />）。后台命令最长跑 10 小时（<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="45-46" />、<Src {...GB} p="crates/codegen/xai-grok-shell-terminal/src/exit_watcher.rs" l="20" />）。设置文件里说后台任务「不限时」，指的是用户可调的超时不管后台，这个 10 小时是代码里写死的另一道上限<Infer />。停掉时先向整个进程组发 SIGTERM，约 1 秒后 SIGKILL，Windows 上关掉它所在的 Job Object（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1511-1512" />）。
-
-**管道，不用伪终端。** 伪终端（PTY）是让程序以为自己运行在真的终端窗口里。每次启动进程，stdin 接空设备，stdout 和 stderr 接管道，并脱离终端（<Src {...GB} p="crates/codegen/xai-grok-tools/src/sandbox_launch.rs" l="203-212" />）。仓库里有一个基于 alacritty_terminal 的伪终端组件，但工具代码不依赖它（<Src {...GB} p="crates/codegen/ptyctl/Cargo.toml" l="1-7" />）。
-
-**shell 状态在调用之间保留。** 本地执行时，每次记下当前目录、环境变量和别名，下次再放回去（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1-11" />）。上一次 `cd src`，下一次还在 `src` 里。
-
-**环境变量让输出干净。** 固定加上 `TERM=dumb`、`NO_COLOR=1`、`FORCE_COLOR=0`、`GROK_AGENT=1`（<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/shell_state.rs" l="47-59" />）。`PAGER`、`GIT_PAGER`、`GH_PAGER` 等分页器都换成直接输出，`GIT_EDITOR` 换成什么都不做，`GIT_TERMINAL_PROMPT=0`（<Src {...GB} p="crates/codegen/xai-tty-utils/src/lib.rs" l="976-990" />）。<Infer /> 所以 `git log` 不会停在分页器里，`git rebase` 不会打开编辑器等人。
-
-**Windows 上优先 PowerShell。** 查找顺序是 `pwsh`、`powershell.exe`、Git Bash，最后退回 `powershell.exe`；环境变量 `GROK_SHELL` 可以指定。理由写在注释里：Git Bash 的路径转换会把 `/flag` 这类参数改坏（<Src {...GB} p="crates/codegen/xai-grok-config/src/shell.rs" l="1-9" />、<Src {...GB} p="crates/codegen/xai-grok-config/src/shell.rs" l="66-97" />）。shell 没有 Unix 工具时，说明会告诉模型 `grep`、`sed`、`find` 这些用不了（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1515-1520" />）。
-
-## 输出太长，留哪一段？
-
-命令输出默认上限 20,000 字符（<Src {...GB} p="crates/codegen/xai-grok-tools/src/lib.rs" l="13" />）。超出时开头一半、结尾一半：前一半额度留给最早的输出，后一半一直滚动保留最新的（<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="388-414" />）。完整输出写进会话目录下的 `terminal/<调用 ID>.log`，结果里注明只显示了开头和结尾、完整内容在哪（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="362-370" />）。日志文件到 5 GiB，命令就被杀掉（<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="59-68" />）。
-
-## 搜索：自带什么？
-
-**专用的 `grep` 工具调 ripgrep**，参数对应 rg 的选项：`pattern`、`path`、`glob`、`-A`/`-B`/`-C`、`-i`、`type`、`multiline`（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/mod.rs" l="60-135" />）。内容模式默认 200 行、最多 2,000 行；列文件默认 500 条、最多 10,000 条；每行截到 1,000 字符；超时 20 秒，WSL 上 60 秒（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/mod.rs" l="162-180" />）。默认工具里没有 glob，找文件用 `list_dir` 或 shell（<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="256-289" />）。
-
-**三个搜索程序都自带。** 构建脚本固定了 ripgrep 15.0.0、bfs 4.1 和 ugrep 7.7.0（<Src {...GB} p="crates/codegen/xai-grok-tools/build.rs" l="10-12" />）。rg 可以压缩后编进程序，用时解出来并核对 SHA-256；没编进去时，依次找 `RG_BIN_PATH`、构建目录和 PATH（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/ripgrep.rs" l="5-72" />）。在 shell 里，`find` 默认换成 bfs，`grep` 默认换成 ugrep，可以用环境变量关掉（<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/embedded_search_tools.rs" l="1-28" />）。
-
-## 还有哪些工具值得知道？
-
-- **MCP 工具不一次全给。** `search_tool` 用 BM25 关键词检索已接入的 MCP 工具，`use_tool` 调用找到的那个，所以 MCP 工具的说明不用一开始全塞进请求里（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/search_tool/mod.rs" l="1-14" />）。检索结果里每条说明最多 2,048 字符（<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/search_tool/mod.rs" l="16-32" />）。
-- **只读子 Agent 是真只读。** `explore` 子 Agent 的工具集里没有跑命令的工具，不只是在提示词里要求（<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="357-360" />）。
-- **工具行为有版本。** `current` 和 `legacy-0.4.10` 两套预设，分别固定每个工具的行为（<Src {...GB} p="crates/codegen/xai-grok-tools/src/versions.rs" l="205-245" />）。
-
-## 有没有公开的 bug 报告？
-
-没有。这个仓库关掉了 GitHub Issues，找不到公开的工具 bug 报告（[xai-org/grok-build](https://github.com/xai-org/grok-build)）。
-
-## 取舍
-
-<Infer /> 把上面的做法和它的代价并排放：
-
-| 问题 | 它的做法 | 代价 |
+| 模型看到的名字 | 作用 | 出处 |
 |---|---|---|
-| 先读再改 | 靠说明和训练，运行时不查 | 换个模型就没有保护 |
-| 空的 `old_string` | 默认覆盖整个文件 | 路径写错时，原文件内容直接丢失 |
-| 替换匹配 | 逐字匹配，宽松匹配默认关 | 模型抄错一个字符就要重来 |
-| 文件编码 | 宽松解码成 UTF-8 | 非 UTF-8 文件可能被悄悄改掉 |
-| 等待命令 | 一个 `block_until_ms`，到时间转后台 | 后台命令要模型自己记得回来看 |
-| shell 状态 | 每次记下再放回 | 上一步的 `cd` 和变量会影响下一步 |
-| 长输出 | 2 万字符，头尾各半，完整内容写日志 | 中间的内容要多读一次文件才看得到 |
-| Windows | 优先 PowerShell | 模型熟悉的 `grep`、`sed` 用不了 |
+| `run_terminal_command` | 运行命令 | <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="118-122" /> |
+| `read_file`、`search_replace`、`list_dir`、`grep` | 读文件、替换文本、列目录、搜索 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/mod.rs" l="264-265" /> |
+| `spawn_subagent` 与三个后台任务工具 | 开子 Agent，查看、等待或终止后台命令与子 Agent | <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="123-140" /> |
+| `todo_write` | 待办清单 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/todo/mod.rs" l="279-280" /> |
+| `scheduler_create`、`scheduler_delete`、`scheduler_list`、`monitor` | 定时任务与监视 | <Src {...GB} p="crates/codegen/xai-grok-tools-api/src/slash_commands.rs" l="8" /> |
+| `search_tool`、`use_tool` | 检索并调用 MCP 工具 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/search_tool/mod.rs" l="1-14" /> |
+| `update_goal`、`workflow`、`send_feedback` | 更新目标、运行工作流、提交反馈 | <Src {...GB} p="crates/codegen/xai-grok-tools-api/src/slash_commands.rs" l="155-157" /> |
 
-和其他 Agent 的对照，见[工具横评](/notes/harness-tools)。
+组装 Agent 时还会按配置注入工具。配置了记忆后端时加 `memory_search` 与 `memory_get`；开启相应功能时加 `web_search`、`web_fetch`、`lsp` 以及图片和视频生成工具。<Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="783-823" /> 工具集中有编辑类工具而没有写入工具时，注入整文件写入工具 `write`，开关 `write_file_enabled` 默认为 `true`。<Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="824-836" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="327" /> 主 Agent 还一定带有 `enter_plan_mode`、`exit_plan_mode` 与 `ask_user_question`。<Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="103-126" />
+
+除默认工具集外，源码还定义了 `grok-build-concise`、`codex`、`explore`、`plan` 等具名预设。<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="199-209" /> 其中 `codex` 预设以移植的 `apply_patch` 代替 `search_replace`。<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="340-356" /> 文件工具另有一个开关 `[toolset] file_toolset`，可选标准的 `read_file`、`search_replace`、`grep`，或行哈希（hashline）的 `hashline_read`、`hashline_edit`、`hashline_grep`。<Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="323-345" /> 本地配置保持默认值时，远端设置可以把它切换为 hashline。<Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="257-271" /> 因此线上实际下发哪一套文件工具，无法从源码判断。
+
+工具名与参数名在说明中都写成模板变量，例如 `${{ tools.by_kind.read }}` 与 `${{ params.edit.old_string }}`。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="53-62" /> 所以预设改名之后，工具说明与报错文字中的名字会随之改变。Agent 定义中 `tools:` 白名单写的若是其他厂商的工具名，例如 Claude Code 风格的名字，也会被映射到对应的 Grok 工具类型。<Src {...GB} p="crates/codegen/xai-grok-agent/src/tool_list.rs" l="13-17" />
+
+## 读文件：超过 25,000 token 即报错
+
+`read_file` 的参数是 `target_file`、`offset` 与 `limit`；读 PDF 时还有 `pages` 与 `format`，超过 10 页的 PDF 必须指定 `pages`，每次最多 20 页。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="131-165" /> 工具说明写明它还能读 PowerPoint、Jupyter 笔记本与图片。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="125-126" /> 默认一次最多读 1,000 行，单次上限为 25,000 token；token 数按每 4 字节折 1 token 估算，即约 100,000 字节。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="65-74" /> <Src {...GB} p="crates/codegen/xai-token-estimation/src/lib.rs" l="11" />
+
+超出上限时，`read_file` 返回错误而不是截断。读取的窗口超过 25,000 token 时，工具返回 `FileTooLarge`，提示模型缩小 `limit`、换一个 `offset`，或改用搜索工具。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="654-700" /> 窗口只含一行时，报错另外建议用 `jq`、`python3` 或 `cut -c` 截取，因为按行分页已无法再缩小。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="668-676" /> 例如一个 200 KB 的单行 JSON 文件约为 51,000 token，`read_file` 无论怎样分页都会报错。
+
+稀疏行号（sparse line anchors）是 `read_file` 的输出格式：只有返回的第一行，以及行号为 10 的倍数的行，带 `行号→` 前缀，其余行只有内容。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="124" /> <Infer />这样能减少行号占用的 token，也让模型较少把行号前缀抄进 `old_string`。源码中未见针对单行长度的上限，检查过的位置是 `read_file/mod.rs` 中的常量与 `ReadFileParams`。
+
+## 改文件：精确替换，运行时不查是否读过
+
+`search_replace` 的参数是 `file_path`、`old_string`、`new_string` 与 `replace_all`，后者默认为 `false`。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="69-89" /> 工具说明要求 `old_string` 在文件中只匹配一处，并提醒模型读文件工具输出的 `LINE_NUMBER→` 前缀不属于文件内容。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="56-62" />
+
+先读后改检查（read-before-edit）是一种运行时约束：记录模型读过哪些文件，编辑时拒绝未读过的文件。Grok Build 不做这项检查，只在组装工具集时要求其中有一个读文件类工具。
+
+<CodeTr>
+
+```rust title="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs · requires_expr · 835–853"
+fn requires_expr(&self) -> Expr<ToolRequirement> {
+    Expr::And(vec![
+        // Unless `skip_read_before_edit` is set, require a Read tool in the toolset
+        // (read-before-edit is encouraged via description and RL grading, not runtime-enforced).
+        Expr::Value(ToolRequirement::if_params(
+            Expr::Not(Box::new(Expr::Value(ToolParamsRequirement::new(
+                "skip_read_before_edit",
+                true,
+            )))),
+            ToolRequirement::tool_kind(ToolKind::Read),
+        )),
+        // ...（省略：要求 old_string、new_string、replace_all 三个参数可见）
+    ])
+}
+```
+
+<div slot="tr">
+
+```rust title="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs · requires_expr · 835–853"
+fn requires_expr(&self) -> Expr<ToolRequirement> {
+    Expr::And(vec![
+        // 除非设置了 `skip_read_before_edit`，否则要求工具集中有读文件工具
+        // （先读后改通过工具说明和强化学习评分来鼓励，运行时不强制）。
+        Expr::Value(ToolRequirement::if_params(
+            Expr::Not(Box::new(Expr::Value(ToolParamsRequirement::new(
+                "skip_read_before_edit",
+                true,
+            )))),
+            ToolRequirement::tool_kind(ToolKind::Read),
+        )),
+        // ...（省略：要求 old_string、new_string、replace_all 三个参数可见）
+    ])
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码是 `search_replace` 唯一与「读」有关的约束，而且它作用于工具集的组装，不作用于单次调用。注释写明先读后改靠工具说明与强化学习评分培养，运行时不强制。参数 `skip_read_before_edit` 在运行时已不起作用，保留它只是为了兼容旧配置，并控制上面这条组装要求。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="99-102" />
+
+<FigGrokBuildTools />
+
+图中金色框是两处缺少运行时防护的位置，除先读后改之外，另一处是空的 `old_string`：默认情况下，它会用 `new_string` 覆盖一个非空文件的全部内容。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="103-107" /> 防止覆盖的开关 `empty_old_string_does_not_override` 默认关闭；关闭时，工具说明中「cannot overwrite an existing non-empty file」这句话也被删去，说明与行为保持一致。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="794-817" /> <Infer />模型想新建文件却写错路径、指向一个已有文件时，原内容会被替换，整个流程中没有一步能发现模型从未读过这个文件。
+
+查找本身是逐字节的精确匹配。文件先用 `String::from_utf8_lossy` 解码，含 CRLF 时整体换成 LF，再用 `match_indices` 找出 `old_string` 的所有位置。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="568-578" /> 一处都找不到时返回 `NoMatchesFound`，附上最接近的片段、可能混入的形近 Unicode 字符，以及「The user may have changed the file since you last read it.」这句提示。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="621-670" /> 找到多处且未设 `replace_all` 时返回 `MultipleMatchesFound`。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="671-677" />
+
+宽松匹配（normalized fallback / `unicode_normalized_fallback`）是精确匹配失败后的第二次尝试：把弯引号、破折号等排版字符统一后再找。它默认关闭，注释说明要等第一阶段的诊断稳定后再开启；结果有歧义时拒绝替换。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="108-127" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="580-620" /> 因此在默认配置下，文件里是 `“hello”` 而模型写成 `"hello"` 时，替换直接失败。
+
+写回有三条规则。新文本按匹配位置用 `push_str` 拼接，Rust 没有 `$&` 一类的替换模式，`new_string` 中的 `$` 原样写入。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/helpers.rs" l="84-109" /> 原文件含 CRLF 时，结果中的每个 LF 都转回 CRLF。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="703-707" /> 同一路径上的编辑按 `file_path` 加锁，依次进行。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="788-790" /> 源码中未见字节序标记的处理；<Infer />由于解码是宽松的，非 UTF-8 文件中的非法字节会被换成替换字符，写回后文件内容随之改变。
+
+整文件写入用 `write`，参数是 `file_path` 与 `content`，实现借自源码中的 opencode 命名空间。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/opencode/write/mod.rs" l="27-35" /> 它的说明要求覆盖已有文件前先读，但组装要求为 `Expr::True`，同样不做运行时检查。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/opencode/write/mod.rs" l="20-23" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/opencode/write/mod.rs" l="66-68" />
+
+行哈希编辑（hashline edit / `hashline_edit`）是需要另行选择的改法。它接收 `file_path` 与一组操作，操作有 `replace`、`insert_after` 与 `write` 三种，从文件底部向上依次应用。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build_hashline/edit/types.rs" l="7-78" /> 锚点形如 `"22:abc:rst"`，插入到文件开头与末尾分别用 `"0:"` 和 `"EOF"`。哈希长度默认 3 个字符（可选 1–4），分块大小默认 8。<Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="278-321" /> <Infer />模型只需指出行号与哈希，不必重抄原文；哈希对不上即说明文件已变化。
+
+## 执行命令：只公开一个等待参数，到点转入后台
+
+`run_terminal_command` 的输入结构有 `command`、`description`、`timeout`、`is_background` 与 `block_until_ms` 五个字段。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="220-274" /> 工具契约（tool contract）是按版本固定的工具行为；当前契约 `current` 只向模型公开 `block_until_ms`，`is_background` 与 `timeout` 仍被接受，但不再出现在说明中。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="458-487" /> 一次调用实际等待多久，由下面的函数决定。
+
+```rust title="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs · resolve_block_until_ms · 1221–1233"
+fn resolve_block_until_ms(input: &BashToolInput, params: &BashParams) -> u64 {
+    let requested = match (input.block_until_ms, input.is_background, input.timeout) {
+        (Some(block), _, _) => block,
+        (None, true, _) => 0,
+        (None, false, Some(timeout)) => timeout,
+        (None, false, None) => Self::effective_default_block_until_ms(params),
+    };
+    if requested == 0 {
+        0
+    } else {
+        requested.min(Self::block_until_ceiling_ms(params))
+    }
+}
+```
+
+这段代码说明 `block_until_ms` 优先于另外两个参数；三者都未给出时，取默认值 30,000 ms。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/editor_infra/mod.rs" l="6" /> 取值 0 表示立即转入后台。正数被限制在上限之内，未配置时上限是 36,000,000 ms，即 10 小时。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1204-1218" /> 在当前契约下，Grok Build 还会打开超时转后台、关闭 15 秒的短等待预算，所以命令恰好在 `block_until_ms` 到点时转入后台。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1235-1243" />
+
+到点仍未结束的命令不会被终止。工具说明写明，命令转入后台后一直运行到退出，后台上限 10 小时；模型拿到任务编号，之后用等待工具查看结果。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1508-1512" /> 这个上限是本地终端的常量 `BACKGROUND_MAX_RUNTIME`，远端终端的退出监视器使用同一数值。<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="45-46" /> <Src {...GB} p="crates/codegen/xai-grok-shell-terminal/src/exit_watcher.rs" l="19-20" /> 终止后台命令时，Unix 上向整个进程组发送 SIGTERM，约 1 秒后发送 SIGKILL；Windows 上关闭子进程所在的 Job Object。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1512" /> 例如模型运行 `npm run dev` 而不设参数，30 秒后拿到任务编号，开发服务器继续运行。
+
+伪终端（PTY）是让程序以为自己连着真实终端的设备，Grok Build 的工具不使用它。每次启动子进程，标准输入接空设备，标准输出接管道，再脱离控制终端。<Src {...GB} p="crates/codegen/xai-grok-tools/src/sandbox_launch.rs" l="200-212" /> 仓库中有一个基于 alacritty_terminal 的伪终端组件 `ptyctl`，但依赖它的只有 `ptyctl-cli` 与分页器测试工具，工具 crate 不依赖它。<Src {...GB} p="crates/codegen/ptyctl/Cargo.toml" l="1-7" /> 工具集中也没有向运行中的命令写入标准输入的工具。
+
+shell 状态在调用之间保留。本地后端每次记录当前目录、环境变量与别名，在下一条命令前恢复，以此模拟持久的 shell；其他后端可能每次使用新会话。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1-11" /> 因此上一条命令执行 `cd src` 后，下一条命令仍在 `src` 中运行。
+
+子进程的环境变量分层叠加：先是策略给出的基础环境，然后是登录环境、固定覆盖项、请求自带的变量与分页器变量，最后设置 `GROK_AGENT`。<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="3309-3323" /> 固定覆盖项是 `TERM=dumb`、`NO_COLOR=1`、`FORCE_COLOR=0` 与 `GROK_AGENT=1`。<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/shell_state.rs" l="45-59" /> `PAGER`、`GIT_PAGER`、`GH_PAGER` 等分页器被换成直接输出，`GIT_EDITOR` 换成空操作，`GIT_TERMINAL_PROMPT` 设为 0。<Src {...GB} p="crates/codegen/xai-tty-utils/src/lib.rs" l="976-990" /> <Infer />所以 `git log` 不会停在分页器中，`git rebase` 也不会打开编辑器等待输入。设置了 `SUDO_ASKPASS` 时，`sudo` 被别名为 `sudo -A`。<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/shell_state.rs" l="61-69" />
+
+Windows 上按 `pwsh`、`powershell.exe`、Git Bash 的顺序查找 shell，都找不到时退回 `powershell.exe`；环境变量 `GROK_SHELL` 可以指定。<Src {...GB} p="crates/codegen/xai-grok-config/src/shell.rs" l="1-9" /> 注释给出的理由是 MSYS2 的路径转换会改坏以 `/` 开头的参数，例如 MSBuild 的 `/t:Build`。<Src {...GB} p="crates/codegen/xai-grok-config/src/shell.rs" l="66-97" /> shell 不带 Unix 工具时，说明会告诉模型 `grep`、`head`、`sed`、`find` 等不可用。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1518-1520" /> `&` 的含义也随 shell 区分：bash 中任意位置的 `&` 都表示后台运行，PowerShell 中只有末尾的 `&` 才是，cmd 中 `&` 是顺序分隔符。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1941-1944" />
+
+## 输出截断：首尾各半，全文写入日志
+
+命令输出的默认上限是 20,000 字符，源码注释折算为约 5,000 token。<Src {...GB} p="crates/codegen/xai-grok-tools/src/lib.rs" l="11-13" /> 超出上限时，终端按字符而不是字节截断。
+
+```rust title="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs · maybe_truncate · 389–414"
+fn maybe_truncate(&mut self) {
+    let s = String::from_utf8_lossy(&self.output_buffer);
+    let char_count = s.chars().count();
+    if char_count <= self.output_byte_limit {
+        return;
+    }
+    let half = self.output_byte_limit / 2;
+
+    if self.front_buffer.is_none() {
+        let front_end = s
+            .char_indices()
+            .nth(half)
+            .map(|(i, _)| i)
+            .unwrap_or(s.len());
+        self.front_buffer = Some(s.get(..front_end).unwrap_or("").as_bytes().to_vec());
+    }
+
+    let tail_start_char = char_count.saturating_sub(half);
+    let tail_start_byte = s
+        .char_indices()
+        .nth(tail_start_char)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    self.output_buffer = s.get(tail_start_byte..).unwrap_or("").as_bytes().to_vec();
+    self.truncated = true;
+}
+```
+
+这段代码在第一次超限时把开头 10,000 个字符固定为 `front_buffer`，之后只保留最新的 10,000 个字符作为结尾。<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="388-414" /> 字段名 `output_byte_limit` 中有「byte」，但计数单位是字符；所以 20,000 个汉字的输出不会被截断，而它占约 60,000 字节。
+
+被截掉的中间部分可以取回。命令的完整输出写入会话目录下的 `terminal/<调用 ID>.log`。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="2004-2006" /> 截断后的结果带有标注 `[truncated: showing first/last X of Y - full output at: …]`，写明显示了多少、总量多少与日志路径。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="362-370" /> 工具说明也告诉模型可以读取或搜索这个日志文件。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1513" /> 日志文件达到 5 GiB 时命令被终止，上限可以用 `GROK_MAX_OUTPUT_FILE_BYTES` 调整。<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="59-68" />
+
+## 搜索：grep 工具与随包的 bfs、ugrep
+
+`grep` 工具调用 ripgrep，参数对应 rg 的选项：`pattern`、`path`、`glob`、`output_mode`、`-A`、`-B`、`-C`、`-i`、`type`、`head_limit` 与 `multiline`。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/mod.rs" l="60-137" /> 输出有四项上限：内容模式默认 200 行、最多 2,000 行；文件列表与计数默认 500 条、最多 10,000 条；每行截到 1,000 字符；整次搜索 20 秒超时，WSL 上为 60 秒。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/mod.rs" l="162-180" /> 默认工具集中没有按文件名匹配的 glob 工具，找文件用 `list_dir` 或 shell 命令。<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="256-289" />
+
+构建脚本固定了三个搜索程序的版本：ripgrep 15.0.0、bfs 4.1 与 ugrep 7.7.0。<Src {...GB} p="crates/codegen/xai-grok-tools/build.rs" l="10-12" /> 启用 `bundle_rg` 编译选项时，rg 以 zstd 压缩后编入程序，使用前解出并核对 SHA-256；否则依次查找 `RG_BIN_PATH`、Bazel 运行目录与 PATH 中的 `rg`。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/grep/ripgrep.rs" l="5-72" />
+
+shell 中的同名命令也被替换。在 `run_terminal_command` 中，`find` 默认指向随包的 bfs，`grep` 默认指向 ugrep；可以用 `GROK_TOOLS_FIND_BFS`、`GROK_TOOLS_GREP_UGREP`、`DISABLE_EMBEDDED_SEARCH_TOOLS` 或 `[toolset.bash]` 配置关闭。<Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/embedded_search_tools.rs" l="1-28" /> 二进制不可执行时，替换函数退回系统自带的 `find` 或 `grep`（同上）。
+
+## 其他工具：MCP 按需检索，子 Agent 只读
+
+MCP 工具默认不全部列给模型。`search_tool` 用 BM25 关键词检索已接入的 MCP 工具，`use_tool` 调用检索到的工具，检索结果中的工具说明最多 2,048 字符。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/search_tool/mod.rs" l="1-32" /> BM25 是按查询词在文档中的出现频率给文档打分的排序方法。Agent 定义写了 `tools:` 白名单时，这两个工具始终保留，要去掉它们只能写进 `disallowed_tools`。<Src {...GB} p="crates/codegen/xai-grok-agent/src/tool_list.rs" l="104-109" />
+
+只读子 Agent 的约束落在工具集上。`explore` 子 Agent 只有 `read_file`、`list_dir` 与 `grep`，注释说明这是由工具集而不只是提示词保证只读。<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="357-369" /> 计划模式的工具集同样不含命令与编辑工具。<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="370-380" />
+
+工具行为按版本固定。行为预设（behavior preset）是把每个工具绑定到某个契约版本的清单，源码中有 `current`、`legacy-0.4.10` 与 `release-0.1.157` 三个。<Src {...GB} p="crates/codegen/xai-grok-tools/src/versions.rs" l="205-245" /> 例如 `release-0.1.157` 把 `run_terminal_cmd` 绑定到 `pre-block-until-ms`，即 `block_until_ms` 出现之前的双参数版本（同上）。
+
+## 设计评价
+
+### 做得好的地方
+
+- **长命令不被终止。** 命令到点转入后台，模型拿到任务编号后可以继续工作，后台上限 10 小时。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1508-1512" />
+- **截断的输出可以取回。** 完整输出写入日志文件，路径写在结果里，模型可以再读或搜索。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="362-370" />
+- **说明与配置保持一致。** 空 `old_string` 的防护开关关闭时，说明中对应的那句话也被删去。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="794-817" />
+- **命令环境可预期。** 固定注入 `TERM=dumb`、`NO_COLOR` 与分页器、编辑器变量，交互式程序不会卡住命令。<Src {...GB} p="crates/codegen/xai-tty-utils/src/lib.rs" l="976-990" />
+- **只读约束由工具集保证。** `explore` 子 Agent 没有命令工具，只读不依赖模型遵守提示词。<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="357-369" />
+- **Windows 上的 shell 选择有明确理由。** 优先 PowerShell，避免 MSYS2 改写 `/flag` 参数。<Src {...GB} p="crates/codegen/xai-grok-config/src/shell.rs" l="1-9" />
+
+### 代价与风险
+
+- **先读后改依赖训练。** 运行时不记录读过的文件。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="835-853" /> <Infer />换用未经相应训练的模型时，这层保护随之消失。
+- **空 `old_string` 默认覆盖文件。** 防护开关需手动开启。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="103-107" /> 路径写错时，原文件内容被替换。
+- **默认没有宽松匹配。** 排版引号与破折号的差异会导致替换失败，模型需要重读再试。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="108-127" />
+- **非 UTF-8 文件可能被改写。** 文件按宽松方式解码再写回。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="568" />
+- **线上工具集无法从源码确定。** 远端设置可以把文件工具切换为 hashline。<Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="257-271" /> 仓库是定期镜像，发布的程序可能更新。<Src {...GB} p="README.md" l="28-32" />
+- **没有公开的问题跟踪。** 仓库关闭了 GitHub Issues（2026-12-10 经 GitHub API 查询 `has_issues` 为 `false`），外部无法引用工具相关的缺陷报告。
+
+## 文档与实现不一致之处
+
+| 主题 | 说明或注释原文 | 代码实际 |
+|---|---|---|
+| 后台命令的时限 | `PRODUCTION_MAX_TIMEOUT_SECS` 的注释：「background tasks are always unbounded」<Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="7-10" /> | `BACKGROUND_MAX_RUNTIME` 为 36,000 秒，工具说明也写明「background cap」10 小时 <Src {...GB} p="crates/codegen/xai-grok-tools/src/computer/local/terminal.rs" l="45-46" /> |
+| 读文件输出的行号 | `search_replace` 的说明：读文件工具「prefixes each line with "LINE_NUMBER→"」<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/search_replace/mod.rs" l="59" /> | `read_file` 的说明：行号只出现在「the first returned line and on every 10th line」<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="124" /> |
+| 前台短等待预算 | `[toolset.bash]` 的配置说明：`foreground_block_budget_ms` 为空时「uses the server default of 15s」<Src {...GB} p="crates/codegen/xai-grok-shell/src/tools/config.rs" l="23-26" /> | 当前契约下 `apply_single_knob_params` 把它设为 `Some(0)`，短预算不生效 <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1235-1243" /> |
+
+第三处只在当前契约下成立；`pre-block-until-ms` 等旧契约仍使用 15 秒的短预算。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/bash/mod.rs" l="1912-1918" />
+
+## 未解决的问题
+
+1. **发布的程序是否与源码一致。** npm 上的 1.0.106 版发布于 2026-12-06，晚于固定提交两个多月；仓库只记录内部仓库的提交号 `559751f`，没有对应的版本号。<Src {...GB} p="SOURCE_REV" />
+2. **线上使用哪一套文件工具。** `resolve_file_toolset` 允许远端设置切换为 hashline，但下发的值不在源码中；检查过 `xai-grok-shell/src/tools/config.rs` 与 `xai-grok-agent/src/config.rs`。
+3. **宽松匹配何时默认开启。** 注释只写「disabled until Stage 1 diagnostics are stable」，`search_replace/mod.rs` 与 `versions.rs` 中未见开启的条件或时间。

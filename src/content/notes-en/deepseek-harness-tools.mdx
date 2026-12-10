@@ -1,0 +1,230 @@
+---
+title: "DeepSeek Harness: Plugins, Timeouts and Truncation"
+dek: "Every DeepSeek Harness tool is one plugin row that can be switched off on its own; a command that times out becomes a background job, and output is cut in two places, in the executor and in a result policy, with the full content saved to files."
+summary: "From the deepseek-ai/deepseek-harness source at commit da0d984 and the tool catalog generated in the repository: how DeepSeek Harness assembles its tools, reads and edits files, runs commands, and where their output is truncated."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "deepseek-ai/deepseek-harness @ da0d984"
+tags:
+  - Tools
+  - Plugins
+  - Output truncation
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigDeepseekHarnessTools from '../../components/FigDeepseekHarnessTools.astro';
+
+export const DSH = { repo: 'deepseek-ai/deepseek-harness', rev: 'da0d9842537f4ce472691d53ad9467eaa5a0b0a8' };
+
+The subject is the DeepSeek Harness (dsh) source at pinned commit `da0d984`, and the scope is the built-in tools that the shared base composition `dsh-base` gives the model. Each tool comes from one plugin package and takes one row in the base composition, so it can be switched off per platform or per profile; `bash`, for example, is enabled only off Windows and `pwsh` only on Windows. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="297-303" /> A command that reaches its timeout is not killed but becomes a background job, and the model reads the rest of its output later with `job_output`. <Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="52-67" /> Output is cut in two places: the executor keeps only the last 64,000 bytes of each stream, and a result policy then limits the whole result to about 12,500 tokens, keeping its head and tail; both write the full content to a file. <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="100-107" /> <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="442-445" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Tool list | Each tool package is one plugin row in the base composition and can be disabled per platform or profile | The base composition enables 14 tool packages; `run_code` and the read-first policy are off | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="297-318" /> |
+| Reading files | `read` returns a line-numbered window and says which `offset` continues it | 2,000 lines by default and at most; 2,000 characters per line; 50 KiB in total | <Src {...DSH} p="packages/fs/tool-fs/src/read-render.ts" l="10-14" /> |
+| Editing files | `edit` does exact replacement only; `apply_patch` and `write` also exist | `replace_all` defaults to `false`; the read-first check is off by default | <Src {...DSH} p="packages/util/file-operations/src/index.ts" l="414-424" /> |
+| Running commands | Each call is a fresh `bash -c` process over pipes; a timeout turns the command into a background job | 60,000 ms by default off Windows, 120,000 ms on Windows; at most 600,000 ms | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="265-273" /> |
+| Output truncation | The executor keeps each stream's tail; the result policy keeps the head and tail of the whole result; both write files | 64,000 bytes per stream, files up to 64 MiB per stream; about 12,500 tokens per result | <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="34-38" /> |
+| Search | Dedicated `glob` and `grep` start the bundled ripgrep directly, with no shell | `glob` returns at most 100 paths, `grep` at most 250 matches | <Src {...DSH} p="docs/tool-catalog.md" l="1520-1574" /> |
+| Other tools | Background jobs, subagents, a task board, goals, todos, web and MCP resource tools | `web_search` times out at 60,000 ms; `run_code` is off | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="527-535" /> |
+
+## Tool list: each tool is one plugin row
+
+A profile is the complete set of plugins dsh assembles at startup. `dsh --profile` stacks patch files on the shared `dsh-base` to build profiles such as `web`, `headless`, `acp` and `sdk`. <Src {...DSH} p="packages/bundle/README.md" l="12" /> Tools live in plugin packages under `packages/*/tool-*`, each taking one row in the base composition, and a row can carry a `disabled` condition and a `config`. The same dsh release can therefore give the model different tools on different platforms or under different profiles.
+
+The two command tools are chosen by platform. In the four rows below, the value of `disabled` is a JavaScript expression evaluated at load time. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="297-303" />
+
+```yaml title="packages/bundle/base/cordis.patch.yml · shell tool rows of the base composition · 297–303"
+    - id: tool-bash
+      name: '@deepseek-ai/dsh-tool-bash'
+      disabled: !!js process.platform === 'win32'
+
+    - id: tool-pwsh
+      name: '@deepseek-ai/dsh-tool-pwsh'
+      disabled: !!js process.platform !== 'win32'
+```
+
+This code shows that on Windows the model sees a tool named `pwsh`, and on macOS and Linux it sees `bash`; the two never appear together. The tool catalog describes `pwsh` as a call-for-call mirror of the `bash` tool minus the sandbox parameters. <Src {...DSH} p="docs/tool-catalog.md" l="30" />
+
+The repository ships a generated tool catalog, `docs/tool-catalog.md`. Its header says a script boots each tool plugin and reads the tool definitions it actually registers, and CI checks that the file is fresh. <Src {...DSH} p="docs/tool-catalog.md" l="1-10" /> The catalog uses each plugin's default configuration, so a few descriptions differ from the values the base composition sets; see "Documentation versus implementation".
+
+The tool packages that the base composition enables, with their tool names, are listed below. The names follow the catalog's summary table. <Src {...DSH} p="docs/tool-catalog.md" l="16-56" />
+
+| Tool package | Tools | Source |
+|---|---|---|
+| `tool-bash` or `tool-pwsh` | `bash` or `pwsh` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="297-303" /> |
+| `tool-jobs` | `job_list`, `job_output`, `job_kill` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="305-306" /> |
+| `tool-fs` | `read`, `read_image`, `write`, `edit`, `apply_patch` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="312-313" /> |
+| `tool-fs-search` | `glob`, `grep` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="315-318" /> |
+| `tool-skill`, `plan-mode` | `skill`, `exit_plan_mode` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="331-332" /> <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="354-355" /> |
+| `tool-agent-team` | four task-board tools such as `team_task_create` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="389-390" /> |
+| `tool-subagent-control`, `tool-subagent` (two rows) | four control tools such as `send_message`; `subagent`, `subagent_fork` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="404-424" /> |
+| `tool-workflow` | `workflow` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="433-434" /> |
+| `tool-todo`, `tool-goal` | `todo_write`; three goal tools such as `create_goal` | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="465-473" /> |
+| `tool-web`, `mcp-resources` | `web_fetch`, `web_search`; three MCP resource tools | <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="527-535" /> |
+
+Three rows in the base composition are switched off. The row for the plugin manager tool `plugin_manager` carries `disabled: true`. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="15-18" /> Programmatic tool calling (`run_code`) lets the model write a TypeScript program that calls other tools with `await tools.name(args)`, and the `tool-registry-ptc` row that provides it is also disabled. <Src {...DSH} p="docs/tool-catalog.md" l="840-842" /> <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="545-547" /> The read-before-edit plugin `fs-observation-policy` is disabled too; its effect is described under "Editing files". <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="308-310" />
+
+The repository also has several alternative tools that the base composition does not mount. `str_replace_editor` is an Anthropic-style view, create, replace and insert tool. <Src {...DSH} p="docs/tool-catalog.md" l="34" /> `tool-bash-persistent` provides a `bash` that keeps a pseudo-terminal session; a pseudo-terminal (PTY) is a device that makes a program believe it is attached to a real terminal. <Src {...DSH} p="docs/tool-catalog.md" l="32" /> `tool-terminal` provides six `terminal_*` tools. <Src {...DSH} p="docs/tool-catalog.md" l="38" />
+
+## Reading files: at most 2,000 lines and 50 KiB per call
+
+`read` takes `file_path`, `offset` and `limit`; `offset` is 1-based and `limit` defaults to 2,000. <Src {...DSH} p="docs/tool-catalog.md" l="1438-1463" /> 2,000 is also the maximum for one call. <Src {...DSH} p="packages/fs/tool-fs/src/read.ts" l="15-16" /> A single line returns at most 2,000 characters, the rest replaced by `... (line truncated to 2000 chars)`, and the selected lines total at most 50 KiB. <Src {...DSH} p="packages/fs/tool-fs/src/read-render.ts" l="10-14" /> <Src {...DSH} p="packages/fs/tool-fs/src/read-render.ts" l="70" /> Files of 10 MiB or more are streamed instead of loaded whole. <Src {...DSH} p="packages/fs/tool-fs/src/read.ts" l="19-22" />
+
+The result is wrapped in `<path>`, `<type>` and `<content>` tags, and each line is written as `number: text`. <Src {...DSH} p="packages/fs/tool-fs/src/read-render.ts" l="172-190" /> A footer line covers three cases: a byte cap names the lines shown and the next `offset`; an unfinished file names the total line count; the end of the file states how many lines it has. Reading a 5,000-line file, for example, the first call returns lines 1–2,000 and suggests `offset=2001`.
+
+Files must be UTF-8. A read checks the first 8,192 bytes for a NUL byte and rejects the file as binary if it finds one; decoding uses a `TextDecoder` in `fatal` mode, so invalid UTF-8 is rejected as well. <Src {...DSH} p="packages/util/file-operations/src/index.ts" l="195" /> <Src {...DSH} p="packages/util/file-operations/src/index.ts" l="308-314" /> Images go through a separate tool, `read_image`, which accepts PNG, JPEG, WebP and GIF and downscales large images; it refuses to run when the current model has no image input. <Src {...DSH} p="docs/tool-catalog.md" l="1467-1469" /> <Src {...DSH} p="docs/tool-catalog.md" l="1514" />
+
+`read` results are not subject to the result policy described under "Output truncation". That policy skips any tool named `read`, so the size of a file read depends only on the three caps above. <Src {...DSH} p="packages/spill/spill-policy/src/index.ts" l="134-136" />
+
+## Editing files: exact matches only, and no read-first check by default
+
+`edit` takes `file_path`, `old_string`, `new_string` and `replace_all`, which defaults to `false`. <Src {...DSH} p="docs/tool-catalog.md" l="1403-1436" /> The argument check rejects a blank path, an empty `old_string`, and an edit whose old and new text are equal. <Src {...DSH} p="packages/fs/tool-fs/src/edit.ts" l="40-57" /> After that, the function below makes the replacement.
+
+```ts title="packages/util/file-operations/src/index.ts · literalEdit · 414–424"
+const literalEdit = (content: string, edit: FsEditRequest, display: string): string => {
+  const oldString = normalize(edit.oldString)
+  if (oldString.length === 0) throw fail('FS_EDIT_NOT_FOUND', 'old_string must be a non-empty string')
+  let matches = 0
+  for (let index = content.indexOf(oldString); index !== -1; index = content.indexOf(oldString, index + oldString.length)) matches++
+  if (matches === 0) throw fail('FS_EDIT_NOT_FOUND', `old_string was not found in "${display}"`)
+  if (!edit.replaceAll && matches > 1) {
+    throw fail('FS_AMBIGUOUS_EDIT', `old_string matched ${matches} times in "${display}"; provide a more specific old_string or set replace_all to true`)
+  }
+  return content.split(oldString).join(normalize(edit.newString))
+}
+```
+
+This code shows that `edit` has a single way of matching: it counts occurrences with `indexOf` on content normalized to LF line endings, with no fallback that ignores whitespace or searches by similarity. No match gives `FS_EDIT_NOT_FOUND`; several matches without `replace_all` give `FS_AMBIGUOUS_EDIT` with the count. The replacement uses `split` and `join`, so patterns such as `$&` in `new_string` have no special meaning. <Infer lang="en" />Because every line from `read` carries a `number: ` prefix, an `old_string` that copies the prefix will not be found.
+
+Line endings and writes are handled in the same module. Matching runs on LF text; on write-back, the file is stored with CRLF if CRLF pairs outnumber lone LFs in its first 4,096 characters. <Src {...DSH} p="packages/util/file-operations/src/index.ts" l="297-303" /> One test case edits a CRLF file with an LF `old_string`, and the result is still stored as CRLF. <Src {...DSH} p="packages/fs/fs-env/tests/edit-cases.spec.ts" l="50-53" /> Writes are atomic: the file is written into a private sibling staging directory, synced to disk with the existing mode kept, and then renamed over the target. <Src {...DSH} p="packages/util/file-operations/src/index.ts" l="195-201" />
+
+The observation policy (`fs-observation-policy`) is the plugin dsh uses to require reading before editing. When it is on, editing a file the session has not read fails with "edit requires reading … first"; for a file it has read, the version seen at read time becomes the comparison basis, and a file changed since then fails with `FS_STALE_VERSION`. <Src {...DSH} p="packages/fs/fs-observation-policy/src/index.ts" l="73-97" /> The base composition disables this plugin, and the catalog states that every shipped composition leaves it off, "so mutations are unconditional". <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="308-310" /> <Src {...DSH} p="docs/tool-catalog.md" l="1514" /> The comment in `edit` says the same: without the plugin no version basis is created, and the edit is an unconditional atomic write. <Src {...DSH} p="packages/fs/tool-fs/src/edit.ts" l="118-140" /> Under the default configuration the model can therefore edit a file it has never read; the remaining protection is the exact match itself and a version comparison between `edit`'s own load and its write-back. <Src {...DSH} p="packages/util/file-operations/src/index.ts" l="802-811" />
+
+Two other tools write files. `apply_patch` takes a single `input` in the Codex patch format and can add, update, delete and move files. <Src {...DSH} p="docs/tool-catalog.md" l="1382-1401" /> Its context matching is ported from Codex and tries four passes from strict to loose: exact, ignoring trailing whitespace, ignoring surrounding whitespace, and normalizing typographic punctuation, so it is looser than `edit`. <Src {...DSH} p="packages/fs/fs-patch/src/apply.ts" l="1-34" /> `write` takes `file_path` and `content` and creates or fully replaces a file. <Src {...DSH} p="docs/tool-catalog.md" l="1488-1512" /> Inside `tool-fs`, `read`, `readImage`, `write` and `edit` are on by default, and `applyPatch` follows `edit` when unset. <Src {...DSH} p="packages/fs/tool-fs/src/index.ts" l="52-71" />
+
+## Running commands: a timeout turns the command into a background job
+
+`bash` takes `description`, `command`, `timeoutMs`, `workdir` and `run_in_background`; the first two are required. <Src {...DSH} p="docs/tool-catalog.md" l="915-949" /> The tool description asks the model to write `description` before `command`, to check the resolved absolute path before any delete or move, and to guard variables with `${VAR:?}`. <Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="132-141" /> The timeout unit is part of the parameter name: milliseconds.
+
+The executor is the plugin that actually starts the child process; the `bash` tool only handles arguments and results. In the base composition, non-Windows platforms mount `bash-sandbox` with `timeoutMs` set to 60,000, and Windows mounts `pwsh-sandbox` without overriding the timeout. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="265-273" /> `bash-sandbox` inherits the configuration of `bash-local`, whose defaults are a 120,000 ms timeout and a 600,000 ms cap. <Src {...DSH} p="packages/shell/bash-sandbox/src/index.ts" l="45-50" /> <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="100-107" /> When the model passes no `timeoutMs`, it therefore waits 60 seconds on macOS and Linux and 120 seconds on Windows; a value it passes is capped at 600,000 ms.
+
+<FigDeepseekHarnessTools lang="en" />
+
+The top row is the call direction, the bottom row the return direction, and the gold boxes are the two cuts. Whether a command is killed at its timeout depends on the configuration below.
+
+```ts title="packages/shell/tool-bash/src/index.ts · Config · 52–67"
+  /**
+   * Keep a foreground command that reaches its timeout running as a
+   * background job instead of killing it (default true). Applies only while
+   * background execution is available: with `enableRunInBackground` false or
+   * no job registry, the executor's deadline kills the command. A foreground
+   * command the registry refuses at its start (admission or a missing
+   * controller) also runs under the deadline kill.
+   */
+  promoteOnTimeout?: boolean
+}
+
+/** Runtime configuration schema for the bash tool plugin. */
+export const Config: z<Config> = z.object({
+  enableRunInBackground: z.boolean().default(true),
+  promoteOnTimeout: z.boolean().default(true),
+})
+```
+
+This code shows that turning a timed-out command into a background job is the default, with a precondition: a job registry and the job tools must both be mounted. The base composition mounts the registry `jobs-local` and `tool-jobs`, so the precondition holds. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="96-97" /> <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="305-306" /> In that setup every foreground command is registered as a job when it starts; a command that finishes in time returns normally, its job record is removed, and the model never sees a job id. <Src {...DSH} p="packages/shell/tool-bash/README.md" l="66" /> A command still running at the timeout keeps running, and the result is the output so far plus the line `[still running after <timeoutMs>ms; moved to background job <id>]`. <Src {...DSH} p="packages/shell/tool-bash/src/render.ts" l="78-83" /> The model then uses `job_output` to continue from where that result stopped and `job_kill` to stop the job. <Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="458-470" /> When a process is actually killed, it receives SIGTERM and, 3 seconds later, SIGKILL. <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="34-35" />
+
+Suppose the model runs `npm test` without `timeoutMs`. On Linux the tests are still running after 60 seconds, so the model gets the first 60 seconds of output and a job id while the tests go on; it then calls `job_output` for the rest. With `run_in_background: true` the call returns a job id at once, and "No timeout applies", so a background job has no run-time limit. <Src {...DSH} p="docs/tool-catalog.md" l="939-942" />
+
+Every call starts a fresh `bash -c` process. <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="187-189" /> The executor's README says this is a non-login shell that reads no rc files and keeps no shell state between calls. <Src {...DSH} p="packages/shell/bash-local/README.md" l="12" /> A `cd` or `export` in one command is gone in the next, and the tool description asks for `workdir` instead of `cd`. <Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="132-134" /> The child uses pipes, not a pseudo-terminal: stdin is `ignore` unless data is supplied, and stdout and stderr are collected separately. <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="150-174" /> A comment at the same place defers persistent working directories or PTY sessions to "when workflows require shell state".
+
+The child's environment has two layers. The first is the parent environment minus sensitive names: any variable matching `KEY|PASSWORD|SECRET|TOKEN` (case-insensitive) or starting with `DSH_` is not passed on, and the comment cites dsh's own `DEEPSEEK_API_KEY` as the example. <Src {...DSH} p="packages/subprocess/subprocess/src/index.ts" l="47-54" /> <Src {...DSH} p="packages/subprocess/subprocess-local/src/spawn.ts" l="44-46" /> The second is a fixed set, `NO_COLOR=1`, `TERM=dumb`, `PAGER=cat` and `GIT_PAGER=cat`, plus a group of `$DSH_*` variables describing dsh's current state. <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="27-32" /> <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="169-172" /> <Infer lang="en" />The two pager variables keep commands such as `git log` from stopping in a pager to wait for a key.
+
+On Windows, `pwsh` runs through the `pwsh-local` executor as `pwsh -NoLogo -NoProfile -NonInteractive -Command`. <Src {...DSH} p="packages/shell/pwsh-local/src/index.ts" l="193-194" /> Without an explicit path it probes the PowerShell 7 install location, PATH entries, and then Windows PowerShell 5.1. <Src {...DSH} p="packages/shell/pwsh-local/src/index.ts" l="71-77" /> Every command is prefixed with statements that pin output encoding to UTF-8; the comment says this stops Windows PowerShell 5.1 from writing in the console code page and garbling non-ASCII characters. <Src {...DSH} p="packages/shell/pwsh-local/src/index.ts" l="40-49" /> The injected variables omit `TERM=dumb`, which the comment calls a POSIX concept. <Src {...DSH} p="packages/shell/pwsh-local/src/index.ts" l="29-38" />
+
+## Output truncation: two cuts, with the full content saved to files
+
+The first cut is in the executor. stdout and stderr each have a 64,000-byte in-memory cap (`maxOutputBytes`); beyond it only the tail stays in memory, and the full stream goes to a spill file of at most 64 MiB per stream. <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="37-54" /> <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="100-107" /> A stream larger than 64 MiB keeps only its in-memory tail. The tool renders a truncated stream as its tail followed by `[output truncated; full output: <path>]`, puts stderr after a `[stderr]` marker, and ends with timeout, signal or exit-code markers. <Src {...DSH} p="packages/shell/tool-bash/src/render.ts" l="11-16" /> <Src {...DSH} p="packages/shell/tool-bash/src/render.ts" l="29-67" /> A non-zero exit code is reported as a marker in the result, not as a tool error.
+
+The second cut is in a result policy. The spill policy (`spill-policy`) is a plugin that handles every tool result, and the base composition gives it a cap of 12,500 estimated tokens (`maxInlineTokens`). <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="442-445" /> It hooks in after tool execution, as follows.
+
+```ts title="packages/spill/spill-policy/src/index.ts · tools/post-execute handler in apply · 134–151"
+  ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
+    const decision = await next()
+    if (decision.kind !== 'accept' || Object.hasOwn(decision, 'value') || exec.name === 'read') return decision
+    const content = decision.content ?? result.content
+    const hasImages = content.some(block => block.type === 'image')
+    // Text-only PTC bindings retain their asynchronous log-only spill path.
+    if (exec.parent !== undefined && !hasImages) return decision
+    const retained = await bound(exec, content, exec.name, exec.callId, exec.parent === undefined ? 'result' : 'dispatch')
+    if (retained === undefined) return decision
+    const additionalContexts = [...decision.additionalContexts ?? []]
+    if (exec.parent !== undefined && !result.isError && hasImages && !retained.some(block => block.type === 'image')) {
+      additionalContexts.push(createUserMessage({ content: retained, source: { kind: 'ptc-mode' } }))
+    }
+    return {
+      kind: 'accept', content: retained,
+      ...additionalContexts.length > 0 ? { additionalContexts } : {},
+    }
+  }, { prepend: true })
+```
+
+This code shows that, apart from `read`, the result of every tool the model calls directly goes through `bound`, and `bash` is no exception. `bound` first estimates the token count of the whole result and lets it through unchanged if it is under the cap. <Src {...DSH} p="packages/spill/spill-policy/src/index.ts" l="92-99" /> Over the cap, the full result is saved to the spill store first; then the two ends are kept with half the budget each, the middle becomes `[...]`, and a footer gives the omitted byte count and the file location. <Src {...DSH} p="packages/spill/spill-policy/src/index.ts" l="100-119" /> <Src {...DSH} p="packages/spill/spill-policy/src/retention.ts" l="39-58" /> The local spill store defaults to a private per-process directory with mode 0700 under the OS temp directory, and its hint reads "Use read with offset/limit, or grep this path to search within it". <Src {...DSH} p="packages/spill/spill-local/src/index.ts" l="33-38" /> <Src {...DSH} p="packages/spill/spill-local/src/index.ts" l="157-161" />
+
+The two cuts keep different parts. The executor keeps the tail of each stream, and the result policy keeps the head and tail of the whole result. Take a build that writes 200 KB to stdout: the executor keeps the last 64,000 bytes and reports the path of the full output. <Infer lang="en" />At roughly 4 bytes per token, 64,000 bytes is about 16,000 tokens, above 12,500, so the result policy also drops a middle section and saves a full copy of the formatted result. The dropped content is in both files, and the model can get it back with `read` or `grep`.
+
+A third step exists at the conversation level, but it belongs to context management. `tool-result-pruner` trims tool results over 8,192 characters to their first 4,096 and last 1,024 characters, and it runs only when context usage has already reached the compaction threshold. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="453-458" /> <Src {...DSH} p="packages/compaction/compaction-basic/src/index.ts" l="367-380" />
+
+## Search: bundled ripgrep, with no shell
+
+dsh has two dedicated search tools. `glob` takes `pattern` and `path`; `grep` takes `pattern`, `path` and one `include` filename pattern, which accepts neither a list nor negation. <Src {...DSH} p="docs/tool-catalog.md" l="1520-1572" /> Both start the ripgrep binary from the `@vscode/ripgrep` package directly, without the host `rg` and without a shell. <Src {...DSH} p="docs/tool-catalog.md" l="1574" /> The dependency is declared as `^1.18.0` and locked at 1.18.0. <Src {...DSH} p="packages/fs/tool-fs-search/package.json" l="69" /> <Src {...DSH} p="pnpm-lock.yaml" l="28118" />
+
+The two tools treat ignore rules differently. `glob` lists files with `--files --sort=modified --no-ignore --hidden`, ordered by modification time and including files ignored by `.gitignore` and hidden files; only VCS directories such as `.git` and `.svn` are excluded. <Src {...DSH} p="packages/fs/tool-fs-search/src/glob.ts" l="28-38" /> <Src {...DSH} p="packages/fs/tool-fs-search/src/glob.ts" l="105-118" /> `grep` passes only `--json`, `--regexp` and an optional `--glob`, with no `--no-ignore`. <Src {...DSH} p="packages/fs/tool-fs-search/src/grep.ts" l="114-119" /> <Infer lang="en" />`grep` therefore keeps ripgrep's default of skipping ignored files, and a file that `glob` finds may still be skipped when `grep` searches its contents. Model-supplied patterns are passed in `--flag=value` form and the path follows `--`, so a value starting with `-` is never parsed as an option. <Src {...DSH} p="packages/fs/tool-fs-search/src/grep.ts" l="105-109" />
+
+Results are capped. `glob` returns at most 100 paths and `grep` at most 250 matches. <Src {...DSH} p="packages/fs/tool-fs-search/src/glob.ts" l="26" /> <Src {...DSH} p="packages/fs/tool-fs-search/src/grep.ts" l="30" /> Over the cap, the full list is saved to the spill store and the result gives its location. <Src {...DSH} p="docs/tool-catalog.md" l="1574" /> The base composition sets `sampleOverCapGlobResults` to `false`, so an over-cap `glob` keeps the 100 most recently modified paths instead of sampling across top-level directories. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="315-318" /> <Src {...DSH} p="packages/fs/tool-fs-search/src/glob.ts" l="245-254" />
+
+## Other tools: subagents, jobs and web tools
+
+Background jobs are managed by the three `tool-jobs` tools: `job_list`, `job_output` and `job_kill`. The catalog says they are kind-agnostic: background commands and PTY input are read, listed and stopped through the same three tools, and a finished job notifies its owning agent. <Src {...DSH} p="docs/tool-catalog.md" l="50" />
+
+Subagent tools come in two groups. `tool-subagent` is mounted on two rows of the base composition, registering `subagent` with the `spawn` provider and `subagent_fork` with the `fork` provider; a comment says the fork variant omits model-selection arguments to reuse the KV cache. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="409-424" /> `tool-subagent-control` provides `list_agents`, `send_message`, `wait_agent` and `interrupt_agent`. <Src {...DSH} p="docs/tool-catalog.md" l="49" /> The `team_task_*` task-board tools are available only to member agents of a team. <Src {...DSH} p="docs/tool-catalog.md" l="51" />
+
+The remaining tools have simple conditions. `web_fetch` and `web_search` come from `tool-web`, and the base composition enables `fetch` and sets the search timeout to 60,000 ms. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="527-532" /> `todo_write` records in-session todos, and the base composition allows several to be in progress at once. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="465-468" /> `exit_plan_mode` stays in the tool list outside plan mode; the configuration comment says this keeps the tool list identical across modes so the request cache is not broken. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="354-362" />
+
+## Design assessment
+
+### What works well
+
+- **The tool set can be adjusted row by row.** Each tool is one plugin row, platform differences are one expression, and a deployment can switch off a single tool. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="297-303" />
+- **Tool definitions have a generated catalog.** `docs/tool-catalog.md` is generated from booted plugins and checked by CI, so the descriptions and parameters the model sees can be checked directly. <Src {...DSH} p="docs/tool-catalog.md" l="1-10" />
+- **A timeout does not throw away finished work.** A timed-out foreground command becomes a background job, and `job_output` continues where the result stopped. <Src {...DSH} p="packages/shell/tool-bash/src/index.ts" l="458-470" />
+- **Truncated output can be recovered.** Both the executor and the result policy write the full content to a file and give its path in the result. <Src {...DSH} p="packages/shell/tool-bash/src/render.ts" l="11-16" /> <Src {...DSH} p="packages/spill/spill-policy/src/index.ts" l="100-119" />
+- **Credentials stay out of child processes.** Variables whose names contain `KEY`, `SECRET`, `TOKEN` or `PASSWORD` are not passed to children by default. <Src {...DSH} p="packages/subprocess/subprocess/src/index.ts" l="47-54" />
+- **Writes are atomic.** A staged file is written and synced before it is renamed over the target, so a failed write leaves no partial file. <Src {...DSH} p="packages/util/file-operations/src/index.ts" l="195-201" />
+
+### Costs and risks
+
+- **Reading first is not required by default.** The observation policy is off in every shipped composition, so the model can edit a file it has never read. <Src {...DSH} p="docs/tool-catalog.md" l="1514" />
+- **`edit` does not forgive whitespace or punctuation.** Exact matching has no fallback, so one wrong space or full-width punctuation mark means reading and retrying; `apply_patch` in the same tool set has four looser passes. <Src {...DSH} p="packages/fs/fs-patch/src/apply.ts" l="21-34" />
+- **The two cuts keep different parts.** The executor keeps the tail and the result policy keeps head and tail; what a command printed first may be dropped at the first cut and found only in the spill file. <Src {...DSH} p="packages/shell/bash-local/src/index.ts" l="48-51" />
+- **Background jobs have no time limit.** Neither a command moved to the background at its timeout nor one started in the background is bound by a timeout. <Src {...DSH} p="docs/tool-catalog.md" l="939-942" /> <Infer lang="en" />If the model forgets `job_kill`, a process such as a dev server keeps running.
+- **Default timeouts differ by platform.** The same model waits 60 seconds on Linux and 120 seconds on Windows. <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="265-273" />
+- **There is no public issue tracker.** The repository has GitHub Issues disabled (`has_issues` was `false` when queried through the GitHub API on 2026-12-10), so no user reports about the tools can be cited.
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation text | Value in the base composition |
+|---|---|---|
+| Default `bash` timeout | `bash-local` README: `timeoutMs` defaults to "120,000" <Src {...DSH} p="packages/shell/bash-local/README.md" l="45" /> | Non-Windows platforms mount `bash-sandbox` with `timeoutMs: 60000` <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="265-269" /> |
+| Over-cap `glob` results | Tool catalog: a larger result "is sampled across top-level entries" <Src {...DSH} p="docs/tool-catalog.md" l="1522" /> | `sampleOverCapGlobResults: false`; the code then uses the wording "keeps the first paths" <Src {...DSH} p="packages/bundle/base/cordis.patch.yml" l="315-318" /> <Src {...DSH} p="packages/fs/tool-fs-search/src/glob.ts" l="314" /> |
+
+Both documents describe the plugins' default configuration, and line 1574 of the catalog states that it uses `sampleOverCapGlobResults: true`. <Src {...DSH} p="docs/tool-catalog.md" l="1574" /> The base composition overrides these defaults, so the descriptions the model actually receives differ from the catalog.
+
+## Open questions
+
+1. **Whether `edit` preserves a UTF-8 BOM.** The decoder uses default BOM handling, which strips a leading BOM, and `restore` puts back only CRLF. <Src {...DSH} p="packages/util/file-operations/src/index.ts" l="297-314" /> Neither `packages/fs/fs-env/tests/edit-cases.spec.ts` nor `packages/util/file-operations/` has a test or note about BOMs.
+2. **The version of the bundled ripgrep.** `@vscode/ripgrep@1.18.0` gets `rg` from per-platform optional dependencies, and neither the repository's `package.json` nor `pnpm-lock.yaml` records the ripgrep version inside them.
