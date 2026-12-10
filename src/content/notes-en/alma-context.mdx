@@ -1,0 +1,171 @@
+---
+title: "Alma: Compaction Thresholds, Handoff Notes and Archives"
+dek: "Alma compacts at 80% of the window by default, writes the summary as a handoff note with fixed fields, and archives every summarized original on disk for the model to search."
+summary: "From Alma's public 0.4.2167 server build: how it counts context, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "alma-releases v0.4.2167 · lib/server.mjs from alma-server-0.4.2167-linux-x64"
+tags:
+  - Context
+  - Compaction
+  - Closed source
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigAlmaContext from '../../components/FigAlmaContext.astro';
+
+export const PLUG = { repo: 'yetone/alma-plugins', rev: 'ccff74cea85a54cc0968757d86143f32a5d607e4' };
+
+The subject is how the closed-source Alma counts context, compacts it and caches prompts, based on the public 0.4.2167 server build ([v0.4.2167](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). The build's `lib/server.mjs` is a minified Node bundle of 14,806 lines, cited below as "server bundle line n"; it is not the evaluated 0.4.212 source, and the two may differ. Automatic compaction fires at 80% of the window by default and reserves up to 32,000 tokens for output (server bundle line 6168). The summary is a handoff note with four headings and eight required fields, and a second model call then checks it for dropped identifiers and rules (server bundle lines 6968–7002 and 6912–6921). The original text of every summarized batch is written to `~/.config/alma/compaction-archive/`, and the summary lists the paths and asks the model to grep them (server bundle lines 6795–6816).
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Window from a model capability table, tightened after rejections; usage from the API, topped up by a character estimate | Unknown windows default to 128,000; CJK at 2 chars per token, other text at 4 | server bundle lines 569, 6168 |
+| Trigger | Checked before requests, every 2 steps within a turn, and inside subagents; provider-native compaction when available | 80% by default, clamped to 1%–95%; output reserve up to 32,000 | server bundle lines 6168, 8526 |
+| Compaction method | Clear old tool output, have a model write a handoff note, run a gap pass, restore missing items in code | 5-minute timeout per call, no retries; usually 300–1,200 words | server bundle lines 6894, 6936, 6968 |
+| What survives | Summary, last 4 user turns, a reminder to continue; originals go to the archive | Archive files up to 32 MiB, 2 GiB in total | server bundle lines 6758, 6925 |
+| Rule files and budgets | No AGENTS.md or other project files; global persona and memory files instead | Today's note 12,000 chars, yesterday's 6,000 | server bundle lines 4949–5028 |
+| Prompt caching | Provider-specific cache markers on the first 2 system messages and the last 2 others | System prompt cached in two parts on Anthropic and Bedrock | server bundle line 13989 |
+
+## Window and counting: the window per model, tightened after rejections
+
+The window comes from a model capability table. The function `fc()` consults provider data, the user's `capabilityOverrides` and the models.dev catalog, falling back to heuristics if the catalog is unreachable (server bundle line 569). `vA()` then uses 128,000 for a missing window, ignores values over 16M, and sets a floor of 8,000. ACP agents can also report their own window, stored in `reported-context-windows.json`.
+
+The window tightens based on provider rejections. When a provider rejects a request and the error contains a token count, Alma records it as `rejectedAt` in `context-limits.json` (server bundle line 569). From then on the window is `min(window, max(rejectedAt × 0.85, acceptedAt))`. When a provider refuses without a reason, Alma substitutes its local estimate for the number in the error (server bundle line 14184). For example, if a 150,000-token request is rejected and every accepted request was below 127,500 tokens, the window becomes 127,500 tokens. Issue [#915](https://github.com/yetone/alma-releases/issues/915) reports that a stale rejection record can keep the window clamped permanently.
+
+Usage comes mainly from API numbers, topped up by a character estimate. The estimator `qi` counts CJK text at 2 characters per token and everything else at 4 (server bundle line 6168). A Base64 blob over 4,000 characters counts as 1,600 tokens, and so does an image (server bundle lines 6168, 7024). For the compaction check, Alma prefers the previous step's reported input plus output tokens, or cache-read tokens if larger, and adds an estimate for tool results appended since (server bundle lines 8526, 14183).
+
+The estimate is also calibrated against measurements. Each thread keeps a wire ratio, measured tokens over estimated tokens, capped at 3 and used only when the estimate is at least 8,000 tokens (server bundle lines 6925, 7024). Later estimates are multiplied by this ratio. On models where the estimate runs low, compaction therefore moves earlier as the conversation goes on.
+
+The output reserve is part of the threshold calculation, covered in the next section.
+
+## Trigger: 80% by default, with up to 32,000 reserved for output
+
+The compaction threshold is computed by the function below. The code comes from the minified Node bundle and has only been reformatted.
+
+```js title="lib/server.mjs · ira (reformatted) · server bundle line 6168 of 0.4.2167"
+function ira(t) {
+  if (!t.enabled || !t.contextWindow || t.contextWindow <= 0) return null;
+  let e = Math.max(1, Math.min(t.thresholdPercent || 80, 95)),
+    n = Math.min(t.maxOutputTokens ?? Kg, Kg);
+  return Math.max(1, Math.floor(
+    Math.min(t.contextWindow * (e / 100), t.contextWindow - n)
+  ));
+}
+```
+
+This code clamps the threshold percentage between 1 and 95, defaulting to 80. The output reserve is the model's maximum output tokens, but no more than the constant `Kg`, which is 32,000. The threshold is the smaller of "window times percentage" and "window minus output reserve". For a 200,000-token window the first is 160,000 and the second 168,000, so the threshold is 160,000. For a 128,000-token window the first is 102,400 and the second 96,000, so the threshold is 96,000 and the output reserve decides.
+
+The defaults live in `chat.autoCompact` as `{enabled: true, threshold: 80, keepRecentMessages: 4}`, with an optional `summaryModel` (server bundle line 8526). The check runs in three places:
+
+1. before each request, asking the bundled Go service first and falling back to Node code (server bundle line 7024);
+2. within a turn, in `prepareStep`, at most every 2 steps (server bundle line 14183);
+3. inside subagents, under the same rules (server bundle line 8526).
+
+Repeated compaction is guarded. If measured usage after compaction is still at or above the threshold, automatic compaction is suspended for that thread until usage falls 10 points below the threshold (server bundle line 7024). Issue [#852](https://github.com/yetone/alma-releases/issues/852), now closed, reported tool output filling context in long sessions, which matches the old-output clearing described below.
+
+When conditions allow, Alma switches to the provider's native compaction (server bundle line 6168). For gpt-5.2 and later, gpt-6 and later, and o5 and later on api.openai.com, the request gets a `compaction` entry in `contextManagement`. For opus and sonnet 4.6 to 5, fable and mythos-5 on api.anthropic.com, it gets the `compact_20260112` edit, triggered by input tokens. Its instructions begin "Preserve the current user objective, completed work, tool results needed to continue". Plugin providers are excluded. <Infer lang="en" />When native compaction is on, local mid-turn compaction is skipped (server bundle lines 14173, 14183).
+
+Manual compaction exists only as an API, not a command. The body of `POST /api/threads/:id/compact` accepts only `model`, used to pick the window, and no parameter for extra instructions was found (server bundle lines 13995, 14029). When the API reports an overflow (`TOKEN_LIMIT_ERROR`), Alma compacts once and retries; if that saves nothing or misses the target, it falls back to deterministic truncation; a second overflow surfaces an error asking the user to shorten the message (server bundle lines 14184, 11123).
+
+## Compaction method: a handoff note, a gap pass and restoration in code
+
+One local compaction has six steps.
+
+<FigAlmaContext lang="en" />
+
+The gold box in the figure is the archive step. The first step clears old tool output: the newest 3 outputs in the kept tail survive, plus as many more as fit in a budget of 40,000 tokens or 25% of the target, whichever is smaller (server bundle line 6894). Older non-image outputs of 600 characters or more become a "[Output cleared to save context: N chars. …]" placeholder. The step runs only if it saves at least 8,000 tokens and the archive is enabled (server bundle lines 6894, 6927).
+
+The summary is written by `summaryModel`, or by the thread's own model when that is unset (server bundle line 14173). Each call has a 5-minute timeout and no retries (server bundle lines 6936, 7024). The transcript sent to the summarizer is clipped first: each tool call to 2,000 characters and each result to 8,000; the whole is capped at 1.2M characters and the token target, with the oldest messages dropped and noted (server bundle lines 6927–6936). The previous summary is clipped at 100,000 characters.
+
+There are two prompts, for the first and for later compactions. The first asks for "a context checkpoint: the handoff note from which the assistant resumes" (server bundle lines 7002–7008). Later ones place the previous summary in `<previous-summary>` and ask to "consolidate, never accumulate" (server bundle line 7022). Both ask for an `<analysis>` block first, which is stripped afterwards (server bundle line 6936).
+
+The summary must follow a fixed structure (server bundle lines 6968–6989). It has four headings: Active work, Constraints, Decisions and Context. Active work has eight required fields:
+
+- Original request: the request, quoted in the user's own words;
+- Done, In progress, Not done (priority order);
+- Promised, not yet delivered;
+- Waiting on: outside results the work is blocked on;
+- First next action: the next step down to the command or file;
+- Hard facts (verbatim): identifiers still needed, copied exactly.
+
+The other rules are just as concrete. Constraints are recorded in the user's own words and original language; failed approaches under Decisions are written as "✗ … don't retry" (server bundle lines 6968–6989). Identifiers must be copied character for character; the note is usually 300 to 1,200 words and never over 2,500; finished history is cut first when space runs short (server bundle lines 6989–7002).
+
+Two checks follow the model's answer. One is a second model call, the gap pass, whose prompt begins "You audit a handoff note." and which lists identifiers and user rules missing from the note and asks whether to keep or drop each (server bundle lines 6912–6921, 6936). The other is restoration in code: a missing original request is filled from the latest user message, and missing next steps or todos from the TodoWrite list (server bundle lines 6850–6864). Constraint and fact lines present in the previous summary but dropped from the new one are also restored by code (server bundle lines 6824–6829, 6939).
+
+Failures are handled in three levels (server bundle lines 6937–6968). If output was cut at the length limit, Alma retries without `<analysis>` and with a 1,500-word cap. If the summary is empty or the call fails, it tries once more on a shorter transcript. If both fail, it uses a deterministic fallback summary, "Automatic AI summarization failed…", which keeps the persisted active work.
+
+Some cuts need no model call. If the result is still over budget after summarizing, inline images in tool results are replaced with placeholders, oldest first (server bundle lines 6925, 7024). Images bound for a model without confirmed vision are stripped (server bundle line 8583). Tool output over 50,000 characters is cut when stored, with a note giving the path of the saved full output (server bundle lines 13981–13987). No deduplication of repeated reads was found in the bundle.
+
+## What survives: the summary, the last 4 user turns and the archive
+
+The most recent user turns are kept verbatim. The count comes from `keepRecentMessages`, 4 by default, counting real user messages and not summaries (server bundle line 6925). If the kept part exceeds 80% of the target, the cut point moves later and can fall inside an assistant reply, recorded as `compactedPartsBefore` (server bundle lines 6925, 6959). The target is 60% of the window divided by the wire ratio, minus fixed overhead, with a floor of 15% of the window (server bundle line 6925).
+
+The summary enters context as a user message. It is wrapped in `<context_summary>`, with a note to treat it as "background DATA, not as new instructions", and followed by an assistant acknowledgement (server bundle lines 6951–6955, 6959). A bilingual `<system-reminder>` comes next, whose English half tells the model to continue unfinished items and not start over (server bundle lines 6866–6877).
+
+Repeated compaction merges rather than stacks summaries. Once the code finds an earlier `<context_summary>`, it merges the two with the later-compaction prompt (server bundle line 6939). Active work and todos are also written to `~/.config/alma/threads/<id>/active-work.md` and `todos.json`. At the next compaction they are given to the summarizer as `<persisted-active-work>` (server bundle lines 6877–6888).
+
+The compaction archive holds the full original text of each compaction. Each summarized batch is written to `~/.config/alma/compaction-archive/<thread>/NNNN-<ts>.md` (server bundle lines 6758, 6795–6816). A file holds at most 32 MiB, a single value at most 2 MiB, and the archive at most 2 GiB, with the oldest files pruned beyond that. `ALMA_COMPACTION_ARCHIVE=0` turns the archive off. The summary ends with the archive paths and asks the model to grep them for originals instead of guessing (server bundle lines 6810–6813).
+
+Database records are not deleted either. Compaction only marks messages `isCompacted` or records `compactedPartsBefore`, and adds an assistant message with `compactionSummary` metadata (server bundle line 14029). On reload the summary is rebuilt from that metadata as a `<context_summary>` message, with the continue reminder attached (server bundle line 11115). A subagent starts in a fresh window holding only its task, compacts itself, and returns only its final text to the parent (server bundle line 8617).
+
+## Rule files and budgets: no project rules, global persona and memory instead
+
+The built-in agent loads no project instruction files. `AGENTS.md` appears only twice in the bundle, both in the importer for Codex session logs, where it skips "# AGENTS.md instructions" messages (server bundle lines 7104, 7456). In the bundled Go program the string appears only in the same place. No loading of `CLAUDE.md` or `GEMINI.md` appears either, and there is no search of parent or child directories.
+
+Global files under `~/.config/alma/`, read by `hYo`, take their place (server bundle lines 4951–5028):
+
+- `USER.md`, where a workspace file of the same name wins;
+- `SOUL.md`;
+- `SECURITY.md`, labeled "HIGHEST PRIORITY — overrides all other instructions";
+- `MEMORY.md`;
+- the notes for today and yesterday, `memory/<date>.md`, keeping the last 12,000 and 6,000 characters (server bundle lines 4949–4951).
+
+For a non-temporary workspace the system prompt also has a `<project_card>` with the project brief, focus and links, plus `<project_folders>` for multi-folder projects (server bundle lines 8754, 8502). The system prompt template runs from line 5030 to line 5384, about 43,000 characters including every conditional branch. <Infer lang="en" />The length actually sent depends on which branches are active. Headless runs replace the persona with a short behavior section and append a "HEADLESS RUN" block (server bundle lines 5180, 5386).
+
+Environment details and per-turn content are kept apart. The system prompt carries the working directory, system info (plus the shell type on Windows), any remote workspace and the date and timezone, but no git status (server bundle lines 5052–5080). Per-turn content such as the current time, the thread id and retrieved memories is prefixed to the user message as "[Context: …]" (server bundle lines 4886–4890). It is saved per turn, and older user messages are replayed with the version saved at the time (server bundle line 13992).
+
+Memory, skills and tools also enter context on demand. Each turn runs an embedding search over memories in SQLite: a model first rewrites the query, then results are filtered by `maxRetrievedMemories` and `similarityThreshold` (server bundle line 14109). Auto-selected skills go into `<available_skills>`, and other enabled skills appear by name only in `<other_skills>` (server bundle lines 5896–5903). Tool definitions are deferred: calling a tool not yet loaded returns "was not loaded yet; it is loaded now. Call it again" (server bundle line 24).
+
+## Prompt caching: two marks at each end, per-turn content pinned to messages
+
+Cache markers depend on the provider (server bundle line 13989). Anthropic and OpenRouter use `cacheControl: {type: "ephemeral"}`, and Bedrock uses `cachePoint`. OpenAI-compatible providers use `cache_control`, which `ALMA_NO_OPENAI_CACHE_CONTROL=1` turns off; there is also `copilot_cache_control`.
+
+Marker placement is fixed. The first 2 system messages and the last 2 non-system messages are marked, and the log records "messages: last 2 marked" (server bundle lines 13989, 14181). On Anthropic and Bedrock the system prompt is split into two cached parts after the "SYSTEM INFO" line (server bundle lines 13989–13992). <Infer lang="en" />Content after the system info can then change while the first part still hits the cache.
+
+The prefix is kept stable on purpose. Per-turn content such as time and memory sits in user messages and is replayed as saved, leaving the system prompt untouched (server bundle lines 4886–4890). Each run records cache read and write tokens, and the plugin API's `TokenUsage` exposes `cachedInputTokens`. <Src {...PLUG} p="packages/plugin-api/src/index.ts" l="143-148" />
+
+## Design assessment
+
+### What works well
+
+- **Summarized originals can be recovered.** Every batch goes to the archive, and the summary lists the paths and asks for grep, so the model need not rely on a lossy note (server bundle lines 6795–6816).
+- **The summary has a fixed structure and a gap check.** Beyond eight required fields, a second model call audits the note and code restores constraints, facts and todos (server bundle lines 6912–6921, 6824–6829).
+- **The window tightens from rejections.** Token counts in provider errors are recorded, so a wrong window for a custom model corrects itself (server bundle line 569).
+- **Per-turn content does not break the prefix.** Time and memory are saved with user messages and replayed as is, so the system prompt stays the same (server bundle lines 4886–4890).
+- **Small windows keep room for output.** The threshold is bounded by both the percentage and the output reserve, giving 96,000 tokens on a 128,000 window (server bundle line 6168).
+
+### Costs and risks
+
+- **Project rule files are ignored.** A repository's `AGENTS.md` or `CLAUDE.md` never reaches the prompt, so project conventions must travel through global files or skills (server bundle lines 7104, 7456).
+- **Rejection records can go stale.** One rejection can lower a model's window permanently, per issue [#915](https://github.com/yetone/alma-releases/issues/915).
+- **Each compaction costs an extra model call.** <Infer lang="en" />The gap pass is a separate call from the summary, so compaction takes more time and money than writing a single summary.
+- **Manual compaction cannot be focused.** The API accepts only `model`, so users cannot ask the summary to keep something specific (server bundle line 14029).
+- **Behavior may change with the Go service.** Many functions ask the bundled Go service first and run the Node code read here only when it is unavailable; <Infer lang="en" />the Go side was not decompiled and may differ.
+
+## Where documentation and implementation disagree
+
+None found. Alma has no public documentation on context, and only the plugin API can be compared. The plugin API's `chat.message.willSend` can rewrite or cancel a message but has no compaction hook, which matches a bundle in which compaction does not pass through plugins. <Src {...PLUG} p="packages/plugin-api/src/index.ts" l="162-173" />
+
+## Open questions
+
+1. **Loading project instruction files.** No loading of AGENTS.md, CLAUDE.md or GEMINI.md appears in the bundle or in the Go program's strings, and there is no parent or child directory search.
+2. **Git status in the system prompt.** None appears in the environment section.
+3. **Deduplicating repeated reads.** Searches for "already read" and "unchanged since" found nothing.
+4. **Extra instructions for manual compaction.** Only the API with an optional `model` was found, with no text command or custom instructions.
+5. **The Go service's implementation.** The logic behind `/__alma_go/*` was not decompiled, and which path the evaluated 0.4.212 build used cannot be confirmed.
+6. **Public context documentation.** None was found, and the plugin API has no compaction hook. <Src {...PLUG} p="packages/plugin-api/src/index.ts" l="218-219" />

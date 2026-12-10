@@ -1,0 +1,351 @@
+---
+title: "Cline: Context Counting, Compaction and Caching"
+dek: "Cline estimates a request at one token per three characters and compacts at 90% of the usable input; the summary goes into a sidecar file, and the transcript on disk is never rewritten."
+summary: "From the cline/cline source at commit 6e5075d: how the Cline CLI estimates its context, when it compacts, what survives compaction, and how it handles rule files and prompt caching."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "cline/cline @ 6e5075d"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigClineContext from '../../components/FigClineContext.astro';
+
+export const CLINE = { repo: 'cline/cline', rev: '6e5075d51d5a4237f11b058e8500a24b58ab5366' };
+
+The subject is the Cline source at pinned commit `6e5075d`, and the scope is the command-line version (`apps/cli`) and the SDK it runs on. Cline uses no tokenizer: it estimates a request at one token per three characters. <Src {...CLINE} p="sdk/packages/shared/src/llms/tokens.ts" l="1-12" /> Auto-compaction is checked before every model request and fires when the estimate reaches 90% of the usable input; by default a model writes a continuation summary. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="364-371" /> The result goes into a sidecar file anchored by a prefix hash, and the transcript on disk is never rewritten. <Src {...CLINE} p="sdk/packages/core/src/session/models/session-compaction.ts" l="25-34" /> When the provider rejects a request as too long, recovery always uses the `basic` strategy, which calls no model. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="499-563" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Window from the model catalog; characters ÷ 3, images at a flat cost; the provider's last reading only tightens the budget | Usable input is 90% when only a window is known; 1,600 tokens per image; correction capped at 4× | <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="15-27" /> |
+| Trigger | Checked before every model request; two forced paths for overflow errors and truncated output | 90% of usable input, a constant; no auto-compaction when the window is unknown | <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="325-371" /> |
+| Compaction method | Default `agentic` asks a model for a summary; `basic` calls no model; overflow recovery uses only `basic` | Summary output capped at 8,192 tokens; tool results sent to the summarizer cut to 2,000 chars | <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="28-36" /> |
+| What survives | One user-role summary message plus a recent tail; the sidecar is laid over the original transcript by prefix hash | Recent tail about 20,000 tokens; auto target is 70% of the trigger | <Src {...CLINE} p="sdk/packages/core/src/session/models/session-compaction.ts" l="168-198" /> |
+| Rule files and budget | Seven rule locations in the workspace and globally, concatenated by name and re-read on every run | No size cap found; `AGENTS.md` only at the workspace root | <Src {...CLINE} p="sdk/packages/shared/src/storage/paths.ts" l="525-601" /> |
+| Prompt caching | One `ephemeral` breakpoint on the last user message; the request copy is rebuilt from unchanged history | No system-prompt breakpoint found; stale reads rewritten only once 64 KB accrues | <Src {...CLINE} p="sdk/packages/llms/src/providers/ai-sdk.ts" l="408-431" /> |
+
+## Window and counting: characters ÷ 3, readings only tighten
+
+The window size comes from a generated model catalog, supplemented by a live fetch from models.dev. <Src {...CLINE} p="sdk/packages/llms/src/catalog/catalog-live.ts" l="592-603" /> The catalog's `maxInputTokens` is the smaller of `limit.context` and `limit.input`. <Src {...CLINE} p="sdk/packages/llms/src/catalog/catalog-live.ts" l="305-314" /> When the catalog has no limit, it falls back to 128,000 input and 4,096 output tokens. <Src {...CLINE} p="sdk/packages/llms/src/catalog/catalog-live.ts" l="91-92" /> Local models are therefore often treated as 128k windows, which is what issue [#13457](https://github.com/cline/cline/issues/13457) reports.
+
+The usable input (`resolveEffectiveMaxInputTokens`) is the input budget the compactor actually works with. It is derived from the model information as follows.
+
+```ts title="sdk/packages/core/src/extensions/context/compaction-shared.ts · resolveEffectiveMaxInputTokens · 60–84"
+/**
+ * Resolve the model's usable prompt budget. A reported input limit is
+ * authoritative but cannot exceed the context window. When the model only
+ * reports a context window, retain a conservative margin for request overhead.
+ */
+export function resolveEffectiveMaxInputTokens(
+	input: Pick<ModelInfo, "maxInputTokens" | "contextWindow">,
+): number | undefined {
+	const contextWindow = isPositiveFiniteNumber(input.contextWindow)
+		? input.contextWindow
+		: undefined;
+	const maxInputTokens = isPositiveFiniteNumber(input.maxInputTokens)
+		? input.maxInputTokens
+		: undefined;
+
+	if (maxInputTokens !== undefined) {
+		return contextWindow === undefined
+			? maxInputTokens
+			: Math.min(maxInputTokens, contextWindow);
+	}
+
+	return contextWindow === undefined
+		? undefined
+		: contextWindow * CONTEXT_WINDOW_INPUT_RATIO;
+}
+```
+
+This code shows three cases. If the model reports an input limit, that limit is used, capped at the window. If it reports only a window, the window is multiplied by `CONTEXT_WINDOW_INPUT_RATIO`, which is 0.9. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="15-19" /> If it reports neither, the function returns `undefined`, and auto-compaction then does not run.
+
+Counting uses no tokenizer. `estimateTokens` divides the character count by 3 and rounds up. The comment says this over-counts slightly against the usual 4, so that the trigger fires before the provider rejects a request. <Src {...CLINE} p="sdk/packages/shared/src/llms/tokens.ts" l="1-12" /> Each image counts as a flat 1,600 tokens, however long its base64 is. <Src {...CLINE} p="sdk/packages/shared/src/llms/tokens.ts" l="14-21" /> The estimate covers the JSON of the system prompt, the messages and the tool definitions. <Src {...CLINE} p="sdk/packages/shared/src/llms/tokens.ts" l="90-129" />
+
+The input count the provider reports serves only as a correction. The runtime passes the previous request's actual input count to the compactor. <Src {...CLINE} p="sdk/packages/agents/src/agent-runtime.ts" l="2277-2280" /> If it exceeds the current estimate, the whole budget is scaled down by their ratio, capped at 4×. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="20-27" /> If it is lower, the budget is not loosened. For example, if disassembly is estimated at 60,000 tokens and the provider counts 120,000, the budget is halved.
+
+Nothing is reserved for output explicitly. There are two indirect margins: the 10% discount when only a window is known, and the long-conversation target. With at least 5 user/assistant pairs, and a model whose maximum output is below its maximum input, the auto target becomes 50% of the usable input. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="211-229" /> Manual compaction in the CLI without model information assumes a 64,000-token input limit. <Src {...CLINE} p="apps/cli/src/runtime/interactive/compaction.ts" l="63-72" />
+
+## Trigger: 90% before each request, forced once on overflow
+
+Compaction hangs on the `prepareTurn` hook, which runs before every model request, not only between user turns. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="254-268" /> It is off by default: the hook is created only when `enabled === true`, and the default strategy is `agentic`. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="288-297" /> The CLI's `--compaction` flag selects `agentic`, `basic` or `off`, with `agentic` as the default. <Src {...CLINE} p="apps/cli/src/utils/compaction-mode.ts" l="3-43" /> The trigger ratio is not configurable; only the switch, the strategy, `preserveRecentTokens`, the summarizer model and a custom compactor are. <Src {...CLINE} p="sdk/packages/core/src/types/config.ts" l="159-170" />
+
+```ts title="sdk/packages/core/src/extensions/context/compaction.ts · inside createContextCompactionPrepareTurn · 334–371"
+		if (effectiveMode === "auto" && modelMaxInputTokens === undefined) {
+			return undefined;
+		}
+		const rawMaxInputTokens = modelMaxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS;
+		// ... (omitted: comment explaining why the budget is scaled by the actual reading)
+		const actualPreviousInputTokens =
+			typeof context.previousRequestInputTokens === "number" &&
+			context.previousRequestInputTokens > 0
+				? context.previousRequestInputTokens
+				: 0;
+		const underestimateFactor =
+			actualPreviousInputTokens > 0 && requestInputTokens > 0
+				? Math.min(
+						MAX_INPUT_UNDERESTIMATE_FACTOR,
+						Math.max(1, actualPreviousInputTokens / requestInputTokens),
+					)
+				: 1;
+		const maxInputTokens = rawMaxInputTokens / underestimateFactor;
+		const requestTriggerTokens = maxInputTokens * COMPACTION_TRIGGER_RATIO;
+		const messageTriggerTokens = translateRequestBudgetToMessages(
+			requestTriggerTokens,
+			requestOverheadTokens,
+		);
+		// Equivalent to comparing the provider's actual count against the unscaled
+		// trigger, because the budget above already carries the ratio.
+		const shouldCompact = requestInputTokens >= requestTriggerTokens;
+```
+
+This code contains the whole auto-compaction decision. When the model limit is unknown, auto mode returns at once instead of guessing with the 128,000 default. The trigger is the usable input times `COMPACTION_TRIGGER_RATIO`, which is 0.9. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="15-19" /> By these constants, a model that reports only a 200,000-token window has 180,000 of usable input. Its trigger is 162,000, about 81% of the window.
+
+Manual compaction is the `/compact` command in the TUI. The command takes no instructions: `runCompact()` is called with no arguments. <Src {...CLINE} p="apps/cli/src/tui/hooks/local-command-actions.ts" l="54-62" /> It is refused when the compaction mode is `off` or a turn is running. <Src {...CLINE} p="apps/cli/src/runtime/interactive/session-runtime.ts" l="726-730" /> Its target defaults to 50% of the current messages, clamped between 5% and 95%. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="189-209" />
+
+Two further paths force a compaction. The first is a provider overflow error. It is recognised by OpenAI's `context_length_exceeded` code, or by message patterns on 400, 413 and 422 responses, with rate-limit wording excluded. <Src {...CLINE} p="sdk/packages/llms/src/providers/error-classification.ts" l="4-36" /> The runtime then forces one compaction and one retry per run. <Src {...CLINE} p="sdk/packages/agents/src/agent-runtime.ts" l="1368-1423" /> The compacted messages' JSON must be strictly shorter; otherwise there is no retry, and an error is raised. <Src {...CLINE} p="sdk/packages/agents/src/agent-runtime.ts" l="2290-2313" />
+
+The second is a reply cut off at the output limit with no tool calls. It also forces one compaction and a retry. The comment says that local servers such as llama.cpp, Ollama and LM Studio cap output at whatever context remains. <Src {...CLINE} p="sdk/packages/agents/src/agent-runtime.ts" l="1470-1535" /> <Infer lang="en" />So the fuller the context, the shorter a local model's replies, and compaction frees output room.
+
+## Compaction method: a model summary by default, rules only for overflow
+
+The `agentic` strategy asks a model for a summary. By default it is the session's own model; `compaction.summarizer` can name another provider and model. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="744-811" /> The summary request turns thinking off and caps output at 8,192 tokens. The comment beside the constant says the cap was raised from 4,096 because reasoning models could spend the whole budget thinking and return no summary. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="28-34" /> The system prompt is a single sentence asking for a continuation note with next steps. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="189-194" />
+
+```ts title="sdk/packages/core/src/extensions/context/compaction-shared.ts · buildSummaryRequest · 713–739"
+	const parts: string[] = [
+		`Summarize this session for continuation. Be concise and factual.
+
+## Goal
+One sentence: what is being built or fixed.
+
+## State
+- Done: completed steps
+- In Progress: current work
+- Blocked: blockers or open questions
+
+## Highlights
+Key technical choices or notable findings (omit if none).
+
+## Next
+Immediate next steps.
+
+## Files
+Read: ${options.fileOps.readFiles.join(", ") || "none"}
+Edited: ${options.fileOps.modifiedFiles.join(", ") || "none"}`,
+	];
+
+	if (options.previousSummary?.trim()) {
+		parts.push(`Previous summary:\n${options.previousSummary.trim()}`);
+	}
+
+	parts.push(`Conversation:\n${options.conversationText || "(empty)"}`);
+```
+
+This code is the summary request template, which asks for five sections: goal, state, highlights, next steps and files. The read and edited files in `## Files` are extracted from the messages by code, and code adds the section back if the model leaves it out. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="686-706" /> Todos and errors are not required fields. Before they reach the summarizer, each tool result, file body and thinking block is cut to 2,000 characters. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="146-222" />
+
+The `Previous summary` part decides what repeated compaction does. Auto mode hands the model only the previous summary and the messages after it, so from the second compaction on it produces a summary of summaries. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="74-88" /> Manual `/compact`, in contrast, re-summarizes the full transcript; the comment says this avoids drift across repeated summaries. <Src {...CLINE} p="apps/cli/src/runtime/interactive/compaction.ts" l="97-102" />
+
+`agentic` can fail in two ways, which are handled differently. If the call throws, `basic` runs instead. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="566-585" /> If the summary text is empty, or the summarizer's own input budget is exhausted, compaction is skipped for that turn with no fallback. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="202-220" /> The code rejects only empty text, so a truncated summary is accepted, which is what issue [#14732](https://github.com/cline/cline/issues/14732) reports.
+
+The `basic` strategy calls no model and cuts by rule. Every prompt the user typed is kept. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/basic-compaction.ts" l="443-451" /> The latest turn keeps its newest messages up to the target, and older turns keep only their final answer. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/basic-compaction.ts" l="513-584" /> Dropped tool calls become a `<SYSTEM_NOTICE>` that lists files read and edited and commands run. The notice also carries the last 3 assistant texts. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/basic-compaction.ts" l="59-93" /> File and image attachments are removed from every user message except the latest. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/basic-compaction.ts" l="104-113" />
+
+Overflow recovery always ends with `basic`. The comment's reason is that `agentic`'s summary request relies on the same estimator that just under-counted, so it could overflow too. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="499-563" /> A custom compactor, if configured, gets the first try, but its result must be non-empty, strictly smaller and within the recovery target; otherwise `basic` runs. The SDK also has a stricter `summarizeConversation`, with summaries of about 800 words and a 32k-token input cap. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/summarize-conversation.ts" l="24-28" /> Only the example desktop app calls it; the CLI does not. <Src {...CLINE} p="apps/examples/desktop-app/sidecar/chat-session.ts" l="2706" />
+
+## What survives: a summary and a recent tail, the transcript intact
+
+After compaction the message list is one summary message plus a recent tail. The tail defaults to about 20,000 tokens (`DEFAULT_PRESERVE_RECENT_TOKENS`), capped at the compaction target. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="180-183" /> The cut never falls after the latest typed user prompt and never splits a tool_use/tool_result pair. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="368-415" /> The default auto target is 70% of the trigger. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="28" /> In the example above, a 200,000-token window gives a target of about 113,400 tokens.
+
+```ts title="sdk/packages/core/src/extensions/context/compaction-shared.ts · buildSummaryMessage · 813–837"
+export function buildSummaryMessage(options: {
+	summary: string;
+	fileOps: FileOperationSummary;
+	tokensBefore: number;
+	userRunSpan: number;
+}): MessageWithMetadata {
+	return {
+		role: "user",
+		content: [
+			{
+				type: "text",
+				text: `Context summary:\n\n${options.summary}`,
+			},
+		],
+		metadata: {
+			kind: "compaction_summary",
+			displayRole: "system",
+			userRunSpan: options.userRunSpan,
+			summary: options.summary,
+			details: options.fileOps,
+			tokensBefore: options.tokensBefore,
+			generatedAt: Date.now(),
+		} satisfies CompactionSummaryMetadata,
+	};
+}
+```
+
+This code shows that the summary reaches the model as a user-role message starting with `Context summary:`. The metadata tags it `compaction_summary` and sets `displayRole` to `system`. The metadata also keeps the summary text and the file list, and the next auto-compaction reads `Previous summary` from there.
+
+A sidecar (`SessionCompactionState`) is a compaction result stored beside the transcript. Compaction never rewrites the saved transcript; it writes a separate sidecar instead. The sidecar holds the compacted messages, the source message count, a SHA-256 hash of the source prefix and the system prompt. <Src {...CLINE} p="sdk/packages/core/src/session/models/session-compaction.ts" l="25-34" /> Before each request, the working context is assembled by the function below.
+
+```ts title="sdk/packages/core/src/session/models/session-compaction.ts · projectSessionCompactionState · 172–197"
+	sourceMessages = canonicalSourceMessages(sourceMessages);
+	const hasEnoughSourceMessages =
+		state.source_message_count <= sourceMessages.length;
+	if (!hasEnoughSourceMessages) {
+		return undefined;
+	}
+
+	const hasMatchingSourcePrefix =
+		!!state.source_prefix_hash &&
+		sourcePrefixHash(sourceMessages, state.source_message_count) ===
+			state.source_prefix_hash;
+	// ... (omitted: legacy sidecars without a hash are checked by the last message key)
+	const canProjectState = hasMatchingSourcePrefix || hasMatchingLegacyBoundary;
+	if (!canProjectState) {
+		return undefined;
+	}
+
+	return [
+		...cloneMessages(state.messages),
+		...cloneMessages(sourceMessages.slice(state.source_message_count)),
+	];
+```
+
+This code re-hashes the first N messages of the transcript and compares the result with the value in the sidecar. On a match, it returns the sidecar's messages followed by the messages after N; on a mismatch, it returns `undefined` and the sidecar is not applied. If the transcript has been changed elsewhere, a stale compaction result is therefore not laid over it.
+
+<FigClineContext lang="en" />
+
+The top row is the path by which the sidecar takes effect, the bottom row is the direction of the request, and the gold box is the prefix check. Resuming a session reads the sidecar from disk. <Src {...CLINE} p="sdk/packages/core/src/runtime/host/local-runtime-host.ts" l="628-651" /> An existing sidecar is applied even with auto-compaction off, because manual `/compact` promises that the next turn will use its result. <Src {...CLINE} p="sdk/packages/core/src/runtime/host/local-runtime-host.ts" l="860-872" /> `/fork` copies the full transcript and re-anchors the projected working context in the new session. <Src {...CLINE} p="apps/cli/src/runtime/interactive/session-runtime.ts" l="663-684" />
+
+Sessions imported from other agents are handled separately. A session from Claude Code, Codex or OpenCode is summarized in full on the first resumed turn, with no recent tail. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="711-766" /> The comment's reason is that the imported transcript keeps the other agent's tool names and input schemas, which the model might try to call. <Src {...CLINE} p="sdk/packages/core/src/runtime/host/local-runtime-host.ts" l="846-859" />
+
+## Rule files and budget: seven locations, concatenated in full, no cap
+
+The system prompt template is short. The act template has 36 lines, about 3.7 KB, with a role text, an `<env>` block and two slots for rules and metadata. <Src {...CLINE} p="sdk/packages/shared/src/prompt/system/act.ts" l="1-36" /> The environment information is the platform, date, IDE name and working directory; the CLI passes `Terminal Shell` as the IDE name. <Src {...CLINE} p="apps/cli/src/runtime/prompt.ts" l="14-38" /> Git remotes, the latest commit and the branch are included only when the provider is Cline's own; other providers get an empty string. <Src {...CLINE} p="sdk/packages/shared/src/prompt/cline.ts" l="79-96" />
+
+Rule files come from seven locations. In the workspace they are `AGENTS.md`, `.clinerules` and `.cline/rules`. Globally they are `~/.agents/AGENTS.md`, `~/.cline/rules`, `~/Cline/Rules` and `Documents/Cline/Rules`. <Src {...CLINE} p="sdk/packages/shared/src/storage/paths.ts" l="525-601" /> `AGENTS.md` is looked up only at the workspace root, with no walk through parent directories. <Src {...CLINE} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="561-580" /> `CLAUDE.md` and `GEMINI.md` are not read as rules.
+
+```ts title="sdk/packages/core/src/runtime/safety/rules.ts · formatRulesForSystemPrompt and listEnabledRulesFromRecords · 10–21, 40–47"
+export function formatRulesForSystemPrompt(
+	rules: ReadonlyArray<RuleConfig>,
+): string {
+	if (rules.length === 0) {
+		return "";
+	}
+
+	const renderedRules = rules
+		.map((rule) => `## ${rule.name}\n${rule.instructions}`)
+		.join("\n\n");
+	return `\n\n# Rules\n${renderedRules}`;
+}
+// ... (omitted: mergeRulesForSystemPrompt and a doc comment)
+export function listEnabledRulesFromRecords(
+	records: ReadonlyArray<{ item: RuleConfig }>,
+): RuleConfig[] {
+	return records
+		.map((record) => record.item)
+		.filter(isRuleEnabled)
+		.sort((a, b) => a.name.localeCompare(b.name));
+}
+```
+
+This code concatenates every enabled rule in full under `# Rules`, one `## <name>` section each, sorted by name. <Src {...CLINE} p="sdk/packages/core/src/runtime/safety/rules.ts" l="10-47" /> Nothing is truncated and no length is measured. A search for `max`, `limit`, `truncat` and `budget` in the rule loader, the rule plugin and the config watcher finds no size cap on rules.
+
+Load order decides between rules with the same name. A rule from a later directory overwrites an earlier one of the same name (`records.set(id, …)`), and global paths come after workspace paths. <Src {...CLINE} p="sdk/packages/core/src/extensions/config/unified-config-file-watcher.ts" l="400-436" /> A global rule therefore overrides a workspace rule with the same name.
+
+Rules are re-read at the start of every run. They are registered as a lazily evaluated content function, which `composeSystemPrompt` appends after the base prompt on every run. <Src {...CLINE} p="sdk/packages/core/src/extensions/config/user-instruction-plugin.ts" l="248-254" /> <Src {...CLINE} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="130-152" /> Skill names and descriptions are not in the system prompt but in the `skills` tool's description, and skill bodies arrive only as tool results. <Src {...CLINE} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="780-787" /> If the model does not support tool calling, the tool list is emptied. <Src {...CLINE} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="987-993" />
+
+## Prompt caching: one breakpoint, on the last user message
+
+A cache breakpoint (`cache_control`) marks the point in a request up to which the prefix may be cached. Cline sets one per request, on the last user message.
+
+```ts title="sdk/packages/llms/src/providers/ai-sdk.ts · end of the message conversion · 408–431"
+	if (shouldApplyBedrockCachePoint(request, context)) {
+		applyBedrockCachePointToLastUserMessage(aiMessages);
+		return aiMessages;
+	}
+
+	if (!shouldApplyPromptCache(request, context)) {
+		return aiMessages;
+	}
+
+	const includeAnthropic = isAnthropicCompatibleModel({
+		modelId: request.modelId,
+		family: resolveModelFamily(context),
+	});
+
+	for (let i = aiMessages.length - 1; i >= 0; i--) {
+		if (aiMessages[i]?.role === "user") {
+			applyPromptCacheToLastTextPart(
+				aiMessages[i],
+				request.providerId,
+				includeAnthropic,
+			);
+			break;
+		}
+	}
+```
+
+This code walks back to the first user message it finds, marks only that message's last text part for caching, and leaves the loop. Bedrock takes its own branch and puts its cache point at the same place. <Src {...CLINE} p="sdk/packages/llms/src/providers/routing/anthropic-compatible.ts" l="114-177" /> Anthropic models also get a top-level `cacheControl` option. <Src {...CLINE} p="sdk/packages/llms/src/providers/routing/anthropic-compatible.ts" l="396-402" /> A search for `cache_control` and `cacheControl` finds no separate breakpoint for the system prompt or the tool definitions.
+
+The prefix is kept stable by how the request copy is built. `MessageBuilder` rebuilds the copy sent to the provider from unchanged history each time, and never edits the stored history. <Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="114-116" /> An older read result for the same file and range is replaced with `[outdated - see the latest file content]`. These rewrites are batched and run only once 64 KB can be reclaimed; the comment says this avoids breaking the prefix cache on every re-read. <Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="42-54" />
+
+The system prompt has two dynamic parts. The date comes from `toLocaleDateString()` on every run, and the rules are re-read on every run. <Src {...CLINE} p="sdk/packages/shared/src/prompt/cline.ts" l="200-206" /> <Infer lang="en" />So a run on a new day, or an edited rule file, changes the prefix from the system prompt onward. Compaction itself also changes the prefix. Issue [#15783](https://github.com/cline/cline/issues/15783) reports that `agentic` compaction invalidates llama-server's prompt and KV caches.
+
+## Request-copy trimming: history untouched, only the copy is cut
+
+Trimming without a model happens at two layers, whether or not compaction is on. The first is before a tool result is stored: shell and search output is capped at 48,000 characters, keeping head and tail with a notice between them. <Src {...CLINE} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="1-40" /> File reads are capped at 2,000 lines, 2,000 characters per line and 48,000 characters in total. <Src {...CLINE} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="42-52" />
+
+The second is when the request copy is built. Each tool result is cut in the middle to 8,000 characters, and read results to 50,000. <Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="29-34" /> The whole request has a 6 MB text budget, and each assistant text a 200,000-character cap. The comment says the total budget is kept high on purpose, because rewriting mid-transcript invalidates the provider's prefix cache from that point on. <Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="35-41" /> These limits can be overridden with `CLINE_MESSAGE_BUILDER_*` environment variables. <Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="48-52" />
+
+What is cut can be fetched back. For tools declaring `resultPolicy: "cache-oversized"`, the full result stays in a 16 MiB in-session cache. <Src {...CLINE} p="sdk/packages/core/src/session/services/tool-result-cache.ts" l="5-53" /> The truncated result carries a `cline://cache/...` URI that only `read_files` can open. <Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="274-300" /> Images have their own limits: one over 5 MB encoded, or anything past 8 MB of total media, becomes `[media omitted…]`. <Src {...CLINE} p="sdk/packages/shared/src/llms/media.ts" l="82-85" />
+
+## Sub-agents: a separate window, only the final text returns
+
+Sub-agents are another way to control context. `spawn_agent` takes `systemPrompt` and `task` from the parent model and creates a new `SessionRuntime` with an empty conversation. <Src {...CLINE} p="sdk/packages/core/src/extensions/tools/team/spawn-agent-tool.ts" l="120-142" /> When the provider is not Cline's own, the sub-agent's system prompt is exactly the text the parent wrote. <Src {...CLINE} p="sdk/packages/core/src/extensions/tools/team/subagent-prompts.ts" l="23-41" />
+
+Only the final text, the iteration count, the finish reason and token usage return to the parent session; the sub-agent's transcript does not. <Src {...CLINE} p="sdk/packages/core/src/extensions/tools/team/spawn-agent-tool.ts" l="158-168" /> The sub-agent's configuration sets no `prepareTurn`. <Src {...CLINE} p="sdk/packages/core/src/extensions/tools/team/delegated-agent.ts" l="120-147" /> <Infer lang="en" />Sub-agents therefore do not compact, and are bounded only by request-copy trimming. <Src {...CLINE} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="442-448" />
+
+## Design assessment
+
+### What works well
+
+- **The transcript is never rewritten.** Compaction results go into a sidecar laid over the transcript by prefix hash; if the transcript changes, the sidecar lapses, and manual compaction can re-summarize from the full record. <Src {...CLINE} p="sdk/packages/core/src/session/models/session-compaction.ts" l="168-198" />
+- **Overflow recovery needs no model.** After the provider rejects a request, only `basic` runs, and the retry must be strictly smaller, so the summary request itself cannot overflow again. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="499-563" />
+- **The estimate is conservative and corrected by readings.** Characters ÷ 3 over-counts; a higher actual reading shrinks the budget, capped at 4× so that a tiny estimate does not cause compaction every turn. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="20-27" />
+- **No guessing when the window is unknown.** Auto-compaction does not run without a model limit, so a new session is not compacted just for its system prompt and tools. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="329-336" />
+- **The prefix cache is protected.** Stale reads are rewritten only once 64 KB accrues and the total budget is set high; the comments name the cache as the reason for both. <Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="35-54" />
+
+### Costs and risks
+
+- **Local models are often treated as 128k windows.** A catalog entry without a limit falls back to 128,000 tokens, which may not match a local model's real window ([#13457](https://github.com/cline/cline/issues/13457)). <Src {...CLINE} p="sdk/packages/llms/src/catalog/catalog-live.ts" l="91-92" />
+- **Auto-compaction builds summaries of summaries.** Auto mode folds only the previous summary and new messages, so detail thins with each compaction; manual `/compact` redoes the whole transcript for that reason. <Src {...CLINE} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="74-88" />
+- **A truncated summary is still used.** The code rejects only empty summaries and does not check why the reply ended ([#14732](https://github.com/cline/cline/issues/14732)). <Src {...CLINE} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="202-220" />
+- **`basic` loses tool detail.** Dropped tool calls survive only as a list of files and commands; what an `apply_patch` changed is no longer visible ([#15540](https://github.com/cline/cline/issues/15540)). <Src {...CLINE} p="sdk/packages/core/src/extensions/context/basic-compaction.ts" l="59-93" />
+- **Rules have no cap, and global rules win.** Rules enter the system prompt in full; on a name clash the global rule wins, so a project rule can be replaced silently. <Src {...CLINE} p="sdk/packages/core/src/extensions/config/unified-config-file-watcher.ts" l="400-436" />
+- **The cache has a single breakpoint.** The system prompt changes with the date and the rules and has no breakpoint of its own; local servers' KV caches are also lost after compaction ([#15783](https://github.com/cline/cline/issues/15783)). <Src {...CLINE} p="sdk/packages/llms/src/providers/ai-sdk.ts" l="422-431" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or comment | What the code does |
+|---|---|---|
+| SDK compaction config | SDK skill doc example: `compactionConfig: { strategy: "summarize" }` <Src {...CLINE} p=".agents/skills/cline-sdk/references/clinecore/gotchas.md" l="133-134" /> | The config field is `compaction`; the strategy takes only `"basic"` or `"agentic"` <Src {...CLINE} p="sdk/packages/core/src/types/config.ts" l="157-170" /> <Src {...CLINE} p="sdk/packages/core/src/types/config.ts" l="282" /> |
+| What the trigger uses | CLI changelog 3.0.63: "Compaction now fires on your provider's actual token usage instead of a character estimate" <Src {...CLINE} p="apps/cli/CHANGELOG.md" l="155" /> | Each check still compares the character estimate with the trigger; the previous actual reading only shrinks the budget when it exceeds the estimate, capped at 4× <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="351-371" /> |
+
+The first row affects only developers who follow the SDK documentation; the CLI itself sets the mode through `--compaction`. The API table in the same SDK documentation also says `compactionConfig`, a field name that does not appear in the SDK source. <Src {...CLINE} p=".agents/skills/cline-sdk/references/clinecore/api.md" l="90" />
+
+## Open questions
+
+1. **Whether any memory is loaded at start.** A search of `sdk/packages/core/src` for `memory` finds only MCP, OAuth and process-memory uses. No memory store loaded at session start was found.
+2. **`CLAUDE.md`, `GEMINI.md` and `AGENTS.md` in parent directories.** None of these locations is in `paths.ts` or `user-instruction-config-loader.ts`; `CLAUDE.md` appears only in the Claude Code session importer.
+3. **A tokenizer.** No tokenizer appears in the source, only the characters ÷ 3 estimate and the usage the provider reports.
+4. **A configurable trigger ratio.** `COMPACTION_TRIGGER_RATIO` is a constant, and `CoreCompactionConfig` has no field for it.
+5. **Cache breakpoints for the system prompt and tools.** Every use of `cache_control` and `cacheControl` was checked; the only breakpoint is on the last user message.
+6. **Instructions for `/compact`.** Neither the command's registration nor its call passes arguments, and no way to steer the summary was found.

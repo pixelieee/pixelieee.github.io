@@ -1,0 +1,246 @@
+---
+title: "Codex CLI: Context Counting, Compaction and Caching"
+dek: "Codex compacts at 90% of the window; on OpenAI's own API the server writes the summary and returns it encrypted, so the client never reads it."
+summary: "From the openai/codex source at commit e8bc202: how Codex CLI counts context, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "openai/codex @ e8bc202"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigCodexContext from '../../components/FigCodexContext.astro';
+
+export const CODEX = { repo: 'openai/codex', rev: 'e8bc202b80b2866430bbbc45fae4bceafd507b9f' };
+
+The subject is the OpenAI Codex CLI source at pinned commit `e8bc202`, and the scope is how it counts context, compacts it and caches prompts. Usage starts from the token count the server last reported and adds an estimate of one token per 4 bytes for everything recorded since. <Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="1395-1419" /> Automatic compaction fires at 90% of the window, and compaction is forced once usage reaches 95%. <Src {...CODEX} p="codex-rs/protocol/src/openai_models.rs" l="580-598" /> On the OpenAI and Azure APIs, Codex sends only an empty trigger item and the server returns an encrypted summary that the client cannot read. <Src {...CODEX} p="codex-rs/core/src/compact_remote_v2_attempt.rs" l="276-278" /> Other providers compact locally: Codex keeps about 20,000 tokens of the user's own recent messages and appends a handoff summary written by the model. <Src {...CODEX} p="codex-rs/core/src/compact.rs" l="72" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Window from the model catalog; usage is the server's last `total_tokens` plus a byte estimate | 4 bytes per token; 1,844 tokens per image; usable window is 95% | <Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="1395-1419" /> |
+| Trigger | Checked before each turn and after each step; compacts at the limit or the usable window | Automatic at 90%; background at 65%, off by default | <Src {...CODEX} p="codex-rs/core/src/session/context_window.rs" l="86-113" /> |
+| Compaction method | OpenAI and Azure compact on the server; other providers have the session model write a summary | 9-line local prompt; `/compact` takes no extra instructions | <Src {...CODEX} p="codex-rs/model-provider/src/capabilities.rs" l="33-44" /> |
+| What survives | Recent user messages verbatim, regenerated initial context, the summary | 20,000 tokens locally; 64,000 tokens on the server path | <Src {...CODEX} p="codex-rs/core/src/compact_remote_v2.rs" l="100" /> |
+| Rule files and budgets | `AGENTS.md` files concatenated from project root to cwd, global file first | 32 KiB in total; skill catalog takes 2% of the window | <Src {...CODEX} p="codex-rs/config/src/config_toml.rs" l="76" /> |
+| Prompt caching | No breakpoints; routed by `prompt_cache_key`; requests append and never rewrite | Cache key defaults to the session id | <Src {...CODEX} p="codex-rs/core/src/client.rs" l="808-829" /> |
+
+## Window and counting: server usage plus a byte estimate
+
+The window size comes from model metadata. The metadata comes from the bundled `models.json`, a disk cache and the provider's `/models` endpoint. <Src {...CODEX} p="codex-rs/models-manager/src/lib.rs" l="19-23" /> For gpt-6.2-sol, `context_window` is 500,000, `max_context_window` is 872,000 and `auto_compact_token_limit` is null. <Src {...CODEX} p="codex-rs/models-manager/models.json" l="36-38" /> The `model_context_window` setting can change the window but cannot exceed `max_context_window`. <Src {...CODEX} p="codex-rs/models-manager/src/model_info.rs" l="20-45" /> Models outside the catalog get a fallback profile with a 272,000-token window. <Src {...CODEX} p="codex-rs/models-manager/src/model_info.rs" l="99-161" />
+
+The usable context window (`usable_context_window`) is the part left for inference after headroom. `effective_context_window_percent` defaults to 95, so the usable window is 95% of the window. <Src {...CODEX} p="codex-rs/protocol/src/openai_models.rs" l="410-412" /> The source comment calls the remaining 5% the model's "configured headroom". <Src {...CODEX} p="codex-rs/protocol/src/openai_models.rs" l="580-585" /> For a 500,000-token window, the usable part is 475,000 tokens.
+
+Usage is computed by the function below, which mixes reported and estimated counts.
+
+```rust title="codex-rs/core/src/context_manager/history.rs · get_total_token_usage · 1395–1413"
+pub(crate) fn get_total_token_usage(&self) -> i64 {
+    let last_tokens = self
+        .token_info
+        .as_ref()
+        .map(|info| info.last_token_usage.total_tokens)
+        .unwrap_or(0);
+    let unreported_tokens = self.estimated_tokens_since_last_usage();
+    if self
+        .token_info
+        .as_ref()
+        .is_some_and(|info| info.last_usage_includes_reasoning == Some(true))
+    {
+        last_tokens.saturating_add(unreported_tokens)
+    } else {
+        last_tokens
+            .saturating_add(self.get_non_last_reasoning_items_tokens())
+            .saturating_add(unreported_tokens)
+    }
+}
+```
+
+This code starts from the `total_tokens` the server last returned. Items recorded after that have no server count, so `estimated_tokens_since_last_usage` estimates them and adds the result. When the last usage did not include reasoning, the estimate for earlier reasoning items is added too. The more tool results a turn produces, the larger the estimated share of the count.
+
+The estimate is the byte length divided by 4, rounded up. <Src {...CODEX} p="codex-rs/utils/string/src/truncate.rs" l="94-97" /> The source calls it "a coarse lower bound, not a tokenizer-accurate count". <Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="1070-1105" /> Every image is charged a flat 7,373 bytes, about 1,844 tokens; only `detail: original` images are counted by 32-pixel patches. <Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="1567-1579" /> No tokenizer appears in the source, so every local number comes from this estimate.
+
+The model can ask for its remaining budget. `get_context_remaining` returns `{tokens_left}`, and `new_context` lets the model switch to a fresh window itself. <Src {...CODEX} p="codex-rs/core/src/tools/handlers/get_context_remaining_spec.rs" l="10-22" /> Both tools are registered only when the `token_budget` feature is on. <Src {...CODEX} p="codex-rs/core/src/tools/spec_plan.rs" l="1630-1641" /> That feature is under development and off by default. <Src {...CODEX} p="codex-rs/features/src/lib.rs" l="2542-2546" />
+
+## Trigger: automatic at 90% of the window, forced at 95%
+
+The automatic limit is set by the function below, next to the usable window.
+
+```rust title="codex-rs/protocol/src/openai_models.rs · usable_context_window and auto_compact_token_limit · 580–598"
+    /// Context available to inference after reserving this model's configured headroom.
+    pub fn usable_context_window(&self) -> Option<i64> {
+        self.resolved_context_window().map(|context_window| {
+            context_window.saturating_mul(self.effective_context_window_percent) / 100
+        })
+    }
+
+    pub fn auto_compact_token_limit(&self) -> Option<i64> {
+        let context_limit = self
+            .resolved_context_window()
+            .map(|context_window| (context_window * 9) / 10);
+        let config_limit = self.auto_compact_token_limit;
+        if let Some(context_limit) = context_limit {
+            return Some(
+                config_limit.map_or(context_limit, |limit| std::cmp::min(limit, context_limit)),
+            );
+        }
+        config_limit
+    }
+```
+
+This code sets the limit at 9/10 of the window. When `auto_compact_token_limit` is configured, the smaller of the two wins, so configuration can only lower the limit, never raise it. For gpt-6.2-sol, automatic compaction happens at 450,000 tokens and the forced line is at 475,000 tokens.
+
+<FigCodexContext lang="en" />
+
+The gold band in the figure is the automatic range. Codex checks two lines at once: usage within the counting scope reaching the limit, or total usage reaching the usable window, triggers compaction. <Src {...CODEX} p="codex-rs/core/src/session/context_window.rs" l="86-113" /> The scope (`AutoCompactTokenLimitScope`) decides what the first line compares. `Total` counts every token, while `BodyAfterPrefix` counts only tokens added after the carried-over prefix. <Src {...CODEX} p="codex-rs/core/src/session/context_window.rs" l="63-84" />
+
+The check runs at two points. Before sampling a turn, Codex compacts first if the limit is reached or a background result is ready. <Src {...CODEX} p="codex-rs/core/src/session/turn.rs" l="1813-1844" /> After each sampling step that needs a follow-up, it compacts and continues the same turn. <Src {...CODEX} p="codex-rs/core/src/session/turn.rs" l="800-835" /> Turn-end compaction is governed by `model_post_turn_compact_threshold_percent`, which defaults to 0 and is therefore off. <Src {...CODEX} p="codex-rs/core/src/config/mod.rs" l="4865-4867" />
+
+Background compaction (`async_compaction`) sends a compaction request in parallel once usage reaches 65%. <Src {...CODEX} p="codex-rs/core/src/config/mod.rs" l="255" /> It needs the feature flag and a provider that supports server-side compaction. <Src {...CODEX} p="codex-rs/core/src/session/async_compaction.rs" l="42-85" /> The flag is off by default, so most sessions see only the 90% and 95% lines. <Src {...CODEX} p="codex-rs/features/src/lib.rs" l="2727-2732" />
+
+Three other paths trigger compaction. Switching to a model with a smaller window, when usage exceeds the new limit, compacts with the previous model first; a changed `comp_hash` also compacts. <Src {...CODEX} p="codex-rs/core/src/session/turn.rs" l="1858-1938" /> Manual `/compact` takes no extra instructions: the TUI sends an event with no arguments, and `CompactTask::run` ignores its input. <Src {...CODEX} p="codex-rs/tui/src/chatwidget/slash_dispatch.rs" l="411-429" /> <Src {...CODEX} p="codex-rs/core/src/tasks/compact.rs" l="27-33" /> When the API reports `ContextWindowExceeded`, the session marks usage as full and returns the error. <Src {...CODEX} p="codex-rs/core/src/session/turn.rs" l="2367-2371" /> <Infer lang="en" />The check before the next turn then sees full usage and compacts.
+
+## Compaction method: server-side on OpenAI's API, a local summary elsewhere
+
+There are two implementations, and the provider's capabilities choose between them.
+
+```rust title="codex-rs/model-provider/src/capabilities.rs · ProviderCapabilities::from_config · 33–44"
+impl ProviderCapabilities {
+    pub(crate) fn from_config(info: &ModelProviderInfo) -> Self {
+        let defaults = Self {
+            remote_compaction: if info.is_openai()
+                || is_azure_responses_provider(&info.name, info.base_url.as_deref())
+            {
+                RemoteCompactionSupport::V2
+            } else {
+                RemoteCompactionSupport::Unsupported
+            },
+            ..Self::default()
+        };
+```
+
+This code sets OpenAI and Azure Responses providers to `V2` and every other provider to `Unsupported`. The first group compacts on the server and the second compacts locally. <Src {...CODEX} p="codex-rs/core/src/session/turn.rs" l="1995-2059" /> The same configuration pointed at a third-party provider therefore changes both the compaction path and the retention budget.
+
+Server-side compaction (remote compaction V2) writes no summary on the client. Codex appends a payload-free `CompactionTrigger` item to an ordinary request. <Src {...CODEX} p="codex-rs/core/src/compact_remote_v2_attempt.rs" l="276-278" /> The server must return exactly one `Compaction` item, whose only content is `encrypted_content`. <Src {...CODEX} p="codex-rs/protocol/src/models.rs" l="1403-1419" /> <Src {...CODEX} p="codex-rs/core/src/compact_remote_v2.rs" l="506-573" /> The client stores and replays the ciphertext but never sees the summary text.
+
+Local compaction is done by the session model. Codex sends the history plus the summary prompt as a user message and takes the last assistant message as the summary. <Src {...CODEX} p="codex-rs/core/src/compact.rs" l="126-140" /> <Src {...CODEX} p="codex-rs/core/src/compact.rs" l="416-428" /> The prompt is 9 lines long and opens with "You are performing a CONTEXT CHECKPOINT COMPACTION". <Src {...CODEX} p="codex-rs/prompts/templates/compact/prompt.md" l="1-9" /> It asks for progress and decisions, constraints and preferences, next steps and critical data, but it lists no files, todos or errors that must be kept. The `compact_prompt` setting can replace it, but only for local compaction. <Src {...CODEX} p="codex-rs/core/src/config/mod.rs" l="4615-4622" />
+
+Several cuts happen without a model call. When a tool output is recorded into history, it is truncated to the model's truncation policy times 1.2, about 12,000 tokens for catalog models. <Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="899-923" /> <Src {...CODEX} p="codex-rs/utils/output-truncation/src/lib.rs" l="48-52" /> The truncation keeps head and tail, states the original token count up front, and leaves the full content in the rollout file. <Src {...CODEX} p="codex-rs/utils/output-truncation/src/lib.rs" l="62-97" /> Images and audio that the model cannot accept are removed from history. <Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="254-262" />
+
+The compaction request can overflow too. Before server-side compaction, if the estimate exceeds the window, Codex replaces the newest tool outputs one by one with a short notice until the estimate fits. <Src {...CODEX} p="codex-rs/core/src/compact_remote_history.rs" l="112-169" /> When local compaction overflows, it drops the oldest history item and retries; with one item left it gives up and marks usage as full. <Src {...CODEX} p="codex-rs/core/src/compact.rs" l="388-400" /> An empty summary becomes "(no summary available)". If compaction with the previous model fails, OpenAI providers retry with the current model. <Src {...CODEX} p="codex-rs/core/src/compact_model_fallback.rs" l="9-35" />
+
+The `token_budget` feature offers a third approach. Compaction then writes no summary and installs a fresh window, which the model can also request through `new_context`. <Src {...CODEX} p="codex-rs/core/src/compact_token_budget.rs" l="16-40" /> As noted above, this feature is off by default.
+
+## What survives: user messages, initial context and the summary
+
+The function below assembles the history after local compaction.
+
+```rust title="codex-rs/core/src/compact.rs · build_compacted_history_with_limit · 785–887"
+    if max_tokens > 0 {
+        let mut remaining = max_tokens;
+        for (position, message) in annotated_user_messages(items).rev() {
+            if remaining == 0 {
+                break;
+            }
+            let tokens = approx_token_count(&message.message);
+            // ... (omitted: unpack the message, skip pinned messages)
+            let preserve_content = tokens <= remaining
+                && content
+                    .iter()
+                    .all(|part| matches!(part, ContentItem::InputText { .. }));
+            // ... (omitted: over budget or non-text: keep truncated text only)
+            remaining = remaining.saturating_sub(tokens);
+        }
+    }
+    active.retain(items, &mut selected);
+    let mut history: Vec<_> = selected.into_values().collect();
+
+    let summary_text = if summary_text.is_empty() {
+        "(no summary available)".to_string()
+    } else {
+        summary_text.to_string()
+    };
+
+    history.push(ResponseItemEnvelope::new(ContextualUserFragment::into(
+        CompactionSummary::new(summary_text),
+    )));
+```
+
+This code walks back from the newest user message with a budget of `COMPACT_USER_MESSAGE_MAX_TOKENS`, which is 20,000 tokens. <Src {...CODEX} p="codex-rs/core/src/compact.rs" l="72" /> Messages that fit and contain only text are kept verbatim; the one that crosses the budget is truncated, and non-text parts such as images are dropped. The summary is appended after all selected messages. <Infer lang="en" />Assistant messages and tool outputs are outside this selection and carry on mainly through the summary.
+
+The summary enters history as a user message that begins with a fixed `SUMMARY_PREFIX`. <Src {...CODEX} p="codex-rs/core/src/context/compaction_summary.rs" l="21-40" /> The prefix tells the model "Another language model started to solve this problem" and asks it to build on the summary. <Src {...CODEX} p="codex-rs/prompts/templates/compact/summary_prefix.md" l="1" /> Recently executed tool calls are attached to the compaction prompt for the summary writer. <Src {...CODEX} p="codex-rs/core/src/compact.rs" l="331-333" />
+
+The initial context is regenerated after compaction. Instructions, environment details and `AGENTS.md` are rendered again from current state and inserted before the last real user message, so the summary stays last. <Src {...CODEX} p="codex-rs/core/src/compact.rs" l="696-755" /> The server path retains differently: user messages and hook prompts share a 64,000-token `RETAINED_MESSAGE_TOKEN_BUDGET`, plus pinned items. <Src {...CODEX} p="codex-rs/core/src/compact_remote_v2.rs" l="585-617" /> Subagent final answers and progress messages are dropped when the parent compacts. <Src {...CODEX} p="codex-rs/core/src/compact_remote_v2.rs" l="679-705" />
+
+On repeated compaction, old summaries are not counted as real user messages, so they are not carried forward verbatim. <Src {...CODEX} p="codex-rs/core/src/compact.rs" l="659-679" /> <Infer lang="en" />The old summary is still in the history the compactor reads, so each new summary condenses the previous one. Every compaction also writes a `CompactedItem` to the rollout, holding the full replacement history. <Src {...CODEX} p="codex-rs/core/src/session/mod.rs" l="5401-5410" /> On resume, Codex replays from the newest compaction checkpoint, and older records no longer take part in the rebuild. <Src {...CODEX} p="codex-rs/core/src/session/rollout_reconstruction.rs" l="62-71" />
+
+## Rule files and budgets: AGENTS.md capped at 32 KiB in total
+
+Project instruction files are found per directory. In each directory Codex tries `AGENTS.override.md`, then `AGENTS.md`, then any configured fallback names. <Src {...CODEX} p="codex-rs/core/src/agents_md.rs" l="391-414" /> The search walks up from the cwd to the project root, the nearest ancestor with a marker such as `.git`; it never passes the root and never scans subdirectories. <Src {...CODEX} p="codex-rs/core/src/agents_md.rs" l="1-18" /> The files found are concatenated from root to cwd.
+
+All project files share the `project_doc_max_bytes` budget, 32 KiB by default. <Src {...CODEX} p="codex-rs/config/src/config_toml.rs" l="76" /> A file larger than the remaining budget is read only in part, later files are skipped once the budget runs out, and both cases produce a warning. <Src {...CODEX} p="codex-rs/core/src/agents_md.rs" l="167-209" /> The global file is `~/.codex/AGENTS.override.md` or `~/.codex/AGENTS.md`, whichever is first non-empty. <Src {...CODEX} p="codex-rs/codex-home/src/instructions/mod.rs" l="40-44" /> Global text comes first and project text second, separated by `--- project-doc ---`. <Src {...CODEX} p="codex-rs/core/src/agents_md.rs" l="53-55" />
+
+Conflicts between rules are left to the prompt, not to code. The fallback prompt says more deeply nested `AGENTS.md` files take precedence, and direct prompt instructions beat `AGENTS.md`. <Src {...CODEX} p="codex-rs/models-manager/prompt.md" l="17-27" /> The same passage tells the model to look for applicable `AGENTS.md` files itself when working in subdirectories, which covers the gap left by the loader.
+
+The other fixed parts of a request have their own caps. The system prompt is the catalog's `instructions_template`; for gpt-6.2-sol it is about 26,000 characters. <Src {...CODEX} p="codex-rs/models-manager/models.json" l="77-78" /> The skill catalog takes 2% of the window, 8,000 characters by default, with each description capped at 1,024 characters. <Src {...CODEX} p="codex-rs/ext/skills/src/render.rs" l="23-29" /> The memory feature is off by default; when on, its context fragment stays under 10,000 tokens. <Src {...CODEX} p="codex-rs/features/src/lib.rs" l="1640-1644" /> <Src {...CODEX} p="codex-rs/core/src/context/memory.rs" l="10-14" /> Environment details cover the working directory, shell, date, timezone, network and sandbox policy, but no git status. <Src {...CODEX} p="codex-rs/core/src/context/world_state/environment.rs" l="61-77" />
+
+## Prompt caching: no breakpoints, an append-only prefix
+
+Codex sets no explicit cache breakpoints and relies on OpenAI's server-side prefix caching. Requests name a cache route in `prompt_cache_key`, whose value comes from the function below.
+
+```rust title="codex-rs/core/src/client.rs · session_derived_cache_key · 817–829"
+    fn session_derived_cache_key(&self, metadata: &CodexResponsesMetadata) -> String {
+        if let Some(session_id) = &self.session_id_override {
+            return session_id.clone();
+        }
+
+        if let SessionSource::Internal(source) = &self.state.session_source
+            && let Some(parent_thread_id) = metadata.parent_thread_id
+        {
+            return format!("{source}:{parent_thread_id}");
+        }
+
+        metadata.session_id.clone()
+    }
+```
+
+This code uses the session id as the cache key by default, and internal sessions use "source:parent thread id" instead. Requests in one session therefore carry one key and are routed to the same cache. The key policy defaults to `SessionDerived` and can be set to a custom key or omitted. <Src {...CODEX} p="codex-rs/core/src/thread_manager.rs" l="409-417" />
+
+Requests append and never rewrite. Over WebSocket, if every non-input field is unchanged and the new input strictly extends the previous input and output, Codex sends only the new items with `previous_response_id`. <Src {...CODEX} p="codex-rs/core/src/client.rs" l="1865-1900" /> Changes in environment and other state are also written as increments: each state section renders only its difference from the last snapshot, as a new item. <Src {...CODEX} p="codex-rs/core/src/context/world_state/mod.rs" l="376-384" /> When context-window guidance changes, for example, the new item says it "replaces all previously provided context-window guidance". <Src {...CODEX} p="codex-rs/core/src/context/world_state/context_window_guidance.rs" l="8-10" />
+
+The compaction path protects the cache as well. When local compaction overflows, items are removed from the front, and the comment gives prefix-based caching as the reason. <Src {...CODEX} p="codex-rs/core/src/compact.rs" l="388-397" /> The server-side compaction request reuses the session's tool definitions and output schema so the cached prefix still matches. <Src {...CODEX} p="codex-rs/core/src/compact_remote_v2_attempt.rs" l="219-244" />
+
+## Design assessment
+
+### What works well
+
+- **Counting trusts the server's number.** Only items after the last response are estimated, so error does not accumulate over a long session. <Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="1395-1419" />
+- **The user's words are not paraphrased.** Local compaction keeps the last 20,000 tokens of user messages verbatim, so requests do not depend on the summary's retelling. <Src {...CODEX} p="codex-rs/core/src/compact.rs" l="770-890" />
+- **Full content stays in the rollout.** Truncation applies only to the history sent to the model; complete tool outputs are written to the rollout file. <Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="803-804" />
+- **Compaction keeps the cache prefix.** Overflow trimming removes from the front and the compaction request reuses the tool definitions; both comments cite caching. <Src {...CODEX} p="codex-rs/core/src/compact.rs" l="388-397" />
+- **Over-budget rule files produce warnings.** Both truncation and skipping are reported, so the user can tell which file was not fully loaded. <Src {...CODEX} p="codex-rs/core/src/agents_md.rs" l="167-209" />
+
+### Costs and risks
+
+- **The server summary cannot be inspected.** It comes back as ciphertext, so neither the user nor the client can check what it kept. <Src {...CODEX} p="codex-rs/protocol/src/models.rs" l="1403-1419" /> Issue [#59534](https://github.com/openai/codex/issues/59534) reports input tokens growing after each server-side compaction, forming a loop.
+- **`/compact` cannot be focused.** Text after the command is ignored, which matches issue [#48572](https://github.com/openai/codex/issues/48572). <Src {...CODEX} p="codex-rs/core/src/tasks/compact.rs" l="27-33" />
+- **The summary prompt has no checklist.** The 9-line prompt does not ask for file paths, todos or errors. <Src {...CODEX} p="codex-rs/prompts/templates/compact/prompt.md" l="3-7" /> Loss across repeated compactions is discussed in issue [#14347](https://github.com/openai/codex/issues/14347).
+- **The compaction path depends on the provider.** With a third-party provider, the retention budget drops from 64,000 to 20,000 tokens and the client writes the summary instead. <Src {...CODEX} p="codex-rs/model-provider/src/capabilities.rs" l="33-44" />
+- **Failed compaction inflates later requests.** Issue [#59037](https://github.com/openai/codex/issues/59037) reports that new prompts are still appended when pre-turn compaction fails, making the next compaction request larger.
+
+## Where documentation and implementation disagree
+
+None found. The repository's `docs/agents_md.md` and `docs/slash_commands.md` only link to external documentation and give nothing to compare. <Src {...CODEX} p="docs/agents_md.md" l="1-3" /> The fallback prompt's description of which `AGENTS.md` files are loaded matches what the loader does. <Src {...CODEX} p="codex-rs/models-manager/prompt.md" l="17-27" />
+
+## Open questions
+
+1. **Git information in the initial context.** No git status or summary appears in `core/src/context/world_state/environment.rs` or `context/environment_context.rs`.
+2. **A tokenizer.** The source has only the bytes-divided-by-4 estimate and the server's usage numbers; no local tokenizer was found.
+3. **Clearing old tool outputs and deduplicating repeated reads.** Nothing in `context_manager/` or `compact*.rs` clears old outputs by age or merges repeated reads.
+4. **A way to pass instructions to `/compact`.** Neither the TUI nor the task code passes instructions; only the `compact_prompt` setting replaces the prompt globally.
+5. **The server-side compaction prompt.** It runs on OpenAI's backend and is not in the client source.

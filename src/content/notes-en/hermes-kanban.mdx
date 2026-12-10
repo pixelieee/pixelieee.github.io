@@ -1,9 +1,9 @@
 ---
-title: "Hermes Kanban: An SQLite Multi-Profile Dispatch, Same-Card Review, and Crash-Recovery Kernel"
-dek: "Turn multi-agent work into a crash-safe SQLite board: claim leases and PID fingerprints stop ghost workers, artifact staging protects same-card review, and stop-nudges plus in-place retry catch early exits."
-summary: "Trace Hermes Kanban at hermes-agent @ 0d5fdd6 across its 8-column state machine, cross-profile dispatch and secret scrubbing, same-card review handoff, stop-nudge and in-place retry, and write-isolation guards."
+title: "Hermes Kanban: Board Dispatch, Same-Card Review and Crash Recovery"
+dek: "Hermes keeps cards, dependencies and leases in one SQLite database: a single card passes between implementer and reviewer, a worker that has not closed its card is reminded first, retryable errors are retried in place, and reused PIDs are recognized by a start fingerprint."
+summary: "From the hermes-agent source at pinned commit 0d5fdd6: how Hermes Kanban dispatches workers, hands review back and forth on a single card, isolates workspaces and writers, recovers from failures and crashes, and limits polling frequency and concurrency."
 date: "2026-12-07"
-updated: "2026-12-07"
+updated: "2026-12-10"
 topic: "Agent engineering"
 status: "published"
 pinned: "hermes-agent @ 0d5fdd6"
@@ -11,7 +11,6 @@ tags:
   - multi-agent
   - Kanban
   - scheduling & recovery
-  - Worktree
 ---
 import Src from '../../components/Src.astro';
 import Infer from '../../components/Infer.astro';
@@ -19,173 +18,153 @@ import FigHermesKanban from '../../components/FigHermesKanban.astro';
 
 export const hermes = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
 
-**In one line:** Hermes Kanban turns multi-profile collaboration into an SQLite WAL dispatch and recovery kernel—using leases and PID fingerprints against ghost processes, artifact staging for same-card review, and nudges plus in-place retries against protocol violations.
+The subject is the Kanban subsystem of Hermes Agent at pinned commit `0d5fdd6`, and the scope is how tasks are dispatched, handed over, isolated and recovered across profiles. Hermes Kanban stores cards, dependencies, events and run leases in a single SQLite database, from which the dispatcher claims tasks and starts worker processes. <Src {...hermes} p="hermes_cli/kanban_db.py" l="777-815" /> A single card passes between implementer and reviewer, and a request for changes finds the original implementer from the event record. When a worker tries to finish without calling a terminal tool, the system reminds it at most twice; on a retryable API error, it retries up to three times within the same process. <Src {...hermes} p="agent/kanban_turn_recovery.py" l="55-60" /> To decide whether a worker is alive, the dispatcher checks the lease, the heartbeat and a process start fingerprint together, so that a reused PID is never mistaken for the original process.
 
-Most multi-agent setups stop at “parent calls a subagent tool and waits for text.” The moment work spans a `coder` submitting changes, a `reviewer` sending them back, or a process crashing overnight, in-memory delegation loses state. At `hermes-agent @ 0d5fdd6`, Hermes solves this with a full Kanban scheduling subsystem backed by SQLite.
+## Overview
 
-After reading, you should be able to answer five questions:
-
-1. How does a card move from `ready` to `running`, launch a worker for the assigned profile, and avoid leaking secrets across profiles?
-2. During same-card `coder` → `reviewer` → `coder` handoffs, how does the board route changes back to the original implementer and keep deliverables from disappearing when scratch workspaces are cleaned up?
-3. When a worker tries to end with plain text—or hits a transient provider error—how does Hermes prevent silent exits and wasted context?
-4. After a crash, hang, or host reboot, how does the dispatcher distinguish a dead worker, a live-but-wedged worker, and an OS-recycled PID?
-5. Why are delegated subagents, cron jobs, and human CLI `--resume` all blocked from writing to a Kanban-owned card or session?
-
-## Build the map first: three entry points, seven tables, eight columns
-
-Hermes Kanban exposes three entry points—the Dashboard plugin, the `hermes kanban` CLI, and 15 in-process `kanban_*` tools—all operating on one SQLite database. Core state spans seven tables: `tasks` (cards, leases, PIDs, failure counters), `task_links` (parent-child dependencies), `task_comments`, `task_events` (transitions and handoff provenance), `task_runs`, `task_attachments`, and `kanban_notify_subs`. <Src {...hermes} p="hermes_cli/kanban_db.py" l="777-815" /> <Src {...hermes} p="hermes_cli/kanban_db.py" l="880-957" />
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Dispatch and context | The dispatcher claims a card and starts a worker subprocess; across profiles it scrubs host secrets and pins task-specific environment variables | Session source marked `kanban`; working directory pinned to the task workspace | <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2695-2771" /> |
+| Communication | One card passes between implementer and reviewer; review requests stage attachments first, change requests find the implementer from events | 15 `kanban_*` tools, 5 of them terminal and 2 visible only to the orchestrator | <Src {...hermes} p="tools/kanban_tools.py" l="1311-1336" /> |
+| Isolation | One workspace per card; sub-agents, cron jobs and human `--resume` may not write to a card | 3 workspace kinds; repository hooks disabled when creating worktrees | <Src {...hermes} p="hermes_cli/kanban_db_workspace.py" l="29-73" /> |
+| Failure and recovery | Stop nudges, in-place retry, a respawn guard, and reclamation by lease, heartbeat and start fingerprint | 2 nudges; 3 retries (15/45/90 s); 15-minute lease, 60-minute heartbeat ceiling | <Src {...hermes} p="hermes_cli/kanban_db.py" l="278-294" /> |
+| Scheduling and concurrency limits | Reclaim, claim and dispatch inside an exclusive tick lock; concurrency cap derived from physical memory when unset | Polls every 60 s by default with a 1-second floor; 2 consecutive failures move a card to `blocked` | <Src {...hermes} p="gateway/kanban_watchers_dispatcher.py" l="46-72" /> |
 
 <FigHermesKanban lang="en" />
 
-Board workflow lives in `kanban_workflow.py` with **8 columns**, plus `archived` outside the workflow as a filter toggle. Three columns explicitly set `drag_target=False` so humans cannot drag cards directly into kernel- or parameter-gated states: <Src {...hermes} p="hermes_cli/kanban_workflow.py" l="110-142" />
+Hermes Kanban has three entry points, the Dashboard plugin, the `hermes kanban` command and 15 in-process `kanban_*` tools, and all three share one SQLite database. The core state lives in seven tables: `tasks` (cards, leases, PIDs and failure counters), `task_links` (parent–child dependencies), `task_comments` (comments), `task_events` (state transitions and handoff events), `task_runs` (one record per run), `task_attachments` (durable attachments) and `kanban_notify_subs` (notification subscriptions). <Src {...hermes} p="hermes_cli/kanban_db.py" l="777-815" /> <Src {...hermes} p="hermes_cli/kanban_db.py" l="880-957" /> Because the state machine, dependencies, handoff events and run leases sit in the same database, the dispatcher can check and change them together in one transaction.
 
-| Column | Manual drag (`drag_target`) | Who drives it & key rules |
+## Dispatch and context: secrets are scrubbed for the target profile before the subprocess starts
+
+A worker is a separate agent process that the dispatcher starts for one card; a profile is a self-contained set of Hermes configuration and data (`HERMES_HOME`). The function that actually starts a worker is `_default_spawn`, which launches `python -m hermes_cli.kanban_worker_client`. <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2695-2771" /> A security boundary applies here. If the dispatcher runs under profile A while the card is assigned to profile B, inheriting the environment as is would hand A's `OPENAI_API_KEY` and system-level tokens to B.
+
+`_default_spawn` therefore first checks with `_is_routed_home(profile_home)` whether the task crosses profiles. If it does, it calls `build_subprocess_env(scrub_secrets=...)` within the target profile's scope to remove host secrets. `worker_client_env` then keeps only the host's basic variables and drops routing variables left over from the previous gateway conversation (`_VAR_MAP`). Finally, it sets `HERMES_HOME`, `HERMES_KANBAN_TASK`, `HERMES_KANBAN_WORKSPACE`, `HERMES_SESSION_SOURCE="kanban"` and `TERMINAL_CWD` explicitly.
+
+The last two variables each serve a purpose. `HERMES_SESSION_SOURCE="kanban"` lets the session list filter these sessions, so that each worker run does not add an entry to the user's chat sidebar. `TERMINAL_CWD` makes relative paths in file tools resolve inside the task workspace rather than the gateway process's own working directory.
+
+## Communication: one card passes between implementer and reviewer
+
+Hermes agents do not message each other directly; they hand work over through cards, comments, attachments and events on the board. Take the cycle "`coder` implements → `reviewer` requests changes → `coder` revises and resubmits → `reviewer` approves": Hermes passes one card between the two roles instead of creating a new card each round. Two database operations carry this handoff, `request_review` and `request_changes`. <Src {...hermes} p="hermes_cli/kanban_db.py" l="3259-3312" /> <Src {...hermes} p="hermes_cli/kanban_db.py" l="3408-3452" />
+
+### Requesting review: attachments are staged first, and a failure rolls everything back
+
+When `coder` calls `kanban_request_review(summary=..., artifacts=[...])`, `request_review` must first deal with a lifecycle problem. The managed temporary workspace (`scratch`) is cleaned up when `reviewer` finally completes the card; if only relative paths were passed, the deliverables would disappear with the workspace. `request_review` therefore redacts the summary and metadata, merges the declared `artifacts` with files mentioned in the summary text, and stages them within the transaction into a durable, task-specific attachment directory. <Src {...hermes} p="hermes_cli/kanban_db.py" l="3259-3295" /> If any declared artifact cannot be saved, it raises `ArtifactPreservationError` and rolls back the whole transaction. The card stays in `running`, no orphaned files remain, and the worker can simply retry.
+
+At the same time, the payload of the `review_requested` event records the current `implementer` and the target `reviewer`. <Src {...hermes} p="hermes_cli/kanban_db.py" l="3266-3270" /> Without `expected_run_id` (the worker's proof of identity) or `force=True` (a human override), `request_review` refuses to clear a lease that is still valid.
+
+### Requesting changes: the original implementer is found from events, and failure counts are kept
+
+After the dispatcher claims the card from the `review` column for `reviewer` and moves it to `running`, a reviewer who finds problems calls `kanban_request_changes(reason=...)`. The database operation `request_changes` checks four things in order: <Src {...hermes} p="hermes_cli/kanban_db.py" l="3408-3452" />
+
+1. The card is currently `running`, and `expected_run_id` matches the current run number;
+2. In the latest `claimed` event of the current run, `source_status` is `"review"`, which prevents an implementer from calling the review interface by mistake;
+3. It looks up the card's latest `review_requested` event, takes its `implementer` field, and sets `assignee` back to the original implementer;
+4. It re-evaluates the parent dependencies to decide where the card lands, usually `ready`.
+
+In addition, `request_changes` deliberately keeps the `consecutive_failures` counter rather than resetting it. The source comment explains that one round of requested changes does not mean earlier failures have been resolved; only a successful `complete_task` resets the counter.
+
+### Board tools: visibility is layered by role
+
+Workers and the orchestrator see different tool lists. `tools/kanban_tools.py` registers 15 `kanban_*` tools, of which `kanban_list` and `kanban_unblock` belong to `_ORCHESTRATOR_TOOLS` and are hidden from ordinary workers. <Src {...hermes} p="tools/kanban_tools.py" l="1311-1336" /> A single worker therefore can neither scan the whole board nor unblock other people's cards on its own.
+
+| Category | Tools | Callers and constraints |
 |---|---|---|
-| `triage` / `todo` | Yes | Intake queues; repeated same-reason block/unblock cycles past `BLOCK_RECURRENCE_LIMIT = 2` auto-route to `triage` <Src {...hermes} p="hermes_cli/kanban_db.py" l="113-115" /> |
-| `scheduled` | **No** | Requires an explicit wake timestamp via a scheduling verb |
-| `ready` | Yes | Claimable queue; dispatcher picks cards whose parent dependencies are satisfied and that have an assignee (or `default_assignee`) |
-| `running` | **No (kernel-only)** | Entered only when the dispatcher claims a card under a lease |
-| `blocked` | Yes | Parked on dependency, human input, missing capability, or consecutive-failure breaker (`DEFAULT_FAILURE_LIMIT = 2`) |
-| `review` | **No** | Entered via `kanban_request_review` with reviewer provenance |
-| `done` | Yes | Terminal state; resets `consecutive_failures` and cleans up managed workspaces once no active children or sharers remain |
+| **Terminal handoff (5)** | `kanban_complete`, `kanban_block`, `kanban_schedule`, `kanban_request_review`, `kanban_request_changes` | Workers started by the dispatcher; calling any of them is the only valid way to hand control back |
+| **Ongoing collaboration (8)** | `kanban_show`, `kanban_heartbeat`, `kanban_comment`, `kanban_attach`, `kanban_attach_url`, `kanban_attachments`, `kanban_create`, `kanban_link` | Available to workers and the orchestrator; `kanban_link` rejects cycles and self-links |
+| **Board-wide orchestration (2)** | `kanban_list`, `kanban_unblock` | Visible only in orchestrator mode (`_ORCHESTRATOR_TOOLS`) |
 
-In short: **putting the state machine, dependency edges, handoff events, and claim leases inside one SQLite database turns a UI board into a scheduling kernel.**
+## Isolation: one workspace per card, and neither inheritors nor human resumes may write to a card
 
----
+The goal of board isolation is that a running card and its workspace have exactly one dispatcher-supervised writer at any time. Hermes pursues this in two ways. Workspaces are allocated per card and defended against malicious repositories, and processes not started by the dispatcher are refused when they try to modify a card.
 
-## Dispatch and leases: tick locks, RAM caps, and cross-profile secret scrubbing
+### Workspace kinds and defenses against malicious repositories
 
-Suppose you assign a card to the `coder` profile and move it to `ready`. How does the worker actually start?
+A card's `workspace_kind` is `scratch` (a managed temporary directory), `worktree` (a separate git worktree) or `dir` (an existing directory). <Src {...hermes} p="hermes_cli/kanban_db.py" l="116" /> `kanban_db_workspace.py` contains three related measures: <Src {...hermes} p="hermes_cli/kanban_db_workspace.py" l="29-73" />
 
-### 1. Tick mutex and memory-derived concurrency caps
+- **Git hooks disabled.** When the dispatcher runs `git worktree add` automatically, it applies `noninteractive_repo_git_env` (the fix for `GHSA-7x36-8jrh-v4pw`), which disables the repository's own hooks, `core.fsmonitor` and smudge filters. A malicious repository therefore cannot run arbitrary code while a worktree is being created unattended.
+- **Unicode NFC path normalization.** `_path_key` normalizes paths to NFC. The macOS file system may return decomposed NFD forms, for example for paths with diacritics; only after normalization does the output of `git rev-parse` match the paths stored in the database.
+- **Reference checks before cleanup.** After a task reaches a terminal state, the managed `scratch` or `worktree` is cleaned up only once there are no unfinished child tasks (`_ACTIVE_CHILDREN_SQL`) and no other active task shares the path.
 
-The embedded gateway dispatcher parses settings in `_resolve_dispatcher_settings`: ticks default to **60 seconds** (hard floor **1 second**). When `kanban.max_in_progress` is unset, `resolve_max_in_progress` computes a memory-derived concurrency cap so unbounded fan-out cannot swap-thrash small hosts. <Src {...hermes} p="gateway/kanban_watchers_dispatcher.py" l="46-72" />
+### Blocking writes from inherited processes and human resumes
 
-Each tick in `dispatch_once` acquires a database-level tick mutex (returning `skipped_locked=True` if another dispatcher already holds it), runs reclaim, claim, spawn, and periodic `PASSIVE` WAL checkpoints inside the lock, and fires observer hooks strictly *after* releasing the lock so slow subscribers never stall sibling dispatchers. <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2020-2035" />
+Two further restrictions target writers that enter the same card unintentionally. In-process sub-agents started by `delegate_task`, and cron jobs triggered by a worker, both inherit the parent process's `HERMES_KANBAN_TASK` environment variable. `_reject_inherited_task_mutation` in `tools/kanban_tools.py` detects a process that has inherited the variable but does not own the task through the dispatcher (`not owned_kanban_task()`), and refuses to let it modify or close the parent card. <Src {...hermes} p="tools/kanban_tools.py" l="251-275" />
 
-### 2. Scrubbing ambient secrets across profiles
+Human session resumes are restricted in the same way. `hermes_cli/kanban_resume_guard.py` covers every resume entry point: `--resume` in the interactive CLI, `/resume` in chat, and session restore in the desktop app and the TUI. <Src {...hermes} p="hermes_cli/kanban_resume_guard.py" l="1-43" /> If the database marks a session as coming from `kanban` and the current process holds no `HERMES_KANBAN_TASK` ownership issued by the dispatcher, a writable resume is refused. The reason is that a manually resumed process has no `HERMES_KANBAN_CLAIM_LOCK` and sends no heartbeat, so the board cannot tell that it is changing files. As soon as the card was unblocked, the dispatcher would send a second writer into the same workspace.
 
-`_default_spawn` launches `python -m hermes_cli.kanban_worker_client`. A subtle security risk arises whenever the dispatcher runs under profile A while claiming a card for profile B: inheriting the ambient environment would hand A’s `OPENAI_API_KEY` and host tokens to B’s worker.
+## Failure and recovery: unclosed cards are reminded first, retryable errors are retried in place
 
-`_default_spawn` checks `_is_routed_home(profile_home)` so cross-profile spawns bind target profile B’s scope, call `build_subprocess_env(scrub_secrets=...)` and `worker_client_env`, strip stale gateway session-routing variables (`_VAR_MAP`), and pin `HERMES_HOME`, `HERMES_KANBAN_TASK`, `HERMES_KANBAN_WORKSPACE`, `HERMES_SESSION_SOURCE="kanban"`, and `TERMINAL_CWD`. <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2695-2760" />
+Workers running unattended fail in three common ways. In the first, the model says in plain text that it is "done" and ends the turn; in the second, the model API times out after 20 minutes of work; in the third, the process is killed with `SIGKILL`, the host restarts, or the process loops forever. Hermes handles these with stop nudges, in-place retry and lease reclamation respectively.
 
-Tagging `HERMES_SESSION_SOURCE="kanban"` keeps automated worker attempts out of ordinary chat sidebars, while pinning `TERMINAL_CWD` guarantees relative file edits land in the task workspace rather than the gateway’s working directory.
+### Stop nudges: a plain-text reply is not a terminal state
 
----
+`agent/kanban_stop.py` collects the 5 terminal tools in `_TERMINAL_KANBAN_TOOLS`. <Src {...hermes} p="agent/kanban_stop.py" l="22-30" /> When a dispatcher-owned worker is about to end its turn, `build_kanban_stop_nudge` checks whether the conversation has called any of them. If none was called, the loop does not let the process exit; it injects a synthetic system prompt stating that a plain-text reply is not a board terminal state and asking the model to finish the deliverable and call a terminal tool. Such prompts are injected at most `_DEFAULT_MAX_ATTEMPTS = 2` times. <Src {...hermes} p="agent/kanban_stop.py" l="51-98" /> A source comment adds that `kanban_request_review` and `kanban_request_changes` must belong to the terminal set; otherwise the system would push a `coder` who has just requested review to call `kanban_complete` and close a card still awaiting review.
 
-## Same-card review and handoff: staging artifacts and preserving provenance
+### In-place retry: the context is kept, but the lease is verified first
 
-For the classic `coder` → `reviewer` → `coder` loop, Hermes moves **one card** back and forth rather than spawning detached review tickets.
+The earlier behavior was this: when the model API failed and the CLI process exited with code `0` without calling a terminal tool, the dispatcher recorded a protocol violation and cold-started a new worker. All context accumulated so far was discarded. `agent/kanban_turn_recovery.py` retries in place instead: within the same process and the same conversation history, it retries up to `DEFAULT_MAX_RECOVERY_ATTEMPTS = 3` times, with backoff intervals of 15, 45 and 90 seconds. <Src {...hermes} p="agent/kanban_turn_recovery.py" l="1-15" /> <Src {...hermes} p="agent/kanban_turn_recovery.py" l="55-60" />
 
-### 1. Requesting review: durable artifact staging before cleanup can run
+In-place retry has four preconditions: <Src {...hermes} p="agent/kanban_turn_recovery.py" l="16-39" /> <Src {...hermes} p="agent/kanban_turn_recovery.py" l="68-78" />
 
-When `coder` calls `kanban_request_review(summary=..., artifacts=[...])`, `request_review` guards against a nasty lifecycle race: the managed `scratch` workspace will be deleted when the *reviewer* later marks the card done.
+1. **Only retryable failures are recovered.** Only `failed` turns that the error classifier marks `retryable` are recovered in place; partial output (`partial`) does not take this path.
+2. **Rate-limit and billing errors go to the dispatcher for cooldown.** `rate_limit`, `billing` and `upstream_rate_limit` belong to `_NON_RECOVERABLE_REASONS`. The process exits with the dedicated code `75` and the dispatcher applies a cooldown, `DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300` seconds by default, so the worker does not keep hitting the quota limit. <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="74-78" />
+3. **Interrupts and exhausted budgets are not recovered.** A turn that was explicitly interrupted (`interrupted=True`) or already recorded as `max_iterations_reached` does not re-enter the model.
+4. **The lease is verified before every retry.** `HERMES_KANBAN_DB`, `HERMES_KANBAN_RUN_ID` and `HERMES_KANBAN_CLAIM_LOCK`, set at dispatch, must all be present, and `claim_expires` in the database must not have passed. If anything is missing or the lease has been reclaimed, the retry is abandoned, so an old worker never writes alongside its successor.
 
-Before switching status to `review`, `request_review` redacts review text, merges explicit `artifacts` with prose-referenced file paths, and copies them into the task’s durable attachments directory. If any declared artifact fails to preserve, `ArtifactPreservationError` rolls back the entire transaction—leaving the card `running` and retryable with zero orphan copies. <Src {...hermes} p="hermes_cli/kanban_db.py" l="3259-3295" /> It also records the `implementer` and target `reviewer` on the `review_requested` event and refuses to clear a live claim without `expected_run_id` ownership proof or explicit `force=True`. <Src {...hermes} p="hermes_cli/kanban_db.py" l="3305-3312" />
+### Respawn guard: success records and PR links block another dispatch
 
-### 2. Requesting changes: routing back to the original implementer
+The dispatcher also has a respawn guard. <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="35-84" /> If a successful run was recorded within the last hour (`_RESPAWN_GUARD_SUCCESS_WINDOW = 3600` seconds), or a comment within the last 24 hours contains a GitHub PR link (`_RESPAWN_GUARD_PR_WINDOW = 86400` seconds), no new worker is started. The regular expression that recognizes authentication and quota errors, `_RESPAWN_BLOCKER_RE`, now uses an exact word list. <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="55-84" /> A comment records the reason for the change (`#117009`): the earlier loose pattern `auth\w*` mistook `"author"` and `"authoritative"` in progress notes for authentication failures and moved healthy cards permanently into `blocked`.
 
-When the reviewer runs and calls `kanban_request_changes(reason=...)`, `request_changes` enforces four invariants: <Src {...hermes} p="hermes_cli/kanban_db.py" l="3408-3452" />
+### Leases, heartbeats and process start fingerprints
 
-1. The task must be `running` and match `expected_run_id`.
-2. The current run’s `claimed` event must record `source_status == "review"`.
-3. It reads `implementer` from the latest `review_requested` event to reassign the card back to the exact original author.
-4. It reapplies parent dependency gating and **deliberately preserves `consecutive_failures`**—a review bounce does not clear pathology; only `complete_task` resets the breaker counter.
+At the database layer, Hermes uses three time thresholds to classify process failures: <Src {...hermes} p="hermes_cli/kanban_db.py" l="278-294" />
 
-### 3. Role-gated visibility across 15 Kanban tools
+- **Claim lease** (`DEFAULT_CLAIM_TTL_SECONDS = 900` seconds, i.e. 15 minutes): the worker renews it with heartbeats, and an expired lease enters the expiry check.
+- **Heartbeat ceiling** (`DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 3600` seconds, i.e. 60 minutes): even if the operating system reports the PID as alive, a `last_heartbeat_at` older than 60 minutes marks the worker as stuck and it is reclaimed. Normal streaming output refreshes the heartbeat automatically.
+- **Reclaim grace** (`RECLAIM_DEFER_GRACE_SECONDS = 120` seconds): if a local worker is exiting, or sits in uninterruptible `D` state waiting for `SIGKILL`, reclamation is deferred by 120 seconds so that a second copy is not started too early.
 
-`tools/kanban_tools.py` registers **15 `kanban_*` tools** and hides two board-routing tools (`kanban_list` and `kanban_unblock` in `_ORCHESTRATOR_TOOLS`) from regular task workers so workers cannot scan unrelated cards or unblock peer work: <Src {...hermes} p="tools/kanban_tools.py" l="1311-1336" />
+A further problem is PID reuse: after an old process exits, the operating system may soon assign the same PID to an unrelated process. At dispatch, Hermes writes `<boot/instantiation epoch>|<start time>` into `tasks.worker_started_at`. <Src {...hermes} p="hermes_cli/kanban_db.py" l="806-812" /> When the recovery module `kanban_owner_recovery.py` checks liveness, it first calls the zombie-aware `_pid_alive` and then compares the start fingerprint returned by `worker_birth(psutil.Process(pid))`. <Src {...hermes} p="hermes_cli/kanban_owner_recovery.py" l="99-123" /> A mismatched fingerprint means the original process has exited and its PID has been reused. The dispatcher then neither treats it as alive nor kills the unrelated process.
 
-| Group | Tools | Visibility & boundary |
+## Scheduling and concurrency limits: exclusive polling, with a concurrency cap derived from memory
+
+The dispatcher embedded in the gateway reads its configuration in `_resolve_dispatcher_settings`. By default it polls every 60 seconds, with a hard floor of 1 second; the source comment notes that shorter intervals would overload the dispatcher itself. <Src {...hermes} p="gateway/kanban_watchers_dispatcher.py" l="46-72" /> If the user has not set `kanban.max_in_progress`, the dispatcher calls `resolve_max_in_progress` to derive a default concurrency cap from the host's physical memory. Hosts with little memory therefore do not start swapping under too many concurrent workers.
+
+Each polling cycle calls `dispatch_once` once. It first tries to take an exclusive database-level tick lock and, if it cannot, returns `skipped_locked=True` and skips the round. <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2020-2035" /> Reclamation, claiming, dispatch and the periodic SQLite `PASSIVE` WAL checkpoint all happen inside the lock. Tick observer hooks fire only after the lock is released, so a slow subscriber cannot hold up other dispatchers.
+
+The states a card can enter are defined in one place, `kanban_workflow.py`: 8 board columns, plus the filter state `archived` outside the workflow. <Src {...hermes} p="hermes_cli/kanban_workflow.py" l="110-142" /> Three of the columns do not accept drag and drop in the UI and can be entered only through specific operations:
+
+| Column | UI drag target (`drag_target`) | How it is entered and what it is for |
 |---|---|---|
-| **Terminal handoff (5)** | `kanban_complete`, `kanban_block`, `kanban_schedule`, `kanban_request_review`, `kanban_request_changes` | Dispatcher-owned task workers; invoking one is required to hand off cleanly |
-| **Collaboration (8)** | `kanban_show`, `kanban_heartbeat`, `kanban_comment`, `kanban_attach`, `kanban_attach_url`, `kanban_attachments`, `kanban_create`, `kanban_link` | Shared across workers and orchestrators; `kanban_link` rejects cycles and self-links |
-| **Orchestrator-only (2)** | `kanban_list`, `kanban_unblock` | Exposed only in orchestrator mode (`_ORCHESTRATOR_TOOLS`), hidden from task workers |
+| `triage` / `todo` | Yes | Awaiting triage and to-do; a card blocked for the same reason more than twice (`BLOCK_RECURRENCE_LIMIT`) returns to `triage` automatically <Src {...hermes} p="hermes_cli/kanban_db.py" l="113-115" /> |
+| `scheduled` | **No** | Requires an explicit wake time and can be entered only through an operation that carries one |
+| `ready` | Yes | Ready queue; on each tick the dispatcher picks cards whose parent dependencies are met and that have an assignee (or a configured `default_assignee`) |
+| `running` | **No** | Entered only when the dispatcher claims the card and attaches a lease |
+| `blocked` | Yes | Unmet dependencies, required human input, a missing capability, or the consecutive-failure limit (`DEFAULT_FAILURE_LIMIT = 2`) |
+| `review` | **No** | Requires a designated or traceable `reviewer`; triggered by `kanban_request_review` |
+| `done` | Yes | Terminal; resets `consecutive_failures` and cleans up the managed workspace once no active child tasks or sharers remain |
 
----
+Block types and retry thresholds are defined in a single block of constants in `kanban_db.py`. <Src {...hermes} p="hermes_cli/kanban_db.py" l="110-118" /> A card that fails twice in a row moves to `blocked` and is no longer dispatched automatically. A card blocked repeatedly for the same reason returns to `triage` to be triaged again.
 
-## Stop-nudges and in-place recovery: catching plain-text exits and provider blips
+## Design assessment
 
-Two operational failures dominate unattended workers: models ending with a polite plain-text summary instead of calling a board tool, and transient provider failures mid-run.
+### What works well
 
-### 1. Stop-nudge: plain text is never a terminal board state
+- **Deliverables are decoupled from the workspace.** A review request first stages the deliverables as durable attachments and rolls back entirely on failure, so workspace cleanup cannot take them away. <Src {...hermes} p="hermes_cli/kanban_db.py" l="3259-3295" />
+- **Liveness does not rest on a single signal.** Lease, heartbeat ceiling and process start fingerprint decide together, so a reused PID is neither taken as alive nor killed by mistake. <Src {...hermes} p="hermes_cli/kanban_owner_recovery.py" l="99-123" />
+- **Ownership is proven before a retry.** In-place retry first verifies the database path, run number, claim lock and lease expiry, and gives up if any is missing. <Src {...hermes} p="agent/kanban_turn_recovery.py" l="68-78" />
+- **Secrets do not cross profiles.** When a worker is started for another profile, host secrets are scrubbed within the target scope first. <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2695-2771" />
+- **Unattended git operations do not run repository code.** Hooks, `core.fsmonitor` and smudge filters are disabled when worktrees are created. <Src {...hermes} p="hermes_cli/kanban_db_workspace.py" l="29-73" />
 
-`agent/kanban_stop.py` defines `_TERMINAL_KANBAN_TOOLS` as all five handoff verbs (`kanban_complete`, `kanban_block`, `kanban_schedule`, `kanban_request_review`, `kanban_request_changes`). <Src {...hermes} p="agent/kanban_stop.py" l="22-28" /> If a dispatcher-owned worker attempts to finish without calling any of them, `build_kanban_stop_nudge` injects a synthetic system follow-up—up to **`_DEFAULT_MAX_ATTEMPTS = 2`** times—demanding immediate delivery plus a real terminal tool call instead of narrating intent. <Src {...hermes} p="agent/kanban_stop.py" l="51-98" /> Including both review verbs in the terminal set prevents nudging a builder who properly handed off to review into prematurely calling `kanban_complete`.
+### Costs and risks
 
-### 2. In-place turn recovery: keep context, prove the lease first
+- **Redispatch after rate limiting does not keep the context.** `rate_limit` and `billing` errors bypass in-place retry; the process exits with code `75` and the dispatcher cools down for 300 seconds. <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="74-78" /> <Infer /> The worker dispatched after the cooldown is a new process, and the earlier conversation context does not carry over.
+- **A stuck process can take up to 60 minutes to be reclaimed.** While its PID is alive, the reclamation condition is a heartbeat older than 60 minutes. <Src {...hermes} p="hermes_cli/kanban_db.py" l="278-294" />
+- **Classifying errors by text matching is error-prone.** `_RESPAWN_BLOCKER_RE` once mistook `"author"` for an authentication failure and blocked healthy cards permanently (`#117009`). <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="55-84" />
+- **A human cannot take over a board session with write access.** Without dispatcher-issued ownership in the current process, a session that came from `kanban` is always refused a writable resume. <Src {...hermes} p="hermes_cli/kanban_resume_guard.py" l="1-43" />
 
-Rather than letting a transient provider error exit `rc=0` and trigger a cold respawn that discards accumulated context, `agent/kanban_turn_recovery.py` retries **in place** up to **`DEFAULT_MAX_RECOVERY_ATTEMPTS = 3`** times with fixed backoffs of **`15s / 45s / 90s`**. <Src {...hermes} p="agent/kanban_turn_recovery.py" l="1-15" /> <Src {...hermes} p="agent/kanban_turn_recovery.py" l="55-60" />
+## Where documentation and implementation disagree
 
-Four strict gates govern retry eligibility: <Src {...hermes} p="agent/kanban_turn_recovery.py" l="16-39" /> <Src {...hermes} p="agent/kanban_turn_recovery.py" l="68-78" />
+None found.
 
-1. **Positive typed authority**: only `failed` turns classified as `retryable` qualify; `partial` / truncated turns are not retried here.
-2. **Quota and billing walls go to dispatcher cooldown**: `rate_limit`, `billing`, and `upstream_rate_limit` sit in `_NON_RECOVERABLE_REASONS` and exit with code **`75`** so the dispatcher enforces cooldown (`DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300s`, 5 minutes) instead of hammering a quota wall. <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="74-78" />
-3. **Never resurrect cancelled or budget-exhausted work**: `interrupted=True` and turns finalized via `max_iterations_reached` never re-enter the model.
-4. **Fail-closed live lease proof before every retry**: the worker must verify exact matches for `HERMES_KANBAN_DB`, `HERMES_KANBAN_RUN_ID`, and `HERMES_KANBAN_CLAIM_LOCK` plus an unexpired `claim_expires` lease—otherwise it aborts immediately to avoid double-writing against a replacement worker.
+## Open questions
 
-On the dispatcher side, respawn guards also suppress duplicate spawns if a run completed within the past hour (`_RESPAWN_GUARD_SUCCESS_WINDOW = 3600s`) or a comment posted a GitHub PR URL within 24 hours (`_RESPAWN_GUARD_PR_WINDOW = 86400s`). A memorable comment on `_RESPAWN_BLOCKER_RE` records issue `#117009`: an earlier `auth\w*` pattern matched ordinary words like `"author"` and `"authoritative"` in worker prose, permanently parking healthy cards in `blocked`. <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="55-84" />
-
----
-
-## Crash recovery and four isolation guards
-
-### 1. Three timeout thresholds plus restart-stable PID birth fingerprints
-
-Hermes separates process failure modes using three timers: <Src {...hermes} p="hermes_cli/kanban_db.py" l="278-294" />
-
-- **Claim lease (`DEFAULT_CLAIM_TTL_SECONDS = 900s`, 15 min)**: active workers extend via heartbeats.
-- **Live-PID heartbeat ceiling (`DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 3600s`, 60 min)**: even if a PID is still alive, a heartbeat older than 60 minutes (normal API chunk streaming refreshes it automatically) marks the worker wedged and reclaimable.
-- **Reclaim defer grace (`RECLAIM_DEFER_GRACE_SECONDS = 120s`, 2 min)**: delays reclaiming a host-local worker stuck in uninterruptible `D` state or pending `SIGKILL` so no duplicate launches beside it.
-
-To prevent OS PID reuse after crashes or reboots from spoofing liveness or triggering wrongful kills, spawn records a restart-stable fingerprint (`<boot/instantiation epoch>|<start time>`) in `tasks.worker_started_at`. `kanban_owner_recovery.py` checks zombie-aware `_pid_alive` and compares `worker_birth(psutil.Process(pid))` before treating any PID as alive or signalling it. <Src {...hermes} p="hermes_cli/kanban_db.py" l="806-812" /> <Src {...hermes} p="hermes_cli/kanban_owner_recovery.py" l="99-123" />
-
-### 2. Hardened git worktrees and workspace cleanup containment
-
-Cards support three `workspace_kind` modes: `scratch`, `worktree`, and `dir`. <Src {...hermes} p="hermes_cli/kanban_db.py" l="116" /> `kanban_db_workspace.py` hardens three subtle failure modes: <Src {...hermes} p="hermes_cli/kanban_db_workspace.py" l="29-73" />
-
-- **Disabling git hooks on unattended `worktree add`**: wraps git commands in `noninteractive_repo_git_env` (`GHSA-7x36-8jrh-v4pw`) so malicious repository hooks, `core.fsmonitor`, or smudge filters cannot execute during dispatch.
-- **NFC Unicode path normalization**: `_path_key` normalizes macOS NFD paths to NFC so `git rev-parse --show-toplevel` matches database rows on accented directory names.
-- **Active-child and sharer containment**: managed `scratch` or `worktree` directories are deleted only when no non-terminal child tasks (`_ACTIVE_CHILDREN_SQL`) or live peer cards still reference them.
-
-### 3. Inherited-card mutation fence and human `--resume` refusal
-
-Two final guards preserve single-writer ownership over every running card:
-
-- **No mutation from inherited children or cron**: in-process `delegate_task` children and cron runs inherit `HERMES_KANBAN_TASK` without owning the card. `_reject_inherited_task_mutation` blocks them from mutating or closing the parent worker’s task. <Src {...hermes} p="tools/kanban_tools.py" l="251-275" />
-- **No write-capable human `--resume` on Kanban sessions**: `hermes_cli/kanban_resume_guard.py` sits in front of CLI `--resume`, mid-chat `/resume`, and Desktop/TUI session restore. Any Kanban-provenance session without dispatcher-granted `HERMES_KANBAN_TASK` ownership is refused—because an ordinary resumed session holds no `HERMES_KANBAN_CLAIM_LOCK` or heartbeat, leaving the board blind if the card unblocks and dispatches a second writer into the same workspace. <Src {...hermes} p="hermes_cli/kanban_resume_guard.py" l="1-43" />
-
----
-
-## Revisiting the opening questions
-
-**1. How does a card move from `ready` to `running`, launch a worker for the assigned profile, and avoid leaking secrets across profiles?**
-
-**The dispatcher claims cards under an exclusive tick mutex with a 15-minute lease and scrubs ambient host secrets before spawning cross-profile workers.** Ticks run every 60 seconds by default with RAM-derived concurrency limits; for routed profiles, `_default_spawn` strips host credentials and stale gateway routing variables before pinning `HERMES_HOME`, `HERMES_KANBAN_TASK`, `HERMES_SESSION_SOURCE="kanban"`, and `TERMINAL_CWD`.
-
-**2. During same-card `coder` → `reviewer` → `coder` handoffs, how does the board route changes back to the original implementer and keep deliverables from disappearing when scratch workspaces are cleaned up?**
-
-**`request_review` stages declared and prose-referenced deliverables into durable attachments atomically before handing off, and `request_changes` reads `implementer` provenance from the latest `review_requested` event.** Failed staging raises `ArtifactPreservationError` and rolls back the transition; rejected reviews reassign the card to the original implementer while preserving `consecutive_failures`.
-
-**3. When a worker tries to end with plain text—or hits a transient provider error—how does Hermes prevent silent exits and wasted context?**
-
-**Stop-nudges enforce terminal board calls, and fail-closed in-place turn recovery preserves session context.** Missing one of the five terminal tools triggers up to 2 synthetic nudges (`agent/kanban_stop.py`); retryable provider failures retry in place up to 3 times (`15s / 45s / 90s`) after re-verifying DB, Run ID, Claim Lock, and lease (`agent/kanban_turn_recovery.py`), whereas quota/billing walls exit with code `75` for a 5-minute dispatcher cooldown.
-
-**4. After a crash, hang, or host reboot, how does the dispatcher distinguish a dead worker, a live-but-wedged worker, and an OS-recycled PID?**
-
-**By combining a 15-minute claim lease, a 60-minute live-PID heartbeat ceiling, a 120-second reclaim defer grace, and restart-stable `worker_birth` process fingerprints.** Wedged live PIDs are reclaimed once heartbeats go stale past 60 minutes, while PID birth verification ensures recycled PIDs after crashes or reboots are neither mistaken for live workers nor wrongfully signalled.
-
-**5. Why are delegated subagents, cron jobs, and human CLI `--resume` all blocked from writing to a Kanban-owned card or session?**
-
-**To uphold single-writer supervision per card and workspace.** Inherited `delegate_task` children and cron jobs do not own the parent card (`_reject_inherited_task_mutation`), and an ordinary human `--resume` session carries no `HERMES_KANBAN_CLAIM_LOCK` or heartbeat (`kanban_resume_guard.py`), which would allow a second dispatcher-spawned writer to collide in the same directory.
-
-<details>
-<summary>Appendix: Pinned Hermes Kanban source entry points (hermes-agent @ 0d5fdd6)</summary>
-<div class="d-body">
-
-- **Workflow & schema**: 8-column definition & manual matrix <Src {...hermes} p="hermes_cli/kanban_workflow.py" l="110-142" />; block kinds & recurrence limits <Src {...hermes} p="hermes_cli/kanban_db.py" l="110-118" />; seven SQLite tables <Src {...hermes} p="hermes_cli/kanban_db.py" l="777-815" /> <Src {...hermes} p="hermes_cli/kanban_db.py" l="880-957" />.
-- **Dispatch & cross-profile isolation**: gateway dispatcher settings & RAM cap <Src {...hermes} p="gateway/kanban_watchers_dispatcher.py" l="46-72" />; tick mutex & WAL checkpoint <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2020-2035" />; cross-profile secret scrub & env pinning <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="2695-2760" />; respawn guards & regex fix <Src {...hermes} p="hermes_cli/kanban_db_dispatch.py" l="35-84" />.
-- **Same-card review & 15 tools**: artifact staging in `request_review` <Src {...hermes} p="hermes_cli/kanban_db.py" l="3259-3312" />; provenance routing in `request_changes` <Src {...hermes} p="hermes_cli/kanban_db.py" l="3408-3452" />; 15 tools & orchestrator gating <Src {...hermes} p="tools/kanban_tools.py" l="1311-1336" />; inherited-card write fence <Src {...hermes} p="tools/kanban_tools.py" l="251-275" />.
-- **Nudge, recovery & guards**: stop-nudge <Src {...hermes} p="agent/kanban_stop.py" l="22-98" />; in-place retry & live claim proof <Src {...hermes} p="agent/kanban_turn_recovery.py" l="1-78" />; lease/heartbeat/grace timers <Src {...hermes} p="hermes_cli/kanban_db.py" l="278-294" />; PID birth fingerprint recovery <Src {...hermes} p="hermes_cli/kanban_owner_recovery.py" l="99-150" />; hardened git worktrees & NFC paths <Src {...hermes} p="hermes_cli/kanban_db_workspace.py" l="29-73" />; resume guard <Src {...hermes} p="hermes_cli/kanban_resume_guard.py" l="1-43" />.
-
-</div>
-</details>
+None.

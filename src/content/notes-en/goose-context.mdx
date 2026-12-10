@@ -1,0 +1,306 @@
+---
+title: "Goose: Context Counting, Compaction and Caching"
+dek: "Goose compacts at 80% of the window or 225,000 tokens, whichever comes first, and by default has the current model write the summary at the end of the live conversation so the prompt cache is reused."
+summary: "From the aaif-goose/goose source at commit 20a5a9e: how Goose sizes and counts the context window, when it compacts, what the model still sees afterwards, and how it handles rule files and the prompt cache."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "aaif-goose/goose @ 20a5a9e"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigGooseContext from '../../components/FigGooseContext.astro';
+
+export const GOOSE = { repo: 'aaif-goose/goose', rev: '20a5a9ec57934db486aca430753877676585a998' };
+
+The subject is the Goose Rust source at pinned commit `20a5a9e`, and the scope is how it counts the context window, compacts, loads rule files and uses the prompt cache. The logic is split between the `goose` crate and two shared crates, `oi-kit-agent` and `oi-kit-context-management`. Auto-compaction fires when usage passes 80% of the window or 225,000 tokens, whichever comes first. <Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="27-57" /> By default Goose appends a request to the live conversation and has the current model write a structured summary, so the cached prefix is reused. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="1-8" /> After compaction the old messages are hidden from the model but not deleted, and the only original text the model still sees is the latest user prompt. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="48-108" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | The window is resolved from an override, the model's configuration, provider discovery, the canonical model table, then a default; usage is the last reported figure plus a local estimate of later tool results | Default window 128,000 tokens; local estimates always use `o200k_base` | <Src {...GOOSE} p="crates/oi-kit-provider-types/src/context_limit.rs" l="54-86" /> |
+| Trigger | Checked before every inference step; the threshold is the earlier of a window fraction and a token cap; an overflow error triggers a separate compaction and a retry | 0.8 and 225,000 tokens; at most 2 overflow compactions per turn | <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="553-607" /> |
+| Compaction method | In-band by default: append a compaction request and let the current model write a JSON summary; fall back to a standalone request if the reply is unusable | A standalone request that overflows drops 0/10/20/50/100% of tool results in turn | <Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="13-74" /> |
+| What survives compaction | Old messages become invisible to the model; it sees the summary, a continuation note, the latest prompt re-issued and this turn's turn-context | The latest user prompt is the only verbatim original; the summary has no length cap | <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="61-107" /> |
+| Rule files and budget | `.goosehints` and `AGENTS.md`, global files plus every level from the git root to the working directory, concatenated; subdirectory files load on demand | No token budget found; `@` imports limited to 3 levels, 64 expansions and 1 MiB | <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="260-330" /> |
+| Prompt caching | Cache semantics declared per provider and model; Anthropic-style APIs get 4 breakpoints; time and working directory live in appended messages | TTL 5 minutes by default; 1 hour is opt-in | <Src {...GOOSE} p="crates/oi-kit-provider-types/src/formats/anthropic.rs" l="127-137" /> |
+
+## Window and counting: reported usage first, estimates fill the gap
+
+The context limit is the window size Goose assumes for the model, and the trigger threshold is computed from it. It is resolved in five steps: the `GOOSE_CONTEXT_LIMIT` override, the model's configured limit, provider discovery at runtime, the canonical model table, and finally a default. <Src {...GOOSE} p="crates/oi-kit-provider-types/src/context_limit.rs" l="54-86" /> The default is 128,000 tokens. <Src {...GOOSE} p="crates/oi-kit-provider-types/src/model.rs" l="12" /> The canonical table, `canonical_models.json`, is generated from OpenRouter's model metadata. <Src {...GOOSE} p="crates/oi-kit-provider-types/src/canonical/README.md" l="1-18" />
+
+Runtime discovery rarely happens. The default `get_context_limit` on the provider interface returns `Ok(None)`. <Src {...GOOSE} p="crates/oi-kit-provider-types/src/base.rs" l="569-573" /> Ollama discovers only for cloud models; its comment says a local daemon reports the trained maximum, not the `num_ctx` actually in effect. <Src {...GOOSE} p="crates/oi-kit-providers/src/ollama.rs" l="560-580" /> A local model's window therefore usually comes from the canonical table or the default.
+
+Usage is counted in a hybrid way. The session stores the `total_tokens` the provider reported for the last call, that is, input plus output. <Src {...GOOSE} p="crates/goose/src/session/session_manager.rs" l="2723-2747" /> When deciding whether to compact, Goose takes this reported figure and adds an estimate for tool results produced after that call.
+
+```rust title="crates/oi-kit-agent/src/compaction/mod.rs · proactive_compaction_tokens · 108–128"
+pub async fn proactive_compaction_tokens<S: MachineSession + ?Sized>(
+    session: &S,
+    conversation: &Conversation,
+    estimator: &dyn TokenEstimator,
+    context_limit: usize,
+    threshold: f64,
+) -> Result<Option<i64>> {
+    if threshold <= 0.0 || threshold >= 1.0 {
+        return Ok(None);
+    }
+    if last_effective_role(messages_since_kickoff(conversation)?)? == EffectiveRole::Assistant {
+        return Ok(None);
+    }
+    let tokens = match session.reported_context_tokens() {
+        Some(reported) => {
+            reported.saturating_add(unreported_tool_tokens(conversation, estimator).await?)
+        }
+        None => agent_visible_tokens(estimator, conversation.messages()).await,
+    };
+    Ok((tokens > 0 && tokens as f64 / context_limit as f64 > threshold).then_some(tokens))
+}
+```
+
+This code shows the two counting paths. With a reported figure, `unreported_tool_tokens` estimates only the messages after the last tool call, because reported usage stops at the inference that requested the tools. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="91-106" /> Without one, it estimates every model-visible message locally. A threshold outside (0, 1) makes the function return `None`, which disables auto-compaction.
+
+The local estimator uses tiktoken's `o200k_base` encoding for every model, with an LRU cache. <Src {...GOOSE} p="crates/goose/src/token_counter.rs" l="213-221" /> It adds 4 tokens per message and OpenAI-style fixed overheads for tool definitions, for example 7 tokens to open a function and 12 to close it. <Src {...GOOSE} p="crates/goose/src/token_counter.rs" l="14-23" /> After a compaction, the stored usage is replaced by an estimate of the new conversation. <Src {...GOOSE} p="crates/goose/src/agents/state_machine/session.rs" l="86-93" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/usage.rs" l="73-76" />
+
+The trigger does not reserve tokens for output; the places checked were `context_mgmt/mod.rs` and `oi-kit-agent/src/compaction/`. <Infer lang="en" />The 20% of the window left by the default 0.8 threshold plays that role in practice. A separate context-report request re-counts the system prompt, tool definitions and messages with the same estimator, so the interface can show a breakdown. <Src {...GOOSE} p="crates/goose/src/agents/context_report.rs" l="157-198" />
+
+## Trigger: 80% or 225,000 tokens, whichever comes first
+
+Two settings decide the auto-compaction threshold: the fraction `GOOSE_AUTO_COMPACT_THRESHOLD`, default 0.8, and the absolute cap `GOOSE_AUTO_COMPACT_TOKEN_LIMIT`, default 225,000. <Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="172-181" /> <Src {...GOOSE} p="crates/oi-kit-context-management/src/lib.rs" l="34" /> When the state machine is built, the function below combines them into one fraction. <Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="958-962" />
+
+```rust title="crates/goose/src/context_mgmt/mod.rs · constant and capped_compaction_threshold · 27–29, 47–57"
+/// Starts compaction with headroom below OpenAI's long-context price tier
+/// (above 272k input tokens). This is not a maximum request size.
+pub const DEFAULT_AUTO_COMPACT_TOKEN_LIMIT: usize = 225_000;
+// ... (omitted: batch-size constant and auto_compact_threshold)
+/// `threshold` of the context, but never more than `token_limit` tokens.
+pub fn capped_compaction_threshold(
+    threshold: f64,
+    token_limit: usize,
+    context_limit: usize,
+) -> f64 {
+    if threshold <= 0.0 || threshold >= 1.0 || context_limit == 0 {
+        return threshold;
+    }
+    threshold.min(token_limit as f64 / context_limit as f64)
+}
+```
+
+This code converts the absolute cap into a fraction and takes the smaller of that and the configured fraction. With a 200,000-token window, 225,000 / 200,000 is above 0.8, so compaction still starts at 160,000 tokens. With a 1,000,000-token window the fraction drops to 0.225; a test asserts exactly these two values. <Src {...GOOSE} p="crates/goose/tests/auto_compact_token_limit.rs" l="78-79" /> The comment says 225,000 was chosen to stay below OpenAI's long-context price tier for inputs above 272k.
+
+The check runs before every inference step and is skipped in four cases. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="577-607" />
+
+1. The model has already replied in this turn.
+2. The model has not replied since the last summary; the comment says compacting then "would only summarize the summary". <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="130-142" />
+3. There is no history beyond the current prompt.
+4. Some tool calls still lack results, and compacting would orphan them. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="144-148" />
+
+Providers that manage their own context never compact, for example `claude_code`, `gemini_cli` and ACP agents. <Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="141-170" /> <Src {...GOOSE} p="crates/goose/src/providers/claude_code.rs" l="688-690" /> Manual compaction is `/compact`, with `/summarize` kept as an alias. The command is matched as a whole string, so it takes no instructions, and the CLI asks for confirmation first. <Src {...GOOSE} p="crates/goose-cli/src/session/input.rs" l="234-235" /> <Src {...GOOSE} p="crates/goose-cli/src/session/mod.rs" l="1312-1343" /> The agent-side handler also ignores arguments and sends only the fixed request template. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="479-506" />
+
+Context overflow errors take another path. When the last message is a `ContextLengthExceeded` error, Goose compacts with a standalone request and retries. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="553-575" /> Once such errors in one turn exceed `MAX_CONTEXT_ERROR_COMPACTIONS = 2`, it stops compacting and lets the error through. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="45" />
+
+## Compaction method: the current model writes the summary in place
+
+Before any compaction, two cuts that need no model apply to individual tool results. Every tool result passes through `process_tool_response`; a text block over 200,000 characters is written to a temp file and the model gets a single line pointing to it. <Src {...GOOSE} p="crates/goose/src/agents/large_response_handler.rs" l="5-36" /> Shell output over 2,000 lines or 50,000 bytes is replaced by its last 50 lines, at most 10,000 bytes. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="1004-1029" /> Old tool results already in history are never cleared without a model.
+
+Tool-pair summarization is an optional mechanism that summarizes old tool calls and their results one pair at a time; it is off by default. <Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="59-63" /> When on, once tool calls exceed the cutoff plus 10, the oldest 10 pairs are each summarized by the current model, never including the current turn's calls. <Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="239-270" /> The cutoff is `3 × effective limit / 20,000`, clamped to 10–500. <Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="229-237" /> For a 200,000-token window at 0.8, the effective limit is 160,000 and the cutoff is 24.
+
+Full compaction has an in-band and a standalone mode, and in-band is the default (`GOOSE_STANDALONE_COMPACTION=false`). <Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="178-180" /> In-band compaction appends an agent-only request to the live conversation, lets the normal inference step produce the summary, and then harvests the reply. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="244-256" /> The request template opens with "This conversation is being compacted to free up context. Pause the work above". <Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="1" /> The module comment says the point is for the summary request to reuse the existing cached prefix. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="1-8" />
+
+Standalone compaction sends a separate request with no tools to the session's own model. The history is rendered into the system prompt `compaction.md`, and the only user message is "Please summarize the conversation history provided in the system prompt." <Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="160-192" /> <Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="15-16" /> Goose falls back to it when the in-band reply is unusable: empty, a tool call, cut at the output limit, or ending in an error. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="421-465" /> An error other than overflow abandons the compaction and restores the hidden user prompt.
+
+The template requires one JSON code block with nine fields, among them `user_intent`, `files`, `errors_and_fixes`, `user_messages`, `pending_tasks`, `current_work` and `next_step`. <Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="7-27" /> It asks for error messages and failing test output to be quoted verbatim, and says the summary may be "much longer than a normal summary". <Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="33-34" /> The JSON is then rendered through `compaction_summary.md` into Markdown headed "# Conversation Summary"; if parsing fails, the raw text is kept. <Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="76-97" /> All four templates can be overridden under `~/.config/goose/prompts/`. <Src {...GOOSE} p="crates/goose/src/prompt_template.rs" l="138-147" />
+
+The standalone request can itself overflow. Goose then retries up to 5 times, dropping 0%, 10%, 20%, 50% and 100% of tool results. <Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="13" />
+
+```rust title="crates/oi-kit-context-management/src/summarize.rs · filter_tool_responses · 35–66"
+/// Drops tool responses from the middle outwards, where context is least
+/// likely to matter, to fit an oversized history into the summarizer.
+fn filter_tool_responses(messages: &[Message], remove_percent: u32) -> Vec<&Message> {
+    if remove_percent == 0 {
+        return messages.iter().collect();
+    }
+
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| has_tool_response(msg))
+        .map(|(i, _)| i)
+        .collect();
+    // ... (omitted: return unchanged when there are no tool results)
+    let num_to_remove = ((tool_indices.len() * remove_percent as usize) / 100).max(1);
+    let middle = tool_indices.len() / 2;
+    let mut indices_to_remove = Vec::new();
+
+    for i in 0..num_to_remove {
+        let offset = i / 2;
+        if i % 2 == 0 {
+            if middle > offset {
+                indices_to_remove.push(tool_indices[middle - offset - 1]);
+            }
+        } else if middle + offset < tool_indices.len() {
+            indices_to_remove.push(tool_indices[middle + offset]);
+        }
+    }
+```
+
+This code starts at the midpoint of the tool results and removes them alternately backwards and forwards. With 20 tool results and a 10% removal, it drops the 10th and 11th, keeping both the earliest and the newest. If the history has no tool results and the request still overflows, it stops retrying and suggests a model with a larger window, fewer extensions or a new session. <Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="161-172" /> When the summary fails, the user sees a message that begins "Ran into this error trying to compact". <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="191-203" />
+
+## What survives compaction: the summary and the latest prompt
+
+Compaction changes visibility instead of deleting messages. Every old message is marked invisible to the model but stays visible to the user. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="61-68" /> Sessions live in SQLite, and compaction updates each stored message's `agent_visible` flag in place without deleting rows. <Src {...GOOSE} p="crates/goose/src/session/session_manager.rs" l="2317-2348" /> The user can still scroll through the full history, while the model sees only the new messages below.
+
+<FigGooseContext lang="en" />
+
+The left column is what the model sees before compaction, the right column what it sees after, and the gold box is the summary. The new messages are assembled by this function.
+
+```rust title="crates/oi-kit-agent/src/compaction/layout.rs · compacted_conversation · 61–87"
+    let mut compacted: Vec<Message> = messages
+        .iter()
+        .map(|message| {
+            message
+                .clone()
+                .with_metadata(message.metadata.clone().with_agent_invisible())
+        })
+        .collect();
+
+    let continuation_text = if manual {
+        MANUAL_COMPACT_CONTINUATION_TEXT
+    } else if prompt_is_latest {
+        CONVERSATION_CONTINUATION_TEXT
+    } else {
+        TOOL_LOOP_CONTINUATION_TEXT
+    };
+    let continuation = Message::assistant()
+        .with_text(continuation_text)
+        .with_metadata(MessageMetadata::agent_only());
+    let continuation_created = continuation.created;
+    let (merged, _issues) = merge_consecutive_messages(vec![summary, continuation]);
+    compacted.extend(merged);
+
+    if let Some(index) = prompt {
+        let mut reissued = reissued(&messages[index]);
+        reissued.created = continuation_created;
+        compacted.push(reissued);
+```
+
+This code does three things in order: it marks every old message invisible to the model, appends the summary and an assistant-role continuation note, and then appends a copy of the latest user prompt. The continuation note has three variants, for manual compaction, for a prompt that is the latest message, and for a tool loop in progress; all of them say "Do not mention that you read a summary". <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="5-18" /> The function then copies this turn's `<turn-context>` to the end; turn-context blocks from earlier turns are not carried. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="89-104" />
+
+The summary itself is a user-role message flagged `compaction_summary`. <Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="94-96" /> Apart from the latest user prompt, no old message survives verbatim, and that includes the tool results of the last few turns. The template tells the model to leave out turn-context and not to restate the system prompt or tool definitions, because both are re-sent on every request. <Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="38-40" />
+
+On a second compaction, the previous summary is just another visible message. The template asks the model to treat an earlier "# Conversation Summary" as a checkpoint, keep the facts that still hold, and merge everything into one new summary. <Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="42" /> Images are not removed from live history (checked in `agents/state_machine/` and `oi-kit-agent/src/`); in the summarizer input they become `[image: <mime>]`. <Src {...GOOSE} p="crates/oi-kit-context-management/src/format.rs" l="4-14" />
+
+On resume, the system prompt, rule files and skills list are rebuilt for every request and are not stored with the session. <Src {...GOOSE} p="crates/goose/src/agents/state_machine/inference_preparation.rs" l="58-61" /> <Infer lang="en" />A resumed model therefore sees the latest summary and the visible messages after it, plus a system prompt rebuilt from the current files.
+
+## Rule files and budget: concatenated by level, no token budget
+
+Goose calls its rule files hints. The default names are `.goosehints` and `AGENTS.md`, replaceable through the `CONTEXT_FILE_NAMES` setting. <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="10-24" /> Global files are each name in the Goose config directory, plus `AGENTS.md` in the "agents home" directory. <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="332-343" /> Project files come from every level between the git root and the working directory, root first; without a git root, only the working directory is read. <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="215-237" />
+
+```rust title="crates/goose/src/hints/load_hints.rs · concatenation in load_hint_files · 313–329"
+    let mut hints = String::new();
+    if !global_hints_contents.is_empty() {
+        hints.push_str("\n### Global Hints\nThese are my global goose hints.\n");
+        hints.push_str(&global_hints_contents.join("\n"));
+    }
+
+    if !local_hints_contents.is_empty() {
+        if !hints.is_empty() {
+            hints.push_str("\n\n");
+        }
+        hints.push_str(
+            "### Project Hints\nThese are hints for working on the project in this directory.\n",
+        );
+        hints.push_str(&local_hints_contents.join("\n"));
+    }
+
+    hints
+}
+```
+
+This code shows that the files are simply concatenated: global files first, then project files from the root down. The source has no deduplication and no precedence rule for conflicts; the model sees everything, and deeper files come later. The result enters the system prompt through `with_hints`. <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="90-100" />
+
+Rule files have no length or token budget; the main file is read whole with `read_to_string`. <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="514-520" /> The only budget covers `@` imports: at most 3 levels deep, at most 64 expansions and 1 MiB per rule file, and never beyond the git root. <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="14-16" /> <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="292-305" /> For example, `@docs/guide.md` in `AGENTS.md` is replaced by that file's content between "--- Content from …" and "--- End of …" lines. <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="424-429" />
+
+Subdirectory rule files load on demand. Before each request, Goose scans the model-visible tool calls for `path` arguments and path-like tokens in shell commands. <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="20-40" /> If a touched subdirectory under the working directory has a rule file, it is added as an extra prompt part keyed `subdir_hints:<dir>`. <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="60-123" />
+
+Other parts of the system prompt are also kept small. The base template `system.md` is 39 lines; the session path skips its extensions section and appends extension instructions as prompt parts under "# Additional Instructions:". <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="174-189" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="218-231" /> Skills are listed by name and description only, and their bodies are read through the `load_skill` tool. <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="307-327" /> With `GOOSE_TOOL_DEFERRAL=lookup`, extension tool definitions can be deferred until looked up. <Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="161-171" />
+
+Each turn also carries an agent-only `<turn-context>` user message with the current time to the minute, the working directory, the turn budget and extension-provided parts. <Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="87-129" /> Models with a window under 32,000 tokens do not get it. <Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="104-106" /> Neither the operating system nor git status appears in the system prompt or the turn-context; the places checked were `moim.rs`, `prompt_manager.rs` and `system.md`.
+
+## Prompt caching: a stable prefix is an explicit goal
+
+Cache semantics (`CacheSemantics`) are declared per provider and model pair, in four kinds: explicit breakpoints, implicit tolerant, implicit strict and uncached. <Src {...GOOSE} p="crates/oi-kit-provider-types/src/cache_semantics.rs" l="8-18" /> Anthropic, and Claude models reached through Bedrock, Databricks, Vertex, OpenRouter or LiteLLM, get up to 4 explicit breakpoints. <Src {...GOOSE} p="crates/oi-kit-provider-types/src/cache_semantics.rs" l="20-46" /> Unlisted pairs default to implicit strict, which the comment calls safe for every cache.
+
+In the Anthropic format, the 4 breakpoints sit on the last tool definition, the system block, and the last content block of the two most recent user messages. <Src {...GOOSE} p="crates/oi-kit-provider-types/src/formats/anthropic.rs" l="594-619" />
+
+```rust title="crates/oi-kit-provider-types/src/formats/anthropic.rs · message breakpoints · 540–558"
+    // The last two user messages extend the cached prefix each turn.
+    let mut user_count = 0;
+    for message in anthropic_messages.iter_mut().rev() {
+        if message.get(ROLE_FIELD) != Some(&json!(USER_ROLE)) {
+            continue;
+        }
+        if let Some(block) = message
+            .get_mut(CONTENT_FIELD)
+            .and_then(|content| content.as_array_mut())
+            .and_then(|content_array| content_array.last_mut())
+            .and_then(|b| b.as_object_mut())
+        {
+            block.insert(CACHE_CONTROL_FIELD.to_string(), options.cache_control());
+            user_count += 1;
+            if user_count >= 2 {
+                break;
+            }
+        }
+    }
+```
+
+This code walks back from the end, finds user-role messages, and adds `cache_control` to the last content block of two of them. In the Anthropic format, tool results are also sent with the user role. <Infer lang="en" />In a tool loop, then, the breakpoints move forward with every request, and the cache written by one request can be read by the next. The cache lifetime is 5 minutes by default; 1 hour must be opted into, and the comment's reason is that a 1-hour write is billed at 2x input instead of 1.25x. <Src {...GOOSE} p="crates/oi-kit-provider-types/src/formats/anthropic.rs" l="127-137" />
+
+Several places in the source keep the prefix stable on purpose. Extensions are sorted by name; one comment says "Stable tool ordering is important", another that HashMap order "would bust the prompt cache". <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="114-115" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_toolcalling.rs" l="264-265" /> Time and working directory go into the appended turn-context message, not the system prompt. <Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="37-102" /> A test suite asserts that the bytes of request N always form a prefix of request N+1. <Src {...GOOSE} p="crates/oi-kit-provider-types/tests/prefix_invariance.rs" l="1-8" /> In-band compaction serves the same goal: the environment-variable docs state that standalone requests "cannot reuse the conversation's prompt cache". <Src {...GOOSE} p="documentation/docs/guides/environment-variables.md" l="157" />
+
+Subdirectory rule files are the exception to the stable prefix. They are added to the system prompt as prompt parts. <Infer lang="en" />So when a session reaches a new subdirectory midway, the system prompt changes and the previously cached prefix is invalidated. <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="20-40" />
+
+## Design assessment
+
+### What works well
+
+- **The summary request reuses the cache.** In-band compaction lets the summary request share the cached prefix with normal inference, so the history need not be sent again just for the summary. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="1-8" /> An unusable reply falls back to a standalone request, and an overflowing standalone request drops tool results step by step. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="421-465" />
+- **The trigger has a stated cost rationale.** Both the comment and the docs say the 225,000-token cap exists to avoid the long-context price tier above 272k. <Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="27-29" />
+- **Compaction keeps the history.** Old messages only change a visibility flag, so the user can still read the full record. <Src {...GOOSE} p="crates/goose/src/session/session_manager.rs" l="2317-2348" />
+- **The summary must quote errors verbatim.** The template requires errors, panic text and failing test output to be quoted as-is, and all user messages to be listed. <Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="20-34" />
+- **Prefix stability is tested.** Extension sorting, the separate turn-context message and a prefix-invariance test together constrain the request bytes. <Src {...GOOSE} p="crates/oi-kit-provider-types/tests/prefix_invariance.rs" l="1-8" />
+
+### Costs and risks
+
+- **Only one original prompt survives.** Recent tool results and assistant replies exist only as summary, so the detail depends on how well the model writes it. <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="61-107" />
+- **Large-window models compact early.** On a 1,000,000-token window the trigger sits at 22.5%; issue [#13369](https://github.com/aaif-goose/goose/issues/13369) reports compaction firing far below the configured threshold on large-context models. <Src {...GOOSE} p="crates/goose/tests/auto_compact_token_limit.rs" l="78-79" />
+- **Rule files have no budget.** The main file is read whole, all levels are concatenated with no precedence rule, and conflicting instructions all reach the model. <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="313-329" />
+- **The count includes output.** The reported figure is input plus output. <Src {...GOOSE} p="crates/goose/src/session/session_manager.rs" l="2723-2747" /> <Infer lang="en" />The previous output does become part of the next input, but a reasoning model's thinking tokens are not always sent back, and then the count runs high.
+- **Known compaction issues.** Still open on 2026-12-10: repeated compaction when the latest message alone exceeds the threshold ([#13569](https://github.com/aaif-goose/goose/issues/13569)); in-band compaction with unconstrained thinking tokens and cache invalidation ([#13912](https://github.com/aaif-goose/goose/issues/13912)); an unrecoverable session when compaction lands during a running tool call ([#13934](https://github.com/aaif-goose/goose/issues/13934)); session truncation that can delete a compaction summary ([#13817](https://github.com/aaif-goose/goose/issues/13817)).
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or comment | What the code does |
+|---|---|---|
+| Summarizing old tool output | "goose summarizes older tool call outputs in the background" <Src {...GOOSE} p="documentation/docs/guides/sessions/smart-context-management.md" l="51-53" /> | `GOOSE_TOOL_PAIR_SUMMARIZATION` defaults to `false` <Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="59-63" /> |
+| Value that disables auto-compaction | "Float between 0.0 and 1.0 (disabled at 0.0)" <Src {...GOOSE} p="documentation/docs/guides/environment-variables.md" l="155" /> | Any threshold ≤ 0 or ≥ 1 disables it, so 1.0 does too <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="115-117" /> |
+| Effect of `GOOSE_CONTEXT_LIMIT` | "only affects the displayed token usage and progress indicators" <Src {...GOOSE} p="documentation/docs/guides/sessions/smart-context-management.md" l="302-304" /> | It is the first step of window resolution and feeds the compaction threshold <Src {...GOOSE} p="crates/oi-kit-provider-types/src/context_limit.rs" l="64-66" /> <Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="958-962" /> |
+| Overflow strategies | The docs list `summarize`, `truncate`, `clear` and `prompt` for `GOOSE_CONTEXT_STRATEGY` <Src {...GOOSE} p="documentation/docs/guides/sessions/smart-context-management.md" l="109-120" /> | `GOOSE_CONTEXT_STRATEGY` does not appear under `crates/`; overflow errors always go to standalone compaction <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="553-575" /> |
+| Default window | Example comment: "Override the 32k default" <Src {...GOOSE} p="documentation/docs/guides/sessions/smart-context-management.md" l="350" /> | `DEFAULT_CONTEXT_LIMIT` is 128,000 <Src {...GOOSE} p="crates/oi-kit-provider-types/src/model.rs" l="12" /> |
+| Time in the system prompt | Comment: "Use the fixed current date time so that prompt cache can be used" <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="191-198" /> | `system.md` never references that timestamp; time appears only in the turn-context <Src {...GOOSE} p="crates/goose/src/prompts/system.md" l="1-39" /> |
+
+The fifth row is a disagreement within one docs page: the same page's precedence list says "Global default (128,000 tokens)". <Src {...GOOSE} p="documentation/docs/guides/sessions/smart-context-management.md" l="313-319" />
+
+## Open questions
+
+1. **Output-token reservation.** The trigger does not subtract a maximum output length from the window; `context_mgmt/mod.rs` and `oi-kit-agent/src/compaction/` were checked.
+2. **Operating system, shell and git status.** None of these appear in the system prompt or the turn-context; `moim.rs`, `prompt_manager.rs` and `system.md` were checked, and no stated reason for leaving them out was found.
+3. **Images and repeated reads in live history.** No code removes old images or merges repeated file reads; `agents/state_machine/` and `oi-kit-agent/src/` were checked.
+4. **Precedence between conflicting rule files.** The files are only concatenated; `load_hints.rs` has no precedence rule, and no prompt text tells the model which file wins.
+5. **Custom instructions for `/compact`.** The command is matched as a whole string and the template is fixed; `goose-cli/src/session/input.rs` and `compaction/mod.rs` offer no way to pass extra instructions.

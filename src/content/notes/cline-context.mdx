@@ -1,0 +1,425 @@
+---
+title: "Cline：上下文计数、压缩与缓存"
+titleEn: "Cline: Context Counting, Compaction and Caching"
+dek: "Cline 按每 3 个字符折 1 token 估算请求，在可用输入的 90% 处压缩；摘要存进侧车文件，磁盘上的会话记录从不改写。"
+summary: "依据 cline/cline 固定提交 6e5075d 的源码，说明 Cline 命令行版本怎样估算上下文、何时压缩、压缩后保留什么，以及规则文件和提示缓存的处理方式。"
+summaryEn: "From the cline/cline source at commit 6e5075d: how the Cline CLI estimates its context, when it compacts, what survives compaction, and how it handles rule files and prompt caching."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "cline/cline @ 6e5075d"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigClineContext from '../../components/FigClineContext.astro';
+
+export const CLINE = { repo: 'cline/cline', rev: '6e5075d51d5a4237f11b058e8500a24b58ab5366' };
+
+研究对象是 Cline 在固定提交 `6e5075d` 上的源码，范围是命令行版本（`apps/cli`）及其依赖的 SDK。Cline 不用分词器，按每 3 个字符折 1 token 估算请求大小。<Src {...CLINE} p="sdk/packages/shared/src/llms/tokens.ts" l="1-12" /> 自动压缩在每次模型请求前检查，估算值达到可用输入的 90% 时触发，默认由模型写一份续作摘要。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="364-371" /> 压缩结果写入带前缀哈希的侧车文件，磁盘上的会话记录不被改写。<Src {...CLINE} p="sdk/packages/core/src/session/models/session-compaction.ts" l="25-34" /> 服务商报告请求超长时，恢复一律使用不调用模型的 `basic` 策略。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="499-563" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口取自模型目录；字符数除以 3 估算，图片按固定值计；服务商上次的读数只用于收紧预算 | 只知窗口时可用输入取 90%；每张图 1,600 token；修正至多 4 倍 | <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="15-27" /> |
+| 触发条件 | 每次模型请求前检查；另有超长报错与输出截断两条强制路径 | 可用输入的 90%，为常量；窗口未知时不自动压缩 | <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="325-371" /> |
+| 压缩方式 | 默认 `agentic` 调模型写摘要；`basic` 不调模型；超长恢复只用 `basic` | 摘要输出上限 8,192 token；送入摘要器的工具结果截到 2,000 字符 | <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="28-36" /> |
+| 压缩后保留的内容 | 一条 user 角色的摘要消息加近期原文；侧车按前缀哈希叠加在原记录上 | 近期原文约 20,000 token；自动压缩目标为触发线的 70% | <Src {...CLINE} p="sdk/packages/core/src/session/models/session-compaction.ts" l="168-198" /> |
+| 规则文件与预算 | 读工作区与全局共 7 处规则，按名字排序拼接，每次运行重读 | 未见字数上限；`AGENTS.md` 只查工作区根目录 | <Src {...CLINE} p="sdk/packages/shared/src/storage/paths.ts" l="525-601" /> |
+| 提示缓存 | 只给最后一条 user 消息加 `ephemeral` 断点；请求副本从不变的历史重建 | 未见系统提示词断点；过期读取累计 64 KB 才改写 | <Src {...CLINE} p="sdk/packages/llms/src/providers/ai-sdk.ts" l="408-431" /> |
+
+## 窗口与计数：字符数除以 3，读数只用来收紧
+
+模型的窗口大小来自随包生成的模型目录，并从 models.dev 实时拉取补充。<Src {...CLINE} p="sdk/packages/llms/src/catalog/catalog-live.ts" l="592-603" /> 目录里的 `maxInputTokens` 取 `limit.context` 与 `limit.input` 中较小的一个。<Src {...CLINE} p="sdk/packages/llms/src/catalog/catalog-live.ts" l="305-314" /> 目录缺少上限时，回退值为输入 128,000 token、输出 4,096 token。<Src {...CLINE} p="sdk/packages/llms/src/catalog/catalog-live.ts" l="91-92" /> 本地模型因此常被当作 128k 窗口，issue [#13457](https://github.com/cline/cline/issues/13457) 记录的正是这一现象。
+
+可用输入（effective max input / `resolveEffectiveMaxInputTokens`）是压缩器实际使用的输入预算。它按下面的规则从模型信息中求出。
+
+<CodeTr>
+
+```ts title="sdk/packages/core/src/extensions/context/compaction-shared.ts · resolveEffectiveMaxInputTokens · 60–84"
+/**
+ * Resolve the model's usable prompt budget. A reported input limit is
+ * authoritative but cannot exceed the context window. When the model only
+ * reports a context window, retain a conservative margin for request overhead.
+ */
+export function resolveEffectiveMaxInputTokens(
+	input: Pick<ModelInfo, "maxInputTokens" | "contextWindow">,
+): number | undefined {
+	const contextWindow = isPositiveFiniteNumber(input.contextWindow)
+		? input.contextWindow
+		: undefined;
+	const maxInputTokens = isPositiveFiniteNumber(input.maxInputTokens)
+		? input.maxInputTokens
+		: undefined;
+
+	if (maxInputTokens !== undefined) {
+		return contextWindow === undefined
+			? maxInputTokens
+			: Math.min(maxInputTokens, contextWindow);
+	}
+
+	return contextWindow === undefined
+		? undefined
+		: contextWindow * CONTEXT_WINDOW_INPUT_RATIO;
+}
+```
+
+<div slot="tr">
+
+```ts title="sdk/packages/core/src/extensions/context/compaction-shared.ts · resolveEffectiveMaxInputTokens · 60–84"
+/**
+ * 求出模型可用的提示词预算。模型报告的输入上限具有权威性，
+ * 但不能超过上下文窗口。模型只报告上下文窗口时，
+ * 为请求开销留出一段保守的余量。
+ */
+export function resolveEffectiveMaxInputTokens(
+	input: Pick<ModelInfo, "maxInputTokens" | "contextWindow">,
+): number | undefined {
+	const contextWindow = isPositiveFiniteNumber(input.contextWindow)
+		? input.contextWindow
+		: undefined;
+	const maxInputTokens = isPositiveFiniteNumber(input.maxInputTokens)
+		? input.maxInputTokens
+		: undefined;
+
+	if (maxInputTokens !== undefined) {
+		return contextWindow === undefined
+			? maxInputTokens
+			: Math.min(maxInputTokens, contextWindow);
+	}
+
+	return contextWindow === undefined
+		? undefined
+		: contextWindow * CONTEXT_WINDOW_INPUT_RATIO;
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码说明可用输入有三种来源。模型报告了输入上限时，直接用它，但不超过窗口。只报告窗口时，取窗口乘以 `CONTEXT_WINDOW_INPUT_RATIO`，即 0.9。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="15-19" /> 两者都没有时返回 `undefined`，下文的自动压缩因此不会运行。
+
+计数不使用分词器。`estimateTokens` 把字符数除以 3 后向上取整。注释说明这比常见的除以 4 略多计，目的是在服务商拒绝请求之前触发。<Src {...CLINE} p="sdk/packages/shared/src/llms/tokens.ts" l="1-12" /> 每张图片按固定的 1,600 token 计，不随 base64 长度增长。<Src {...CLINE} p="sdk/packages/shared/src/llms/tokens.ts" l="14-21" /> 估算范围包括系统提示词、消息与工具定义三者的 JSON。<Src {...CLINE} p="sdk/packages/shared/src/llms/tokens.ts" l="90-129" />
+
+服务商报告的输入 token 数只用作修正。运行时把上一次请求的实际输入量传给压缩器。<Src {...CLINE} p="sdk/packages/agents/src/agent-runtime.ts" l="2277-2280" /> 实际值大于本次估算时，整份预算按两者之比缩小，比值至多 4 倍。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="20-27" /> 实际值小于估算时，预算不放宽。例如反汇编文本按字符估算为 60,000 token，服务商实际计得 120,000 token，预算即减半。
+
+输出部分没有显式预留。间接的余量有两处：只知窗口时的 10% 折扣，以及长对话的压缩目标。会话中至少有 5 组 user/assistant 消息、且模型最大输出小于最大输入时，自动压缩的目标改为可用输入的 50%。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="211-229" /> 命令行中手动压缩而缺少模型信息时，按 64,000 token 的输入上限计算。<Src {...CLINE} p="apps/cli/src/runtime/interactive/compaction.ts" l="63-72" />
+
+## 触发条件：请求前查 90%，超长再强制一次
+
+压缩挂在 `prepareTurn` 钩子上，在每次模型请求之前运行，而不只在用户两次输入之间运行。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="254-268" /> 压缩默认关闭，只有 `enabled === true` 时才创建这个钩子，默认策略为 `agentic`。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="288-297" /> 命令行用 `--compaction` 选择 `agentic`、`basic` 或 `off`，默认为 `agentic`。<Src {...CLINE} p="apps/cli/src/utils/compaction-mode.ts" l="3-43" /> 触发比例不可配置，可配置的只有开关、策略、`preserveRecentTokens`、摘要模型和自定义压缩函数。<Src {...CLINE} p="sdk/packages/core/src/types/config.ts" l="159-170" />
+
+<CodeTr>
+
+```ts title="sdk/packages/core/src/extensions/context/compaction.ts · createContextCompactionPrepareTurn 内 · 334–371"
+		if (effectiveMode === "auto" && modelMaxInputTokens === undefined) {
+			return undefined;
+		}
+		const rawMaxInputTokens = modelMaxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS;
+		// ...（省略：注释，说明按实际读数缩小预算的理由）
+		const actualPreviousInputTokens =
+			typeof context.previousRequestInputTokens === "number" &&
+			context.previousRequestInputTokens > 0
+				? context.previousRequestInputTokens
+				: 0;
+		const underestimateFactor =
+			actualPreviousInputTokens > 0 && requestInputTokens > 0
+				? Math.min(
+						MAX_INPUT_UNDERESTIMATE_FACTOR,
+						Math.max(1, actualPreviousInputTokens / requestInputTokens),
+					)
+				: 1;
+		const maxInputTokens = rawMaxInputTokens / underestimateFactor;
+		const requestTriggerTokens = maxInputTokens * COMPACTION_TRIGGER_RATIO;
+		const messageTriggerTokens = translateRequestBudgetToMessages(
+			requestTriggerTokens,
+			requestOverheadTokens,
+		);
+		// Equivalent to comparing the provider's actual count against the unscaled
+		// trigger, because the budget above already carries the ratio.
+		const shouldCompact = requestInputTokens >= requestTriggerTokens;
+```
+
+<div slot="tr">
+
+```ts title="sdk/packages/core/src/extensions/context/compaction.ts · createContextCompactionPrepareTurn 内 · 334–371"
+		if (effectiveMode === "auto" && modelMaxInputTokens === undefined) {
+			return undefined;
+		}
+		const rawMaxInputTokens = modelMaxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS;
+		// ...（省略：注释，说明按实际读数缩小预算的理由）
+		const actualPreviousInputTokens =
+			typeof context.previousRequestInputTokens === "number" &&
+			context.previousRequestInputTokens > 0
+				? context.previousRequestInputTokens
+				: 0;
+		const underestimateFactor =
+			actualPreviousInputTokens > 0 && requestInputTokens > 0
+				? Math.min(
+						MAX_INPUT_UNDERESTIMATE_FACTOR,
+						Math.max(1, actualPreviousInputTokens / requestInputTokens),
+					)
+				: 1;
+		const maxInputTokens = rawMaxInputTokens / underestimateFactor;
+		const requestTriggerTokens = maxInputTokens * COMPACTION_TRIGGER_RATIO;
+		const messageTriggerTokens = translateRequestBudgetToMessages(
+			requestTriggerTokens,
+			requestOverheadTokens,
+		);
+		// 等价于用服务商的实际计数与未缩放的触发线比较，
+		// 因为上面的预算已经乘上了这个比值。
+		const shouldCompact = requestInputTokens >= requestTriggerTokens;
+```
+
+</div>
+</CodeTr>
+
+这段代码给出了自动压缩的全部判断。模型上限未知时，自动模式直接返回，不拿 128,000 的默认值去猜。触发线是可用输入乘以 `COMPACTION_TRIGGER_RATIO`，即 0.9。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="15-19" /> 按常量计算，只报告 200,000 token 窗口的模型，可用输入为 180,000。其触发线为 162,000，约为窗口的 81%。
+
+手动压缩由界面中的 `/compact` 命令触发。这条命令不接受附加说明，`runCompact()` 调用时不带参数。<Src {...CLINE} p="apps/cli/src/tui/hooks/local-command-actions.ts" l="54-62" /> 压缩模式为 `off` 或正有一轮在运行时，命令被拒绝。<Src {...CLINE} p="apps/cli/src/runtime/interactive/session-runtime.ts" l="726-730" /> 手动压缩的目标默认是当前消息量的 50%，限定在 5% 到 95% 之间。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="189-209" />
+
+另有两条强制压缩的路径。第一条是服务商报告请求超长。判定依据是 OpenAI 的 `context_length_exceeded` 代码，或 400、413、422 响应中的特定文字，限流提示不算。<Src {...CLINE} p="sdk/packages/llms/src/providers/error-classification.ts" l="4-36" /> 这时每次运行只强制压缩一次、重试一次。<Src {...CLINE} p="sdk/packages/agents/src/agent-runtime.ts" l="1368-1423" /> 压缩后消息的 JSON 必须严格变短，否则不重试，直接报错。<Src {...CLINE} p="sdk/packages/agents/src/agent-runtime.ts" l="2290-2313" />
+
+第二条是回复在输出上限处被截断、且没有工具调用。这种情况同样强制压缩一次并重试。注释给出的理由是，llama.cpp、Ollama、LM Studio 等本地服务按剩余上下文限制输出长度。<Src {...CLINE} p="sdk/packages/agents/src/agent-runtime.ts" l="1470-1535" /> <Infer />因此上下文越满，本地模型的回复越短，压缩能腾出输出空间。
+
+## 压缩方式：默认由模型摘要，超长恢复只用规则
+
+`agentic` 策略调用模型写摘要。默认使用会话自身的模型，`compaction.summarizer` 可以另指服务商与模型。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="744-811" /> 摘要请求关闭思考，输出上限 8,192 token。常量旁的注释说明，上限从 4,096 调高，是因为推理模型可能把预算全部用于思考而不输出摘要。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="28-34" /> 系统提示词只有一句，要求把会话总结成带后续步骤的续作说明。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="189-194" />
+
+```ts title="sdk/packages/core/src/extensions/context/compaction-shared.ts · buildSummaryRequest · 713–739"
+	const parts: string[] = [
+		`Summarize this session for continuation. Be concise and factual.
+
+## Goal
+One sentence: what is being built or fixed.
+
+## State
+- Done: completed steps
+- In Progress: current work
+- Blocked: blockers or open questions
+
+## Highlights
+Key technical choices or notable findings (omit if none).
+
+## Next
+Immediate next steps.
+
+## Files
+Read: ${options.fileOps.readFiles.join(", ") || "none"}
+Edited: ${options.fileOps.modifiedFiles.join(", ") || "none"}`,
+	];
+
+	if (options.previousSummary?.trim()) {
+		parts.push(`Previous summary:\n${options.previousSummary.trim()}`);
+	}
+
+	parts.push(`Conversation:\n${options.conversationText || "(empty)"}`);
+```
+
+这段代码是摘要请求的模板，要求五个小节：目标、进度、要点、后续步骤和文件。`## Files` 中已读与已改的文件由代码从消息中提取，模型漏写时再由代码补回。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="686-706" /> 待办事项和错误信息不是必填项。送入摘要器之前，每条工具结果、文件内容和思考块各截到 2,000 字符。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="146-222" />
+
+模板中的 `Previous summary` 决定了反复压缩时的行为。自动压缩只把上一份摘要和其后的新消息交给模型，所以第二次以后得到的是摘要的摘要。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="74-88" /> 与之不同，手动 `/compact` 重新总结完整的会话记录，注释说明这是为了避免多次摘要后的偏移。<Src {...CLINE} p="apps/cli/src/runtime/interactive/compaction.ts" l="97-102" />
+
+`agentic` 有两种失败方式，处理不同。调用抛出异常时，改跑 `basic` 策略。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="566-585" /> 摘要文本为空，或摘要器自身的输入预算不够时，本轮跳过压缩，不回退。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="202-220" /> 代码只拒绝空文本，所以被截断的摘要会被采用，issue [#14732](https://github.com/cline/cline/issues/14732) 报告的就是这种情况。
+
+`basic` 策略不调用模型，按规则删减。每一条用户亲自输入的消息都保留。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/basic-compaction.ts" l="443-451" /> 最近一轮按目标保留最新的消息，更早的轮次只留最终回答。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/basic-compaction.ts" l="513-584" /> 删掉的工具调用改写成一段 `<SYSTEM_NOTICE>`，列出读过和改过的文件与运行过的命令。这段说明还附上最近 3 段 assistant 文本。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/basic-compaction.ts" l="59-93" /> 除最新一条外，用户消息中的文件和图片附件都被移除。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/basic-compaction.ts" l="104-113" />
+
+超长恢复只以 `basic` 收尾。注释给出的理由是，`agentic` 的摘要请求依赖同一个刚刚低估的估算器，自身也可能超长。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="499-563" /> 配置了自定义压缩函数时，它先试一次，但结果必须非空、严格变小，并且不超过恢复目标；否则仍改跑 `basic`。SDK 中另有一个更严格的 `summarizeConversation`，摘要约 800 词，输入上限 32k token。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/summarize-conversation.ts" l="24-28" /> 只有示例桌面应用调用它，命令行不用。<Src {...CLINE} p="apps/examples/desktop-app/sidecar/chat-session.ts" l="2706" />
+
+## 压缩后保留的内容：摘要加近期原文，原记录不动
+
+压缩后的消息列表由一条摘要消息和一段近期原文组成。近期原文默认约 20,000 token（`DEFAULT_PRESERVE_RECENT_TOKENS`），且不超过压缩目标。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="180-183" /> 切分点不会落在最后一条用户输入之后，也不会拆开一对 tool_use 与 tool_result。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="368-415" /> 自动压缩的默认目标是触发线的 70%。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="28" /> 接上文的例子，200,000 token 窗口的目标约为 113,400 token。
+
+```ts title="sdk/packages/core/src/extensions/context/compaction-shared.ts · buildSummaryMessage · 813–837"
+export function buildSummaryMessage(options: {
+	summary: string;
+	fileOps: FileOperationSummary;
+	tokensBefore: number;
+	userRunSpan: number;
+}): MessageWithMetadata {
+	return {
+		role: "user",
+		content: [
+			{
+				type: "text",
+				text: `Context summary:\n\n${options.summary}`,
+			},
+		],
+		metadata: {
+			kind: "compaction_summary",
+			displayRole: "system",
+			userRunSpan: options.userRunSpan,
+			summary: options.summary,
+			details: options.fileOps,
+			tokensBefore: options.tokensBefore,
+			generatedAt: Date.now(),
+		} satisfies CompactionSummaryMetadata,
+	};
+}
+```
+
+这段代码说明摘要以 user 角色发给模型，正文以 `Context summary:` 开头。元数据把它标为 `compaction_summary`，`displayRole` 设为 `system`。元数据还保存摘要原文和文件清单，下一次自动压缩从这里取出 `Previous summary`。
+
+侧车文件（sidecar / `SessionCompactionState`）是与会话记录并存的压缩结果文件。压缩从不改写保存的会话记录，而是另写一份侧车。侧车包括压缩后的消息、来源消息数、来源前缀的 SHA-256 哈希和系统提示词。<Src {...CLINE} p="sdk/packages/core/src/session/models/session-compaction.ts" l="25-34" /> 每次请求前，工作上下文由下面的函数拼出。
+
+```ts title="sdk/packages/core/src/session/models/session-compaction.ts · projectSessionCompactionState · 172–197"
+	sourceMessages = canonicalSourceMessages(sourceMessages);
+	const hasEnoughSourceMessages =
+		state.source_message_count <= sourceMessages.length;
+	if (!hasEnoughSourceMessages) {
+		return undefined;
+	}
+
+	const hasMatchingSourcePrefix =
+		!!state.source_prefix_hash &&
+		sourcePrefixHash(sourceMessages, state.source_message_count) ===
+			state.source_prefix_hash;
+	// ...（省略：旧版侧车没有哈希，按末条消息的键校验）
+	const canProjectState = hasMatchingSourcePrefix || hasMatchingLegacyBoundary;
+	if (!canProjectState) {
+		return undefined;
+	}
+
+	return [
+		...cloneMessages(state.messages),
+		...cloneMessages(sourceMessages.slice(state.source_message_count)),
+	];
+```
+
+这段代码先重算会话记录前 N 条的哈希，与侧车记录的值比较。相符时，返回侧车中的消息加上第 N 条之后的新消息；不符时返回 `undefined`，侧车不生效。会话记录被外部改动过，旧的压缩结果因此不会被错误地叠加上去。
+
+<FigClineContext />
+
+图中上排是侧车生效的路径，下排是请求的发出方向，金色框是前缀校验。恢复会话时从磁盘读入侧车。<Src {...CLINE} p="sdk/packages/core/src/runtime/host/local-runtime-host.ts" l="628-651" /> 即使关闭了自动压缩，已有的侧车仍会叠加，因为手动 `/compact` 承诺下一轮使用压缩结果。<Src {...CLINE} p="sdk/packages/core/src/runtime/host/local-runtime-host.ts" l="860-872" /> `/fork` 复制完整的会话记录，并把叠加后的工作上下文挂到新会话上。<Src {...CLINE} p="apps/cli/src/runtime/interactive/session-runtime.ts" l="663-684" />
+
+从其他 Agent 导入的会话另有处理。来自 Claude Code、Codex 或 OpenCode 的会话，在恢复后的第一轮整体总结一次，不保留近期原文。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="711-766" /> 注释给出的理由是，导入的记录保留了原 Agent 的工具名和参数格式，模型可能照着调用。<Src {...CLINE} p="sdk/packages/core/src/runtime/host/local-runtime-host.ts" l="846-859" />
+
+## 规则文件与预算：七处规则全量拼接，未设上限
+
+系统提示词的模板很短。执行模式（act）的模板共 36 行，约 3.7 KB，含角色说明、`<env>` 块和规则、元数据两个插槽。<Src {...CLINE} p="sdk/packages/shared/src/prompt/system/act.ts" l="1-36" /> 环境信息包括平台、日期、IDE 名称和工作目录，命令行传入的 IDE 名称为 `Terminal Shell`。<Src {...CLINE} p="apps/cli/src/runtime/prompt.ts" l="14-38" /> git 远程地址、最新提交和分支只在服务商为 Cline 自家时写入，其他服务商得到空字符串。<Src {...CLINE} p="sdk/packages/shared/src/prompt/cline.ts" l="79-96" />
+
+规则文件来自七个位置。工作区内是 `AGENTS.md`、`.clinerules` 和 `.cline/rules`。全局是 `~/.agents/AGENTS.md`、`~/.cline/rules`、`~/Cline/Rules` 和 `Documents/Cline/Rules`。<Src {...CLINE} p="sdk/packages/shared/src/storage/paths.ts" l="525-601" /> `AGENTS.md` 只在工作区根目录查找，不向上级目录逐层查找。<Src {...CLINE} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="561-580" /> `CLAUDE.md` 与 `GEMINI.md` 不作为规则读取。
+
+```ts title="sdk/packages/core/src/runtime/safety/rules.ts · formatRulesForSystemPrompt 与 listEnabledRulesFromRecords · 10–21、40–47"
+export function formatRulesForSystemPrompt(
+	rules: ReadonlyArray<RuleConfig>,
+): string {
+	if (rules.length === 0) {
+		return "";
+	}
+
+	const renderedRules = rules
+		.map((rule) => `## ${rule.name}\n${rule.instructions}`)
+		.join("\n\n");
+	return `\n\n# Rules\n${renderedRules}`;
+}
+// ...（省略：mergeRulesForSystemPrompt 与文档注释）
+export function listEnabledRulesFromRecords(
+	records: ReadonlyArray<{ item: RuleConfig }>,
+): RuleConfig[] {
+	return records
+		.map((record) => record.item)
+		.filter(isRuleEnabled)
+		.sort((a, b) => a.name.localeCompare(b.name));
+}
+```
+
+这段代码把所有启用的规则全文拼在 `# Rules` 下，每条一个 `## <名字>` 小节，按名字排序。<Src {...CLINE} p="sdk/packages/core/src/runtime/safety/rules.ts" l="10-47" /> 拼接时不截断，也不计算长度。在规则加载器、规则插件和配置监视器中检索 `max`、`limit`、`truncat` 与 `budget`，都未见规则的字数上限。
+
+同名规则的取舍由加载顺序决定。后加载目录中的同名规则覆盖先加载的（`records.set(id, …)`），而全局路径排在工作区路径之后。<Src {...CLINE} p="sdk/packages/core/src/extensions/config/unified-config-file-watcher.ts" l="400-436" /> 因此全局规则会覆盖工作区中同名的规则。
+
+规则在每次运行开始时重读。规则注册为一个惰性求值的内容函数，`composeSystemPrompt` 在每次运行时把它接在基础提示词之后。<Src {...CLINE} p="sdk/packages/core/src/extensions/config/user-instruction-plugin.ts" l="248-254" /> <Src {...CLINE} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="130-152" /> Skill 的名称和说明不进系统提示词，而是写在 `skills` 工具的说明中，正文只作为工具结果返回。<Src {...CLINE} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="780-787" /> 模型不支持工具调用时，工具列表被清空。<Src {...CLINE} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="987-993" />
+
+## 提示缓存：只在最后一条用户消息设断点
+
+缓存断点（cache breakpoint / `cache_control`）是请求中标记「到此为止的前缀可以缓存」的位置。Cline 每次请求只设一个，位于最后一条 user 消息。
+
+```ts title="sdk/packages/llms/src/providers/ai-sdk.ts · 消息转换末尾 · 408–431"
+	if (shouldApplyBedrockCachePoint(request, context)) {
+		applyBedrockCachePointToLastUserMessage(aiMessages);
+		return aiMessages;
+	}
+
+	if (!shouldApplyPromptCache(request, context)) {
+		return aiMessages;
+	}
+
+	const includeAnthropic = isAnthropicCompatibleModel({
+		modelId: request.modelId,
+		family: resolveModelFamily(context),
+	});
+
+	for (let i = aiMessages.length - 1; i >= 0; i--) {
+		if (aiMessages[i]?.role === "user") {
+			applyPromptCacheToLastTextPart(
+				aiMessages[i],
+				request.providerId,
+				includeAnthropic,
+			);
+			break;
+		}
+	}
+```
+
+这段代码从后往前找到第一条 user 消息，只给它的最后一个文本块加缓存标记，然后跳出循环。Bedrock 走单独的分支，在同一位置放自己的缓存点。<Src {...CLINE} p="sdk/packages/llms/src/providers/routing/anthropic-compatible.ts" l="114-177" /> Anthropic 模型另在请求顶层带一个 `cacheControl` 选项。<Src {...CLINE} p="sdk/packages/llms/src/providers/routing/anthropic-compatible.ts" l="396-402" /> 检索 `cache_control` 与 `cacheControl`，未见为系统提示词或工具定义单独设置的断点。
+
+前缀的稳定靠请求副本的构造方式维持。`MessageBuilder` 每次从未改动的历史重建发给服务商的副本，不修改保存的历史。<Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="114-116" /> 同一文件同一范围的旧读取结果会被替换成 `[outdated - see the latest file content]`。这类改写成批进行，可回收的内容累计到 64 KB 才执行一次，注释说明是为了不在每次重读时破坏前缀缓存。<Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="42-54" />
+
+系统提示词中有两处动态内容。日期用 `toLocaleDateString()` 在每次运行时生成，规则也在每次运行时重读。<Src {...CLINE} p="sdk/packages/shared/src/prompt/cline.ts" l="200-206" /> <Infer />因此跨日运行或修改规则文件后，前缀从系统提示词起就会变化。压缩本身也会改变前缀。issue [#15783](https://github.com/cline/cline/issues/15783) 报告 `agentic` 压缩使 llama-server 的提示词与 KV 缓存失效。
+
+## 请求副本裁剪：历史不动，只裁发出的副本
+
+不调用模型的裁剪分两层，都不依赖压缩是否开启。第一层在工具结果写入历史之前：shell 与搜索输出上限 48,000 字符，保留首尾，中间插入说明。<Src {...CLINE} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="1-40" /> 读文件上限为 2,000 行、每行 2,000 字符、总计 48,000 字符。<Src {...CLINE} p="sdk/packages/core/src/extensions/tools/executors/output-limits.ts" l="42-52" />
+
+第二层在构造请求副本时。每条工具结果从中间截到 8,000 字符，读文件结果放宽到 50,000 字符。<Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="29-34" /> 整个请求的文本预算为 6 MB，单段 assistant 文本上限 200,000 字符。注释说明总预算有意定得很高，因为改写对话中段会使服务商的前缀缓存从该处起失效。<Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="35-41" /> 这些上限可用 `CLINE_MESSAGE_BUILDER_*` 环境变量覆盖。<Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="48-52" />
+
+被截掉的内容可以取回。声明了 `resultPolicy: "cache-oversized"` 的工具，完整结果保存在会话内一个 16 MiB 的缓存中。<Src {...CLINE} p="sdk/packages/core/src/session/services/tool-result-cache.ts" l="5-53" /> 截断后的结果附一个 `cline://cache/...` 地址，只有 `read_files` 能打开它。<Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="274-300" /> 图片另有限制：单张编码后超过 5 MB，或媒体总量超过 8 MB，替换为 `[media omitted…]`。<Src {...CLINE} p="sdk/packages/shared/src/llms/media.ts" l="82-85" />
+
+## 子 Agent：独立窗口，只回传最终文本
+
+子 Agent 是另一种控制上下文的方式。`spawn_agent` 从父模型接收 `systemPrompt` 与 `task`，创建一个对话为空的新 `SessionRuntime`。<Src {...CLINE} p="sdk/packages/core/src/extensions/tools/team/spawn-agent-tool.ts" l="120-142" /> 服务商不是 Cline 自家时，子 Agent 的系统提示词就是父模型写的那段文字。<Src {...CLINE} p="sdk/packages/core/src/extensions/tools/team/subagent-prompts.ts" l="23-41" />
+
+返回给父会话的只有最终文本、迭代次数、结束原因和 token 用量，子 Agent 的对话记录不回传。<Src {...CLINE} p="sdk/packages/core/src/extensions/tools/team/spawn-agent-tool.ts" l="158-168" /> 子 Agent 的配置中没有 `prepareTurn`。<Src {...CLINE} p="sdk/packages/core/src/extensions/tools/team/delegated-agent.ts" l="120-147" /> <Infer />因此子 Agent 不做压缩，只受请求副本裁剪的约束。<Src {...CLINE} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="442-448" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **会话记录不被改写。** 压缩结果写入侧车，按前缀哈希叠加；记录被改动时侧车自动失效，手动压缩也能回到完整记录重新总结。<Src {...CLINE} p="sdk/packages/core/src/session/models/session-compaction.ts" l="168-198" />
+- **超长恢复不依赖模型。** 服务商拒绝请求后只用 `basic` 收尾，并要求重试的请求严格变短，避免摘要请求本身再次超长。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="499-563" />
+- **估算偏保守，并按实际读数纠偏。** 字符数除以 3 多计；实际读数更高时预算缩小，至多 4 倍，以免估算过小时每轮都压缩。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction-shared.ts" l="20-27" />
+- **窗口未知时不猜。** 自动压缩在模型上限未知时不运行，避免新会话仅因系统提示词和工具定义就被压缩。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="329-336" />
+- **照顾前缀缓存。** 过期读取累计 64 KB 才改写，总预算定得很高，注释写明两者都为保护缓存。<Src {...CLINE} p="sdk/packages/core/src/session/services/message-builder.ts" l="35-54" />
+
+### 代价与风险
+
+- **本地模型常被当作 128k 窗口。** 目录缺少上限时回退到 128,000 token，与本地模型的实际窗口不一定相符（[#13457](https://github.com/cline/cline/issues/13457)）。<Src {...CLINE} p="sdk/packages/llms/src/catalog/catalog-live.ts" l="91-92" />
+- **自动压缩产生摘要的摘要。** 自动模式只折叠上一份摘要与新消息，细节随压缩次数递减；手动 `/compact` 为此改为全量重做。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="74-88" />
+- **被截断的摘要照常采用。** 代码只拒绝空摘要，未检查截断原因（[#14732](https://github.com/cline/cline/issues/14732)）。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="202-220" />
+- **`basic` 丢失工具细节。** 删掉的工具调用只剩文件与命令清单，`apply_patch` 等改动的具体内容不再可见（[#15540](https://github.com/cline/cline/issues/15540)）。<Src {...CLINE} p="sdk/packages/core/src/extensions/context/basic-compaction.ts" l="59-93" />
+- **规则没有上限，全局覆盖工作区。** 规则全文拼入系统提示词；同名时全局规则胜出，项目内的规则可能被静默替换。<Src {...CLINE} p="sdk/packages/core/src/extensions/config/unified-config-file-watcher.ts" l="400-436" />
+- **缓存只有一个断点。** 系统提示词随日期和规则变化，又没有单独的断点；本地服务的 KV 缓存也会在压缩后失效（[#15783](https://github.com/cline/cline/issues/15783)）。<Src {...CLINE} p="sdk/packages/llms/src/providers/ai-sdk.ts" l="422-431" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或注释原文 | 代码实际 |
+|---|---|---|
+| SDK 的压缩配置 | SDK Skill 文档示例：`compactionConfig: { strategy: "summarize" }` <Src {...CLINE} p=".agents/skills/cline-sdk/references/clinecore/gotchas.md" l="133-134" /> | 配置字段名为 `compaction`；策略只有 `"basic"` 与 `"agentic"` 两个取值 <Src {...CLINE} p="sdk/packages/core/src/types/config.ts" l="157-170" /> <Src {...CLINE} p="sdk/packages/core/src/types/config.ts" l="282" /> |
+| 触发依据 | CLI 更新日志 3.0.63：「Compaction now fires on your provider's actual token usage instead of a character estimate」<Src {...CLINE} p="apps/cli/CHANGELOG.md" l="155" /> | 每次仍以字符估算值与触发线比较；上一次的实际读数只在高于估算时缩小预算，比值至多 4 倍 <Src {...CLINE} p="sdk/packages/core/src/extensions/context/compaction.ts" l="351-371" /> |
+
+第一处只影响按 SDK 文档接入的开发者，命令行自身经 `--compaction` 设置模式。同一份 SDK 文档的 API 表也写作 `compactionConfig`，而 SDK 源码中检索不到这个字段名。<Src {...CLINE} p=".agents/skills/cline-sdk/references/clinecore/api.md" l="90" />
+
+## 未解决的问题
+
+1. **启动时是否加载记忆。** 在 `sdk/packages/core/src` 中检索 `memory`，只见 MCP、OAuth 与进程内存相关的用法。源码中未见会话开始时加载的记忆存储。
+2. **`CLAUDE.md`、`GEMINI.md` 与上级目录的 `AGENTS.md`。** `paths.ts` 与 `user-instruction-config-loader.ts` 中都没有这些位置；`CLAUDE.md` 只出现在 Claude Code 会话导入器中。
+3. **分词器。** 源码中未见任何分词器，只有字符数除以 3 的估算与服务商报告的用量。
+4. **可配置的触发比例。** `COMPACTION_TRIGGER_RATIO` 是常量，`CoreCompactionConfig` 中没有对应字段。
+5. **系统提示词与工具定义的缓存断点。** 检索 `cache_control` 与 `cacheControl` 的全部位置，只见最后一条 user 消息上的断点。
+6. **`/compact` 的附加说明。** 命令注册与调用处都不传参数，未见让用户指定摘要重点的入口。

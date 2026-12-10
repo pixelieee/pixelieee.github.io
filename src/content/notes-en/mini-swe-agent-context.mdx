@@ -1,0 +1,194 @@
+---
+title: "mini-SWE-agent: Context, Truncation and Caching"
+dek: "mini-SWE-agent's message list only grows: it counts no tokens and never compacts. The only limits are a head-and-tail cut on any observation of 10,000 characters or more, and the end of the run when the window overflows."
+summary: "From the SWE-agent/mini-swe-agent source at commit 04d809c: how mini-SWE-agent builds each request, why it never compacts its context, where output is truncated, and where it places the cache breakpoint for Claude models."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "SWE-agent/mini-swe-agent @ 04d809c"
+tags:
+  - Context
+  - Linear history
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigMiniSweAgentContext from '../../components/FigMiniSweAgentContext.astro';
+
+export const MSA = { repo: 'SWE-agent/mini-swe-agent', rev: '04d809ceab9df28f9adaed044884180159172930' };
+
+The subject is the mini-SWE-agent source at pinned commit `04d809c`, and the scope is how it counts, compacts, truncates and caches context. It does almost no context management: the message list is append-only, no tokens are counted, and no message is ever trimmed, summarized or compacted. <Src {...MSA} p="src/minisweagent/agents/default.py" l="69-72" /> The only length limit lives in a config template: a command output of 10,000 characters or more keeps only its first and last 5,000 characters. <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="112-128" /> On the default LiteLLM path, a request that overflows the context window is not retried, and the run ends. <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="49-57" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Never reads the model's window and counts no tokens; each call records only its dollar cost | No window value; `cost_limit` defaults to $3.0, `step_limit` to 0 (no limit) | <Src {...MSA} p="src/minisweagent/agents/default.py" l="26-31" /> |
+| Trigger | No automatic or manual compaction; on the LiteLLM path an overflow ends the run | `ContextWindowExceededError` is not retried; the OpenRouter path tries up to 10 times | <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="49-57" /> |
+| Compaction method | Not implemented | None found | <Src {...MSA} p="src/minisweagent/agents/default.py" l="126-157" /> |
+| What survives compaction | Nothing is compacted, so all history stays; each observation is cut when it is stored | At 10,000 characters or more, only the first and last 5,000 are kept | <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="112-128" /> |
+| Rule files and budget | No rule files are read; instructions sit in the template of the first user message | `mini.yaml` templates are about 3,400 characters; a single `bash` tool | <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="1-100" /> |
+| Prompt caching | Turned on automatically when the model name has a Claude keyword; one breakpoint on the last message | 1 breakpoint, type `ephemeral` | <Src {...MSA} p="src/minisweagent/models/utils/cache_control.py" l="49-67" /> |
+
+## Window and counting: no window, only dollars
+
+The context window is the maximum number of tokens a model accepts in one request. mini-SWE-agent never reads this value, and the source has no code that reads a window size or `max_input_tokens`. The LiteLLM model registry is loaded only for "cost tracking and model metadata". <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="32-33" /> <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="59-62" /> After each call it computes one number: the dollar cost from `litellm.cost_calculator.completion_cost`. <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="108-126" />
+
+The run is therefore bounded by steps, cost and time, not by a token budget. In `AgentConfig`, `step_limit` defaults to 0, meaning no step limit; `cost_limit` defaults to $3.0; and `wall_time_limit_seconds` defaults to 0, meaning no time limit. <Src {...MSA} p="src/minisweagent/agents/default.py" l="26-31" /> The `mini.yaml` used by the `mini` command keeps the 0 steps and $3. <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="101-102" /> All three checks run before each model call.
+
+```python title="src/minisweagent/agents/default.py · DefaultAgent.query · 130–152"
+def query(self) -> dict:
+    """Query the model and return model messages. Override to add hooks."""
+    if 0 < self.config.step_limit <= self.n_calls or 0 < self.config.cost_limit <= self.cost:
+        raise LimitsExceeded(
+            {
+                "role": "exit",
+                "content": "LimitsExceeded",
+                "extra": {"exit_status": "LimitsExceeded", "submission": ""},
+            }
+        )
+    if 0 < self.config.wall_time_limit_seconds <= int(time.time() - self._start_time):
+        raise TimeExceeded(
+            {
+                "role": "exit",
+                "content": "TimeExceeded",
+                "extra": {"exit_status": "TimeExceeded", "submission": ""},
+            }
+        )
+    self.n_calls += 1
+    message = self.model.query(self.messages)
+    self.cost += message.get("extra", {}).get("cost", 0.0)
+    self.add_messages(message)
+    return message
+```
+
+This code compares only steps, cost and elapsed time before calling the model; nothing in it concerns tokens or the window. It then hands the whole `self.messages` list to the model without filtering. The reply is appended with `add_messages` and becomes part of the next request.
+
+No room is reserved for output either. The default config's `model_kwargs` holds only `drop_params: true`, with no `max_tokens`. <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="150-151" /> When a reply is cut at the output limit and `finish_reason` is `length`, the format-error template tells the model to "Respond more concisely", and the loop moves on. <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="129-131" />
+
+## Trigger: no compaction, overflow ends the run
+
+mini-SWE-agent has no automatic compaction. `add_messages` only calls `self.messages.extend(...)`, and no code deletes or rewrites an existing message. <Src {...MSA} p="src/minisweagent/agents/default.py" l="69-72" /> The README lists this as a design rule: "Has a completely linear history". <Src {...MSA} p="README.md" l="45-47" /> The FAQ sends users who want "different history processors" to the larger SWE-agent. <Src {...MSA} p="docs/faq.md" l="18-22" />
+
+There is no manual compaction either. Interactive mode has five slash commands: `/y`, `/c` and `/u` switch modes, `/m` opens multiline input, and `/h` shows help. <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="184-209" /> When the agent finishes, a new task typed by the user is appended to the same list as "The user added a new task: …". <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="144-160" /> The more tasks an interactive session handles, the longer every request becomes.
+
+<FigMiniSweAgentContext lang="en" />
+
+The top row shows the messages in one request; the bottom row shows the path from sending it to the end of the run. What happens at that point depends on the model class. The default `LitellmModel` lists `ContextWindowExceededError` as an abort exception, so the retry logic does not try again.
+
+```python title="src/minisweagent/models/litellm_model.py · LitellmModel.abort_exceptions · 49–57"
+class LitellmModel:
+    abort_exceptions: list[type[Exception]] = [
+        litellm.exceptions.UnsupportedParamsError,
+        litellm.exceptions.NotFoundError,
+        litellm.exceptions.PermissionDeniedError,
+        litellm.exceptions.ContextWindowExceededError,
+        litellm.exceptions.AuthenticationError,
+        KeyboardInterrupt,
+    ]
+```
+
+This code puts an overflow in the same class as an authentication failure or a missing model: errors that a retry cannot fix. Retries are implemented with tenacity and apply only to exceptions outside this list. <Src {...MSA} p="src/minisweagent/models/utils/retry.py" l="19-25" /> The overflow then reaches `run()`, which appends an `exit` message with the traceback, saves the trajectory and re-raises. <Src {...MSA} p="src/minisweagent/agents/default.py" l="74-86" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="117-121" /> On this path, an overflow is a failed run.
+
+The OpenRouter path behaves differently. `OpenRouterModel` aborts only on authentication failure and keyboard interrupt. <Src {...MSA} p="src/minisweagent/models/openrouter_model.py" l="56" /> Every HTTP error other than 401 and 429 becomes a generic `OpenRouterAPIError`, including the 400 returned for an overflow. <Src {...MSA} p="src/minisweagent/models/openrouter_model.py" l="77-88" /> By default such an error is tried up to 10 times, with exponential waits between 4 and 60 seconds. <Src {...MSA} p="src/minisweagent/models/utils/retry.py" l="19-25" /> Each attempt resends the same oversized history; issue [#921](https://github.com/SWE-agent/mini-swe-agent/issues/921) records this and was still open at the time of research.
+
+## Compaction method: not implemented
+
+The source contains no compaction of any kind: no summary prompt, no summarizer model and no history processor. The search covered `summar`, `compact` and `context` under `src/`, plus a full read of `agents/default.py` and every model class; `summar` and `compact` have no hits in the source. <Src {...MSA} p="src/minisweagent/agents/default.py" l="126-157" /> This matches the README's linear-history rule, since compaction would make the messages sent to the model differ from the trajectory.
+
+The closest thing to a handoff exists only in a prompt. The ProgramBench config sets `step_limit` to 1,000. <Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="181-182" /> With fewer than 20 steps left, every observation carries a warning that asks the model to write open problems and todos to `AGENT_REPORT.md`, "handing off to the next agent". <Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="238-244" /> No code in the source reads that file, so it never returns to the current run's context.
+
+## What survives compaction: everything, with observations cut at both ends
+
+Since nothing is compacted, every message stays verbatim until the run ends. There is one length limit: before a command's output enters the history, it is rendered through the observation template (`observation_template`). The rendered text is the message content, so the cut happens when the message is stored. <Src {...MSA} p="src/minisweagent/models/utils/actions_toolcall.py" l="91-104" />
+
+```yaml title="src/minisweagent/config/mini.yaml · model.observation_template · 112–128"
+  observation_template: |
+    {%- if output.output | length < 10000 -%}
+    {
+      "returncode": {{ output.returncode }},
+      "output": {{ output.output | tojson }}
+      {%- if output.exception_info %}, "exception_info": {{ output.exception_info | tojson }}{% endif %}
+    }
+    {%- else -%}
+    {
+      "returncode": {{ output.returncode }},
+      "output_head": {{ output.output[:5000] | tojson }},
+      "output_tail": {{ output.output[-5000:] | tojson }},
+      "elided_chars": {{ output.output | length - 10000 }},
+      "warning": "Output too long."
+      {%- if output.exception_info %}, "exception_info": {{ output.exception_info | tojson }}{% endif %}
+    }
+    {%- endif -%}
+```
+
+This code splits at 10,000 characters: shorter output is kept whole, and longer output keeps only its first and last 5,000 characters plus the count of elided characters. A 30,000-character test log, for example, enters the history as 10,000 characters with `"elided_chars": 20000`. Every later step resends those 10,000 characters until the run ends. The matching SWE-bench template adds a `<warning>` that suggests `head`, `tail` or `sed`, or redirecting output to a file and searching it. <Src {...MSA} p="src/minisweagent/config/benchmarks/swebench.yaml" l="136-158" />
+
+The limit exists only in YAML. The code's default `observation_template` has no length check, so a custom config without the YAML template writes the full output into history. <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="40-43" /> The untruncated output is kept separately in the message's `extra.raw_output` for the trajectory file. <Src {...MSA} p="src/minisweagent/models/utils/actions_toolcall.py" l="95-104" /> Before each request, `_prepare_messages_for_api` drops `extra` from every message, so the model never sees it. <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="76-79" />
+
+Old messages are never cleaned up later. Old tool outputs are not shortened, and repeated reads of the same file are not deduplicated; multimodal input is off by default, with `multimodal_regex` set to an empty string. <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="45-46" /> The only rewrite before sending moves thinking blocks to the front of assistant messages for Anthropic, without changing their content. <Src {...MSA} p="src/minisweagent/models/utils/anthropic_utils.py" l="11-28" />
+
+Nothing carries over between runs. `run()` always empties the list, then adds the system message and the first user message. <Src {...MSA} p="src/minisweagent/agents/default.py" l="88-95" /> The trajectory is written after every step, to `last_mini_run.traj.json` by default; it is a record, and the CLI never reloads it. <Src {...MSA} p="src/minisweagent/agents/default.py" l="120-121" /> <Src {...MSA} p="src/minisweagent/run/mini.py" l="23" />
+
+## Rule files and budget: no rule files, instructions in templates
+
+mini-SWE-agent reads no project rule files. A search of `src/` for `AGENTS.md` and `CLAUDE.md` finds nothing, and the task text is the only project input. <Src {...MSA} p="src/minisweagent/run/mini.py" l="94-102" /> There are no memory or Skill modules either.
+
+The start of every request comes from two templates. The system message in `mini.yaml` is one line: "You are a helpful assistant that can interact with a computer." <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="2-5" /> The workflow, the example reply and the command examples all sit in the template of the first user message. Lines 2 to 100 of the file come to about 3,400 characters; <Infer lang="en" />at 4 characters per token that is roughly 850 tokens. <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="1-100" /> The `mini` command loads `mini.yaml` by default, and `MSWEA_MINI_CONFIG_PATH` or `-c` replaces it. <Src {...MSA} p="src/minisweagent/run/mini.py" l="22-23" />
+
+Environment information is a single line. The template's `<system_information>` block takes the system name, versions and machine type from `platform.uname()`, with no working directory, git status or date. <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="51-53" /> The local environment also merges the whole of `os.environ` into the template variables, so a config can pull any environment variable into the prompt. <Src {...MSA} p="src/minisweagent/environments/local.py" l="58-59" /> There is one tool definition: every call passes `bash` as `tools=[BASH_TOOL]`. <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="64-71" />
+
+None of this has a budget. The source has no length check on the templates, the environment information or the tool definition. Because the opening is short, nearly all growth in a request comes from the assistant messages and observations appended later.
+
+## Prompt caching: one breakpoint, for Claude models only
+
+A cache breakpoint (`cache_control`) is a marker in a request that tells Anthropic to cache the prefix up to that point. `get_model` sets `set_cache_control` to `default_end` when the model name contains `anthropic`, `sonnet`, `opus` or `claude`. <Src {...MSA} p="src/minisweagent/models/__init__.py" l="55-60" /> If the config already sets `set_cache_control`, the config wins.
+
+```python title="src/minisweagent/models/utils/cache_control.py · set_cache_control · 60–67"
+messages = copy.deepcopy(messages)
+new_messages = []
+for i_entry, entry in enumerate(reversed(messages)):
+    _clear_cache_control(entry)
+    if i_entry == 0:
+        _set_cache_control(entry)
+    new_messages.append(entry)
+return list(reversed(new_messages))
+```
+
+This code first clears every old marker, then marks only the first entry of the reversed list, which is the last message, with `{"type": "ephemeral"}`. Each request therefore has exactly one breakpoint, always at the end of the list. Messages with the `tool` role get the marker at message level, which a comment calls a "Workaround for weird bug". <Src {...MSA} p="src/minisweagent/models/utils/cache_control.py" l="27-46" />
+
+A stable prefix follows from the linear history. Because history is only appended to and never rewritten, each request begins with every message of the previous one. <Src {...MSA} p="README.md" l="45-47" /> <Infer lang="en" />This is a side effect of the linear design; neither the source nor the docs present it as a caching strategy.
+
+Other providers get no caching settings. The model classes built on the Responses API resend the full history on every call and do not use `previous_response_id`; a comment explains that OpenRouter's Responses API is stateless. <Src {...MSA} p="src/minisweagent/models/openrouter_response_model.py" l="31-37" />
+
+## Design assessment
+
+### What works well
+
+- **What the model saw can be rebuilt from the trajectory.** History is append-only, and the trajectory differs from the requests only by the `extra` field and the cache marker, which makes debugging and building fine-tuning data simple. <Src {...MSA} p="README.md" l="45-47" /> <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="76-79" />
+- **Output is cut when stored, and the original is kept.** An observation is fixed when it enters history, so later requests carry the same bytes; the full output stays in `extra.raw_output`. <Src {...MSA} p="src/minisweagent/models/utils/actions_toolcall.py" l="91-104" />
+- **The prefix is stable by construction.** <Infer lang="en" />Because nothing is rewritten, a single breakpoint at the end is enough for each Claude request to reuse the previous prefix. <Src {...MSA} p="src/minisweagent/models/utils/cache_control.py" l="49-67" />
+- **Overflow fails fast on the default path.** `ContextWindowExceededError` skips the retry loop, so an oversized request is not sent nine more times. <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="49-57" />
+
+### Costs and risks
+
+- **Long tasks will overflow.** There is no compaction and no recovery; after an overflow the run ends with an `exit` message. <Src {...MSA} p="src/minisweagent/agents/default.py" l="117-121" /> Issue [#965](https://github.com/SWE-agent/mini-swe-agent/issues/965) discusses adding compaction and had no decision at the time of research.
+- **The OpenRouter path resends oversized requests.** The overflow's 400 is treated as retryable, and the request is sent up to 10 times ([#921](https://github.com/SWE-agent/mini-swe-agent/issues/921)). <Src {...MSA} p="src/minisweagent/models/openrouter_model.py" l="77-88" />
+- **Truncation depends on the config.** The code's default observation template does not cut anything, so a custom config that leaves it out allows observations of any length. <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="40-43" />
+- **Caching is switched on by name.** An Anthropic model whose name contains none of the four keywords does not get the breakpoint automatically. <Src {...MSA} p="src/minisweagent/models/__init__.py" l="55-60" />
+- **Interactive sessions keep growing.** New tasks are appended to the same list, and all output from earlier tasks keeps occupying the window. <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="144-160" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation or template | What the code does |
+|---|---|---|
+| Whether trajectory and requests are the same | README: "there's no difference between the trajectory and the messages that you pass on to the LM" <Src {...MSA} p="README.md" l="45-47" /> | Before sending, `extra` (including the untruncated `raw_output`) is dropped from every message, and a breakpoint marker is added when caching is on <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="76-79" /> |
+| Whether the tool-calling interface is used | FAQ: "it doesn't even use the tool-calling interface of the LMs" <Src {...MSA} p="docs/faq.md" l="33" /> | The default `LitellmModel` passes `tools=[BASH_TOOL]` on every call <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="64-71" /> <Src {...MSA} p="src/minisweagent/models/__init__.py" l="110-113" /> |
+| System information inside a container | The ProgramBench template fills `{{system}}` and related variables into `<system_information>`, and its environment is `docker` <Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="135-137" /> <Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="187" /> | The Docker environment takes `platform.uname()` from the host Python process, so the values describe the host, not the container <Src {...MSA} p="src/minisweagent/environments/docker.py" l="61-62" /> |
+
+## Open questions
+
+1. **Whether compaction will be added, and in what form.** `src/` has no compaction, summarization, history processor or token counter; the search covered `summar`, `compact` and `context`, plus a full read of `agents/default.py` and every model class. Issue [#965](https://github.com/SWE-agent/mini-swe-agent/issues/965) has not settled the scope.
+2. **Whether a run can continue from its trajectory after an overflow.** `run/mini.py`, `agents/default.py` and `agents/interactive.py` contain no code to resume or fork a single run. A proposal for replay from saved trajectories is issue [#982](https://github.com/SWE-agent/mini-swe-agent/issues/982), still open at the time of research.
+3. **The window size of each model.** A search of `src/` for `max_input_tokens` and `context_window` finds nothing, and there is no window table, so the source cannot tell after how many steps a given model overflows.

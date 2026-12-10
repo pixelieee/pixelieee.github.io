@@ -1,0 +1,209 @@
+---
+title: "Copilot CLI：后台压缩、检查点与缓存"
+titleEn: "Copilot CLI: Background Compaction, Checkpoints and Caching"
+dek: "Copilot CLI 在窗口约 80% 时于后台压缩、约 95% 时暂停等待，每次压缩的摘要都保存为可查阅的检查点。"
+summary: "依据官方文档、更新日志与开源的 copilot-sdk，说明 Copilot CLI 1.0.124 怎样计算上下文、何时压缩、压缩后保留什么，以及怎样维持提示缓存。"
+summaryEn: "From the official docs, the changelog and the open-source copilot-sdk: how Copilot CLI 1.0.124 counts context, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "npm @github/copilot@1.0.124 · docs fetched 2026-12-10 · github/copilot-sdk @ ad51798"
+tags:
+  - 上下文
+  - 压缩
+  - 闭源
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigCopilotCliContext from '../../components/FigCopilotCliContext.astro';
+
+export const SDK = { repo: 'github/copilot-sdk', rev: 'ad5179801a46b9afb6d4c6932127902980c6def8' };
+
+研究对象是闭源产品 GitHub Copilot CLI 1.0.124 的上下文计数、压缩与提示缓存，其 npm 包只是启动原生程序的加载器。依据是官方文档（2026-12-10 抓取）、固定提交 `10bd9d3` 上的更新日志，以及驱动同一运行时的开源 SDK（固定提交 `ad51798`）。压缩分两级：用量约到窗口 80% 时在后台写摘要，约到 95% 时暂停等待（[上下文管理](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#when-compaction-happens)）。超过 20 KiB 的工具结果在进入历史时就写入临时文件，模型只拿到路径与预览（[大输出](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#managing-large-tool-output-for-copilot-cli)）。每次压缩的摘要另存为编号的检查点文件，可以用 `/session checkpoints` 查阅。<Src {...SDK} p="docs/features/session-persistence.md" l="597-610" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 默认用每个型号推荐的窗口；本地分词器与估算，状态栏取上次调用的用量 | 未知 BYOK 型号的提示上限默认 128,000；输出余量大小未公开 | [型号设置](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#model-settings) |
+| 触发条件 | 约 80% 开始后台压缩，约 95% 暂停等待；另有手动 `/compact` 与超限压缩 | SDK 默认 0.80 与 0.95；CLI 设置项未见 | <Src {...SDK} p="nodejs/src/types.ts" l="2571-2591" /> |
+| 压缩方式 | 把完整对话连同专用提示发给模型，生成结构化摘要 | 摘要提示词未公开；超过 20 KiB 的工具结果先写入文件 | [压缩做什么](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#what-compaction-does) |
+| 压缩后保留的内容 | 摘要、原始用户指令、计划与待办的当前状态、压缩期间新到的消息 | 未公开保留最近几轮的规则；检查点编号存档 | [压缩做什么](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#what-compaction-does) |
+| 规则文件与预算 | 九类说明文件全部合并，相同内容去重；带 `applyTo` 的文件按需应用 | 未见总长度预算；Skill 有预算警告 | [说明文件位置](https://docs.github.com/en/copilot/reference/cli-command-reference#custom-instructions-locations) |
+| 提示缓存 | 系统提示词的内容块可声明 `isStatic` 与 `cacheBreakpoint`；恢复时复用原附件内容 | `cache_control` 的默认位置未公开 | [内容块](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#system-message-content-blocks) |
+
+## 窗口与计数：按型号取推荐窗口，以本地估算计数
+
+窗口大小随型号变化。1.0.112 起，CLI 默认使用每个型号推荐的窗口，同时保留用户的显式选择（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1102)）。分档的型号提供默认档与长上下文档，用 `--context` 或设置项 `contextTier` 选择。1.0.52 起，所选档位在压缩、截断与用量显示中都生效，更新日志给出的例子是约 200K 与 1M 两档（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4588)）。在 1.0.48 之前，`/context` 对所有型号都显示 128K（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4692)）。<Infer />此后的上限应取自 Copilot 接口的型号元数据。
+
+自带密钥（BYOK）的型号由用户声明上限。`maxPromptTokens` 在未知时默认为 128,000，`maxContextWindowTokens` 包含输入与输出，另有 `maxOutputTokens`（[型号设置](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#model-settings)）。这些数字直接决定压缩时机，因此声明错误时压缩也会出错。issue [#5618](https://github.com/github/copilot-cli/issues/5618) 报告，BYOK 自定义型号的分词估算偏低，导致压缩失效。
+
+用量以本地估算为主，状态栏另用接口数字。1.0.66 起，分词器在后台线程预热（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4062)）。1.0.107 改进了 Claude 型号的 token 估算，用于预算与裁剪决策（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L2274)）。图片按尺寸估算（1.0.115），PDF 按解码后的大小估算（1.0.121）（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L899)，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L249)）。状态栏的百分比自 1.0.4 起改用上一次调用的输入与输出 token，不再累计（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5400)）。
+
+运行时会报告用量的构成。SDK 的 `session.usage_info` 事件包含 `tokenLimit`、`currentTokens`，以及系统、对话与工具定义三部分各自的 token 数。<Src {...SDK} p="docs/features/streaming-events.md" l="672-684" /> `/context` 还有一行「Buffer」，文档说明它是「capacity reserved for the model's response and headroom」（[/context](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#context-usage-using-the-context-command)）。这一余量的大小没有公开。
+
+## 触发条件：约 80% 后台压缩，约 95% 暂停等待
+
+压缩有两条线。文档写明，用量约到窗口 80% 时压缩在后台开始，剩下约 20% 让工具继续运行；约到 95% 时 CLI「pauses briefly」，等压缩完成（[压缩时机](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#when-compaction-happens)）。SDK 的类型定义给出了同样的默认值。
+
+<CodeTr>
+
+```ts title="nodejs/src/types.ts · InfiniteSessionConfig · 2571–2591"
+export interface InfiniteSessionConfig {
+    /**
+     * Whether infinite sessions are enabled.
+     * @default true
+     */
+    enabled?: boolean;
+
+    /**
+     * Context utilization threshold (0.0-1.0) at which background compaction starts.
+     * Compaction runs asynchronously, allowing the session to continue processing.
+     * @default 0.80
+     */
+    backgroundCompactionThreshold?: number;
+
+    /**
+     * Context utilization threshold (0.0-1.0) at which the session blocks until compaction completes.
+     * This prevents context overflow when compaction hasn't finished in time.
+     * @default 0.95
+     */
+    bufferExhaustionThreshold?: number;
+}
+```
+
+<div slot="tr">
+
+```ts title="nodejs/src/types.ts · InfiniteSessionConfig · 2571–2591"
+export interface InfiniteSessionConfig {
+    /**
+     * 是否启用无限会话。
+     * @default true
+     */
+    enabled?: boolean;
+
+    /**
+     * 开始后台压缩的上下文占用比例（0.0–1.0）。
+     * 压缩异步进行，会话可以继续处理。
+     * @default 0.80
+     */
+    backgroundCompactionThreshold?: number;
+
+    /**
+     * 会话阻塞、直到压缩完成的上下文占用比例（0.0–1.0）。
+     * 用于在压缩未及时完成时防止上下文溢出。
+     * @default 0.95
+     */
+    bufferExhaustionThreshold?: number;
+}
+```
+
+</div>
+</CodeTr>
+<Src {...SDK} p="nodejs/src/types.ts" l="2571-2591" />
+
+这段代码说明两条线都是窗口的比例，不是 token 数。后台压缩开始后会话继续处理，到 95% 时才阻塞等待。以 200K 档按比例计算，后台压缩约在 160,000 token 开始，阻塞约在 190,000 token。阈值只能经 SDK 的 `infiniteSessions` 调整。<Src {...SDK} p="docs/features/session-persistence.md" l="935-950" /> CLI 的配置参考中未见对应的设置项。
+
+<FigCopilotCliContext />
+
+图中金色段是后台压缩区间。在这一段中，模型在后台写摘要，Agent 仍然可以调用工具；压缩完成后，摘要替换旧历史。两条线的设计源自一次改动：0.0.374 首次加入自动压缩时，阈值是 95%（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L6123)）。
+
+手动压缩用 `/compact`，可以附上重点说明，例如 `/compact focus on the auth module`（[命令参考](https://docs.github.com/en/copilot/reference/cli-command-reference#slash-commands-in-the-interactive-interface)）。重点说明自 1.0.52 起支持（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4608)）。按 Esc 或 Ctrl+C 可以取消。`preCompact` Hook 在手动与自动压缩前触发，输入中带有 `trigger` 与 `customInstructions`（[Hook 参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference#precompact--precompact)）。
+
+另有几种触发方式，都记录在更新日志中。
+
+- **换模型。** 原型号缺少容量元数据时，切换型号也可能压缩长对话（1.0.115，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L945)）。
+- **恢复会话。** 用 `copilot -p` 恢复超过阈值的会话时，先压缩再处理新提示（1.0.107，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L2214)）。
+- **内存压力。** V8 堆内存即将耗尽时，会话可以经紧急压缩存活（1.0.97，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3101)）。
+- **请求超限。** 请求超出上下文上限时，压缩保留最新的提示（1.0.92，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3157)）；压缩本身超限时，减少历史后重试（1.0.123，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L148)）。
+
+有两种情况无法靠压缩解决。请求在发送前或收到 HTTP 413 后仍无法缩到上限以下时，本轮以 `request_too_large` 结束。<Src {...SDK} p="docs/features/streaming-events.md" l="628" /> 系统提示词与工具定义本身就超出预算时，本轮以 `static_context_blocked` 结束。<Src {...SDK} p="docs/features/streaming-events.md" l="626" /> 1.0.76 恢复了一项提前警告，在不可回收的系统与工具上下文接近上限时提示用户（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3666)）。
+
+## 压缩方式：模型写结构化摘要，大输出先落盘
+
+摘要由模型生成。文档写明，压缩把完整对话连同一段专用提示发给模型，生成的结构化摘要包括目标、已做的事、关键技术细节、重要文件与后续步骤（[压缩做什么](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#what-compaction-does)）。提示词原文没有公开。<Infer />写摘要的应是会话模型：SDK 为每次压缩调用报告 `compactionTokensUsed` 与 `requestId`，`/compact` 也按 AI 额度计费。<Src {...SDK} p="docs/features/streaming-events.md" l="634-651" /> 1.0.90 起，即使附加指令要求调用工具，压缩也会返回摘要（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3211)）。
+
+压缩的结果以事件报告。`session.compaction_complete` 带有 `success` 与 `error`，以及压缩前后的 token 数、移除的消息数和检查点路径。<Src {...SDK} p="docs/features/streaming-events.md" l="634-651" /> 1.0.110 起，失败与取消的压缩也显示在时间线中（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1348)）。压缩不可撤销（[压缩不保留的内容](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#what-compaction-does-not-preserve)）。
+
+大的工具结果在进入历史时就被移出。任何工具结果（包括 MCP）超过 20 KiB 时写入临时文件，模型只拿到路径与预览（[大输出](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#managing-large-tool-output-for-copilot-cli)）。门槛由 `COPILOT_LARGE_OUTPUT_THRESHOLD_BYTES` 设置，默认 20,480 字节（[环境变量](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)）。预览至多 500 字符（1.0.15，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5140)）。工具结果分为给模型的 `content` 与供显示的 `detailedContent`，前者「may be truncated for token efficiency」。<Src {...SDK} p="docs/features/streaming-events.md" l="583-589" />
+
+其他裁剪也不调用模型。
+
+- **Shell 输出。** 压缩后的 shell 输出保留彼此不同的 pytest 警告与回溯（1.0.123，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L79)）。
+- **图片。** 图片过多导致超限时，用户提供的图片优先于工具生成的图片，较新的消息优先保留，移除情况会报告给用户（1.0.85，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3396)）。
+- **旧消息。** 除压缩外还有截断路径：旧消息因上限被丢弃时给出警告（1.0.107，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1827)）。
+- **大段粘贴。** 超过 20 KB 的粘贴内容存入工作区文件，不直接放入对话（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1446)）。
+
+重复读取不会从历史中去除。更新日志中只有界面上的合并：「Collapsed tool summaries count each file once」（1.0.123，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L122)）。
+
+## 压缩后保留的内容：摘要、原始指令与计划，检查点留档
+
+压缩后的历史由三部分组成。文档写明，历史被替换为摘要，「along with any original user instructions and the current state of any plans or to-do lists」（[压缩做什么](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#what-compaction-does)）。后台压缩期间新到的消息原样保留在摘要之后。文档没有给出「保留最近几轮」之类的规则。
+
+几类内容在压缩后被特意保留。0.0.390 起保留扩展思考内容（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5987)）。1.0.26 修复了压缩把一次工具调用拆在检查点两侧、导致会话报错的问题（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4998)）。然而 `sessionStart` Hook 注入的上下文在压缩后丢失，issue [#5225](https://github.com/github/copilot-cli/issues/5225) 请求保留它。
+
+检查点（checkpoint）是每次压缩生成的摘要文件。它们存放在 `~/.copilot/session-state/<id>/checkpoints/` 下，命名为 `NNN-<title>.md`，另有一个 `index.md`。<Src {...SDK} p="docs/features/session-persistence.md" l="597-610" /> `/session checkpoints [N]` 可以查看列表或某一份的内容（[检查点](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#viewing-checkpoints-for-copilot-cli)）。1.0.85 起，自动压缩也保存检查点（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3373)）。
+
+多次压缩时，每次生成一份编号的检查点（[检查点的用途](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#when-checkpoints-are-useful)）。<Infer />由于旧历史已被上一份摘要替换，下一份摘要的输入包含上一份摘要。会话以 `events.jsonl` 事件日志保存；开启日志轮换时，新日志以检查点事件开头，恢复时只读这一段。<Src {...SDK} p="docs/features/session-persistence.md" l="207-219" /> 1.0.123 起，`/rewind` 可以在恢复的会话中跨过压缩回退（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L151)）。
+
+## 规则文件与预算：说明文件全部合并，路径规则按需应用
+
+说明文件有九类来源，全部加载并合并（[说明文件位置](https://docs.github.com/en/copilot/reference/cli-command-reference#custom-instructions-locations)）：
+
+- 仓库根与当前目录中的 `CLAUDE.md`、`GEMINI.md`、`AGENTS.md`；
+- `.github/instructions/**/*.instructions.md`、`.claude/rules/**/*.md` 与 `.github/copilot-instructions.md`；
+- 用户目录中的 `~/.copilot/copilot-instructions.md`、`~/.copilot/instructions/**`，以及 `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` 指定的目录。
+
+查找范围包括仓库根、当前目录、两者之间的目录，以及「any directories nested in the path of a file it is working on」（[说明文件类型](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#types-of-custom-instructions)）。1.0.115 起也读取 `.claude/CLAUDE.md`（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L770)）。`AGENTS.md`、`CLAUDE.md` 与 `copilot-instructions.md` 支持 `@path` 导入，递归时有深度、循环与大小三项检查（[导入](https://docs.github.com/en/copilot/reference/cli-command-reference#custom-instructions-imports)）。
+
+规则冲突没有优先级。CLI 合并所有文件，去掉内容完全相同的重复项，并且「does not define a general precedence order」（[多个文件的关系](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#how-multiple-instruction-files-interact)）。0.0.385 之前采用按优先级回退的做法，此后改为全部合并（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L6041)）。1.0.26 起，内容相同的文件（如同文的 `copilot-instructions.md` 与 `CLAUDE.md`）只发送一份，以减少每轮的 token（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5005)）。
+
+带路径限定的说明按需应用。指定了 `applyTo` 的文件在 1.0.26 起改为列在一张表中，不再内联全文（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5013)）。1.0.100 起，Agent 读写匹配的文件时，这些说明自动生效（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3053)）。会话中途修改说明文件不会生效，需要恢复会话或新开会话（[说明文件生效](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#custom-instructions-in-use)）。
+
+系统提示词由命名的段落组成。段落包括 `preamble`、`tool_efficiency`、`environment_context`、`custom_instructions`、`last_instructions` 等，每个型号的 `systemMessage` 可以追加、替换或逐段定制（[系统消息段落](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#system-message-sections)）。`environment_context` 的具体字段没有公开。工具定义与 MCP 工具定义始终在请求中，`/context` 把它们分开统计（[上下文窗口](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#about-the-context-window)）。MCP 服务器的说明只在加上 `--allow-all-mcp-server-instructions` 时放入系统提示词（1.0.66，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4112)）。
+
+说明文件没有公开的总长度预算，Skill 有。Skill 从 `.github/skills`、`.claude/skills`、`~/.copilot/skills` 等位置加载，超出预算时给出警告，超出的 Skill 仍可按名调用（[Skill 位置](https://docs.github.com/en/copilot/reference/cli-command-reference#skill-locations)，[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L24)）。子 Agent 默认不继承说明文件：`explore`、`task`、`code-review` 与自定义子 Agent 需设 `include-custom-instructions: true`，只有 `general-purpose` 默认继承（[子 Agent 说明文件](https://docs.github.com/en/copilot/reference/cli-command-reference#repository-custom-instructions-for-subagents)）。
+
+## 提示缓存：内容块可声明断点，恢复时复用原内容
+
+系统提示词可以声明缓存边界。自定义系统消息的 `contentBlocks[]` 中，`isStatic` 表示该块「can be cached independently of changing prompt content」，`cacheBreakpoint` 在块后请求一个缓存边界（[内容块](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#system-message-content-blocks)）。这两个字段面向支持显式缓存的提供方。`system.message` 事件保存 `contentBlocks`，用于在恢复会话时「restore the prompt-cache layout」。<Src {...SDK} p="docs/features/streaming-events.md" l="939-950" />
+
+前缀被有意保持稳定。1.0.64 起，恢复的会话沿用原先附加文件的内容，即使磁盘上的文件已经改变，以免缓存重置（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4153)）。1.0.60 起，自定义 Agent 的说明不再每轮重复发送（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4423)）。<Infer />路径说明改在触及匹配文件时送达，同样避免改动系统提示词这一前缀。`/usage` 自 1.0.60 起同时显示缓存读取与写入的 token（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4411)）。
+
+默认情况下 CLI 在 Anthropic 请求的哪里放 `cache_control`，文档与更新日志都没有说明。程序是原生二进制，无法从包中读到。
+
+## 设计评价
+
+### 做得好的地方
+
+- **压缩不打断工作。** 后台压缩从约 80% 开始，Agent 在这段时间内继续调用工具，只有到 95% 才等待（[压缩时机](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#when-compaction-happens)）。
+- **摘要可以查阅。** 每次压缩生成编号的检查点文件，用户能看到摘要保留了什么。<Src {...SDK} p="docs/features/session-persistence.md" l="597-610" />
+- **大输出在进入历史前移出。** 20 KiB 以上的工具结果写入文件，模型只拿预览，上下文不会被单个结果占满（[大输出](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#managing-large-tool-output-for-copilot-cli)）。
+- **重复的说明文件只发一份。** 内容相同的说明文件去重，路径说明按需应用，减少每轮固定开销（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5005)）。
+
+### 代价与风险
+
+- **阈值只能经 SDK 调整。** CLI 的配置参考中没有对应设置项，命令行用户无法改变 80% 与 95% 两条线。<Src {...SDK} p="docs/features/session-persistence.md" l="935-950" />
+- **固定上下文过大时反复压缩。** issue [#5675](https://github.com/github/copilot-cli/issues/5675) 报告，系统提示词与工具占阈值的大部分时，自动压缩反复触发，问题出现在 1.0.86 到 1.0.108 之间。
+- **估算偏差导致过早压缩。** issue [#5607](https://github.com/github/copilot-cli/issues/5607) 报告推理型号在窗口 30% 到 40% 时就压缩，原因是估算仍计入旧的推理 token。
+- **后台压缩会超时。** issue [#5292](https://github.com/github/copilot-cli/issues/5292) 报告自动压缩在 300 秒处反复超时，直到会话碰到硬上限。
+- **说明文件冲突没有裁决规则。** 九类文件全部合并，互相矛盾时由模型自行取舍（[多个文件的关系](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#how-multiple-instruction-files-interact)）。
+
+## 文档与实现不一致之处
+
+| 主题 | 文档原文 | 另一处的说法 |
+|---|---|---|
+| 自动压缩阈值 | 「关于 Copilot CLI」页（2026-12-10 抓取）：「When your conversation approaches 95% of the token limit, Copilot automatically compresses your history in the background」（[关于](https://docs.github.com/en/copilot/concepts/agents/copilot-cli/about-copilot-cli#automatic-context-management)） | 上下文管理页：约 80% 开始后台压缩，约 95% 暂停等待（[压缩时机](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#when-compaction-happens)）；SDK 类型默认 `0.80` 与 `0.95` <Src {...SDK} p="nodejs/src/types.ts" l="2571-2591" /> |
+
+「关于」页的 95% 与 0.0.374 首次加入自动压缩时的阈值相同（[更新日志](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L6123)）。
+
+## 未解决的问题
+
+1. **运行时代码。** npm 包只有一个启动原生程序的加载器，提示词构建与压缩逻辑都无法按行引用。
+2. **摘要提示词、系统提示词的原文与长度，以及 `environment_context` 的字段。** 文档只给出段落名称。
+3. **CLI 中设置压缩阈值的方式。** 配置参考中未见对应设置项，只有 SDK 的 `infiniteSessions`。
+4. **`cache_control` 的默认位置与「Buffer」余量的大小。** 文档、更新日志与 SDK 都未写明。
+5. **重复读取的去重与旧工具输出的清理。** 文档只写明 20 KiB 的落盘门槛，未见压缩前清理旧输出的说明。
+6. **写摘要的模型。** 推断为会话模型，但文档没有明说。

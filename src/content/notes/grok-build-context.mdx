@@ -1,0 +1,429 @@
+---
+title: "Grok Build：上下文计数、压缩与缓存"
+titleEn: "Grok Build: Context Counting, Compaction and Caching"
+dek: "Grok Build 在窗口的 85% 处压缩，压缩后不保留近期轮次，被丢弃的历史逐字写入分段文件供模型检索。"
+summary: "依据 xai-org/grok-build 固定提交 2bdd1d6 的源码，说明 Grok Build 怎样计数、何时压缩、压缩后留下什么，以及规则文件与提示缓存的处理。"
+summaryEn: "From the xai-org/grok-build source at commit 2bdd1d6: how Grok Build counts tokens, when it compacts, what survives compaction, and how it handles rule files and prompt caching."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "xai-org/grok-build @ 2bdd1d6"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigGrokBuildContext from '../../components/FigGrokBuildContext.astro';
+
+export const GB = { repo: 'xai-org/grok-build', rev: '2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8' };
+
+研究对象是 xAI Grok Build 在固定提交 `2bdd1d6` 上的源码，范围是计数、压缩、规则文件与提示缓存。该仓库是内部单体仓库的定期镜像，许多上限可由启动时拉取的远程设置覆盖，下文数值均为客户端默认值。用量以上次 API 返回的 token 数为基准，加上此后新增内容的 bytes/4 估算，达到窗口的 85% 时自动压缩。<Src {...GB} p="crates/codegen/xai-grok-agent/src/compaction.rs" l="25-34" /> 压缩后不保留任何近期轮次，摘要旁只剩最后一条真实用户消息。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="688-711" /> 被丢弃的历史逐字写入 `compaction/segment_*.md`，摘要不足时由模型自行检索。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_mode.rs" l="64-83" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口取自模型目录；用量为上次 API `total_tokens` 加此后新增条目的 bytes/4 估算 | grok-4.6 窗口 500,000；远程条目缺省 256,000；每张图片 765 token | <Src {...GB} p="crates/codegen/xai-grok-models/default_models.json" l="8-13" /> |
+| 触发条件 | 采样前检查阈值；估算越过窗口、切换到小窗口模型或 API 报溢出时也会压缩 | 默认 85%；提前 10 个百分点在后台做第一遍摘要 | <Src {...GB} p="crates/codegen/xai-grok-shell/src/util/config/resolve/compaction.rs" l="36-89" /> |
+| 压缩方式 | 先在请求副本上裁剪旧工具结果，再由会话当前模型写九节摘要；输入按原文、贴合、有损三级降级 | 裁剪自窗口 50% 起；摘要预留 32,768 token；有损输入约为窗口 70% | <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="405-422" /> |
+| 压缩后保留的内容 | 系统消息、`<user_info>`、AGENTS.md、最后一条真实用户消息、摘要与状态提醒；不留近期轮次 | 被丢弃的历史写入 `segment_*.md`，每段不超过 5 MB | <Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="920-991" /> |
+| 规则文件与预算 | 从仓库根到当前目录拼成一条 `<system-reminder>`，作为用户侧消息发送，全文不截断 | Skill 清单占窗口折算字符数的 50%，每条不超过 400 字节 | <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="389-413" /> |
+| 提示缓存 | Messages 后端打三个 `ephemeral` 断点；xAI 后端以会话 id 作 `prompt_cache_key` | 第四个断点位刻意留空；图片低于触发线时不淘汰 | <Src {...GB} p="crates/codegen/xai-grok-sampling-types/src/conversation/messages.rs" l="36-73" /> |
+
+## 窗口与计数：API 用量加字节估算
+
+上下文窗口取自模型目录。内置模型来自嵌入二进制的 `default_models.json`，例如 `grok-4.6` 的 `context_window` 为 500,000。<Src {...GB} p="crates/codegen/xai-grok-models/default_models.json" l="8-13" /> 从服务端 `/models-v2` 拉取的条目依次读取三个窗口字段，都缺失时取 256,000。<Src {...GB} p="crates/codegen/xai-grok-shell/src/remote/client.rs" l="619-640" /> 环境变量 `GROK_DEBUG_CONTEXT_WINDOW` 的优先级最高，会覆盖以上所有来源。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs" l="578-593" /> 此外，API 报错的元数据若给出不同的窗口，会话会把窗口改为该值。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/sampler_turn.rs" l="1273-1280" />
+
+自带密钥（bring your own key / BYOK）的模型是用户以自己的 API 密钥接入的模型。字段注释要求这类模型在 `config.toml` 中写明 `context_window`。<Src {...GB} p="crates/codegen/xai-grok-shell/src/agent/config.rs" l="3328-3330" /> 然而缺少该字段的新模型并不报错，只记一条 debug 日志，内容是按 200,000 处理。<Src {...GB} p="crates/codegen/xai-grok-shell/src/agent/config.rs" l="2881-2888" />
+
+用量不经分词器计算。会话记录上一次响应的 API `total_tokens`，再加上此后推入的每个条目的 bytes/4 估算。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/sampler_turn.rs" l="2221-2225" /> <Src {...GB} p="crates/codegen/xai-chat-state/src/actor/mod.rs" l="371-374" /> 助手输出不重复估算，因为服务端用量已经包含它；每次收到响应，`record_token_usage` 都把增量清零。<Src {...GB} p="crates/codegen/xai-chat-state/src/actor/mutations.rs" l="433-440" /> 估算规则集中在 `xai-token-estimation` 一个 crate 中，每张图片按 765 token 计。<Src {...GB} p="crates/codegen/xai-token-estimation/src/lib.rs" l="1-15" /> 推理条目的文本与密文是同一内容的两份，因此取文本字节数与密文解码后字节数中的较大者。<Src {...GB} p="crates/codegen/xai-chat-state/src/actor/state.rs" l="87-93" />
+
+历史被改写之后，总量需要重新估算。压缩、回退等操作都会调用下面的函数。
+
+<CodeTr>
+
+```rust title="crates/codegen/xai-chat-state/src/actor/mutations.rs · reseed_total_tokens · 515–532"
+/// Reseed `total_tokens` after a conversation rewrite.
+/// Scales `base_estimate` by the provider-confirmed ratio, capped at the pre-rewrite total.
+pub(super) fn reseed_total_tokens(&self, base_estimate: u64) -> u64 {
+    let pre_replace_total = self.state.total_tokens;
+    let mut estimated_tokens =
+        if pre_replace_total > 0 && self.state.estimate_at_last_response > 0 {
+            let ratio = pre_replace_total as f64 / self.state.estimate_at_last_response as f64;
+            (base_estimate as f64 * ratio).round() as u64
+        } else {
+            base_estimate
+        };
+    // Over-counting fires premature compaction; an under-count self-heals
+    // on the next model response.
+    if pre_replace_total > 0 {
+        estimated_tokens = estimated_tokens.min(pre_replace_total);
+    }
+    estimated_tokens
+}
+```
+
+<div slot="tr">
+
+```rust title="crates/codegen/xai-chat-state/src/actor/mutations.rs · reseed_total_tokens · 515–532"
+/// 会话被改写后重新设定 `total_tokens`。
+/// 用服务端确认过的比值缩放 `base_estimate`，并以改写前的总量为上限。
+pub(super) fn reseed_total_tokens(&self, base_estimate: u64) -> u64 {
+    let pre_replace_total = self.state.total_tokens;
+    let mut estimated_tokens =
+        if pre_replace_total > 0 && self.state.estimate_at_last_response > 0 {
+            let ratio = pre_replace_total as f64 / self.state.estimate_at_last_response as f64;
+            (base_estimate as f64 * ratio).round() as u64
+        } else {
+            base_estimate
+        };
+    // 多估会过早触发压缩；少估会在
+    // 下一次模型响应后自行纠正。
+    if pre_replace_total > 0 {
+        estimated_tokens = estimated_tokens.min(pre_replace_total);
+    }
+    estimated_tokens
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码用上一次真实总量与当时估算值之比校正新的估算，并以改写前的总量为上限。例如改写前 API 报告 400,000 token、当时估算为 320,000，比值为 1.25；新历史估算为 80,000 时，记为 100,000。注释给出了取上限的理由：多估会提前触发压缩，少估则在下一次响应后自行纠正。
+
+自动触发不另外预留输出空间，85% 阈值之外没有其他扣除项。只有压缩请求自身预留 32,768 token，注释称这覆盖了生产环境输出的 p99。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="57-58" />
+
+## 触发条件：默认 85%，提前 10 点预摘要
+
+自动压缩阈值（auto-compact threshold / `auto_compact_threshold_percent`）是触发压缩的用量百分比。它的默认值为 85。<Src {...GB} p="crates/codegen/xai-grok-agent/src/compaction.rs" l="25-34" /> 判断用整数运算，即 `used × 100 ≥ window × 85`。<Src {...GB} p="crates/codegen/xai-token-estimation/src/lib.rs" l="71-80" /> 以 grok-4.6 的 500,000 窗口计，估算达到 425,000 token 时触发。阈值可以配置，取值顺序由下面的函数决定。
+
+```rust title="crates/codegen/xai-grok-shell/src/util/config/resolve/compaction.rs · resolve_auto_compact_threshold_percent_from_tiers · 76–89"
+    let from_env = || -> Option<u8> {
+        std::env::var(ENV_AUTO_COMPACT_THRESHOLD_PERCENT)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(clamp_env)
+    };
+
+    from_env()
+        .or(user_per_model)
+        .or(user_global)
+        .or(gb_per_model)
+        .or(gb_global)
+        .unwrap_or(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT)
+}
+```
+
+这段代码先取环境变量，再取用户配置的 `[model.<id>]` 与 `[session]`。其后依次是远程设置中的单模型值与全局值，最后才是默认的 85。环境变量超出 0–100 时被忽略，不报错。<Src {...GB} p="crates/codegen/xai-grok-shell/src/util/config/resolve/compaction.rs" l="64-75" /> 由于远程设置排在默认值之前，未做配置的用户实际使用的阈值取决于 xAI 是否下发该值。源码中看不到线上下发的取值。
+
+压缩的检查点共有四处，分别是：
+
+1. **采样前检查。** 每次调用模型前，用 `get_estimated_total_tokens()` 与阈值比较；带输出 token 预算的子 Agent 跳过这一步。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs" l="2869-2879" />
+2. **预检溢出。** 工具输出使估算超过窗口的 100% 时，在下一次采样前压缩。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="2207-2234" />
+3. **切换模型。** 换到窗口更小的模型、且新窗口已超过阈值时，主动压缩。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="2235-2277" />
+4. **API 溢出错误。** 错误携带 `context_window` 且本地估算超过该值时，压缩后重新提交（`CompactAndResubmit`）；补救被截断的输出时不压缩。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="2117-2147" />
+
+两遍压缩（two-pass compaction / `two_pass_compaction`）是在阈值之前先于后台摘要早期历史的机制。该开关默认开启。<Src {...GB} p="crates/codegen/xai-grok-config-types/src/registry.rs" l="256-264" /> 用量达到阈值减 10 个百分点时，即默认的 75%，后台任务把最早约 95% 的历史摘要成第一份笔记 NOTE₁。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="59-68" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs" l="2853-2865" /> 正式触发时，第二遍只需把 NOTE₁ 与其余约 5% 的尾部改写成最终摘要。注释说明第二遍是阻塞的，其耗时主要花在尾部的预填充上，所以尾部要尽量小。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/two_pass.rs" l="1-13" />
+
+手动触发与失败处理另有规则。`/compact` 不接受参数，带任何文字都会被拒绝。<Src {...GB} p="crates/codegen/xai-grok-pager/src/slash/commands/compact.rs" l="1-31" /> 摘要提示词虽然留有「用户提供的上下文」一节，但唯一会填入的是当前 `/goal` 的目标。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="981" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/goal.rs" l="1079-1094" /> 压缩失败后，自动压缩按失败类型暂停。大小或格式错误暂停到上下文预算变化，额度错误暂停到下一次 HTTP 200 响应，认证错误暂停到重新登录。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="457-480" />
+
+## 压缩方式：先裁剪，再由同一模型摘要
+
+不调用模型的裁剪先于摘要发生，作用对象是每次请求的副本。会话的 `total_tokens` 超过窗口一半时，请求构建器开始裁剪旧的工具结果。<Src {...GB} p="crates/codegen/xai-chat-state/src/actor/request_builder.rs" l="107-130" /> 裁剪参数可在 `[compaction.pruning]` 中修改。<Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="541-570" /> 裁剪循环从会话末尾向前数用户消息，以此估算每个工具结果所在的轮次。
+
+<CodeTr>
+
+```rust title="crates/codegen/xai-chat-state/src/actor/request_builder.rs · prune_conversation · 155–175"
+        // Never prune recent turns.
+        if turn_from_end < config.keep_last_n_turns {
+            continue;
+        }
+
+        // Hard clear: very old tool results → replace entirely.
+        if turn_from_end >= config.hard_clear_age_turns {
+            if tool_result.content.as_ref() != HARD_CLEAR_PLACEHOLDER {
+                tool_result.content = std::sync::Arc::<str>::from(HARD_CLEAR_PLACEHOLDER);
+            }
+            continue;
+        }
+
+        // Soft trim: large tool results → keep head + tail.
+        let content_len = tool_result.content.chars().count();
+        if content_len > config.soft_trim_threshold {
+            let head = safe_char_slice(&tool_result.content, 0, config.soft_trim_head);
+            let tail = safe_char_slice_tail(&tool_result.content, config.soft_trim_tail);
+            tool_result.content =
+                std::sync::Arc::<str>::from(format!("{head}{SOFT_TRIM_SEPARATOR}{tail}"));
+        }
+```
+
+<div slot="tr">
+
+```rust title="crates/codegen/xai-chat-state/src/actor/request_builder.rs · prune_conversation · 155–175"
+        // 最近几轮从不裁剪。
+        if turn_from_end < config.keep_last_n_turns {
+            continue;
+        }
+
+        // 硬清除：很旧的工具结果 → 整个替换。
+        if turn_from_end >= config.hard_clear_age_turns {
+            if tool_result.content.as_ref() != HARD_CLEAR_PLACEHOLDER {
+                tool_result.content = std::sync::Arc::<str>::from(HARD_CLEAR_PLACEHOLDER);
+            }
+            continue;
+        }
+
+        // 软裁剪：较大的工具结果 → 保留首尾。
+        let content_len = tool_result.content.chars().count();
+        if content_len > config.soft_trim_threshold {
+            let head = safe_char_slice(&tool_result.content, 0, config.soft_trim_head);
+            let tail = safe_char_slice_tail(&tool_result.content, config.soft_trim_tail);
+            tool_result.content =
+                std::sync::Arc::<str>::from(format!("{head}{SOFT_TRIM_SEPARATOR}{tail}"));
+        }
+```
+
+</div>
+</CodeTr>
+
+这段代码按轮次分三档处理工具结果。默认最近 3 轮不动；10 轮以前的结果整个替换为 `[Tool result omitted — too old]`。<Src {...GB} p="crates/codegen/xai-chat-state/src/types.rs" l="83-94" /> 其余超过 4,000 字符的结果只留开头与结尾各 1,500 字符，中间换成 `[…trimmed…]`。<Src {...GB} p="crates/codegen/xai-chat-state/src/actor/request_builder.rs" l="12-17" /> 例如 5 轮之前一份 12,000 字符的测试输出，进入请求时约剩 3,000 字符。
+
+请求副本之外，还有两种不调用模型的削减。第一种是留存裁剪：每条用户消息之后，超过 10 个真实轮次的工具结果在内存会话中被清空。注释写明 `updates.jsonl` 不受影响。<Src {...GB} p="crates/codegen/xai-chat-state/src/actor/mutations.rs" l="289-333" /> 第二种是图片预算：序列化后的请求体达到上限减 3 MB 时，旧图片被淘汰，直到请求体降到上限的一半。<Src {...GB} p="crates/codegen/xai-chat-state/src/image_budget.rs" l="22-30" /> 上限对 `messages` 后端为 30 MB，对其他后端为 50 MiB。<Src {...GB} p="crates/codegen/xai-grok-shell/src/agent/config.rs" l="3334-3335" /> 被淘汰的图片换成一段占位文字，要求模型不要凭记忆描述图片内容。<Src {...GB} p="crates/codegen/xai-chat-state/src/image_budget.rs" l="7-9" />
+
+摘要由会话当前的模型生成。`compact_model` 在会话构建时被写死为 `None`，日志中打印的两个模型名因此相同。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs" l="843-855" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="1092-1098" /> 提示词要求写出一份忠实而简洁的摘要。注释说明 grok-build 模型在这份提示词上做过强化学习训练。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/session_compact.rs" l="256-267" /> 摘要必须包含九节：主要请求、关键概念、文件与代码、错误与修复、问题求解、全部用户消息、待办任务、当前工作和可选的下一步。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/session_compact.rs" l="271-283" /> 其中「下一步」一节要求逐字引用最近的消息，以免续接后任务偏移。
+
+摘要请求的输入分三级逐步降级，由开关 `compaction_verbatim_input` 控制，默认开启。<Src {...GB} p="crates/codegen/xai-grok-config-types/src/registry.rs" l="247-255" /> 三级依次是：
+
+1. **原文（Verbatim）。** 完整历史连同工具输入输出与图片原样送入，使前缀与服务端缓存一致；只有 Anthropic Messages 后端去掉推理内容。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="955-958" />
+2. **贴合原文（VerbatimFitted）。** 上下文溢出被拒后，预算降为窗口减 32,768 再减工具定义，从最早的完整轮次开始丢弃。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="405-422" />
+3. **有损（Lossy）。** 预算约为窗口的 70% 减工具定义；工具结果被删去，工具调用压成 `[Called tools: …]`，图片换成 `[image]`。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="43-118" />
+
+最新一轮单独也放不下时，该轮按字节截断，并插入一行写明截去字节数的标记。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="147-181" />
+
+摘要质量另设下限。清理后不足 500 字符的摘要被视为退化结果，并像暂时性错误一样重试；注释记录了生产中出现过 75–264 字符的退化摘要。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="820-828" /> 每次压缩最多尝试 3 次，间隔 3 秒，确定性错误则不重试。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="991-992" /> <Src {...GB} p="crates/common/xai-grok-compaction/src/code_compaction/sample.rs" l="10-20" /> 单次压缩有 300 秒的墙钟预算，注释给出的依据是成功压缩的 p99 约为 181 秒。<Src {...GB} p="crates/codegen/xai-grok-shell/src/util/config/resolve/compaction.rs" l="91-117" />
+
+## 压缩后保留的内容：不留近期轮次，原文写盘
+
+压缩后的历史由固定的几项依次组成。依次是原系统消息、新的 `<user_info>` 前缀与 AGENTS.md 提醒。其后是最后一条真实用户消息、最近一条 agent 消息锚点、摘要和状态提醒。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="920-991" /> 重建之后若仍有找不到对应调用的工具结果，会话退回到一份最小历史。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="1875-1909" />
+
+<FigGrokBuildContext />
+
+图中左侧是压缩前的历史，右侧是重建后的七项，金色是摘要与写盘的分段文件。近期轮次之所以不出现在右侧，是因为状态上下文在压缩前被改写，如下所示。
+
+<CodeTr>
+
+```rust title="crates/codegen/xai-chat-state/src/compaction_utils.rs · CompactionStateContext::for_compaction · 688–711"
+    /// Compaction view: drop the assistant/tool working tail, keep the latest agent-message anchor.
+    /// For a single-real-user-turn sub-agent, keeping `recent_messages` frees almost nothing
+    /// and re-cues the model to re-read the same files.
+    pub fn for_compaction(&self) -> Self {
+        Self {
+            cwd_generation: self.cwd_generation,
+            destination_project_instructions: self.destination_project_instructions.clone(),
+            agent_message_anchor: self
+                .agent_message_anchor
+                .clone()
+                .or_else(|| extract_latest_agent_message(&self.recent_messages)),
+            recent_messages: Vec::new(),
+            last_user_query: self.last_user_query.clone(),
+            images: self.images.clone(),
+            agent_edited_paths: self.agent_edited_paths.clone(),
+            running_tasks: self.running_tasks.clone(),
+            running_subagents: self.running_subagents.clone(),
+            connected_mcp_servers: self.connected_mcp_servers.clone(),
+            todos: self.todos.clone(),
+            scheduled_loops: self.scheduled_loops.clone(),
+            workflows: self.workflows.clone(),
+            workflow_tool_name: self.workflow_tool_name.clone(),
+        }
+    }
+```
+
+<div slot="tr">
+
+```rust title="crates/codegen/xai-chat-state/src/compaction_utils.rs · CompactionStateContext::for_compaction · 688–711"
+    /// 压缩视图：丢弃助手与工具的工作尾部，保留最近一条 agent 消息锚点。
+    /// 对只有一个真实用户轮次的子 Agent，保留 `recent_messages` 几乎腾不出空间，
+    /// 还会诱使模型重新读取同样的文件。
+    pub fn for_compaction(&self) -> Self {
+        Self {
+            cwd_generation: self.cwd_generation,
+            destination_project_instructions: self.destination_project_instructions.clone(),
+            agent_message_anchor: self
+                .agent_message_anchor
+                .clone()
+                .or_else(|| extract_latest_agent_message(&self.recent_messages)),
+            recent_messages: Vec::new(),
+            last_user_query: self.last_user_query.clone(),
+            images: self.images.clone(),
+            agent_edited_paths: self.agent_edited_paths.clone(),
+            running_tasks: self.running_tasks.clone(),
+            running_subagents: self.running_subagents.clone(),
+            connected_mcp_servers: self.connected_mcp_servers.clone(),
+            todos: self.todos.clone(),
+            scheduled_loops: self.scheduled_loops.clone(),
+            workflows: self.workflows.clone(),
+            workflow_tool_name: self.workflow_tool_name.clone(),
+        }
+    }
+```
+
+</div>
+</CodeTr>
+
+这段代码把 `recent_messages` 置为空表，其余状态原样带入。因此压缩之后，最近几轮的助手回复与工具输出一条也不保留。注释以子 Agent 为例说明理由，但该方法在主会话的压缩路径上同样被调用。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="1845-1847" /> 最后一条用户消息取自最近一条真实用户输入；设有 `/goal` 时改用目标文本，以免恢复过时的提问。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="634-653" />
+
+摘要前面有一句固定的开场白，说明会话因上下文用尽而从先前的对话续接。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="810-819" /> 再次压缩时，提示词要求把先前的摘要视为早期历史的权威来源，并把仍然有用的信息带入新摘要。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/session_compact.rs" l="269" /> 两遍压缩时，NOTE₁ 嵌入第二遍的长度上限为 60,000 字符。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/two_pass.rs" l="18-19" />
+
+状态提醒用来补回摘要可能遗漏的会话状态。它列出本会话编辑过的文件、运行中发现的 AGENTS.md、Skill、工作流、后台任务、待办和运行中的子 Agent。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/compaction_context.rs" l="112-192" /> 启用记忆后端时，提醒还附上与最后一次查询最相关的 3 条记忆。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/compaction_context.rs" l="77-89" />
+
+分段存储（segment store / `CompactionMode::Segments`）是默认的压缩模式。它把被丢弃的历史逐字写入会话目录下的 `compaction/segment_*.md`，并生成目录文件 `INDEX.md`。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_mode.rs" l="7-25" /> 默认细节级别为 `verbose`，即保留完整轮次，每段上限 5 MB。<Src {...GB} p="crates/codegen/xai-compaction-transcript/src/lib.rs" l="16-48" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction_segments.rs" l="17-36" /> 摘要末尾附有一段指引，要求模型在摘要不够用时用 `read_file` 或 `grep` 取回原文，并且不要修改这些文件。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_mode.rs" l="75-81" /> 与此相反，生成摘要的模型被明确告知不要读取这些文件。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/session_compact.rs" l="285" /> 所以分段文件只服务于压缩之后的模型。
+
+会话文件也按同样的思路分层。压缩改写的是 `chat_history.jsonl`，原始记录 `updates.jsonl` 保持不变。<Src {...GB} p="crates/codegen/xai-chat-state/src/actor/mutations.rs" l="536-555" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="515-519" /> 每次压缩都保存一个检查点，供回退使用。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="1933-1940" /> <Infer />恢复会话时加载的是已压缩的 `chat_history`，压缩前的轮次不会重新进入上下文。<Src {...GB} p="crates/codegen/xai-grok-shell/src/agent/mvp_agent/session_setup.rs" l="1056-1067" />
+
+## 规则文件与预算：全文注入，不设截断
+
+项目说明文件有六种文件名，包括 `AGENTS.md`、`AGENT.md`、`CLAUDE.md` 与 `CLAUDE.local.md` 等。<Src {...GB} p="crates/codegen/xai-grok-config/src/compat.rs" l="311-318" /> 开启 Claude 兼容时，还读取 `.claude/CLAUDE.md` 与 `.claude/CLAUDE.local.md`。<Src {...GB} p="crates/codegen/xai-grok-config/src/compat.rs" l="429-438" /> 查找先从主目录下的 `~/.grok`、`~/.claude`、`~/.cursor` 开始，然后是用户配置的 `extra_rule_dirs`。最后从 git 根到当前目录逐级查找，含 `.grok/rules` 等目录。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="1-8" /> 文件夹未被信任时跳过项目文件，被 gitignore 的文件也会跳过。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="299-337" />
+
+```rust title="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs · render_agents_md · 389–413"
+fn render_agents_md(configs: &[AgentConfigFile]) -> Option<String> {
+    if configs.is_empty() {
+        return None;
+    }
+
+    let mut section = String::new();
+    section.push_str(LEGACY_AGENTS_MD_REMINDER_PREFIX);
+    section.push_str(
+        " (ordered from repo root to current directory - deeper files take precedence on conflicts):\n",
+    );
+
+    for config in configs {
+        section.push_str(&format!(
+            "\n## From: {}\n",
+            neutralize_reminder_tags(&config.file_path)
+        ));
+        section.push_str(&neutralize_reminder_tags(&config.content));
+        section.push('\n');
+    }
+
+    section.push_str("\nFollow these instructions exactly. When working in subdirectories not listed above, check for additional project instruction files (AGENTS.md, Claude.md, etc.).");
+    section.push_str("\n</system-reminder>");
+
+    Some(section)
+}
+```
+
+这段代码把所有文件按从仓库根到当前目录的顺序拼进一条 `<system-reminder>`，冲突时以更深一层的文件为准。文件内容中的框架标签先经 HTML 转义，以免文件伪造或跳出提醒框架。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="382-387" /> 拼接过程没有长度检查；一项测试还专门断言 5,000 字符的内容原样保留、不出现截断标记。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="561-578" /> 这条提醒作为单独的用户侧消息发送，不放进系统提示。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/context.rs" l="208-216" />
+
+子目录中的说明文件不会按需加载。跟踪器的模块注释写明，没有生产代码调用 `check_path`，当前目录以下的文件只能经 `read_file` 到达模型。<Src {...GB} p="crates/codegen/xai-grok-tools/src/types/agents_md_tracker.rs" l="1-7" /> 上面代码中提醒的最后一句只是要求模型在进入未列出的子目录时自行检查。
+
+首次请求中的其他内容同样各有位置。系统提示由 119 行的 `templates/prompt.md` 渲染，开头的身份标签默认为 `Grok`。<Src {...GB} p="crates/codegen/xai-grok-agent/templates/prompt.md" l="1" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/context.rs" l="142-143" /> 环境信息放在第一条用户消息的 `<user_info>` 中，包括操作系统、shell、工作区路径与日期。其中刻意不含 git 状态。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/user_message.rs" l="23-55" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/prompt_build.rs" l="676-678" /> 工具定义每次请求都发送，其大小同样按 bytes/4 估算。<Src {...GB} p="crates/codegen/xai-chat-state/src/actor/state.rs" l="43-54" />
+
+Skill 清单是少数设有明确预算的注入内容。它的字符预算是窗口按每 token 4 字符折算后的 50%，窗口未知时为 400,000 字符。每条描述不超过 400 字节。<Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/listing.rs" l="1-20" /> 完整的 Skill 正文在调用时才加载。启用记忆时，每次请求还把记忆提醒更新进系统消息：已有则原地替换，没有则在最前面插入。<Src {...GB} p="crates/codegen/xai-chat-state/src/actor/request_builder.rs" l="185-199" />
+
+## 提示缓存：三个断点，前缀保持字节稳定
+
+缓存方式随后端不同。在 Anthropic Messages 后端，每个请求带三个 `ephemeral` 缓存断点，由下面的函数设置。
+
+<CodeTr>
+
+```rust title="crates/codegen/xai-grok-sampling-types/src/conversation/messages.rs · apply_cache_breakpoints · 36–53"
+/// An entry is written only at a breakpoint, so marking the system prompt alone leaves the transcript uncached.
+/// The third covers a turn that appends more than the API's 20 block lookback.
+/// The fourth slot stays free: a gateway that turns on automatic caching takes it, and five is rejected outright.
+fn apply_cache_breakpoints(
+    system_blocks: &mut [crate::messages::TextBlock],
+    messages: &mut [crate::messages::Message],
+) {
+    use crate::messages::{CacheControl, MessageRole};
+
+    if let Some(last) = system_blocks.last_mut() {
+        last.cache_control = Some(CacheControl::ephemeral());
+    }
+
+    let tip = (0..messages.len()).rev().find(|&i| {
+        messages
+            .get_mut(i)
+            .is_some_and(mark_message_cache_breakpoint)
+    });
+    // ...（省略：向前找到上一次请求末尾的用户消息，打第三个断点）
+}
+```
+
+<div slot="tr">
+
+```rust title="crates/codegen/xai-grok-sampling-types/src/conversation/messages.rs · apply_cache_breakpoints · 36–53"
+/// 缓存条目只在断点处写入，所以只标记系统提示时，对话记录不会被缓存。
+/// 第三个断点用于一轮追加超过 API 20 个块回溯范围的情况。
+/// 第四个位置留空：开启自动缓存的网关会占用它，而五个断点会被直接拒绝。
+fn apply_cache_breakpoints(
+    system_blocks: &mut [crate::messages::TextBlock],
+    messages: &mut [crate::messages::Message],
+) {
+    use crate::messages::{CacheControl, MessageRole};
+
+    if let Some(last) = system_blocks.last_mut() {
+        last.cache_control = Some(CacheControl::ephemeral());
+    }
+
+    let tip = (0..messages.len()).rev().find(|&i| {
+        messages
+            .get_mut(i)
+            .is_some_and(mark_message_cache_breakpoint)
+    });
+    // ...（省略：向前找到上一次请求末尾的用户消息，打第三个断点）
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码先标记最后一个系统块，再从末尾找到第一条能携带断点的消息。思考块不能携带断点，所以标记时会跳过它们。<Src {...GB} p="crates/codegen/xai-grok-sampling-types/src/conversation/messages.rs" l="3-23" /> 第三个断点落在上一次请求末尾的用户消息上，一轮连续追加多条用户消息时整段跳过。<Src {...GB} p="crates/codegen/xai-grok-sampling-types/src/conversation/messages.rs" l="55-72" /> 注释说明第四个位置刻意留空：开启自动缓存的网关会占用它，而 API 会直接拒绝五个断点。
+
+在 xAI 的 Responses 后端，缓存靠请求键实现。`prompt_cache_key` 默认取会话 id，同一 id 也作为 `x-grok-conv-id` 请求头发送。<Src {...GB} p="crates/codegen/xai-grok-sampling-types/src/conversation/responses.rs" l="136-139" /> <Src {...GB} p="crates/codegen/xai-grok-sampler/src/client.rs" l="68-72" />
+
+多处设计用来让请求前缀保持不变，列举如下：
+
+- **图片淘汰带滞回。** 请求体低于触发线时不淘汰任何图片，注释称这样「KV-cache prefix remains byte-stable」；触发后一次降到上限的一半，避免每轮都破坏缓存。<Src {...GB} p="crates/codegen/xai-chat-state/src/image_budget.rs" l="22-30" />
+- **日期不随午夜改写。** `<user_info>` 中的日期固定为会话开始当天；跨过午夜时另发一条提醒，而不改写前缀。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/reminders.rs" l="507-509" />
+- **压缩请求与正常请求共用前缀。** 压缩请求沿用本轮完全相同的工具列表与原文历史，注释称之为「Cache-aligned summarizer prep」。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="131-142" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="1072-1085" />
+
+记忆提醒是一处例外。<Infer />它在系统消息内原地更新，内容变化时会改变被缓存的前缀。<Src {...GB} p="crates/codegen/xai-chat-state/src/actor/request_builder.rs" l="185-199" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **被丢弃的历史可以取回。** 分段存储逐字保存压缩前的历史，摘要指引模型按需检索，从而弥补摘要的信息损失。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_mode.rs" l="64-83" />
+- **计数以真实用量校准。** 以 API 返回的总量为基准，只估算增量；改写后用比值重估，并以旧总量为上限，避免提前压缩。<Src {...GB} p="crates/codegen/xai-chat-state/src/actor/mutations.rs" l="515-532" />
+- **压缩失败有逐级退路。** 输入从原文降到贴合再降到有损；退化摘要会被识别并重试，单次压缩受 300 秒预算约束。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="405-422" /> <Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="820-828" />
+- **两遍压缩缩短阻塞时间。** 大部分摘要工作在到达阈值之前于后台完成，正式压缩只处理约 5% 的尾部。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/two_pass.rs" l="1-13" />
+- **缓存前缀受到保护。** 图片淘汰带滞回，日期不随午夜改写，压缩请求与正常请求共用前缀。<Src {...GB} p="crates/codegen/xai-chat-state/src/image_budget.rs" l="22-30" />
+
+### 代价与风险
+
+- **近期轮次全部丢弃。** 续接所需的细节完全依赖摘要；摘要遗漏时，模型必须主动检索分段文件。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="688-711" />
+- **默认值可被远程覆盖。** 阈值、裁剪参数与压缩模式都可由 xAI 下发的远程设置改变，从源码无法得知线上取值。<Src {...GB} p="crates/codegen/xai-grok-shell/src/util/config/resolve/compaction.rs" l="36-89" />
+- **估算没有分词器。** 所有估算一律按 bytes/4，偏差只能在下一次响应后由 API 用量纠正。<Src {...GB} p="crates/codegen/xai-chat-state/src/actor/state.rs" l="103-114" />
+- **子目录说明文件依赖模型自觉。** 子目录中的 AGENTS.md 不会自动加载，是否读取取决于模型是否照提醒行事。<Src {...GB} p="crates/codegen/xai-grok-tools/src/types/agents_md_tracker.rs" l="1-7" />
+- **规则文件不设上限。** 全文注入且不截断，体积很大的 AGENTS.md 会在每次请求中占用窗口。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="561-578" />
+- **问题只能从注释中了解。** 仓库关闭了 Issues，已知问题只见于代码注释；例如改动带签名的 `thinking` 块曾导致 HTTP 400，因此有损输入前先去掉推理内容。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="103-105" />
+
+## 文档与实现不一致之处
+
+| 主题 | 说明或注释原文 | 代码实际 |
+|---|---|---|
+| `context_window` 是否必填 | 字段注释：「Required: BYOK users must explicitly set this in config.toml.」<Src {...GB} p="crates/codegen/xai-grok-shell/src/agent/config.rs" l="3328-3330" /> | 新模型缺少该字段时不报错，只记一条 debug 日志「defaulting to 200000」<Src {...GB} p="crates/codegen/xai-grok-shell/src/agent/config.rs" l="2881-2888" /> |
+| 续接时模型看到哪条用户消息 | 摘要提示词：「The successor will see the user's original query plus this summary.」<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/session_compact.rs" l="267" /> | 保留的是最后一条真实用户消息，设有 `/goal` 时换成目标文本 <Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="641-653" /> |
+| 两遍压缩的默认值 | `CompactionPolicy::default()` 写为 `two_pass_enabled: false` <Src {...GB} p="crates/codegen/xai-grok-agent/src/compaction.rs" l="25-34" /> | 开关注册表中 `two_pass_compaction` 为 `default_enabled: true`，会话构建时按开关取值 <Src {...GB} p="crates/codegen/xai-grok-config-types/src/registry.rs" l="256-264" /> |
+
+## 未解决的问题
+
+1. **重复读文件的去重。** 源码中未见删除重复读取、或以「文件未变」占位的逻辑；检索范围是 `xai-grok-tools`、`xai-chat-state` 与 `xai-grok-shell`。
+2. **线上下发的远程设置。** 阈值、裁剪参数与压缩模式都可被远程设置覆盖，而这些值由 xAI 服务端下发，仓库中只有客户端默认值。
+3. **BYOK 模型缺少窗口时的实际取值。** 日志写的是 200,000，而 `DEFAULT_CONTEXT_WINDOW` 为 256,000。同一文件的配置合并还会按模型名借用窗口；未运行代码，无法确定最终生效的值。<Src {...GB} p="crates/codegen/xai-grok-shell/src/agent/config.rs" l="2950-2968" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/remote/client.rs" l="589" />
+4. **公开的问题记录。** 仓库关闭了 GitHub Issues。以「compact」用 `gh search issues` 与 `gh search prs` 检索，均无结果。

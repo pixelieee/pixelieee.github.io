@@ -1,0 +1,180 @@
+---
+title: "Antigravity CLI：规则预算与压缩"
+titleEn: "Antigravity CLI: Rule Budgets and Compaction"
+dek: "Antigravity CLI 给常开规则与定制项各设 20,000 token 预算，超出时把最大的文件降为一行指针；默认压缩阈值没有公开。"
+summary: "依据更新日志、开源 Python SDK 与官方文档，说明 Antigravity CLI 1.5.27 怎样计算上下文、何时压缩、压缩后保留什么，以及怎样维持提示缓存。"
+summaryEn: "From the changelog, the open Python SDK and the official docs: how Antigravity CLI 1.5.27 counts context, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "google-antigravity/antigravity-cli @ d1e3e30 · antigravity-sdk-python @ 97c5c53 · docs fetched 2026-12-10"
+tags:
+  - 上下文
+  - 压缩
+  - 闭源
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigAntigravityCliContext from '../../components/FigAntigravityCliContext.astro';
+
+export const SDK = { repo: 'google-antigravity/antigravity-sdk-python', rev: '97c5c53d0741c601ea8c2401497cad3b5ee8dc98' };
+
+研究对象是 Google Antigravity CLI（命令 `agy`）1.5.27 的上下文计数、压缩与提示缓存，它是闭源的二进制程序。依据是固定提交 `d1e3e30` 上的更新日志、驱动同一引擎的开源 Python SDK（`97c5c53`）与官方文档（2026-12-10 抓取）；SDK 的协议文件只说明引擎接受哪些配置，不说明引擎怎样使用。常开规则与定制项各有一份 20,000 token 的预算，超出时最大的文件降为一行指针（[规则](https://antigravity.google/docs/rules)）。默认的自动压缩阈值没有公开，用户在 1M 窗口的模型上测得约 250K 至 276K（[#2353](https://github.com/google-antigravity/antigravity-cli/issues/2353)）。压缩后近期请求与附件原样保留，完整历史仍留在磁盘上，压缩「only shortens what's sent」（[/compact](https://antigravity.google/docs/commands/compact)）。
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口由引擎按型号确定；用量取接口返回的提示与缓存读取 token | Gemini 4 Neon 至多 512K；云端模型的输出余量未公开 | [CHANGELOG 1.5.21](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L211) |
+| 触发条件 | 接近窗口时自动压缩；环境变量覆盖阈值；手动 `/compact` | 默认阈值未公开；SDK 轻量预设 65,536 | <Src {...SDK} p="google/antigravity/types.py" l="864-875" /> |
+| 压缩方式 | 会话模型写检查点摘要，请求沿用工具声明 | 摘要提示词未公开；文档列出六类必须保留的内容 | [/compact](https://antigravity.google/docs/commands/compact) |
+| 压缩后保留的内容 | 检查点摘要，加近期请求、附件、后台任务、子 Agent 与产物 | 同一时刻只有一份检查点在上下文中 | [/context](https://antigravity.google/docs/cli/commands/context) |
+| 规则文件与预算 | 起始目录到仓库根的规则全部累加；子目录从不按需加载 | 常开规则 20,000 token，每个文件 24,000 字节；定制项另 20,000 token | [规则](https://antigravity.google/docs/rules) |
+| 提示缓存 | 不设断点，依赖服务端前缀缓存；规则与路径排序固定 | 用量中报告 `cache_read_tokens` | [CHANGELOG 1.1.6](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L1445) |
+
+## 窗口与计数：窗口按型号确定，用量取自接口
+
+窗口大小由闭源引擎按型号确定。文档写明 Gemini 4 Neon 的窗口「Up to 512K tokens」（[模型](https://antigravity.google/docs/models)）。`/context` 以方格图显示「the active model's context window limit」，但窗口来自内置表还是提供方元数据，从公开材料中看不到（[/context](https://antigravity.google/docs/cli/commands/context)）。`/context` 把系统提示词、系统工具与系统开销列为三行，检查点摘要另列为「Checkpoint buffer」，不计入方格图的占用比例。
+
+用量取自接口返回的数字。1.5.21 修复了一个问题：直连 `GEMINI_API_KEY` 的会话在多跳续写时累加提示与缓存读取 token，用量被高估并提前触发自动压缩（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L211)）。可见计数以提示 token 与缓存读取 token 为基础。<Infer />引擎可能还有一条估算路径，因为协议中的压缩配置有 `use_model_reported_token_count` 开关。<Src {...SDK} p="google/antigravity/proto/localharness.proto" l="928-934" /> 工具输出截断按「estimated tokens」计数，也说明存在本地估算。<Src {...SDK} p="google/antigravity/types.py" l="215-223" />
+
+输出余量只在本地模型路径上有明确数字。SDK 的 LiteRT 路径用于设备端模型，下面的常量给出了压缩上限的算法。
+
+```python title="google/antigravity/connections/local/litert_connection_config.py · 常量与压缩上限 · 29–36、71–74"
+# Default maximum KV-cache capacity (in tokens) for LiteRT engine allocation.
+_DEFAULT_MAX_KV_CACHE_TOKENS = 65536
+# Maximum output tokens per turn.
+_DEFAULT_MAX_OUTPUT_TOKENS = 16384
+# Safety headroom to prevent KV-cache overflow during turn generation.
+_COMPACTION_BUFFER_TOKENS = 8192
+# Minimum floor for derived compaction context ceiling.
+_MIN_COMPACTION_CEILING_TOKENS = 1024
+# ...（省略：配置类的其余字段）
+  ceiling = max(
+      _MIN_COMPACTION_CEILING_TOKENS,
+      max_kv_cache_tokens - max_output_tokens - _COMPACTION_BUFFER_TOKENS,
+  )
+```
+<Src {...SDK} p="google/antigravity/connections/local/litert_connection_config.py" l="71-74" />
+
+这段代码从 65,536 token 的缓存容量中扣除 16,384 token 的输出与 8,192 token 的余量，得到 40,960 token 的压缩上限。注释说明余量用于防止生成时缓存溢出。云端模型没有对应的公开数字，文档与更新日志都未提到输出余量。
+
+## 触发条件：默认阈值未公开，可用环境变量覆盖
+
+文档只写了触发的大致位置。原文是 Antigravity「automatically compacts older turns when a conversation approaches the model's context limit」（[/compact](https://antigravity.google/docs/commands/compact)）。具体阈值没有公开。用户在 1.3.5 上测得 1M 窗口的模型约在 250K 至 276K 压缩，在 1.5.25 的 `agy acp` 中约在 512K 压缩（[#2353](https://github.com/google-antigravity/antigravity-cli/issues/2353)）。issue [#1245](https://github.com/google-antigravity/antigravity-cli/issues/1245) 报告了同样的约 250K 提前压缩，并指出它使提示缓存失效。
+
+阈值可以用环境变量覆盖。1.5.15 起，`AGY_CLI_AUTO_COMPACT_OVERRIDE` 适用于所有符合条件的型号，取值可以是 token 数（`700000`）、`K` 或 `M` 简写（`800K`、`0.5M`）或百分比（`80%`），上限为窗口（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L297)）。同一版本在 `/context` 中加入了阈值一行。然而 issue [#2028](https://github.com/google-antigravity/antigravity-cli/issues/2028) 报告，设为 `100%` 时界面显示 1.0M，实际约在 786K 至 800K 压缩。
+
+SDK 只能设置一个阈值。`CompactionConfig(token_threshold=...)` 为空时使用引擎的默认值，轻量预设设为 65,536。<Src {...SDK} p="google/antigravity/types.py" l="864-875" /> <Src {...SDK} p="google/antigravity/connections/connection.py" l="354-357" /> 协议本身接受更多字段，见下面的定义。
+
+```protobuf title="google/antigravity/proto/localharness.proto · CompactionConfig · 922–935"
+message CompactionConfig {
+  message StepCompaction {
+    int32 max_inline_frames = 1;
+    int64 media_byte_threshold = 2;
+    string note_line_prefix = 3;
+  }
+  uint32 token_threshold = 1;
+  uint32 checkpoint_interval_tokens = 2;
+  uint32 max_context_tokens = 3;
+  string summary_prompt_override = 4;
+  bool use_model_reported_token_count = 5;
+  bool include_last_user_message = 6;
+  .antigravity.localharness.CompactionConfig.StepCompaction step_compaction = 7;
+}
+```
+
+这段代码说明引擎可以接受替换摘要提示词、定期检查点与逐步压缩媒体等配置。SDK 构造这条消息时只填入 `token_threshold`，其余字段保持默认。<Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="121-125" /> 因此这些字段的默认值与作用只能从名称推测。
+
+手动压缩用 `/compact`，CLI 自 1.2.15 起支持（[/compact](https://antigravity.google/docs/commands/compact)）。单独的 `/compact` 写完检查点后停止；后面附上文字时，文字先引导摘要，再由 Agent 在压缩后的上下文中作答。按 Esc 或 Ctrl+C 取消，上下文保持不变；恢复会话后的无头模式（`-p`）中也可以使用。文档给出的一次压缩示例为「142 steps summarized · context 182.4k → ~31.2k (5.1k summary)」。
+
+接口报告超出窗口后的压缩没有文档说明。相关的修复有两条：单条消息、工具输出或附件过大时会反复压缩（1.4.7，[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L673)）；首次压缩前读入很大的文件会使压缩过早发生（1.5.10，[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L409)）。SDK 的 `BudgetConfig.max_input_tokens` 是会话的花费上限，超出时以 `MAX_INPUT_TOKENS_EXCEEDED` 停止本轮，不是窗口保护。<Src {...SDK} p="google/antigravity/types.py" l="1343-1358" />
+
+## 压缩方式：会话模型写检查点，请求沿用工具声明
+
+摘要请求沿用对话的工具声明。1.4.4 起，`/compact` 与自动压缩在摘要请求中保留工具声明，使接口复用已缓存的前缀（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L717)）。<Infer />前缀相同意味着写摘要的是会话模型本身。1.5.21 起，切换模型后历史按「checkpoint target model」序列化，修复了思考块签名导致的 HTTP 400（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L209)）。
+
+摘要提示词没有公开，但文档列出了摘要必须包含的内容（[/compact](https://antigravity.google/docs/commands/compact)）：
+
+- 任务概述与成功标准；
+- 已完成的进展，包括文件路径、运行过的命令与验证结果；
+- 关键发现与决定；
+- 遇到的错误及修复方法，包括试过又放弃的做法；
+- 当前上下文与剩余的后续步骤；
+- 长期有效的规则与约束。
+
+用户在 issue 中引用的检查点以「# Resuming from a compaction」开头，其中有「# User Requests」一节（[#2407](https://github.com/google-antigravity/antigravity-cli/issues/2407)）。摘要的预算也调整过。1.2.8 起，用户请求的预算分摊到所有捕获的提示上，较长的初始指令不再被截成固定的一小段（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L989)）。同一版本起，摘要与截断预算按模型的完整窗口计算，而不是按压缩阈值（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L990)）。
+
+失败的处理只有零散记录。取消的压缩不写检查点（[/compact](https://antigravity.google/docs/commands/compact)）。1.2.9 修复了压缩检查点所用的工具配置被拒绝的问题（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L980)）。协议中的压缩步骤带有一个不透明的 `signature` 字段，SDK 的 Hook 拿到的则是纯文本 `summary`。<Src {...SDK} p="google/antigravity/proto/steps.proto" l="72-74" /> <Src {...SDK} p="google/antigravity/proto/localharness.proto" l="785-789" /> <Infer />这说明摘要可能带有模型签名。
+
+有几种裁剪不调用模型。工具输出截断（`ToolOutputTruncation`）在结果写入时保留开头、丢弃结尾并附上提示，策略有截断（可选保存完整输出）与报错两种，可以按引擎或按工具设置。<Src {...SDK} p="google/antigravity/proto/localharness.proto" l="859-873" /> MCP 输出超过 `mcp_max_output_bytes`（默认 4,096 字节）时写入磁盘文件，不放入上下文。<Src {...SDK} p="google/antigravity/types.py" l="749-752" /> 图片不会被丢弃，但每边限制在 2,000 像素，较大的 PNG 改以 JPEG 发送（1.4.10，[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L627)）。旧工具输出的清理与重复读取的去重都没有文档；issue [#1661](https://github.com/google-antigravity/antigravity-cli/issues/1661) 请求加入「zero-LLM, recoverable tool-output pruning」。
+
+## 压缩后保留的内容：近期请求原样保留，完整历史留在磁盘
+
+检查点由结构化摘要与确定性的会话快照组成（[/compact](https://antigravity.google/docs/commands/compact)）。快照原样保留近期的用户请求及附带的图片、PDF 与文件，以及运行中的后台任务、存活的子 Agent 与会话产物（如实施计划）。SDK 文档同样写明近期轮次原样保留（[SDK 会话](https://antigravity.google/docs/sdk/sessions)）。1.4.6 起，用户附加的图片、PDF 与文件在压缩后仍可见（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L684)）。规则、Skill、工具与 MCP 服务器在压缩后照常生效。
+
+子 Agent 的摘要有专门的规则。子 Agent 压缩时保留父 Agent 最近的 10 条消息，以免丢失任务与父 Agent 的编号（1.4.10，[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L626)）。父 Agent 的摘要只保留每个子 Agent 的类型、角色与结果，不再收录其完整的初始提示（1.4.3，[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L738)）。
+
+同一时刻只有一份检查点在上下文中。`/context` 显示当前的检查点，以及已经被概括过的历史检查点数量（[/context](https://antigravity.google/docs/cli/commands/context)）。<Infer />每次新的检查点应当并入了前一份的内容。用户在 [#2407](https://github.com/google-antigravity/antigravity-cli/issues/2407) 中报告，摘要为每条请求重复客户端的提示模板，挤占了真实请求的篇幅，并漏掉已读过的文件。
+
+完整历史不会因压缩而删除。文档写明，较早的消息仍在回滚区与保存的会话历史中（[/compact](https://antigravity.google/docs/commands/compact)）。SDK 的 `history` 同样保留全部步骤。<Src {...SDK} p="google/antigravity/conversation/conversation.py" l="260-291" /> 会话以每个对话一个 SQLite 数据库保存，另有 `transcript.jsonl` 与 `transcript_full.jsonl`（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L61)）。恢复时 SDK 发出 `InitializeConversationEvent`，引擎返回保存的历史步骤与累计用量。<Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="1728-1745" />
+
+## 规则文件与预算：常开规则与定制项各 20,000 token
+
+规则文件从起始目录逐级向上加载到仓库根（[规则](https://antigravity.google/docs/rules)）。文件包括 `AGENTS.md`、`GEMINI.md`（也可放在 `.agents/` 下）与 `.agents/rules/*.md`，旧目录 `.agent/rules/` 仍然有效。子目录中的规则从不按需加载，即使 Agent 读写那里的文件。全局规则是 `~/.gemini/` 与 `~/.gemini/config/` 下的 `AGENTS.md` 与 `GEMINI.md`，以及 `~/.gemini/config/rules/*.md`；插件附带的规则同样生效。
+
+规则互相累加，不互相覆盖。文档原文是「Rules don't replace each other」，找到的规则全部拼接，没有一条胜出（[规则](https://antigravity.google/docs/rules)）。1.4.4 改写了系统提示词中的措辞，使 `GEMINI.md` 与 `AGENTS.md` 的规则「explicitly override earlier built-in instructions」（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L725)）。同名的 Skill 与 Agent 按个人仓库目录、工作区、`~/.gemini/config`、内置的顺序取用（[定制项发现](https://antigravity.google/docs/customization-discovery)）。
+
+规则有四种生效方式（[规则](https://antigravity.google/docs/rules)）。`always_on` 每轮把全文放入系统提示词；`model_decision` 只放路径与描述；`glob` 在 Agent 触及匹配文件时加载；`manual` 只能用 @ 提及，CLI 不支持。`@[label](path)` 会在长度检查之前把目标文件内联进来，而 `@file` 只改写路径。
+
+常开规则与定制项各有一份固定预算。
+
+<FigAntigravityCliContext />
+
+图中两个金色框是两份预算。所有全局规则与 `always_on` 规则共用 20,000 token；超出时，最大的规则文件由全文降为 `- <path>: <description>` 形式的指针，由 Agent 按需读取（[规则](https://antigravity.google/docs/rules)）。单个规则文件在展开内联后超过 24,000 字节时被截断。Skill、子 Agent、工作流与 MCP 工具共用另一份 20,000 token；超出时最大的项先被淘汰，只留名字（[Skill](https://antigravity.google/docs/skills)）。1.5.24 起，淘汰时先处理 `~/.gemini` 中的全局项，再处理工作区项（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L112)）。
+
+其他请求内容也尽量按需加载。MCP 工具默认延后加载：提示词中只有工具名与一个 schema 目录，Agent 读取其中的 `<toolName>.json` 后经 `call_mcp_tool` 调用；设 `"eager": true` 才每轮发送完整 schema（[MCP](https://antigravity.google/docs/mcp)）。Skill 每轮只显示名称与描述，激活时才读取 `SKILL.md` 全文（[Skill](https://antigravity.google/docs/skills)）。系统提示词在闭源引擎中构建，SDK 只能追加段落或整体替换。<Src {...SDK} p="google/antigravity/proto/localharness.proto" l="190-237" /> 默认提示词带有工作区信息，但是否包括操作系统、日期或 git 状态，文档没有说明（[人设](https://antigravity.google/docs/sdk/personas)）。
+
+## 提示缓存：依赖服务端前缀缓存，排序保持固定
+
+Antigravity 没有公开的缓存断点。无头模式的用量报告中有 `cache_read_tokens`（[无头模式](https://antigravity.google/docs/cli/headless)）。SDK 协议中只有 `cached_content_token_count` 一个字段，没有创建缓存的接口。<Src {...SDK} p="google/antigravity/proto/localharness.proto" l="658-662" /> <Infer />因此缓存依赖提供方在服务端做的前缀缓存。
+
+前缀被有意保持稳定。1.1.6 起，规则与发现的路径按固定顺序排序，以免提示词顺序变化造成不必要的缓存未命中（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L1445)）。摘要请求沿用工具声明，同样是为了复用前缀（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L717)）。历史只追加：Hook 注入的消息会留在对话中，文档因此提醒不要每轮重复注入同样的文字（[Hook](https://antigravity.google/docs/hooks)）。
+
+设备端路径另有缓存。SDK 的 LiteRT 路径加入了多轮的 KV 前缀缓存。<Src {...SDK} p="google/antigravity/CHANGELOG.md" l="12" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **规则不会挤占对话。** 常开规则与定制项各有 20,000 token 的硬预算，超出时降为指针或只留名字，而不是无限增长（[规则](https://antigravity.google/docs/rules)）。
+- **淘汰顺序明确。** 全局项先于工作区项被淘汰，项目自己的规则优先保留（[CHANGELOG 1.5.24](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L112)）。
+- **摘要的内容清单公开。** 文档列出摘要必须包含的六类内容，并说明哪些状态以确定方式原样保留（[/compact](https://antigravity.google/docs/commands/compact)）。
+- **压缩不删除历史。** 完整历史留在磁盘与 SDK 的 `history` 中，压缩只缩短发送的内容。<Src {...SDK} p="google/antigravity/conversation/conversation.py" l="260-291" />
+- **规则顺序固定。** 规则与路径按固定顺序排序，避免顺序变化导致缓存未命中（[CHANGELOG 1.1.6](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L1445)）。
+
+### 代价与风险
+
+- **默认阈值不公开且偏低。** 用户在 1M 窗口上测得约 250K 即压缩，早期的精确内容随之进入摘要，缓存也随之失效（[#1245](https://github.com/google-antigravity/antigravity-cli/issues/1245)）。
+- **覆盖值的显示与实际不符。** 设为 100% 时显示 1.0M，实际约在 786K 至 800K 压缩（[#2028](https://github.com/google-antigravity/antigravity-cli/issues/2028)）。
+- **规则被降级时没有显式提示。** 降为指针后，规则全文要等 Agent 主动读取才会出现；文档只说明「allowing the agent to read them on demand」（[规则](https://antigravity.google/docs/rules)）。
+- **摘要模板挤占请求。** 摘要为每条请求重复提示模板，真实请求被截断，已读文件被遗漏（[#2407](https://github.com/google-antigravity/antigravity-cli/issues/2407)）。
+- **SDK 只暴露一个旋钮。** 协议接受七个压缩字段，SDK 只发送 `token_threshold`。<Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="121-125" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档原文 | 用户实测或报告 |
+|---|---|---|
+| 自动压缩时机 | 「automatically compacts older turns when a conversation approaches the model's context limit」（[/compact](https://antigravity.google/docs/commands/compact)，2026-12-10 抓取） | 1M 窗口的模型约在 250K 至 276K 压缩（[#2353](https://github.com/google-antigravity/antigravity-cli/issues/2353)，[#1245](https://github.com/google-antigravity/antigravity-cli/issues/1245)） |
+| 百分比覆盖 | 1.5.15 更新日志：百分比可设「up to」窗口（[CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L297)） | 设为 `100%` 时显示 1.0M，实际约在 786K 至 800K 压缩（[#2028](https://github.com/google-antigravity/antigravity-cli/issues/2028)） |
+
+右列来自用户报告，不是源码；引擎不公开，无法确认实际阈值的来源。
+
+## 未解决的问题
+
+1. **系统提示词的原文与长度，及其是否包括日期、操作系统或 git 状态。** 引擎闭源，文档只说「workspace context」。
+2. **各型号的默认自动压缩阈值，以及窗口表的来源。** 文档、更新日志与 SDK 中都没有，只有用户测得的约 250K 与约 512K。
+3. **摘要提示词的原文，以及是否改用较便宜的模型写摘要。** 协议中只有 `summary_prompt_override` 字段名。
+4. **接口报告超出窗口后的压缩。** 文档与更新日志都未记载这一路径。
+5. **不调用模型的旧工具输出清理与重复读取去重。** 文档、更新日志与 SDK 中都未见，只有 issue [#1661](https://github.com/google-antigravity/antigravity-cli/issues/1661) 中的功能请求。

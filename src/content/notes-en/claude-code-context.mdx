@@ -1,0 +1,140 @@
+---
+title: "Claude Code: Compaction Thresholds, Re-injection and Caching"
+dek: "Models with a 1M window compact at about 367K tokens by default; after the summary, project rules, auto memory and recent files are re-injected from disk."
+summary: "From the official docs and the changelog: how Claude Code 2.1.337 counts context, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "npm @anthropic-ai/claude-code@2.1.337 · docs fetched 2026-12-10 · anthropics/claude-code CHANGELOG @ 4b1d6d2"
+tags:
+  - Context
+  - Compaction
+  - Closed source
+---
+import Infer from '../../components/Infer.astro';
+import FigClaudeCodeContext from '../../components/FigClaudeCodeContext.astro';
+
+The subject is how the closed-source Claude Code 2.1.337 counts context, compacts it and caches prompts; it ships only as a binary. The sources are the official docs (fetched 2026-12-10) and the changelog at pinned commit `4b1d6d2`, whose newest entry is 2.1.341. For models with a native 1M window, the auto-compact window defaults to 400K and compaction runs at about 367K tokens ([model config](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)). The session model writes the summary on top of the existing prefix, and the root CLAUDE.md, auto memory and recently modified files are then re-injected from disk ([context window](https://code.claude.com/docs/en/context-window#what-survives-compaction)). A session past 200K tokens that sits idle for about 54 minutes is compacted before its one-hour cache expires ([changelog 2.1.299](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L4266)).
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Built-in table per model ID; usage is the sum of three input counts from the latest response | Unrecognized IDs assume 1M; output reserve undocumented, about 33K by inference | [status line fields](https://code.claude.com/docs/en/statusline#context-window-fields) |
+| Trigger | Compacts near the auto-compact window; also idle, overflow and manual `/compact` | 1M models default to a 400K window, compacting at about 367K; idle threshold 200K | [default thresholds](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds) |
+| Compaction method | A separate request repeating the system prompt, tools and history, ending with a summary instruction | Summary prompt not published; `PreCompact` hook output capped at 10,000 chars | [compaction request](https://code.claude.com/docs/en/prompt-caching#compacting-the-conversation) |
+| What survives | Summary plus unsummarized recent messages; rules, memory and recent files re-injected from disk | Up to 5 files; skill bodies 5,000 tokens each, 25,000 in total | [what survives](https://code.claude.com/docs/en/context-window#what-survives-compaction) |
+| Rule files and budgets | All CLAUDE.md files from cwd and its parents concatenated; subdirectories load on demand | On-demand files cut at 40,000 chars (200K window); memory first 200 lines or 25 KB | [CLAUDE.md loading](https://code.claude.com/docs/en/memory#how-claude-md-files-load) |
+| Prompt caching | `cache_control` breakpoints; three prefix layers; new content only appended | 1 hour for the main conversation within subscription usage, otherwise 5 minutes | [cache TTL](https://code.claude.com/docs/en/prompt-caching#which-ttl-each-request-gets) |
+
+## Window and counting: a table per model, usage from the API
+
+The window size comes from a built-in table keyed by model ID. IDs missing from the table, such as gateway aliases, get an assumed window and a warning ([correct the window](https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id)). The fix is to append `[1m]` to the ID or to set `CLAUDE_CODE_MAX_CONTEXT_TOKENS`. Since 2.1.323, the assumed window for unrecognized IDs is 1M instead of 200K ([changelog](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L2902)). Behind a custom gateway, a wrong window therefore shifts when compaction happens.
+
+Usage comes from the numbers the API returns. The status line's `total_input_tokens` is the sum of `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens` from the latest response ([status line fields](https://code.claude.com/docs/en/statusline#context-window-fields)). Since 2.1.336, `used_percentage` is measured against the auto-compact window rather than the model window. There is also a local estimate: on "Prompt is too long", Claude Code compares the API's numbers with "its own estimate" ([errors](https://code.claude.com/docs/en/errors#prompt-is-too-long)). How that estimate is computed is not documented.
+
+The output reserve is undocumented and can only be inferred from two numbers. A 400K window compacts at about 367K and a 1M window at about 967K ([model config](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)). <Infer lang="en" />Both fall about 33K tokens short of the window, which is presumably room kept for output and the summary request. The 2.1.247 changelog moved Sonnet 5's compaction point from "about 934K" to "about 967K", so this reserve has been tuned ([changelog](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L7343)). The output limit is set by `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, with a default of 32,000 and a cap of 128,000 for unrecognized models ([env vars](https://code.claude.com/docs/en/env-vars)).
+
+## Trigger: 1M models compact within a 400K window by default
+
+The auto-compact window is the size at which a session compacts, and it can be smaller than the model window. Its default, `auto`, is set by Anthropic per model ([default thresholds](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds)). Models with a native 1M window (Fable, Sonnet 5 and later, Haiku 5.5, Opus 4.7 and later) default to 400K. Sonnet 4.6 and Opus 4.6 without extended context use 200K, and other models use the full window. The docs say the 400K default keeps later requests smaller and so lowers the cost of long sessions.
+
+The default window grows automatically in two cases ([sessions past 400K](https://code.claude.com/docs/en/model-config#sessions-that-run-past-400k-by-default)). One is when the system prompt, tools and instruction files exceed about 180K tokens per request. The other is resuming a session already past 400K, which then runs at 1M until its next compaction. The first case targets sessions whose fixed content is so large that they refill right after compacting.
+
+Four settings can change the window, and none can exceed the model window ([set the window](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window)). `/autocompact <tokens>` saves a size per model in `modelSettings`; there is also the `autoCompactWindow` setting and the `--autocompact` flag. The `CLAUDE_CODE_AUTO_COMPACT_WINDOW` variable has the highest precedence and cannot go below 100K. `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` sets a percentage of the window; `DISABLE_AUTO_COMPACT=1` turns off only automatic compaction, and `DISABLE_COMPACT=1` turns off all of it ([env vars](https://code.claude.com/docs/en/env-vars)).
+
+Idle compaction exists for the sake of the cache. Since 2.1.299, a session past 200K tokens that sits idle for about 54 minutes is compacted before its one-hour cache expires ([changelog](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L4266-L4267)). The next message then processes only the summary instead of the whole history cold. `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` changes the threshold, with a floor of 100K, and `idleCompaction: false` turns the feature off ([env vars](https://code.claude.com/docs/en/env-vars)).
+
+Four other triggers remain.
+
+- **Manual.** `/compact` accepts focus instructions ([commands](https://code.claude.com/docs/en/commands)); "Summarize from here" and "Summarize up to here" in `/rewind` compact only part of the conversation ([checkpointing](https://code.claude.com/docs/en/checkpointing#rewind-and-summarize)).
+- **Hook.** A `PreCompact` hook blocks compaction with exit code 2, and its stdout becomes extra summary instructions, capped at 10,000 characters ([hooks](https://code.claude.com/docs/en/hooks#precompact)).
+- **Overflow.** "Prompt is too long" from the API triggers compaction: it usually summarizes the oldest part and keeps the newest, and as a last resort keeps only the newest prompt verbatim ([errors](https://code.claude.com/docs/en/errors#prompt-is-too-long)). Since 2.1.142, the first retry is sized from the overflow the API reported ([changelog](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L9507)).
+- **Switching to a smaller window.** A conversation too long for the new model is first summarized by the previous model ([changelog 2.1.301](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L4159)).
+
+## Compaction method: the session model summarizes on the existing prefix
+
+The summary comes from a separate request. That request repeats the conversation's own system prompt, tools and history and ends with a summarization instruction ([compaction request](https://code.claude.com/docs/en/prompt-caching#compacting-the-conversation)). It therefore uses the session model and can read the warm cache. Since 2.1.326, compaction in plan mode uses the model that is answering, such as Opus under `opusplan` ([changelog](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L2518)). With a fallback model chain, compaction never falls back to a model whose window is smaller than the primary's ([fallback models](https://code.claude.com/docs/en/model-config#fallback-model-chains)).
+
+The summary prompt is not published; the docs only describe what it keeps. They say compaction keeps "your requests and key code snippets" ([when context fills up](https://code.claude.com/docs/en/how-claude-code-works#when-context-fills-up)). A "Compact Instructions" section in CLAUDE.md and text after `/compact` both steer what the summary focuses on. Since 2.1.304, the summary also lists the names of tools called earlier ([changelog](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L3976)).
+
+Failures are handled in three layers. When the reply contains no summary, Claude Code usually asks once more ([changelog 2.1.311](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L3725)). When the summary request errors, the message is `Prompt is too long · automatic compaction failed: <error>` ([errors](https://code.claude.com/docs/en/errors#prompt-is-too-long)). When context refills right after each compaction, auto-compact stops after a few attempts with "Autocompact is thrashing" ([troubleshooting](https://code.claude.com/docs/en/troubleshooting#auto-compaction-stops-with-a-thrashing-error)).
+
+Some cuts need no model call. Claude Code clears old tool results from context and counts the resulting cache miss as an "expected rebuild" ([costs](https://code.claude.com/docs/en/costs#prompt-cache-statistics)). When it does this, how much it clears and what placeholder it leaves are not documented. When the next request would exceed the image or PDF count or total-size limit, the oldest batch of images and PDFs is removed ([images](https://code.claude.com/docs/en/prompt-caching#accumulating-many-images)). Version 2.1.317 removed Read's "file unchanged since your last Read" stub, so a repeated read returns full content and nothing is deduplicated ([changelog](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L3424)).
+
+Tool results are already capped when they are written, and these caps set how fast context grows before compaction:
+
+| Result type | Cap | Beyond the cap | Source |
+|---|---|---|---|
+| Valid Bash result | about 30,000 chars | a file path and a 2,000-char preview | [output limits](https://code.claude.com/docs/en/tools-reference#output-limits) |
+| Failed Bash result | about 10,000 chars | head and tail excerpt only | [output limits](https://code.claude.com/docs/en/tools-reference#output-limits) |
+| Read | 25,000 tokens per call | first page, marked `PARTIAL view` | [large files](https://code.claude.com/docs/en/tools-reference#large-files) |
+| MCP result | 25,000 tokens | text over 50,000 chars saved to a file | [env vars](https://code.claude.com/docs/en/env-vars) |
+
+## What survives: re-injection from disk after the summary
+
+Compacted context holds more than the summary. The docs list where each kind of content goes after compaction, and several kinds are re-read from disk rather than summarized ([what survives](https://code.claude.com/docs/en/context-window#what-survives-compaction)).
+
+<FigClaudeCodeContext lang="en" />
+
+The gold box in the figure is the summary, and dashed arrows mark content re-read from disk. The system prompt and output style stay as they were. The root CLAUDE.md, unscoped rules, auto memory and the plan file are re-injected from disk; a session that started with a git status snapshot gets a fresh one. Skill descriptions are rebuilt from the current skills, which needs 2.1.304 or later.
+
+Recent files are re-read by modification time. Of the files Claude read or edited in the session, up to five of the most recently modified are read again. A file over 5,000 tokens comes back as a path only, shown as "Referenced file". Invoked skill bodies keep their first 5,000 tokens each, 25,000 in total, dropping the oldest first ([skills](https://code.claude.com/docs/en/skills)).
+
+Some content folds into the summary and does not come back on its own. Rules with `paths:` and nested CLAUDE.md files load only when a trigger file is read or written, so compaction summarizes them with the conversation ([what survives](https://code.claude.com/docs/en/context-window#what-survives-compaction)). Context that hooks added earlier is summarized too. Since 2.1.333, uploaded files and saved tool results are no longer re-attached after compaction, and Claude reads them again when needed ([changelog](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L1199)).
+
+Some recent messages are kept verbatim, but how many is not documented. The sessions page says a compacted session continues from "the last compaction's summary, the messages that compaction left unsummarized, and every message since" ([sessions](https://code.claude.com/docs/en/sessions#what-a-resumed-session-restores)). <Infer lang="en" />On the next compaction the previous summary is part of what is summarized, so each new summary condenses the old one. Since 2.1.224, fullscreen scrollback keeps all pre-compaction history, but that affects only the display ([changelog](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L7896)).
+
+## Rule files and budgets: every CLAUDE.md concatenated, subdirectories on demand
+
+CLAUDE.md files load from the cwd and every parent directory except the root ([CLAUDE.md loading](https://code.claude.com/docs/en/memory#how-claude-md-files-load)). All of them are concatenated and none overrides another: the top directory comes first, and files closer to the cwd come later. Within a directory, `CLAUDE.local.md` follows `CLAUDE.md`. A CLAUDE.md in a subdirectory loads only when Claude reads or writes a file there, and a `cat` through Bash counts.
+
+On-demand files have a length cap. They are cut at 40,000 characters on a 200K window and at 150,000 to 200,000 characters on a 1M window, with a note telling Claude to Read the rest ([subdirectory file cut short](https://code.claude.com/docs/en/memory#claude-ignores-the-end-of-my-subdirectory-claude-md)). `@path` imports recurse at most four levels, HTML block comments are stripped, and files over 4 MiB are skipped ([imports](https://code.claude.com/docs/en/memory#import-additional-files)). No rule settles conflicts; the docs say "Claude may pick one arbitrarily" ([writing advice](https://code.claude.com/docs/en/memory#write-effective-instructions)).
+
+AGENTS.md is read only when there is no CLAUDE.md. Under the default `claude-md-or-agents-md`, AGENTS.md is read only if no CLAUDE.md-type file exists in the cwd or above ([AGENTS.md](https://code.claude.com/docs/en/memory#agents-md)). With `claude-md-and-agents-md` both are read, CLAUDE.md first within each directory. The feature comes from the built-in plugin `cc-plugin-agents-md@builtin` and needs 2.1.277 or later.
+
+Instruction files and environment details are not in the system prompt. The working directory, platform, shell and OS version are delivered in the conversation as system reminders, just like CLAUDE.md ([context outside the system prompt](https://code.claude.com/docs/en/agent-sdk/modifying-system-prompts#context-claude-code-adds-outside-the-system-prompt)). At session start Claude Code also reads the current branch, the main branch, `git status` and recent commits, which `includeGitInstructions: false` turns off ([settings](https://code.claude.com/docs/en/settings-reference#includegitinstructions)). The docs' example puts the system prompt at 4,200 tokens, an illustrative figure rather than a measurement.
+
+Other fixed content has its own budget. Auto memory loads the first 200 lines or 25 KB of `MEMORY.md` at start and reads topic files on demand ([auto memory](https://code.claude.com/docs/en/memory#how-it-works)). The skill listing holds only names and descriptions within 1% of the window; past that, descriptions are dropped and names always kept ([skills](https://code.claude.com/docs/en/skills)). MCP tool definitions are deferred by default, so only tool names and server instructions are in context until use; MCP tool descriptions are cut at 4,096 characters ([env vars](https://code.claude.com/docs/en/env-vars)).
+
+## Prompt caching: three prefix layers, new content only appended
+
+The cache is organized in three layers: system prompt, project context and conversation ([cache layout](https://code.claude.com/docs/en/prompt-caching#how-the-cache-is-organized)). The system prompt layer holds the core instructions and tool definitions; the project layer holds CLAUDE.md, auto memory and unscoped rules. Breakpoints use the API's `cache_control`, and system content appended mid-conversation, such as file-change notices, is a separately marked block ([where the cache lives](https://code.claude.com/docs/en/prompt-caching#where-the-cache-lives)). When a gateway rejects `cache_control` with a 400, the marker moves to the last conversation message.
+
+The prefix is kept stable on purpose. New content is appended at the end; plan mode, skills, commands and output-style switches arrive as conversation messages and leave the cached prefix alone ([cache layout](https://code.claude.com/docs/en/prompt-caching#how-the-cache-is-organized)). Editing CLAUDE.md mid-session has no effect until `/clear` or `/compact` reloads it ([editing CLAUDE.md mid-session](https://code.claude.com/docs/en/prompt-caching#editing-claude-md-mid-session)). The system prompt is built on the first request and recorded in the session, and later requests, including after `--resume`, reuse it until compaction ([CLI reference](https://code.claude.com/docs/en/cli-reference#system-prompt-flags-in-resumed-conversations)). With tool search on, the first request's tool list holds for the whole conversation, so MCP servers that connect later do not break the cache ([MCP and the cache](https://code.claude.com/docs/en/prompt-caching#connecting-or-removing-an-mcp-server)).
+
+These actions invalidate the cache: switching models, changing effort (on most models), toggling fast mode, changing the tool set, compaction, image removal and upgrades ([actions that invalidate the cache](https://code.claude.com/docs/en/prompt-caching#actions-that-invalidate-the-cache)). `/rewind`, in contrast, hits an earlier cache entry. The TTL depends on the request: on a subscription within plan usage, the main conversation gets 1 hour and everything else 5 minutes, with subagents, compaction and forks in the second group ([cache TTL](https://code.claude.com/docs/en/prompt-caching#which-ttl-each-request-gets)). `promptCacheTtl` and `subagentPromptCacheTtl` set the two values.
+
+Sharing a cache across users requires splitting the prompt. `excludeDynamicSections` or `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` splits a custom prompt into a static and a dynamic block, each with its own breakpoint ([cache the static part](https://code.claude.com/docs/en/agent-sdk/modifying-system-prompts#cache-the-static-part-of-a-custom-prompt)). Since 2.1.334, on Bedrock, gateways and similar setups, the text above that boundary gets its own breakpoint ([changelog](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L870)).
+
+## Design assessment
+
+### What works well
+
+- **Rules and memory are not paraphrased.** The root CLAUDE.md, auto memory and the plan file are re-injected from disk after compaction, so the summary never rewrites the user's rules ([what survives](https://code.claude.com/docs/en/context-window#what-survives-compaction)).
+- **Compaction timing follows the cache.** Idle compaction runs before the one-hour cache expires, so the next message processes only the summary ([changelog 2.1.299](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L4266)).
+- **The summary request reuses the prefix.** It repeats the conversation's system prompt, tools and history and can read the warm cache ([compaction request](https://code.claude.com/docs/en/prompt-caching#compacting-the-conversation)).
+- **The compaction window is set per model.** The four settings have a clear precedence and all are capped at the model window ([set the window](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window)).
+- **The window grows when fixed content is large.** Above about 180K tokens of fixed content per request, the window is raised so the session does not refill right after compacting ([sessions past 400K](https://code.claude.com/docs/en/model-config#sessions-that-run-past-400k-by-default)).
+
+### Costs and risks
+
+- **The summary prompt is invisible.** It sits in the binary and the docs do not quote it, so users cannot tell what a summary might drop.
+- **The rule for clearing tool results is undocumented.** The docs mention it only under costs and the status line, with no trigger or placeholder described ([costs](https://code.claude.com/docs/en/costs#prompt-cache-statistics)).
+- **Re-injected content can cause repeated compaction.** The reporter of issue [#85489](https://github.com/anthropics/claude-code/issues/85489) saw about 122K tokens of rules re-injected after every compaction. In cloud sessions, context fills again three or four tool calls after each compaction, per [#105086](https://github.com/anthropics/claude-code/issues/105086).
+- **Subagent compaction uses the wrong window.** Issue [#83355](https://github.com/anthropics/claude-code/issues/83355) reports subagents judging compaction by the main session's window, so subagents on smaller-window models never compact and fail with a 400. All three issues were open when checked on 2026-12-10.
+- **The 400K default compacts early.** A 1M model compacts at about 367K, so early details enter the summary sooner than with the full window; using the full window takes an explicit `/autocompact 1M` ([model config](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)).
+
+## Where documentation and implementation disagree
+
+None found. Claude Code's implementation is not public, so only the docs and the changelog can be compared. They agree on compaction thresholds, idle compaction and the scope of re-injection; changelog numbers that differ from the current docs, such as Sonnet 5's 967K, reflect later adjustments.
+
+## Open questions
+
+1. **The text and real size of the summary prompt and system prompt.** They are in the native binary, and the npm package holds only a 500-byte stub; the docs give only illustrative sizes.
+2. **The rule for clearing old tool results.** When it runs, how much it clears and what placeholder it uses are not stated in the costs, status line, prompt caching or context window docs, nor in the changelog.
+3. **How many recent messages are kept verbatim.** The docs say only that overflow compaction summarizes the oldest and keeps the newest, with no count.
+4. **The local estimator.** Neither the docs nor the changelog say whether it uses four characters per token or a tokenizer.
+5. **The size of the output reserve.** The docs give no number; about 33K is only inferred from the 367K and 967K compaction points.
+6. **Precedence between conflicting instruction files.** The docs give only the load order, not a rule for conflicts.

@@ -44,8 +44,8 @@ export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d
 | Harness | 默认触发阈值 / 预留量 | 零模型先瘦身 | 后台预压缩 | 保尾与状态留存 |
 |---|---|---|---|---|
 | **Hermes Agent** | 有效窗口 **50%**（`context_length - max_tokens` 的一半） | 先把旧终端/委派结果替换成短 stub | 无；用便宜辅助模型并支持确定性兜底 | 保护头 **3 条** + 尾预算（默认 20 条上限内按预算裁剪） |
-| **DeepSeek Harness** | 窗口 **80%**，默认预留 **65,536 token** headroom | 工具输出超 **8,192 字符**裁中段 + `image/offload` 卸载旧图 | 无 | 保留 **16%** 近期原文；写 `surfaceOp: replace` 不删原日志 |
-| **OpenCode** | 预留 **15%**（下限 **16,000 token**），未知窗口按 200K 计 | 支持按 5 级退化阶梯裁掉旧工具输出 | **有**：差 **60,000 token** 且 5 分钟缓存余 >=30 秒时启动 | 保留 `keepID` 起尾段；同时支持服务商原生加密压缩 |
+| **DeepSeek Harness** | 窗口 **80%** 与「窗口 − 输出预留 − **65,536 token** headroom」取小，默认模型约 **69%** | 工具输出超 **8,192 字符**裁中段 + `image/offload` 卸载旧图 | 无 | 保留（窗口 − 输出预留）的 **16%** 近期原文；写 `surfaceOp: replace` 不删原日志 |
+| **OpenCode** | 预留 **15%**（下限 **16,000 token**），未知窗口按 200K 计 | 无独立前置 pruner（5 级退化阶梯只用于摘要请求的转录） | **有**：差 **60,000 token** 且 5 分钟缓存余 >=30 秒时启动 | 保留 `keepID` 起尾段；同时支持服务商原生加密压缩 |
 | **Pi** | 预留 **16,384 token**（基于上次真实 `usage` + 尾段估算） | 无独立前置 pruner | 无 | 保留 **20,000 token** 近期原文；跨压缩滚雪球保留 `readFiles`/`modifiedFiles` |
 | **Codex** | 按模型窗口与回合前预估；支持本地、远端 V2、纯重置三引擎 | 支持**纯 token 预算重置**（跳过摘要模型直开新窗） | **有**：远端 V2 支持 `run_background_compaction` | 本地留最多 **20,000 token** 用户消息；远端 V2 留 **64,000 token** |
 
@@ -53,13 +53,13 @@ export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d
 
 各家对「何时该压缩」的激进程度差距高达 30 个百分点，背后反映的是不同的延迟与记忆取舍：
 
-- **早压派（Hermes：50%）**：`ContextCompressor` 默认 `threshold_percent = 0.50`，基数是 `(context_length - max_tokens) * threshold_percent`。<Src {...hermes} p="agent/context_compressor.py" l="2630-2664" /> 源码里还专门加了一层保护：小上下文模型会自动抬高下限比例（`_SMALL_CTX_THRESHOLD_PERCENT`），防止小窗口下还没聊两轮就反复触发压缩。<Src {...hermes} p="agent/context_compressor.py" l="2615-2619" />
-- **高水位派（DSH：80% / OpenCode：85% / Pi：窗口减 16,384）**：
-  - DSH 默认 `DEFAULT_THRESHOLD_RATIO = 0.8`、`headroomTokens = 65_536`，同时允许通过 `modelPolicies` 为特定 `provider/model` 单独覆写比例和摘要模型。<Src {...dsh} p="packages/compaction/compaction-basic/src/config.ts" l="19-25" /> <Src {...dsh} p="packages/compaction/compaction-basic/src/config.ts" l="75-80" />
+- **早压派（Hermes：50%）**：`ContextCompressor` 默认 `threshold_percent = 0.50`，基数是 `(context_length - max_tokens) * threshold_percent`。<Src {...hermes} p="agent/context_compressor.py" l="2630-2664" /> 源码里还专门加了一层保护：小上下文模型会自动抬高下限比例（`_SMALL_CTX_THRESHOLD_PERCENT`：窗口小于 512K 时至少 75%），防止小窗口下还没聊两轮就反复触发压缩。<Src {...hermes} p="agent/context_compressor.py" l="2615-2619" />
+- **高水位派（DSH：约 69% / OpenCode：85% / Pi：窗口减 16,384）**：
+  - DSH 默认 `DEFAULT_THRESHOLD_RATIO = 0.8`、`headroomTokens = 65_536`，实际阈值取「窗口 × 0.8」与「窗口 − 输出预留 − headroom」的较小者；官方模型窗口 1,048,576、默认输出预留 256,000，算下来是 727,040 token（约 69%）。<Src {...dsh} p="packages/compaction/compaction-basic/src/config.ts" l="172-197" /> <Src {...dsh} p="packages/llm/llm-deepseek/src/models.ts" l="4-5" /> <Src {...dsh} p="packages/llm/llm-deepseek/src/defaults.ts" l="7-8" /> 同时允许通过 `modelPolicies` 为特定 `provider/model` 单独覆写比例和摘要模型。<Src {...dsh} p="packages/compaction/compaction-basic/src/config.ts" l="19-25" /> <Src {...dsh} p="packages/compaction/compaction-basic/src/config.ts" l="75-81" />
   - OpenCode 默认按窗口留出 `RESERVE_SHARE = 0.15`（至少 `RESERVE_MIN = 16_000` token，摘要输出下限 `SUMMARY_OUTPUT_FLOOR = 32_000` token），遇到未知模型窗口大小时回退到 `UNKNOWN_WINDOW = 200_000` token。<Src {...opencode} p="packages/core/src/session/compaction.ts" l="126-136" />
   - Pi 固定预留 `reserveTokens = 16_384` token，并用一种很务实的混合计法：先倒序找最后一条非报错、非中止且 `totalTokens > 0` 的助手消息，直接信服务端返回的真实 `usage.totalTokens`，只对它之后新增的消息做本地估算。<Src {...pi} p="packages/coding-agent/src/core/compaction/compaction.ts" l="126-130" /> <Src {...pi} p="packages/coding-agent/src/core/compaction/compaction.ts" l="148-210" />
 
-一句话总结：**把触发线压在 50% 能换来更干净的注意力，代价是更早打破 KV 前缀缓存；把触发线放宽到 80%–85% 能吃满长窗口和缓存复用，但必须配好前置瘦身或后台预计算。**
+一句话总结：**把触发线压在 50% 能换来更干净的注意力，代价是更早打破 KV 前缀缓存；把触发线放宽到 70%–85% 能吃满长窗口和缓存复用，但必须配好前置瘦身或后台预计算。**
 
 ## 第二级：零模型成本先瘦身，把「不该进摘要的废料」先剥掉
 
@@ -67,9 +67,9 @@ export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d
 
 1. **DSH 的确定性工具裁剪器 + 图片卸载插件**：
    - `compaction-tool-result-pruner` 对超过 **8,192 个 Unicode 码点** 的工具输出，保留前 **4,096 字符** 和后 **1,024 字符**，中段替换成固定标记 `[... tool result middle pruned ...]`；它刻意用 `Array.from(text).length` 按码点计数，防止把 emoji 或扩展汉字的代理对（surrogate pair）拦腰截断。<Src {...dsh} p="packages/compaction/compaction-tool-result-pruner/src/config.ts" l="6-29" />
-   - 多模态会话里几张高分辨率截图就能吃掉上万 token。DSH 的 `compaction-image-offload` 会在请求触限后按顺序扫描 `user/message` 与 `tool/result` 中尚未卸载的旧图片（跳过助手输出），向日志追加一条 `image/offload` 事件，以后从日志派生视图时自动跳过这些旧图片，原始日志一字节不删。<Src {...dsh} p="packages/compaction/compaction-image-offload/src/image-offload.ts" l="16-45" />
+   - 多模态会话里几张高分辨率截图就能吃掉上万 token。DSH 的 `compaction-image-offload` 会在请求超出路由的图片字节数或张数预算（报 `IMAGE_OFFLOAD_REQUIRED`）后按顺序扫描 `user/message` 与 `tool/result` 中尚未卸载的旧图片（跳过助手输出），向日志追加一条 `image/offload` 事件，以后从日志派生视图时自动跳过这些旧图片，原始日志一字节不删。<Src {...dsh} p="packages/compaction/compaction-image-offload/src/index.ts" l="27-31" /> <Src {...dsh} p="packages/compaction/compaction-image-offload/src/image-offload.ts" l="16-45" />
 2. **Hermes 的主动工具输出占位化**：
-   - 压缩前，Hermes 先走 `ProactivePruneMixin` 把早期的终端输出和子 Agent 委派输出替换成短占位符（`terminal_stub`、`delegate_stub`），并在尾段保护区内部也执行 `demote_stale_tail_tools`——源码注释明确解释，如果不把尾段里单个超大工具输出降级，就会掉进「尾段把整个窗口占满、导致没有可压缩区间」的死锁。<Src {...hermes} p="agent/context_compressor.py" l="35-43" /> <Src {...hermes} p="agent/context_compressor.py" l="1057-1064" />
+   - 压缩前，Hermes 先走 `ProactivePruneMixin` 把早期的终端输出和子 Agent 委派输出替换成短占位符（`terminal_stub`、`delegate_stub`），并在尾段保护区内部也执行 `demote_stale_tail_tools`——源码注释明确解释，如果不把尾段里单个超大工具输出降级，就会掉进「尾段把整个窗口占满、导致没有可压缩区间」的死锁。<Src {...hermes} p="agent/context_compressor.py" l="35-43" /> <Src {...hermes} p="agent/context_compressor.py" l="1056-1062" />
 3. **Codex 的纯 token 预算切窗（零摘要模型）**：
    - 除了本地摘要与远端加密压缩，Codex 还提供了 `compact_token_budget.rs` 路径：彻底跳过模型摘要，直接安装一个新的干净上下文窗口（`start_new_context_window`），同时照常触发 `PreCompact` / `PostCompact` 钩子并发出 `ContextCompaction` 事件，让上层 UI 和插件无感衔接。<Src {...codex} p="codex-rs/core/src/compact_token_budget.rs" l="13-76" />
 
@@ -99,7 +99,7 @@ export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d
 
 | 工程目标 | 推荐组合 | 能做到什么 | 不能做到什么（边界） |
 |---|---|---|---|
-| 尽量延后第一次全量压缩、保住前缀缓存 | DSH 8,192 字符中段裁剪 + `image/offload` + 高水位阈值（80%） | 零模型成本砍掉 50%+ 旧工具与旧截图体积，不触发完整摘要 | 无法压缩纯文本多轮推理本身 |
+| 尽量延后第一次全量压缩、保住前缀缓存 | DSH 8,192 字符中段裁剪 + `image/offload` + 高水位阈值（默认模型约 69%） | 过线后先以零模型成本裁掉所有超长工具输出（最新的也裁），重测回到阈值以下就不触发完整摘要 | 无法压缩纯文本多轮推理本身 |
 | 消除同步压缩的 30–60 秒白屏等待 | OpenCode 提前 60K token + 热缓存余量 >=30 秒后台预摘要 | 主回合到线瞬间切换，同时吃满服务端 KV 前缀缓存折扣 | 对只支持冷启动的短会话或已过缓存期的恢复会话无加速 |
 | 长任务多轮压缩后不丢工作上下文 | Pi `CompactionEntry.details` 累积文件账本 + 保留 16%–20K 原文尾段 | 连续压缩多次仍记得已读/已改文件清单与最近几步精准报错 | 无法替代完整的结构化任务清单或磁盘持久化记忆 |
 | 防止异常摘要把整个会话写坏 | Hermes 拒收 `finish_reason=length` / 拒答 + OpenCode 5 级退化阶梯 | 哪怕对话塞进 50 万 token 垃圾日志，也能安全退化产出有效检查点 | 退化到 `USER_ONLY` 时，早期的工具执行细节不可避免丢失 |
@@ -107,7 +107,7 @@ export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d
 ## 回看开篇的四个问题
 
 **1. 五家分别在上下文用到百分之多少时触发 compaction，如何避免「刚算完预算就真溢出」？**
-**从 50% 到 85% 分化明显，防溢出靠「预留输出余量 + 真实 usage 锚定」。** Hermes 默认在有效窗口的 **50%** 触发；DSH 在 **80%** 触发并预留 **65,536 token**；OpenCode 预留 **15%**（下限 **16,000 token**）；Pi 固定预留 **16,384 token**，并以上一条有效助手消息的服务端真实 `usage.totalTokens` 为锚点叠加尾段估算，避免纯字符估算漂移。
+**从 50% 到 85% 分化明显，防溢出靠「预留输出余量 + 真实 usage 锚定」。** Hermes 默认在有效窗口的 **50%** 触发；DSH 取窗口 80% 与「窗口 − 输出预留 − **65,536 token**」的较小者，默认模型约在 **69%** 触发；OpenCode 预留 **15%**（下限 **16,000 token**）；Pi 固定预留 **16,384 token**，并以上一条有效助手消息的服务端真实 `usage.totalTokens` 为锚点叠加尾段估算，避免纯字符估算漂移。
 
 **2. 在花钱调摘要模型之前，哪些 Harness 会先做零模型成本的裁剪、占位替换或图片卸载？**
 **DSH、Hermes 和 Codex 都有明确的零模型瘦身路径。** DSH 用 `compaction-tool-result-pruner` 对超 8,192 字符的工具结果裁中段，并用 `image/offload` 卸载最旧的输入图片；Hermes 先用 `ProactivePruneMixin` 把旧终端和委派输出压成短 stub 并降级尾段大输出；Codex 则提供 `compact_token_budget.rs` 跳过摘要直接开启新窗口。

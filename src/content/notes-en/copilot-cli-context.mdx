@@ -1,0 +1,175 @@
+---
+title: "Copilot CLI: Background Compaction, Checkpoints and Caching"
+dek: "Copilot CLI starts compacting in the background at about 80% of the window, pauses at about 95%, and saves every summary as a checkpoint you can read."
+summary: "From the official docs, the changelog and the open-source copilot-sdk: how Copilot CLI 1.0.124 counts context, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "npm @github/copilot@1.0.124 · docs fetched 2026-12-10 · github/copilot-sdk @ ad51798"
+tags:
+  - Context
+  - Compaction
+  - Closed source
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigCopilotCliContext from '../../components/FigCopilotCliContext.astro';
+
+export const SDK = { repo: 'github/copilot-sdk', rev: 'ad5179801a46b9afb6d4c6932127902980c6def8' };
+
+The subject is how the closed-source GitHub Copilot CLI 1.0.124 counts context, compacts it and caches prompts; its npm package is only a loader for a native binary. The sources are the official docs (fetched 2026-12-10), the changelog at pinned commit `10bd9d3`, and the open-source SDK that drives the same runtime (pinned commit `ad51798`). Compaction has two stages: at about 80% of the window a summary is written in the background, and at about 95% the CLI pauses and waits ([context management](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#when-compaction-happens)). Tool results over 20 KiB are written to a temporary file as they enter history, and the model gets only a path and a preview ([large output](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#managing-large-tool-output-for-copilot-cli)). Every compaction's summary is also saved as a numbered checkpoint file, readable with `/session checkpoints`. <Src {...SDK} p="docs/features/session-persistence.md" l="597-610" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Each model's recommended window by default; a local tokenizer and estimates, with the status line using the last call's usage | Unknown BYOK models default to a 128,000-token prompt limit; the output reserve size is undocumented | [model settings](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#model-settings) |
+| Trigger | Background compaction at about 80%, a pause at about 95%; also manual `/compact` and overflow compaction | SDK defaults 0.80 and 0.95; no CLI setting found | <Src {...SDK} p="nodejs/src/types.ts" l="2571-2591" /> |
+| Compaction method | Sends the full conversation to the model with a special prompt for a structured summary | Summary prompt not published; tool results over 20 KiB go to a file first | [what compaction does](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#what-compaction-does) |
+| What survives | Summary, original user instructions, current plans and to-dos, messages sent during compaction | No last-N-turns rule documented; numbered checkpoints archived | [what compaction does](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#what-compaction-does) |
+| Rule files and budgets | Nine kinds of instruction files all merged, identical ones deduplicated; `applyTo` files applied on demand | No total length budget found; skills have budget warnings | [instruction locations](https://docs.github.com/en/copilot/reference/cli-command-reference#custom-instructions-locations) |
+| Prompt caching | System prompt content blocks can declare `isStatic` and `cacheBreakpoint`; resume reuses original attachment content | Default `cache_control` placement undocumented | [content blocks](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#system-message-content-blocks) |
+
+## Window and counting: recommended windows per model, counted by local estimate
+
+The window size varies by model. Since 1.0.112 the CLI uses each model's recommended window by default while keeping explicit user choices ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1102)). Tiered models offer a default tier and a long-context tier, chosen with `--context` or the `contextTier` setting. Since 1.0.52 the chosen tier applies to compaction, truncation and the usage display, and the changelog's example is about 200K versus 1M ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4588)). Before 1.0.48, `/context` showed 128K for every model ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4692)). <Infer lang="en" />Limits since then presumably come from the Copilot API's model metadata.
+
+Bring-your-own-key (BYOK) models have limits declared by the user. `maxPromptTokens` defaults to 128,000 when unknown, `maxContextWindowTokens` covers input and output, and there is also `maxOutputTokens` ([model settings](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#model-settings)). These numbers directly set compaction timing, so a wrong declaration breaks compaction too. Issue [#5618](https://github.com/github/copilot-cli/issues/5618) reports BYOK custom models whose tokenizer estimates undercount and break compaction.
+
+Usage is mostly a local estimate, while the status line uses API numbers. Since 1.0.66 the tokenizer warms up on a background thread ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4062)). Version 1.0.107 improved Claude token estimation for budgeting and trimming decisions ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L2274)). Images are estimated from their dimensions (1.0.115) and PDFs from their decoded size (1.0.121) ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L899), [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L249)). Since 1.0.4 the status line percentage uses the last call's input and output tokens instead of cumulative totals ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5400)).
+
+The runtime reports how usage breaks down. The SDK's `session.usage_info` event carries `tokenLimit`, `currentTokens` and separate token counts for system, conversation and tool definitions. <Src {...SDK} p="docs/features/streaming-events.md" l="672-684" /> `/context` also has a "Buffer" row, which the docs describe as "capacity reserved for the model's response and headroom" ([/context](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#context-usage-using-the-context-command)). Its size is not published.
+
+## Trigger: background compaction at about 80%, a pause at about 95%
+
+Compaction has two lines. The docs say that at about 80% of the window compaction starts in the background, leaving about 20% so tools keep running; at about 95% the CLI "pauses briefly" until compaction finishes ([when compaction happens](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#when-compaction-happens)). The SDK's type definition gives the same defaults.
+
+```ts title="nodejs/src/types.ts · InfiniteSessionConfig · 2571–2591"
+export interface InfiniteSessionConfig {
+    /**
+     * Whether infinite sessions are enabled.
+     * @default true
+     */
+    enabled?: boolean;
+
+    /**
+     * Context utilization threshold (0.0-1.0) at which background compaction starts.
+     * Compaction runs asynchronously, allowing the session to continue processing.
+     * @default 0.80
+     */
+    backgroundCompactionThreshold?: number;
+
+    /**
+     * Context utilization threshold (0.0-1.0) at which the session blocks until compaction completes.
+     * This prevents context overflow when compaction hasn't finished in time.
+     * @default 0.95
+     */
+    bufferExhaustionThreshold?: number;
+}
+```
+<Src {...SDK} p="nodejs/src/types.ts" l="2571-2591" />
+
+This code shows that both lines are fractions of the window, not token counts. Once background compaction starts the session keeps working, and it blocks only at 95%. By proportion, a 200K tier starts background compaction at about 160,000 tokens and blocks at about 190,000. The thresholds can be changed only through the SDK's `infiniteSessions`. <Src {...SDK} p="docs/features/session-persistence.md" l="935-950" /> No matching setting appears in the CLI's configuration reference.
+
+<FigCopilotCliContext lang="en" />
+
+The gold band in the figure is the background range. Within it the model writes a summary in the background while the agent can still call tools; when compaction finishes, the summary replaces the old history. The two-line design came from a change: when automatic compaction first shipped in 0.0.374, the threshold was 95% ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L6123)).
+
+Manual compaction is `/compact`, which accepts focus instructions such as `/compact focus on the auth module` ([command reference](https://docs.github.com/en/copilot/reference/cli-command-reference#slash-commands-in-the-interactive-interface)). Focus instructions arrived in 1.0.52 ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4608)). Esc or Ctrl+C cancels. The `preCompact` hook fires before manual and automatic compaction, with `trigger` and `customInstructions` in its input ([hooks reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference#precompact--precompact)).
+
+Several other triggers are recorded in the changelog.
+
+- **Model switch.** Switching models can compact a long conversation when the source model's capacity metadata is unavailable (1.0.115, [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L945)).
+- **Resume.** Resuming an over-threshold session with `copilot -p` compacts before the new prompt (1.0.107, [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L2214)).
+- **Memory pressure.** When the V8 heap is about to run out, an emergency compaction can keep the session alive (1.0.97, [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3101)).
+- **Overflow.** When a request exceeds context limits, compaction keeps the latest prompt (1.0.92, [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3157)); when compaction itself hits the limit, it retries with less history (1.0.123, [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L148)).
+
+Two situations cannot be solved by compaction. A request that cannot be brought under the limit, before sending or after an HTTP 413, ends the turn with `request_too_large`. <Src {...SDK} p="docs/features/streaming-events.md" l="628" /> If the system prompt and tool definitions alone exceed the budget, the turn ends with `static_context_blocked`. <Src {...SDK} p="docs/features/streaming-events.md" l="626" /> Version 1.0.76 restored an early warning for when unreclaimable system and tool context nears the limit ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3666)).
+
+## Compaction method: a structured summary by the model, large output on disk first
+
+The summary is written by a model. The docs say compaction sends the full conversation to the model with a special prompt, and the structured summary covers goals, what was done, key technical details, important files and next steps ([what compaction does](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#what-compaction-does)). The prompt text is not published. <Infer lang="en" />The writer is presumably the session model: the SDK reports `compactionTokensUsed` and a `requestId` for each compaction call, and `/compact` is billed as AI credits. <Src {...SDK} p="docs/features/streaming-events.md" l="634-651" /> Since 1.0.90, compaction returns a summary even when the extra instructions ask for tool use ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3211)).
+
+The outcome is reported as an event. `session.compaction_complete` carries `success` and `error`, token counts before and after, the number of messages removed and the checkpoint path. <Src {...SDK} p="docs/features/streaming-events.md" l="634-651" /> Since 1.0.110, failed and cancelled compactions also appear in the timeline ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1348)). Compaction cannot be undone ([what compaction does not preserve](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#what-compaction-does-not-preserve)).
+
+Large tool results leave history as soon as they arrive. Any tool result, MCP included, over 20 KiB is written to a temporary file, and the model gets only a path and a preview ([large output](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#managing-large-tool-output-for-copilot-cli)). The threshold is `COPILOT_LARGE_OUTPUT_THRESHOLD_BYTES`, 20,480 bytes by default ([env vars](https://docs.github.com/en/copilot/reference/cli-command-reference#environment-variables)). The preview is at most 500 characters (1.0.15, [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5140)). A tool result has a model-facing `content` and a display-only `detailedContent`, and the former "may be truncated for token efficiency". <Src {...SDK} p="docs/features/streaming-events.md" l="583-589" />
+
+Other cuts need no model call either.
+
+- **Shell output.** Compacted shell output keeps distinct pytest warnings and tracebacks (1.0.123, [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L79)).
+- **Images.** When images push a request over the limit, user-provided images win over tool-generated ones, newer messages are kept first, and removals are reported (1.0.85, [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3396)).
+- **Old messages.** Besides compaction there is a truncation path, with a warning when older messages are dropped for context limits (1.0.107, [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1827)).
+- **Large pastes.** Pastes over 20 KB are saved to a workspace file instead of being inlined ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L1446)).
+
+Repeated reads are not removed from history. The changelog mentions only a display-level merge: "Collapsed tool summaries count each file once" (1.0.123, [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L122)).
+
+## What survives: summary, original instructions and plans, with checkpoints on file
+
+Compacted history has three parts. The docs say history is replaced by the summary "along with any original user instructions and the current state of any plans or to-do lists" ([what compaction does](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#what-compaction-does)). Messages that arrive during background compaction are kept verbatim after the summary. No "keep the last N turns" rule is documented.
+
+Some content is deliberately kept across compaction. Since 0.0.390, extended thinking survives ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5987)). Version 1.0.26 fixed sessions breaking when compaction split a tool call across the checkpoint boundary ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4998)). Context injected by `sessionStart` hooks, however, is lost on compaction, and issue [#5225](https://github.com/github/copilot-cli/issues/5225) asks to keep it.
+
+A checkpoint is the summary file each compaction produces. Checkpoints live under `~/.copilot/session-state/<id>/checkpoints/` as `NNN-<title>.md`, with an `index.md`. <Src {...SDK} p="docs/features/session-persistence.md" l="597-610" /> `/session checkpoints [N]` lists them or shows one ([checkpoints](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#viewing-checkpoints-for-copilot-cli)). Since 1.0.85, automatic compaction saves a checkpoint too ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3373)).
+
+Each of several compactions produces its own numbered checkpoint ([when checkpoints are useful](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#when-checkpoints-are-useful)). <Infer lang="en" />Because the old history has already been replaced by the previous summary, the next summary's input includes that summary. A session is stored as an `events.jsonl` event log; with log rotation on, a new log starts with checkpoint events and resume reads only that head. <Src {...SDK} p="docs/features/session-persistence.md" l="207-219" /> Since 1.0.123, `/rewind` can go back across a compaction in a resumed session ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L151)).
+
+## Rule files and budgets: every instruction file merged, path rules on demand
+
+Instruction files come from nine kinds of location, and all are loaded and merged ([instruction locations](https://docs.github.com/en/copilot/reference/cli-command-reference#custom-instructions-locations)):
+
+- `CLAUDE.md`, `GEMINI.md` and `AGENTS.md` in the repository root and the cwd;
+- `.github/instructions/**/*.instructions.md`, `.claude/rules/**/*.md` and `.github/copilot-instructions.md`;
+- `~/.copilot/copilot-instructions.md`, `~/.copilot/instructions/**` and the directories in `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`.
+
+The search covers the repository root, the cwd, the directories between them, and "any directories nested in the path of a file it is working on" ([instruction types](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#types-of-custom-instructions)). Since 1.0.115, `.claude/CLAUDE.md` is read too ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L770)). `AGENTS.md`, `CLAUDE.md` and `copilot-instructions.md` support `@path` imports, with depth, cycle and size checks on recursion ([imports](https://docs.github.com/en/copilot/reference/cli-command-reference#custom-instructions-imports)).
+
+Conflicts have no precedence. The CLI merges all files, removes exact duplicates, and "does not define a general precedence order" ([how files interact](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#how-multiple-instruction-files-interact)). Before 0.0.385 it used priority-based fallbacks, and since then it combines everything ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L6041)). Since 1.0.26, files with identical content, such as matching `copilot-instructions.md` and `CLAUDE.md`, are sent once to save tokens per turn ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5005)).
+
+Path-scoped instructions are applied on demand. Since 1.0.26, files with an `applyTo` pattern are listed in a table instead of inlined in full ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5013)). Since 1.0.100 they apply automatically when the agent reads or edits a matching file ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L3053)). Edits to instruction files mid-session take no effect until the session is resumed or a new one starts ([instructions in use](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#custom-instructions-in-use)).
+
+The system prompt is built from named sections. They include `preamble`, `tool_efficiency`, `environment_context`, `custom_instructions` and `last_instructions`, and each model's `systemMessage` can append, replace or customize them section by section ([system message sections](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#system-message-sections)). The fields of `environment_context` are not documented. Built-in and MCP tool definitions are always in the request, and `/context` counts them separately ([about the context window](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#about-the-context-window)). MCP server instructions enter the system prompt only with `--allow-all-mcp-server-instructions` (1.0.66, [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4112)).
+
+Instruction files have no published total budget, but skills do. Skills load from `.github/skills`, `.claude/skills`, `~/.copilot/skills` and other places; over budget the CLI warns, and skills past the limit stay invocable by name ([skill locations](https://docs.github.com/en/copilot/reference/cli-command-reference#skill-locations), [changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L24)). Subagents do not inherit instruction files by default: `explore`, `task`, `code-review` and custom subagents need `include-custom-instructions: true`, and only `general-purpose` inherits them by default ([subagent instructions](https://docs.github.com/en/copilot/reference/cli-command-reference#repository-custom-instructions-for-subagents)).
+
+## Prompt caching: content blocks can declare breakpoints, resume reuses originals
+
+The system prompt can declare cache boundaries. In a custom system message's `contentBlocks[]`, `isStatic` marks a block that "can be cached independently of changing prompt content", and `cacheBreakpoint` requests a cache boundary after the block ([content blocks](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#system-message-content-blocks)). Both fields target providers with explicit caching. The `system.message` event keeps `contentBlocks` so a resumed session can "restore the prompt-cache layout". <Src {...SDK} p="docs/features/streaming-events.md" l="939-950" />
+
+The prefix is kept stable on purpose. Since 1.0.64, resumed sessions reuse the original attached-file content even if the files later changed on disk, to avoid cache resets ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4153)). Since 1.0.60, custom agent instructions are no longer re-sent each turn ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4423)). <Infer lang="en" />Delivering path instructions when a matching file is touched likewise avoids changing the system prompt prefix. Since 1.0.60, `/usage` shows cache write tokens next to cache read tokens ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L4411)).
+
+Where the CLI puts `cache_control` on Anthropic requests by default is not stated in the docs or the changelog. The program is a native binary, so the package cannot answer it either.
+
+## Design assessment
+
+### What works well
+
+- **Compaction does not stop work.** Background compaction starts at about 80%, the agent keeps calling tools meanwhile, and it waits only at 95% ([when compaction happens](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#when-compaction-happens)).
+- **Summaries can be read.** Each compaction writes a numbered checkpoint file, so users can see what the summary kept. <Src {...SDK} p="docs/features/session-persistence.md" l="597-610" />
+- **Large output leaves before it enters history.** Tool results over 20 KiB are written to a file and the model gets a preview, so no single result fills the context ([large output](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#managing-large-tool-output-for-copilot-cli)).
+- **Duplicate instruction files are sent once.** Identical files are deduplicated and path instructions apply on demand, reducing the fixed cost per turn ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L5005)).
+
+### Costs and risks
+
+- **Thresholds are adjustable only through the SDK.** The CLI configuration reference has no matching setting, so command-line users cannot move the 80% and 95% lines. <Src {...SDK} p="docs/features/session-persistence.md" l="935-950" />
+- **Large static context causes repeated compaction.** Issue [#5675](https://github.com/github/copilot-cli/issues/5675) reports auto-compaction thrashing when the system prompt and tools take most of the threshold, a regression between 1.0.86 and 1.0.108.
+- **Estimation errors cause early compaction.** Issue [#5607](https://github.com/github/copilot-cli/issues/5607) reports reasoning models compacting at 30% to 40% of the window because the estimate keeps counting old reasoning tokens.
+- **Background compaction can time out.** Issue [#5292](https://github.com/github/copilot-cli/issues/5292) reports automatic compaction timing out at 300 seconds again and again until the session hits the hard limit.
+- **No rule settles conflicting instructions.** All nine kinds of file are merged, and contradictions are left to the model ([how files interact](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#how-multiple-instruction-files-interact)).
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation | Elsewhere |
+|---|---|---|
+| Automatic compaction threshold | "About Copilot CLI" page (fetched 2026-12-10): "When your conversation approaches 95% of the token limit, Copilot automatically compresses your history in the background" ([about](https://docs.github.com/en/copilot/concepts/agents/copilot-cli/about-copilot-cli#automatic-context-management)) | Context management page: background compaction at about 80%, a pause at about 95% ([when compaction happens](https://docs.github.com/en/copilot/concepts/prompting-and-context/context-management#when-compaction-happens)); SDK type defaults `0.80` and `0.95` <Src {...SDK} p="nodejs/src/types.ts" l="2571-2591" /> |
+
+The About page's 95% matches the threshold of the first automatic compaction in 0.0.374 ([changelog](https://github.com/github/copilot-cli/blob/10bd9d3b484fb6b27ebe403952f59c9510c288c2/changelog.md#L6123)).
+
+## Open questions
+
+1. **Runtime code.** The npm package holds only a loader for a native binary, so neither prompt building nor compaction can be cited by line.
+2. **The text and size of the summary prompt and system prompt, and the fields of `environment_context`.** The docs give only section names.
+3. **How to set the compaction thresholds in the CLI.** The configuration reference shows no setting; only the SDK's `infiniteSessions` is documented.
+4. **Default `cache_control` placement and the size of the "Buffer" reserve.** Neither the docs, the changelog nor the SDK state them.
+5. **Deduplicating repeated reads and clearing old tool outputs.** The docs give only the 20 KiB spill threshold and say nothing about clearing old outputs before compaction.
+6. **Which model writes the summary.** It is inferred to be the session model, but the docs do not say.

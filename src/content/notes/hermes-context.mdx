@@ -1,0 +1,362 @@
+---
+title: "Hermes Agent：上下文计数、压缩与缓存"
+titleEn: "Hermes Agent: Context Counting, Compaction and Caching"
+dek: "Hermes 以服务端用量计数，512K 以下窗口在 75% 处压缩；摘要逐字保留用户原话，原文软归档后仍可检索。"
+summary: "依据 NousResearch/hermes-agent 固定提交 2944df7 的源码，说明 Hermes Agent 怎样计数、何时压缩、压缩后保留什么，以及怎样维持提示缓存。"
+summaryEn: "From the NousResearch/hermes-agent source at commit 2944df7: how Hermes Agent counts context, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "NousResearch/hermes-agent @ 2944df7"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigHermesContext from '../../components/FigHermesContext.astro';
+
+export const HM = { repo: 'NousResearch/hermes-agent', rev: '2944df72c96f488e57f2c8a95f94c4f5516d5111' };
+
+研究对象是 Hermes Agent 在固定提交 `2944df7` 上的源码，范围是上下文计数、压缩、规则文件与提示缓存。上下文用量以服务端上次报告的 `prompt_tokens` 为准，本地只估算其后新增的消息。<Src {...HM} p="agent/usage_anchor.py" l="1-14" /> 默认阈值写作窗口的 50%，但 512K 以下的窗口被抬到 75%。<Src {...HM} p="agent/context_compressor.py" l="2636-2640" /> 压缩先剪短旧工具结果，再写结构化摘要，摘要逐字引用用户原话，并给出取回原文的调用。<Src {...HM} p="agent/context_compressor.py" l="892-936" /> 原消息软归档在同一会话下，系统提示词只在压缩时重建，以保持提示缓存。<Src {...HM} p="AGENTS.md" l="18-20" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 配置优先，其后逐级查询目录与探测；用量取服务端 `prompt_tokens` 加本地增量估算 | 未知模型回退 256,000 token；低于 64,000 token 拒绝；本地估算中日韩字符每字 1 token，其余按 UTF-8 字节数除以 4 | <Src {...HM} p="agent/model_metadata.py" l="2184-2193" /> |
+| 触发条件 | 用量达到「窗口减输出预留」的比例阈值时压缩；上下文溢出报错时压缩后重试 | 默认 50%，512K 以下抬到 75%；溢出重试最多 3 轮 | <Src {...HM} p="agent/context_compressor.py" l="2636-2682" /> |
+| 压缩方式 | 先去重并把旧工具结果剪成一行，再由辅助模型写结构化摘要；失败时插入确定性后备摘要 | 摘要预算为被压缩内容的 20%，2,000–10,000 token | <Src {...HM} p="agent/context_compressor.py" l="747-750" /> |
+| 压缩后保留的内容 | 系统提示词、前 3 条消息、摘要与近期原文；被压缩的消息软归档，可按页脚检索 | 尾部为窗口的 2.5%，10K–25K token；用户原话合计 ≤ 24,000 字符 | <Src {...HM} p="agent/context_compressor_tail.py" l="26-39" /> |
+| 规则文件与预算 | 项目规则只加载一类，先找到者生效；子目录规则随工具结果注入 | 每个文件上限为窗口的 6%，20,000–500,000 字符；子目录文件 32,000 字符 | <Src {...HM} p="agent/prompt_builder.py" l="1043-1066" /> |
+| 提示缓存 | Anthropic 模型设 4 个 `cache_control` 断点；提示词按稳定、上下文、易变三层排序 | TTL 为 `auto`：人工会话 1 h，机器会话 5 min | <Src {...HM} p="agent/prompt_caching.py" l="505-540" /> |
+
+## 窗口与计数：以服务端用量为准
+
+窗口大小按十级顺序查找，配置项 `model.context_length` 排在最前。<Src {...HM} p="agent/model_metadata.py" l="2184-2193" /> 其后是覆盖表、持久缓存，以及自定义端点的 `/models` 或本地探测。再往后是 Anthropic `/v1/models`、models.dev 与 OpenRouter 等目录。最后两级是硬编码的模型族表与 256,000 token 的回退值。<Src {...HM} p="agent/model_metadata.py" l="301-304" /> <Src {...HM} p="agent/model_metadata.py" l="265-266" /> 使用回退值时，每个模型与端点的组合警告一次，提示用户在配置中指定窗口。<Src {...HM} p="agent/model_metadata.py" l="270-279" /> 窗口低于 64,000 token 的模型会被会话拒绝，注释给出的理由是工作记忆太少。<Src {...HM} p="agent/model_metadata.py" l="282-283" />
+
+用量锚点（usage anchor / `_usage_anchor`）是服务端上次报告的 `prompt_tokens` 加上此后新增消息的本地估算。<Src {...HM} p="agent/usage_anchor.py" l="1-14" /> 锚点保存在会话记录中，进程重启后可以恢复，但只在转录内容的指纹仍然匹配时采用。压缩、拼接或回退会替换被计价的最后一条消息，指纹因此失配，计数退回整段估算。预检时，Hermes 先用锚点，其次用上次的 `prompt_tokens`，最后才估算整个请求。<Src {...HM} p="agent/turn_preflight.py" l="284-305" /> `completion_tokens` 不计入压力，注释说明思考模型的推理会抬高这个数，却不占用上下文。
+
+本地估算不使用分词器，在 `agent/model_metadata.py` 与 `agent/usage_anchor.py` 中未见 tiktoken 一类的依赖。估算由下面的函数完成。
+
+<CodeTr>
+
+```python title="agent/model_metadata.py · estimate_tokens_rough · 2321、2331–2338"
+def estimate_tokens_rough(text: str) -> int:
+    # ...（省略：文档字符串）
+    if not text:
+        return 0
+    text = str(text)
+    if text.isascii():  # flag check on CPython; ASCII cannot contain token-dense CJK
+        return (len(text) + 3) // CHARS_PER_TOKEN
+    stripped = _CJK_DENSE_RE.sub("", text)
+    dense = len(text) - len(stripped)
+    return dense + ((len(stripped.encode("utf-8", "replace")) + 3) // CHARS_PER_TOKEN)
+```
+
+<div slot="tr">
+
+```python title="agent/model_metadata.py · estimate_tokens_rough · 2321、2331–2338"
+def estimate_tokens_rough(text: str) -> int:
+    # ...（省略：文档字符串）
+    if not text:
+        return 0
+    text = str(text)
+    if text.isascii():  # CPython 上只查一个标志位；ASCII 文本不可能含高密度的中日韩字符
+        return (len(text) + 3) // CHARS_PER_TOKEN
+    stripped = _CJK_DENSE_RE.sub("", text)
+    dense = len(text) - len(stripped)
+    return dense + ((len(stripped.encode("utf-8", "replace")) + 3) // CHARS_PER_TOKEN)
+```
+
+</div>
+</CodeTr>
+<Src {...HM} p="agent/model_metadata.py" l="2308-2338" />
+
+这段代码把文本分成两类计数。中日韩字符每个计 1 token，其余部分按 UTF-8 字节数除以 4 向上取整，`CHARS_PER_TOKEN` 即为 4。因此 400 个汉字估为 400 token，400 个 ASCII 字符只估为 100 token。文档字符串说明，按字节而不按字符计数，是为了纠正西里尔文、阿拉伯文被低估约一半的问题。
+
+触发值以扣除输出预留后的窗口为基数。<Src {...HM} p="agent/context_compressor.py" l="2642-2647" /> 文档字符串举例说，自定义服务商把 `max_tokens` 设为 65,536 时，按整个窗口算出的阈值会让请求先被服务商以 400 拒绝。<Src {...HM} p="agent/context_compressor.py" l="2650-2670" /> `max_tokens` 未设置时，Hermes 视为不预留，按整个窗口计算。
+
+## 触发条件：512K 以下窗口在 75% 触发
+
+配置中 `threshold` 的默认值是 0.50，注释同时写明，512K 以下的窗口以 0.75 为下限，且只抬高、不降低。<Src {...HM} p="hermes_cli/config_defaults.py" l="573-580" /> 实际的触发值由下面两段代码算出。
+
+<CodeTr>
+
+```python title="agent/context_compressor.py · _effective_threshold_percent 与 _compute_threshold_tokens · 2636–2640、2670–2682"
+    def _effective_threshold_percent(context_length: int, threshold_percent: float) -> float:
+        """Raise-only small-context threshold floor: models under 512K trigger at >= 75%."""
+        if context_length and context_length < _SMALL_CTX_WINDOW_LIMIT:
+            return max(threshold_percent, _SMALL_CTX_THRESHOLD_PERCENT)
+        return threshold_percent
+    # ...（省略：_effective_input_window，以及 _compute_threshold_tokens 的签名与文档字符串）
+        effective_window = ContextCompressor._effective_input_window(context_length, max_tokens)
+        pct_value = int(effective_window * threshold_percent)
+        floored = max(pct_value, MINIMUM_CONTEXT_LENGTH)
+        # The floor must not consume output headroom: cap at 85% when it is the binding term. Near-minimum windows
+        # otherwise trigger at ~98%, and providers that silently clip over-window prompts (ollama) never raise the
+        # overflow backstop, so the session wedges. An explicit threshold_percent above 85% is user intent; not capped.
+        trigger_cap = int(effective_window * ContextCompressor._MIN_CTX_TRIGGER_RATIO)
+        if effective_window > 0 and floored > pct_value and floored > trigger_cap:
+            floored = max(pct_value, trigger_cap)
+        # A percentage at/above the window is unreachable; trigger at 85% instead.
+        if effective_window > 0 and floored >= effective_window:
+            return max(1, min(trigger_cap, effective_window - 1))
+        return floored
+```
+
+<div slot="tr">
+
+```python title="agent/context_compressor.py · _effective_threshold_percent 与 _compute_threshold_tokens · 2636–2640、2670–2682"
+    def _effective_threshold_percent(context_length: int, threshold_percent: float) -> float:
+        """小窗口阈值下限，只抬高：512K 以下的模型在 >= 75% 处触发。"""
+        if context_length and context_length < _SMALL_CTX_WINDOW_LIMIT:
+            return max(threshold_percent, _SMALL_CTX_THRESHOLD_PERCENT)
+        return threshold_percent
+    # ...（省略：_effective_input_window，以及 _compute_threshold_tokens 的签名与文档字符串）
+        effective_window = ContextCompressor._effective_input_window(context_length, max_tokens)
+        pct_value = int(effective_window * threshold_percent)
+        floored = max(pct_value, MINIMUM_CONTEXT_LENGTH)
+        # 下限不得占用输出余量：当下限起作用时，封顶为 85%。否则接近最小值的窗口
+        # 会在约 98% 处触发；静默裁剪超窗提示词的服务商（ollama）不会触发溢出兜底，会话因此卡死。
+        # 用户显式设置高于 85% 的 threshold_percent 视为本意，不封顶。
+        trigger_cap = int(effective_window * ContextCompressor._MIN_CTX_TRIGGER_RATIO)
+        if effective_window > 0 and floored > pct_value and floored > trigger_cap:
+            floored = max(pct_value, trigger_cap)
+        # 达到或超过窗口的比例不可能触发；改在 85% 处触发。
+        if effective_window > 0 and floored >= effective_window:
+            return max(1, min(trigger_cap, effective_window - 1))
+        return floored
+```
+
+</div>
+</CodeTr>
+<Src {...HM} p="agent/context_compressor.py" l="2636-2682" />
+
+这段代码先把 512K 以下窗口的比例抬到 75%，再乘以扣除输出预留后的窗口。乘积低于 64,000 token 时取 64,000，但这个下限不得超过窗口的 85%。<Src {...HM} p="agent/context_compressor.py" l="1087-1088" /> 按默认值计算，200K 窗口在 150,000 token 触发，1M 窗口在 500,000 token 触发。64,000 token 的本地模型则在 54,400 token 触发，即窗口的 85%。
+
+阈值可以按三种方式覆盖。`threshold_tokens` 是绝对上限，设置后取它与比例阈值中较小的一个。<Src {...HM} p="hermes_cli/config_defaults.py" l="577-580" /> `model_thresholds` 按模型名子串匹配，最长的键生效，带 `provider:` 前缀的键只作用于一条路由。<Src {...HM} p="hermes_cli/config_defaults.py" l="673-677" /> <Src {...HM} p="agent/context_compressor.py" l="1958-1971" /> 512K 以下的 0.75 下限仍叠加在这些覆盖值之上。ChatGPT Codex OAuth 路由把部分 gpt 模型的窗口限制为 272K，因此这些模型默认在 85% 触发。<Src {...HM} p="hermes_cli/config_defaults.py" l="651-655" />
+
+防抖断路器（anti-thrash breaker）是在压缩反复无效时停止自动压缩的机制。服务端用量两次确认「压缩后仍未降到阈值以下」时，自动压缩被关闭。<Src {...HM} p="agent/context_compressor.py" l="2880-2908" /> 判断依据是真实用量，而不是消息条数。注释解释了原因：系统提示词与工具定义是压不掉的部分，50 个以上工具时约 20K–30K token。<Src {...HM} p="agent/context_compressor.py" l="2798-2804" /> 这部分本身达到阈值时，每次压缩都能删掉不少消息，提示词却仍在阈值之上。
+
+另有两个可选的触发方式，默认都关闭。`idle_compact_after_seconds` 让空闲一段时间后恢复的会话先压缩、再回复；`prepare_ahead` 在接近阈值时于后台预写下一份摘要。<Src {...HM} p="hermes_cli/config_defaults.py" l="678-683" /> 手动命令 `/compress`（别名 `/compact`）可以带 `here [N]` 保留最后 N 轮，也可以带一段自由文本作为焦点主题，或用 `--preview` 预览。<Src {...HM} p="hermes_cli/commands.py" l="118-119" /> 带焦点主题时，提示词要求把摘要预算的「roughly 60-70%」分给该主题。<Src {...HM} p="agent/context_compressor.py" l="3685-3688" /> 手动压缩以 `force=True` 调用，会清除失败后的冷却期。<Src {...HM} p="agent/conversation_compression_manual.py" l="1-7" />
+
+API 报告上下文溢出时，处理方式取决于报错内容。报错给出真实上限时，Hermes 采用并持久化这个值，再压缩重试；否则保持窗口不变，直接压缩。<Src {...HM} p="agent/turn_overflow.py" l="334-376" /> 「max_tokens 过大」一类报错只缩小输出上限，不压缩。<Src {...HM} p="agent/turn_overflow.py" l="297-331" /> 本地服务器在不到半个窗口处拒绝请求时，被判为共享槽位繁忙，同样不压缩。<Src {...HM} p="agent/turn_overflow.py" l="412-436" /> 重试达到 `max_attempts`（默认 3）后，本轮失败，并提示使用 `/new` 或 `/compress`。<Src {...HM} p="hermes_cli/config_defaults.py" l="594-596" /> <Src {...HM} p="agent/turn_overflow.py" l="136-155" />
+
+## 压缩方式：先剪工具结果，再写摘要
+
+上下文引擎（context engine / `context.engine`）是负责压缩的可替换组件，插件可以整体替换它，默认实现是 `ContextCompressor`。<Src {...HM} p="agent/context_engine.py" l="1-8" /> 默认实现的 `compress()` 分四个阶段：先做不调用模型的剪枝，再确定头尾边界，然后写摘要。<Src {...HM} p="agent/context_compressor.py" l="4988-4990" /> 摘要失败时，第四阶段插入确定性的后备摘要。<Src {...HM} p="agent/context_compressor.py" l="5032-5058" />
+
+剪枝阶段只改写工具结果。内容相同且不短于 200 字符的结果按 md5 判重，只保留最新一份。旧的副本换成一句「same content as a more recent call」。<Src {...HM} p="agent/context_compressor.py" l="3040-3055" /> 受保护尾部之前的旧工具结果被换成一行存根，工具调用的参数不改写。<Src {...HM} p="agent/context_compressor.py" l="3093-3134" /> 例如终端命令的存根是 ``[terminal] ran `cmd` -> exit N, K lines output``，命令失败时附上最后一行非空输出。<Src {...HM} p="agent/context_compressor_prune.py" l="32-48" />
+
+用量压力大时，剪枝也进入受保护的尾部。尾部中的大块输出同样被降级，只有最后 3 条消息保持原文。<Src {...HM} p="agent/context_compressor.py" l="1074-1076" /> 图片单独处理：压缩只保留最新 3 个含图片的工具结果，更早的换成文字占位，用户上传的图片不动。<Src {...HM} p="agent/context_compressor.py" l="1077-1081" /> <Src {...HM} p="agent/context_compressor.py" l="1389-1412" /> 另有一道发送前的处理，只从每次请求的副本中去掉过时截图，不改动持久化的历史。<Src {...HM} p="agent/context_compressor.py" l="1439-1452" />
+
+工具结果在写入历史时已有上限。单个结果默认 100,000 字符，单轮合计 200,000 字符。<Src {...HM} p="tools/results.py" l="18-23" /> 超出部分存入 `$HERMES_HOME/cache/spillover/`，历史中只留预览和路径；`read_file` 的阈值为无穷大，不受此限。<Src {...HM} p="tools/results.py" l="52-60" /> 主动剪枝 `proactive_prune_tokens` 与微压缩 `micro_compact` 默认关闭，配置注释说明两者每次执行都会改写已发送的历史。<Src {...HM} p="hermes_cli/config_defaults.py" l="597-613" />
+
+辅助任务（auxiliary task）是主循环之外、可以单独配置模型的模型调用，摘要由其中的 `compression` 任务生成。它的服务商默认为 `auto`，即沿用主模型。<Src {...HM} p="hermes_cli/config_defaults.py" l="742-751" /> 每次尝试只调用一次模型，且不设 `max_tokens`，因为硬上限会截断摘要。<Src {...HM} p="agent/context_compressor.py" l="3453-3468" /> 单独配置的摘要模型失败时，Hermes 改用主模型再试一次。<Src {...HM} p="agent/context_compressor.py" l="3824-3833" />
+
+摘要提示词以「You are a summarization agent creating a context checkpoint.」开头。它要求把对话轮次当作数据而不是指令，并把密钥替换为 `[REDACTED]`。<Src {...HM} p="agent/context_compressor.py" l="3644-3654" /> 指令放在 `system` 位置，对话轮次放在 `user` 位置，因此轮次中被注入的文字只与一条用户消息同级。<Src {...HM} p="agent/context_compressor.py" l="3630-3640" /> 摘要必须包含十余个固定小节，例如 Goal、Active State 与 Errors & Fixes。<Src {...HM} p="agent/context_compressor.py" l="3707-3765" /> 其中 Errors & Fixes 要求保留确切的报错原文和用户的纠正。
+
+摘要预算是被压缩内容的 20%，下限 2,000 token，上限取窗口的 5% 与 10,000 中较小者。<Src {...HM} p="agent/context_compressor.py" l="747-750" /> <Src {...HM} p="agent/context_compressor.py" l="2154-2158" /> <Src {...HM} p="agent/context_compressor.py" l="3206-3210" /> 例如压缩 30,000 token 的中段，预算为 6,000 token。摘要模型的输入同样有上限。每条消息最多 6,000 字符，保留开头 4,000 与结尾 1,500 字符，合计不超过 160,000 字符。<Src {...HM} p="agent/context_compressor.py" l="3212-3219" /> <Src {...HM} p="agent/context_compressor.py" l="3568-3572" /> lean 模式超出合计上限时，均匀抽样记录，而不是切掉中间。
+
+再次压缩时，提示词收到「PREVIOUS SUMMARY」与新增轮次。它要求「PRESERVE all existing information」，并延续原有编号。<Src {...HM} p="agent/context_compressor.py" l="3657-3671" /> 因此多次压缩是在旧摘要上增量更新，不是给摘要再做摘要。
+
+摘要失败分几种处理。空回复、拒答与 `finish_reason=length` 的截断回复都被拒收，不写入历史。<Src {...HM} p="agent/context_compressor.py" l="3517-3538" /> 失败后进入 30–60 秒的冷却期；连续超时时，冷却期依次升到 60、300、900 秒。<Src {...HM} p="agent/context_compressor.py" l="722" /> <Src {...HM} p="agent/context_compressor.py" l="3836-3852" /> 权限或额度、网络、截断和空内容四类失败一律中止，消息保持原样。<Src {...HM} p="agent/context_compressor.py" l="4738-4769" /> 其他失败插入确定性后备摘要，内容是本地提取的请求、操作、文件与错误，设置 `abort_on_summary_failure` 时则改为中止。<Src {...HM} p="agent/context_compressor.py" l="3326-3330" /> 某条摘要路由两次停滞后，之后固定使用后备摘要。<Src {...HM} p="agent/context_compressor.py" l="125-139" />
+
+OpenAI 服务端压缩是另一条可选路径。gpt-5.6 系列在 api.openai.com 或 Codex 后端上可以开启 `codex_responses_native`，默认关闭，本地压缩保留为后备。<Src {...HM} p="hermes_cli/config_defaults.py" l="662-664" /> <Src {...HM} p="agent/native_compaction.py" l="1-8" /> 开启后，服务端触发点比本地阈值低 8,192 token，使服务端先于本地压缩。<Src {...HM} p="agent/native_compaction.py" l="23-24" />
+
+## 压缩后保留的内容：用户原话逐字保留
+
+<FigHermesContext />
+
+图中上排是压缩前的请求，下排是压缩后的请求，金色框是原文仍可触及的两处。头部逐字保留系统提示词与前 3 条非系统消息，条数由 `protect_first_n` 决定。<Src {...HM} p="hermes_cli/config_defaults.py" l="644-646" /> 默认的 lean 模式下，尾部预算为窗口的 2.5%，限定在 10K–25K token，且不超过触发值的一半。<Src {...HM} p="agent/context_compressor_tail.py" l="26-39" /> 无论采用哪种模式，尾部都不超过窗口的 20%。<Src {...HM} p="agent/context_compressor.py" l="860-865" /> 按默认值计算，200K 窗口的尾部为 10,000 token，1M 窗口为 25,000 token。
+
+配置注释对比了两种尾部模式。旧的 legacy 模式按阈值的 20% 保留尾部，在大窗口上为 100K–240K token。lean 模式的保留量约为其三分之一。<Src {...HM} p="hermes_cli/config_defaults.py" l="582-590" /> lean 模式用摘要内的另外三样东西弥补较短的尾部：逐字的用户消息、锚点索引与恢复页脚。<Src {...HM} p="agent/context_compressor.py" l="856-857" />
+
+用户消息按原文附在摘要中。lean 模式收集被压缩区间内全部真实的用户消息，从新到旧排列，系统注入的脚手架消息不计入。<Src {...HM} p="agent/context_compressor.py" l="892-919" /> 每条最多 4,000 字符，合计最多 24,000 字符。<Src {...HM} p="agent/context_compressor.py" l="866-869" /> 小节末尾声明，这些原话优先于摘要中对它们的转述。摘要还附一份机械提取的锚点索引。<Src {...HM} p="agent/context_compressor.py" l="3401-3412" />
+
+<CodeTr>
+
+```python title="agent/context_compressor.py · _build_recovery_footer · 922–936"
+def _build_recovery_footer(session_id: str, region_len: int) -> str:
+    """Deterministic pointer to the compacted region in session history.
+    state.db keeps every pre-compaction message; naming the session_search re-access path lets the model
+    treat compaction as deferred retrieval, not loss."""
+    if not session_id:
+        return ""
+    return (
+        "\n\n" + _LEAN_RECOVERY_HEADING + "\n"
+        f"The {region_len} compacted message(s) remain fully preserved in "
+        "session history. If you need any detail this summary does not carry "
+        "(exact command output, file contents, error text, earlier reasoning), recover it with: "
+        f"session_search(query='<keywords>', session_id='{session_id}', "
+        "role_filter='user,assistant,tool', detail='full') — "
+        "do not guess at lost specifics when you can look them up."
+    )
+```
+
+<div slot="tr">
+
+```python title="agent/context_compressor.py · _build_recovery_footer · 922–936"
+def _build_recovery_footer(session_id: str, region_len: int) -> str:
+    """指向会话历史中被压缩区间的确定性指针。
+    state.db 保存压缩前的每一条消息；写明 session_search 这条取回路径，
+    模型就可以把压缩视为延后检索，而不是丢失。"""
+    if not session_id:
+        return ""
+    return (
+        "\n\n" + _LEAN_RECOVERY_HEADING + "\n"
+        f"The {region_len} compacted message(s) remain fully preserved in "
+        "session history. If you need any detail this summary does not carry "
+        "(exact command output, file contents, error text, earlier reasoning), recover it with: "
+        f"session_search(query='<keywords>', session_id='{session_id}', "
+        "role_filter='user,assistant,tool', detail='full') — "
+        "do not guess at lost specifics when you can look them up."
+    )
+```
+
+</div>
+</CodeTr>
+<Src {...HM} p="agent/context_compressor.py" l="922-936" />
+
+这段代码生成摘要末尾的恢复页脚。页脚写明被压缩的消息条数，并给出一条可以直接执行的 `session_search` 调用，参数中带有当前会话编号。它还要求模型在能查到时不要猜测丢失的细节，例如确切的命令输出或报错原文。没有会话编号时，页脚为空。
+
+软归档（soft archive）是把消息标记为不活跃、但不删除的存储方式。默认的原地压缩不更换会话编号，压缩前的消息以 `active=0, compacted=1` 留在同一会话下，仍可被检索。<Src {...HM} p="hermes_cli/config_defaults.py" l="668-672" /> 默认的转录视图只加载活跃消息，即压缩后的历史。<Src {...HM} p="hermes_state.py" l="109-114" /> <Src {...HM} p="hermes_state.py" l="461-470" />
+
+摘要本身带有一段固定前缀，以「[CONTEXT COMPACTION — REFERENCE ONLY]」开头。<Src {...HM} p="agent/context_compressor.py" l="282-322" /> 前缀要求模型只回应摘要之后的最新用户消息，不执行摘要中提到的请求。它同时声明 MEMORY.md 与 USER.md 始终有效，并写明工具「remain fully active」。注释记录了加上后一句的原因：某生产部署在压缩后连续 7 轮只叙述、不调用工具。
+
+读文件工具对未改动的文件返回存根「File unchanged since last read…」。<Src {...HM} p="tools/file_tools_write_guards.py" l="575-578" /> 压缩之后，第一次重读会重新返回完整内容。<Src {...HM} p="agent/conversation_compression.py" l="3255-3270" /> <Infer />这一规则避免了文件内容已被摘要掉、模型却只拿到存根的情况。
+
+## 规则文件与预算：只载一类，按窗口限长
+
+系统提示词每个会话构建一次，之后每轮复用，只有压缩会触发重建。<Src {...HM} p="agent/system_prompt.py" l="1-9" /> 它由三层依次拼接。稳定层含身份、指导与编码说明，上下文层含工作区快照与项目规则文件，易变层含 Skill 索引、记忆与时间戳。<Src {...HM} p="agent/system_prompt.py" l="774-837" /> 身份取自 HERMES_HOME 下的 `SOUL.md`，没有时使用内置的默认身份。<Src {...HM} p="agent/system_prompt.py" l="576-582" /> 调用方传入的 `ephemeral_system_prompt` 在发请求时注入，不进入缓存的提示词。<Src {...HM} p="agent/system_prompt.py" l="808-812" />
+
+项目规则文件只加载一类，找到第一类就停止。<Src {...HM} p="agent/prompt_builder.py" l="1773-1806" /> 顺序是 `.hermes.md` 或 `HERMES.md`、AGENTS.md 链、`CLAUDE.md`，最后是 `.cursorrules` 与 `.cursor/rules/*.mdc`。`.hermes.md` 取从当前目录向上到 git 根目录之间最近的一个。<Src {...HM} p="agent/prompt_builder.py" l="144-153" /> AGENTS.md 链从 git 根目录到当前目录逐级收集，每级取第一个非空的 `AGENTS.override.md`、`AGENTS.md` 或 `agents.md`。<Src {...HM} p="agent/prompt_builder.py" l="1626-1652" /> 合并时较深的文件排在后面，相同内容去重，合并结果再受一次上限约束。<Src {...HM} p="agent/prompt_builder.py" l="1729-1750" /> `CLAUDE.md` 与 `.cursorrules` 只从当前目录读取。<Src {...HM} p="agent/prompt_builder.py" l="1655-1677" /> 因此，仓库同时有 `HERMES.md` 与 `AGENTS.md` 时，`AGENTS.md` 不进入提示词。
+
+每个规则文件的上限按窗口计算。窗口 token 数乘 4 折成字符后取 6%，再限定在 20,000–500,000 字符之间。<Src {...HM} p="agent/prompt_builder.py" l="1043-1066" /> 例如 200K 窗口的上限是 48,000 字符，1M 窗口是 240,000 字符。配置项 `context_file_max_chars` 可以覆盖这个值。超出上限的文件保留开头 70% 与结尾 20%，中间的标记列出被省略的小节，并提示用 `read_file` 读取全文。<Src {...HM} p="agent/prompt_builder.py" l="1476-1507" /> 每个文件还要经过提示注入扫描，命中即被拦下。<Src {...HM} p="agent/prompt_builder.py" l="1600-1603" />
+
+子目录的规则文件按需加载。工具调用进入某个子目录时，该目录的 AGENTS.md 等规则文件被附在这次工具结果之后，不写入系统提示词。<Src {...HM} p="agent/subdirectory_hints.py" l="1-5" /> 文件头注释写明，这样做是为了保住提示缓存。每个子目录文件上限 32,000 字符，与 Codex 的 `project_doc_max_bytes` 默认值一致。<Src {...HM} p="agent/subdirectory_hints.py" l="20-26" />
+
+记忆与 Skill 也有固定预算。记忆以加载时的冻结快照进入提示词，MEMORY.md 上限 2,200 字符，USER.md 上限 1,375 字符。<Src {...HM} p="tools/memory_tool_store.py" l="187-193" /> 会话中写入记忆不会改变提示词。<Src {...HM} p="tools/memory_tool_store.py" l="657-660" /> Skill 索引位于易变层开头；`skills.auto_load` 列出的 Skill 只解析一次，放入稳定层。<Src {...HM} p="agent/system_prompt.py" l="316-329" /> <Src {...HM} p="agent/system_prompt.py" l="332-356" />
+
+环境信息与工具定义占据其余部分。本地后端下，提示词写入主机系统、主目录、当前目录与临时目录。<Src {...HM} p="agent/prompt_builder.py" l="915-945" /> 工作区快照来自 `git status --porcelain=2 --branch`，标题注明它是会话开始时的状态，需要时应重新用 git 检查。<Src {...HM} p="agent/coding_context.py" l="535-566" /> 快照按会话固定，重建提示词时不再调用 git。<Src {...HM} p="agent/system_prompt.py" l="702-731" /> MCP 与插件工具，以及部分由事件触发的核心工具，可以隐藏在 `tool_search`、`tool_describe` 与 `tool_call` 三个桥接工具之后，按 BM25 检索。<Src {...HM} p="tools/deferral.py" l="1-15" />
+
+子 Agent 使用独立的窗口，只有最终摘要回到父 Agent。<Src {...HM} p="tools/delegate_task_tool.py" l="62-64" /> 子 Agent 构建时跳过规则文件与记忆，使用自己的 `ephemeral_system_prompt`。<Src {...HM} p="agent/subagents/spawn.py" l="313-318" /> 父 Agent 历史中的旧 `delegate_task` 结果，之后也会被剪成 `[delegate_task] 'goal' (N chars result)` 这样的一行。<Src {...HM} p="agent/context_compressor_prune.py" l="51-58" />
+
+## 提示缓存：前缀稳定，压缩是唯一例外
+
+提示缓存（prompt caching）是服务商对请求中不变的前缀复用计算结果、并降低计费的机制。Hermes 的项目规范 AGENTS.md 把逐会话的提示缓存称为「sacred」。<Src {...HM} p="AGENTS.md" l="18-20" /> 规范列举了破坏缓存前缀的操作：中途改写历史、更换工具集、重载记忆、重建系统提示词。唯一的例外是上下文压缩。
+
+提示词的各项安排都服从这条规范。三层按稳定、上下文、易变排序，使隐式的最长前缀缓存保住不变的部分。<Src {...HM} p="agent/system_prompt.py" l="840-849" /> 时间戳只写到日期，因此同一天内提示词逐字节不变。跨日后的重建另加一行「as of the last context rebuild」。<Src {...HM} p="agent/system_prompt.py" l="521-545" /> 前文的冻结记忆与随工具结果注入的子目录规则，也出于同一目的。
+
+对 Anthropic 模型，Hermes 设置 4 个 `cache_control` 断点，所有断点共用一个 TTL。<Src {...HM} p="agent/prompt_caching.py" l="1-5" /> 断点的位置由下面的函数决定。
+
+<CodeTr>
+
+```python title="agent/prompt_caching.py · apply_anthropic_cache_control · 505–509、519–537"
+def apply_anthropic_cache_control(
+    api_messages: list[dict[str, Any]], cache_ttl: str = "5m", native_anthropic: bool = False,
+    static_system_prefix: str | None = None, tool_part_markers: bool = True,
+    session_system_prompt: str | None = None,
+) -> list[dict[str, Any]]:
+    # ...（省略：文档字符串）
+    if not api_messages:
+        return api_messages
+
+    messages = _strip_prior_decoration(list(api_messages))
+    marker = _build_marker(cache_ttl)
+
+    non_sys = [i for i, m in enumerate(messages) if m.get("role") != "system"
+               and _can_carry_marker(m, native_anthropic=native_anthropic, tool_part_markers=tool_part_markers)]
+    breakpoints_used = 0
+    if messages[0].get("role") == "system":
+        messages[0] = copy.deepcopy(messages[0])
+        # The session-prompt boundary takes the breakpoint a first call has spare (it has a single
+        # message to mark): that write is what lets a session with a different tail read the index.
+        breakpoints_used = _apply_system_cache_markers(
+            messages[0], marker, static_system_prefix, native_anthropic=native_anthropic,
+            session_system_prompt=session_system_prompt, mark_session_end=len(non_sys) < 2)
+    for idx in non_sys[-(4 - breakpoints_used):]:
+        messages[idx] = copy.deepcopy(messages[idx])
+        _apply_cache_marker(messages[idx], marker, native_anthropic=native_anthropic, tool_part_markers=tool_part_markers)
+```
+
+<div slot="tr">
+
+```python title="agent/prompt_caching.py · apply_anthropic_cache_control · 505–509、519–537"
+def apply_anthropic_cache_control(
+    api_messages: list[dict[str, Any]], cache_ttl: str = "5m", native_anthropic: bool = False,
+    static_system_prefix: str | None = None, tool_part_markers: bool = True,
+    session_system_prompt: str | None = None,
+) -> list[dict[str, Any]]:
+    # ...（省略：文档字符串）
+    if not api_messages:
+        return api_messages
+
+    messages = _strip_prior_decoration(list(api_messages))
+    marker = _build_marker(cache_ttl)
+
+    non_sys = [i for i, m in enumerate(messages) if m.get("role") != "system"
+               and _can_carry_marker(m, native_anthropic=native_anthropic, tool_part_markers=tool_part_markers)]
+    breakpoints_used = 0
+    if messages[0].get("role") == "system":
+        messages[0] = copy.deepcopy(messages[0])
+        # 首次调用只有一条消息可标，会话提示词边界占用多出的断点：
+        # 正是这次写入，让尾部不同的会话也能读到这份索引。
+        breakpoints_used = _apply_system_cache_markers(
+            messages[0], marker, static_system_prefix, native_anthropic=native_anthropic,
+            session_system_prompt=session_system_prompt, mark_session_end=len(non_sys) < 2)
+    for idx in non_sys[-(4 - breakpoints_used):]:
+        messages[idx] = copy.deepcopy(messages[idx])
+        _apply_cache_marker(messages[idx], marker, native_anthropic=native_anthropic, tool_part_markers=tool_part_markers)
+```
+
+</div>
+</CodeTr>
+<Src {...HM} p="agent/prompt_caching.py" l="505-540" />
+
+这段代码先去掉消息上已有的缓存标记，所以重复调用也不会超过 4 个断点。系统消息先由 `_apply_system_cache_markers` 打标，返回占用的断点数，剩余的断点依次给最新的非系统消息。按文件头注释，有静态系统前缀时前缀与系统提示词末尾各占一个，最后两条消息各占一个。没有静态前缀时，系统提示词占一个，最后三条消息各占一个。
+
+TTL 默认为 `auto`。CLI、TUI、桌面端与消息平台等人工会话取 1 小时，子 Agent、cron、批处理等机器会话取 5 分钟。<Src {...HM} p="hermes_cli/config_defaults.py" l="685-689" /> <Src {...HM} p="agent/prompt_caching.py" l="161-170" /> 一次性请求不加标记，摘要调用即属此类。<Src {...HM} p="agent/prompt_caching.py" l="37-50" /> 注释说明，这类请求的缓存写入无人读取，却要按 5 分钟 1.25 倍、1 小时 2 倍的价格计费。
+
+压缩是唯一会改动前缀的时刻，此时系统提示词一律重建。<Src {...HM} p="agent/conversation_compression.py" l="3006-3021" /> 重建结果与旧提示词逐字节相同时，沿用原对象，以保住按对象识别的 KV 缓存；不同时，注释认为缓存本已过期，更新正是目的。恢复会话时，Hermes 原样复用已保存的系统提示词字节，使 Anthropic 的缓存前缀仍能匹配。<Src {...HM} p="agent/conversation_loop.py" l="896-916" /> 工具数组也固定为该会话已发送过的顺序，不重新探测。
+
+## 设计评价
+
+### 做得好的地方
+
+- **用量以服务端为准。** 计数以服务端 `prompt_tokens` 为锚，本地只估算增量，并排除 `completion_tokens`。<Src {...HM} p="agent/turn_preflight.py" l="284-305" /> 本地估算按字节计数，减少了非拉丁文字被低估的情况。<Src {...HM} p="agent/model_metadata.py" l="2321-2338" />
+- **压缩不删除原文。** 被压缩的消息软归档在同一会话下，摘要页脚给出取回原文的调用。<Src {...HM} p="hermes_cli/config_defaults.py" l="668-672" /> <Src {...HM} p="agent/context_compressor.py" l="922-936" />
+- **用户原话不经转述。** 被压缩区间内的用户消息逐字附在摘要中，并声明优先于转述。<Src {...HM} p="agent/context_compressor.py" l="892-919" />
+- **摘要失败时不写入残缺结果。** 截断、空回复与拒答一律拒收，按失败类别决定中止或使用后备摘要。<Src {...HM} p="agent/context_compressor.py" l="3517-3538" /> <Src {...HM} p="agent/context_compressor.py" l="4738-4769" />
+- **缓存约束写进项目规范。** 日期只到天、记忆冻结、子目录规则随工具结果注入，都服务于前缀稳定。<Src {...HM} p="AGENTS.md" l="18-20" /> <Src {...HM} p="agent/subdirectory_hints.py" l="1-5" />
+
+### 代价与风险
+
+- **默认阈值与文档的写法不同。** 配置写 0.50，但 512K 以下窗口实际在 75% 触发，多份文档仍按 50% 举例（见下一节）。<Src {...HM} p="agent/context_compressor.py" l="2636-2640" />
+- **本地估算没有分词器。** 服务商不返回用量时，计数完全依赖字节数除以 4 的估算。<Src {...HM} p="agent/turn_preflight.py" l="300-304" /> 代码文档字符串中的校准数据显示，俄文的估算与实际之比为 1.24，希腊文为 0.68。<Src {...HM} p="agent/model_metadata.py" l="2321-2330" />
+- **摘要以用户角色出现。** issue [#163162](https://github.com/NousResearch/hermes-agent/issues/163162) 报告摘要作为用户轮次注入，显示为「You:」，可能使 Agent 停滞或偏离。调研时该 issue 仍未关闭。
+- **压缩后仍可能高于阈值。** issue [#148103](https://github.com/NousResearch/hermes-agent/issues/148103) 报告压缩结果仍在阈值之上，导致多发一次超阈值请求并立即再次压缩。两次无效后防抖断路器关闭自动压缩。<Infer />此后会话继续增长，直到溢出报错或用户手动执行 `/compress`。<Src {...HM} p="agent/context_compressor.py" l="2880-2908" />
+- **规则文件只载一类。** 仓库同时有 `HERMES.md` 与 `AGENTS.md` 时，后者不进入提示词。<Src {...HM} p="agent/prompt_builder.py" l="1773-1806" />
+- **摘要默认由主模型写。** `compression` 任务的服务商默认为 `auto`，每次压缩按主模型计费。<Src {...HM} p="hermes_cli/config_defaults.py" l="742-751" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档原文 | 代码实际 |
+|---|---|---|
+| 200K 窗口的触发值 | 开发者文档：「threshold_tokens = 200,000 × 0.50 = 100,000」<Src {...HM} p="apps/docs/content/en/developer-guide/context-compression-and-caching.md" l="548-555" />；用户指南：「Compress at 50% of context limit by default」<Src {...HM} p="apps/docs/content/en/user-guide/cli.mdx" l="625" /> | 512K 以下窗口的比例被抬到 0.75，200K 窗口在 150,000 token 触发 <Src {...HM} p="agent/context_compressor.py" l="2636-2640" /> |
+| 262,144 token 窗口的触发值 | 「262,144 × 0.50 = 131,072」<Src {...HM} p="apps/docs/content/en/developer-guide/context-compression-and-caching.md" l="557-565" /> | 同上，按 0.75 计算为 196,608 <Src {...HM} p="agent/context_compressor.py" l="1087-1088" /> |
+| 尾部预算 | 「tail_token_budget = 100,000 × 0.20 = 20,000」<Src {...HM} p="apps/docs/content/en/developer-guide/context-compression-and-caching.md" l="553" /> | 默认 `tail_mode` 为 lean，按窗口 2.5% 计并限定在 10K–25K，200K 窗口为 10,000 <Src {...HM} p="agent/context_compressor_tail.py" l="26-38" /> |
+| 摘要上限 | 「max_summary_tokens = min(200,000 × 0.05, 12,000)」<Src {...HM} p="apps/docs/content/en/developer-guide/context-compression-and-caching.md" l="554" /> | `_SUMMARY_TOKENS_CEILING = 10_000` <Src {...HM} p="agent/context_compressor.py" l="747-750" /> |
+| 工具定义是否全部发送 | AGENTS.md：「Every model tool is sent on every API call」<Src {...HM} p="AGENTS.md" l="22-23" /> | MCP、插件工具与部分核心工具可被三个桥接工具替代 <Src {...HM} p="tools/deferral.py" l="1-15" /> |
+
+前两行的文档在同一文件的参数表中写有「floored at 0.75 below 512K windows」，与代码一致。<Src {...HM} p="apps/docs/content/en/developer-guide/context-compression-and-caching.md" l="324" /> 不一致的只是「Computed Values」一节与紧随其后的说明框中的算例。第四行在 200K 窗口上两种算法结果相同，均为 10,000。窗口超过 200K 后，文档的上限变为 12,000，代码仍为 10,000。
+
+## 未解决的问题
+
+1. **默认系统提示词的实际大小。** 只在 `agent/context_compressor.py` 第 2798–2804 行见到「50 个以上工具时 20K–30K token」的注释，未见实测值。代码只读未运行，因此无法补测。
+2. **`/branch` 怎样重建分叉后的上下文。** 只读了 `hermes_cli/commands.py` 第 113–114 行的命令定义，未读到其处理函数。
+3. **issue #113322 是否已修复。** 该 issue 报告截断的摘要被原样重试、会话永远无法压缩（[#113322](https://github.com/NousResearch/hermes-agent/issues/113322)）。在固定提交上，截断失败有单独的递增冷却计数，看起来已处理这种情况。<Src {...HM} p="agent/context_compressor.py" l="3838-3841" /> 但该 issue 在调研时仍为打开状态。

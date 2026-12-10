@@ -1,0 +1,230 @@
+---
+title: "mini-SWE-agent：上下文、截断与缓存"
+titleEn: "mini-SWE-agent: Context, Truncation and Caching"
+dek: "mini-SWE-agent 的消息列表只增不减，不计 token 也不压缩；唯一的约束是单条观察超过 10,000 字符时只留首尾，超出窗口则结束运行。"
+summary: "依据 SWE-agent/mini-swe-agent 固定提交 04d809c 的源码，说明 mini-SWE-agent 怎样组装请求、为什么不压缩上下文、截断发生在哪里，以及 Claude 系模型的缓存断点放在何处。"
+summaryEn: "From the SWE-agent/mini-swe-agent source at commit 04d809c: how mini-SWE-agent builds each request, why it never compacts its context, where output is truncated, and where it places the cache breakpoint for Claude models."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "SWE-agent/mini-swe-agent @ 04d809c"
+tags:
+  - 上下文
+  - 线性历史
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigMiniSweAgentContext from '../../components/FigMiniSweAgentContext.astro';
+
+export const MSA = { repo: 'SWE-agent/mini-swe-agent', rev: '04d809ceab9df28f9adaed044884180159172930' };
+
+研究对象是 mini-SWE-agent 在固定提交 `04d809c` 上的源码，范围是上下文的计数、压缩、截断与提示缓存。它几乎不做上下文管理：消息列表只追加，不计 token，也不裁剪、摘要或压缩任何消息。<Src {...MSA} p="src/minisweagent/agents/default.py" l="69-72" /> 唯一的长度约束写在配置模板里，单条命令输出超过 10,000 字符时只保留首尾各 5,000 字符。<Src {...MSA} p="src/minisweagent/config/mini.yaml" l="112-128" /> 在默认的 LiteLLM 路径上，请求超出上下文窗口时不重试，整次运行随即结束。<Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="49-57" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 不读取模型窗口，不计 token；每次调用只记录美元成本 | 未见窗口值；`cost_limit` 默认 3.0 美元，`step_limit` 默认 0（不限） | <Src {...MSA} p="src/minisweagent/agents/default.py" l="26-31" /> |
+| 触发条件 | 没有自动或手动压缩；LiteLLM 路径超窗即结束运行 | `ContextWindowExceededError` 不重试；OpenRouter 路径最多重试 10 次 | <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="49-57" /> |
+| 压缩方式 | 未见实现 | 未见 | <Src {...MSA} p="src/minisweagent/agents/default.py" l="126-157" /> |
+| 压缩后保留的内容 | 不压缩，历史全部保留；单条观察在写入时截断 | 10,000 字符及以上只留首尾各 5,000 字符 | <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="112-128" /> |
+| 规则文件与预算 | 不读取规则文件；指令写在首条 user 消息的模板中 | `mini.yaml` 模板约 3,400 字符；只有 1 个 `bash` 工具 | <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="1-100" /> |
+| 提示缓存 | 模型名含 Claude 系关键词时自动开启，只在最后一条消息上设断点 | 断点 1 个，类型 `ephemeral` | <Src {...MSA} p="src/minisweagent/models/utils/cache_control.py" l="49-67" /> |
+
+## 窗口与计数：不读窗口，只记美元成本
+
+上下文窗口（context window）是模型单次请求能容纳的 token 上限。mini-SWE-agent 从不读取这个值，源码中没有读取窗口大小或 `max_input_tokens` 的代码。LiteLLM 的模型注册表只用于「cost tracking and model metadata」。<Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="32-33" /> <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="59-62" /> 每次调用后它只计算一个数：由 `litellm.cost_calculator.completion_cost` 给出的美元成本。<Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="108-126" />
+
+运行的上限因此是步数、成本和时间，而不是 token 预算。`AgentConfig` 中 `step_limit` 默认为 0，即不限步数。`cost_limit` 默认为 3.0 美元，`wall_time_limit_seconds` 默认为 0，即不限时间。<Src {...MSA} p="src/minisweagent/agents/default.py" l="26-31" /> `mini` 命令使用的 `mini.yaml` 沿用了 0 步与 3 美元这两个值。<Src {...MSA} p="src/minisweagent/config/mini.yaml" l="101-102" /> 这三项检查都发生在每次调用模型之前。
+
+<CodeTr>
+
+```python title="src/minisweagent/agents/default.py · DefaultAgent.query · 130–152"
+def query(self) -> dict:
+    """Query the model and return model messages. Override to add hooks."""
+    if 0 < self.config.step_limit <= self.n_calls or 0 < self.config.cost_limit <= self.cost:
+        raise LimitsExceeded(
+            {
+                "role": "exit",
+                "content": "LimitsExceeded",
+                "extra": {"exit_status": "LimitsExceeded", "submission": ""},
+            }
+        )
+    if 0 < self.config.wall_time_limit_seconds <= int(time.time() - self._start_time):
+        raise TimeExceeded(
+            {
+                "role": "exit",
+                "content": "TimeExceeded",
+                "extra": {"exit_status": "TimeExceeded", "submission": ""},
+            }
+        )
+    self.n_calls += 1
+    message = self.model.query(self.messages)
+    self.cost += message.get("extra", {}).get("cost", 0.0)
+    self.add_messages(message)
+    return message
+```
+
+<div slot="tr">
+
+```python title="src/minisweagent/agents/default.py · DefaultAgent.query · 130–152"
+def query(self) -> dict:
+    """查询模型并返回模型消息。如需加钩子，覆写此方法。"""
+    if 0 < self.config.step_limit <= self.n_calls or 0 < self.config.cost_limit <= self.cost:
+        raise LimitsExceeded(
+            {
+                "role": "exit",
+                "content": "LimitsExceeded",
+                "extra": {"exit_status": "LimitsExceeded", "submission": ""},
+            }
+        )
+    if 0 < self.config.wall_time_limit_seconds <= int(time.time() - self._start_time):
+        raise TimeExceeded(
+            {
+                "role": "exit",
+                "content": "TimeExceeded",
+                "extra": {"exit_status": "TimeExceeded", "submission": ""},
+            }
+        )
+    self.n_calls += 1
+    message = self.model.query(self.messages)
+    self.cost += message.get("extra", {}).get("cost", 0.0)
+    self.add_messages(message)
+    return message
+```
+
+</div>
+</CodeTr>
+
+这段代码在调用模型前只比较步数、成本和耗时，没有任何与 token 或窗口有关的判断。随后它把完整的 `self.messages` 交给模型，不做筛选。模型的回复经 `add_messages` 追加到列表末尾，成为下一次请求的一部分。
+
+输出长度同样没有预留。默认配置的 `model_kwargs` 只有 `drop_params: true`，没有设置 `max_tokens`。<Src {...MSA} p="src/minisweagent/config/mini.yaml" l="150-151" /> 回复因输出上限被截断时，`finish_reason` 为 `length`。这时格式错误模板要求模型「Respond more concisely」，然后进入下一步。<Src {...MSA} p="src/minisweagent/config/mini.yaml" l="129-131" />
+
+## 触发条件：没有压缩，超窗即结束运行
+
+mini-SWE-agent 没有自动压缩。`add_messages` 只调用 `self.messages.extend(...)`，源码中没有删除或改写已有消息的代码。<Src {...MSA} p="src/minisweagent/agents/default.py" l="69-72" /> README 把这一点列为设计原则：「Has a completely linear history」。<Src {...MSA} p="README.md" l="45-47" /> FAQ 则建议需要「different history processors」的用户改用功能更多的 SWE-agent。<Src {...MSA} p="docs/faq.md" l="18-22" />
+
+手动压缩同样没有。交互模式只有五个斜杠命令：`/y`、`/c`、`/u` 用于切换模式，`/m` 进入多行输入，`/h` 显示帮助。<Src {...MSA} p="src/minisweagent/agents/interactive.py" l="184-209" /> 智能体结束后，用户输入的新任务以「The user added a new task: …」的形式追加到同一张列表。<Src {...MSA} p="src/minisweagent/agents/interactive.py" l="144-160" /> 因此一个交互会话处理的任务越多，每次请求就越长。
+
+<FigMiniSweAgentContext />
+
+图中上排是一次请求包含的消息，下排是请求发出后直至运行结束的路径。请求超出窗口时，结果取决于模型类。默认的 `LitellmModel` 把 `ContextWindowExceededError` 列为中止异常，重试逻辑遇到它不会再试。
+
+```python title="src/minisweagent/models/litellm_model.py · LitellmModel.abort_exceptions · 49–57"
+class LitellmModel:
+    abort_exceptions: list[type[Exception]] = [
+        litellm.exceptions.UnsupportedParamsError,
+        litellm.exceptions.NotFoundError,
+        litellm.exceptions.PermissionDeniedError,
+        litellm.exceptions.ContextWindowExceededError,
+        litellm.exceptions.AuthenticationError,
+        KeyboardInterrupt,
+    ]
+```
+
+这段代码把超窗与鉴权失败、模型不存在归为同一类：重试也无法解决的错误。重试由 tenacity 实现，只重试不在这张表里的异常。<Src {...MSA} p="src/minisweagent/models/utils/retry.py" l="19-25" /> 超窗异常随后到达 `run()`，后者追加一条带堆栈的 `exit` 消息，保存轨迹，再把异常抛出。<Src {...MSA} p="src/minisweagent/agents/default.py" l="74-86" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="117-121" /> 所以在这条路径上，超窗等于运行失败。
+
+OpenRouter 路径的行为不同。`OpenRouterModel` 的中止异常只有鉴权失败和键盘中断。<Src {...MSA} p="src/minisweagent/models/openrouter_model.py" l="56" /> 除 401 与 429 以外的 HTTP 错误都被包装成通用的 `OpenRouterAPIError`，超窗返回的 400 也在其中。<Src {...MSA} p="src/minisweagent/models/openrouter_model.py" l="77-88" /> 这类错误按默认设置最多尝试 10 次，间隔按指数增长，在 4 到 60 秒之间。<Src {...MSA} p="src/minisweagent/models/utils/retry.py" l="19-25" /> 每次重试都重发同一份超长的历史；issue [#921](https://github.com/SWE-agent/mini-swe-agent/issues/921) 记录了这个问题，调研时仍未关闭。
+
+## 压缩方式：未见实现
+
+源码中未见任何压缩实现：没有摘要提示词，没有用于摘要的模型，也没有历史处理器。检索方法是在 `src/` 下搜索 `summar`、`compact` 与 `context`，并通读 `agents/default.py` 和全部模型类。前两个词在源码中没有命中。<Src {...MSA} p="src/minisweagent/agents/default.py" l="126-157" /> 这与 README 的线性历史原则一致，压缩会让发给模型的消息与轨迹不再相同。
+
+最接近交接的做法停留在提示词层面。ProgramBench 配置的 `step_limit` 为 1,000。<Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="181-182" /> 剩余步数少于 20 时，每条观察都附加一段警告。警告要求模型把遗留问题与待办写进 `AGENT_REPORT.md`，以便「handing off to the next agent」。<Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="238-244" /> 源码中未见读取这个文件的代码，它不会回到当前运行的上下文里。
+
+## 压缩后保留的内容：全部保留，观察截首尾
+
+由于没有压缩，每条消息都原样保留到运行结束。长度约束只有一处，即观察模板（observation template / `observation_template`）。命令输出在写入历史之前先经它渲染。渲染结果就是这条消息的正文，因此截断在写入时就已完成。<Src {...MSA} p="src/minisweagent/models/utils/actions_toolcall.py" l="91-104" />
+
+```yaml title="src/minisweagent/config/mini.yaml · model.observation_template · 112–128"
+  observation_template: |
+    {%- if output.output | length < 10000 -%}
+    {
+      "returncode": {{ output.returncode }},
+      "output": {{ output.output | tojson }}
+      {%- if output.exception_info %}, "exception_info": {{ output.exception_info | tojson }}{% endif %}
+    }
+    {%- else -%}
+    {
+      "returncode": {{ output.returncode }},
+      "output_head": {{ output.output[:5000] | tojson }},
+      "output_tail": {{ output.output[-5000:] | tojson }},
+      "elided_chars": {{ output.output | length - 10000 }},
+      "warning": "Output too long."
+      {%- if output.exception_info %}, "exception_info": {{ output.exception_info | tojson }}{% endif %}
+    }
+    {%- endif -%}
+```
+
+这段代码以 10,000 字符为界：不足时整段保留，达到时只留前 5,000 与后 5,000 字符，并写明省略的字符数。例如一段 30,000 字符的测试输出，进入历史的是 10,000 字符和 `"elided_chars": 20000`。此后每一步都重发这 10,000 字符，直到运行结束。SWE-bench 配置的同类模板还附加一段 `<warning>`。它建议模型改用 `head`、`tail` 或 `sed`，或把输出重定向到文件再搜索。<Src {...MSA} p="src/minisweagent/config/benchmarks/swebench.yaml" l="136-158" />
+
+这一约束只存在于 YAML 配置中。代码里的默认 `observation_template` 没有长度判断，不带该模板的自定义配置会把完整输出写入历史。<Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="40-43" /> 未截断的原文另存于消息的 `extra.raw_output`，供轨迹文件使用。<Src {...MSA} p="src/minisweagent/models/utils/actions_toolcall.py" l="95-104" /> 发送请求前，`_prepare_messages_for_api` 删除每条消息的 `extra`，所以模型看不到原文。<Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="76-79" />
+
+旧消息也不会被事后清理。旧的工具输出不会缩短，重复读取同一文件的结果不会去重；多模态默认关闭，`multimodal_regex` 为空字符串。<Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="45-46" /> 发送前唯一的改写是为 Anthropic 把思考块移到 assistant 消息的开头，内容不变。<Src {...MSA} p="src/minisweagent/models/utils/anthropic_utils.py" l="11-28" />
+
+跨运行时则什么也不保留。`run()` 每次都先清空列表，再加入 system 与首条 user 两条消息。<Src {...MSA} p="src/minisweagent/agents/default.py" l="88-95" /> 轨迹在每一步之后写入，默认路径是 `last_mini_run.traj.json`；它只是记录，CLI 不会重新加载。<Src {...MSA} p="src/minisweagent/agents/default.py" l="120-121" /> <Src {...MSA} p="src/minisweagent/run/mini.py" l="23" />
+
+## 规则文件与预算：无规则文件，指令写在模板
+
+mini-SWE-agent 不读取任何项目规则文件。`src/` 下搜索 `AGENTS.md` 与 `CLAUDE.md` 没有结果，任务文本是唯一的项目输入。<Src {...MSA} p="src/minisweagent/run/mini.py" l="94-102" /> 记忆与 Skill 模块同样不存在。
+
+请求的开头由两段模板组成。`mini.yaml` 的 system 消息只有一行：「You are a helpful assistant that can interact with a computer.」<Src {...MSA} p="src/minisweagent/config/mini.yaml" l="2-5" /> 工作流说明、示例回复和命令示例都写在首条 user 消息的模板里。第 2 至 100 行的模板约 3,400 字符，<Infer />按每 4 字符折 1 token 估算约 850 token。<Src {...MSA} p="src/minisweagent/config/mini.yaml" l="1-100" /> `mini` 命令默认加载 `mini.yaml`，可用环境变量 `MSWEA_MINI_CONFIG_PATH` 或 `-c` 参数替换。<Src {...MSA} p="src/minisweagent/run/mini.py" l="22-23" />
+
+环境信息只有一行。模板的 `<system_information>` 块只填入 `platform.uname()` 的系统名、版本与机器类型。工作目录、git 状态与日期都不在其中。<Src {...MSA} p="src/minisweagent/config/mini.yaml" l="51-53" /> 本地环境还把整个 `os.environ` 并入模板变量，所以配置可以把任意环境变量引入提示词。<Src {...MSA} p="src/minisweagent/environments/local.py" l="58-59" /> 工具定义也只有一个：每次调用都以 `tools=[BASH_TOOL]` 传入 `bash`。<Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="64-71" />
+
+这些内容都没有预算。源码中未见对模板长度、环境信息或工具定义的长度检查。由于开头部分很短，请求的增长几乎全部来自后续追加的 assistant 消息与观察。
+
+## 提示缓存：Claude 系模型只设一个断点
+
+缓存断点（cache breakpoint / `cache_control`）是请求中的一个标记，告诉 Anthropic 把标记之前的前缀缓存起来。模型名包含 `anthropic`、`sonnet`、`opus` 或 `claude` 时，`get_model` 默认开启缓存断点。开启方式是把 `set_cache_control` 设为 `default_end`。<Src {...MSA} p="src/minisweagent/models/__init__.py" l="55-60" /> 配置里已经写了 `set_cache_control` 时，以配置为准。
+
+```python title="src/minisweagent/models/utils/cache_control.py · set_cache_control · 60–67"
+messages = copy.deepcopy(messages)
+new_messages = []
+for i_entry, entry in enumerate(reversed(messages)):
+    _clear_cache_control(entry)
+    if i_entry == 0:
+        _set_cache_control(entry)
+    new_messages.append(entry)
+return list(reversed(new_messages))
+```
+
+这段代码先清除所有旧标记，再只给倒序遍历的第一条，即最后一条消息，加上 `{"type": "ephemeral"}`。因此每次请求只有一个断点，位置总在列表末尾。角色为 `tool` 的消息改在消息层级加标记，注释称这是「Workaround for weird bug」。<Src {...MSA} p="src/minisweagent/models/utils/cache_control.py" l="27-46" />
+
+前缀的稳定性来自线性历史。历史只追加、不改写，所以每次请求都以上一次请求的全部消息开头。<Src {...MSA} p="README.md" l="45-47" /> <Infer />这是线性设计的副作用，源码与文档都没有把它写成缓存策略。
+
+其他提供商没有专门的缓存设置。基于 Responses API 的模型类每次都重发完整历史，不使用 `previous_response_id`。注释说明 OpenRouter 的 Responses API 是无状态的。<Src {...MSA} p="src/minisweagent/models/openrouter_response_model.py" l="31-37" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **发给模型的内容可以直接从轨迹复原。** 历史只追加，轨迹与请求之间只差 `extra` 字段和缓存标记，调试与构造微调数据都很直接。<Src {...MSA} p="README.md" l="45-47" /> <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="76-79" />
+- **截断在写入时完成，原文另行保存。** 观察在进入历史时就定型，之后每次请求的字节相同；完整输出留在 `extra.raw_output` 中。<Src {...MSA} p="src/minisweagent/models/utils/actions_toolcall.py" l="91-104" />
+- **前缀天然稳定。** <Infer />由于没有任何改写，Claude 系模型的单个末尾断点足以让每次请求复用上一次的前缀。<Src {...MSA} p="src/minisweagent/models/utils/cache_control.py" l="49-67" />
+- **默认路径上超窗立即失败。** `ContextWindowExceededError` 不进入重试，不会把超长请求再发九次。<Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="49-57" />
+
+### 代价与风险
+
+- **长任务必然超窗。** 没有压缩，也没有恢复手段；超窗后运行带着 `exit` 消息结束。<Src {...MSA} p="src/minisweagent/agents/default.py" l="117-121" /> issue [#965](https://github.com/SWE-agent/mini-swe-agent/issues/965) 讨论是否加入压缩，调研时尚无定论。
+- **OpenRouter 路径重复发送超长请求。** 超窗的 400 被当作可重试错误，最多发送 10 次（[#921](https://github.com/SWE-agent/mini-swe-agent/issues/921)）。<Src {...MSA} p="src/minisweagent/models/openrouter_model.py" l="77-88" />
+- **截断依赖配置。** 代码默认的观察模板不截断，自定义配置漏写这一段时，单条输出可以任意长。<Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="40-43" />
+- **缓存开关按名字判断。** 模型名不含四个关键词之一的 Anthropic 模型不会自动开启缓存断点。<Src {...MSA} p="src/minisweagent/models/__init__.py" l="55-60" />
+- **交互会话持续增长。** 新任务追加到同一张列表，前一个任务的全部输出继续占用窗口。<Src {...MSA} p="src/minisweagent/agents/interactive.py" l="144-160" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或模板原文 | 代码实际 |
+|---|---|---|
+| 轨迹与请求是否相同 | README：「there's no difference between the trajectory and the messages that you pass on to the LM」<Src {...MSA} p="README.md" l="45-47" /> | 发送前删除每条消息的 `extra`（含未截断的 `raw_output`），开启缓存时还加入断点标记 <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="76-79" /> |
+| 是否使用工具调用接口 | FAQ：「it doesn't even use the tool-calling interface of the LMs」<Src {...MSA} p="docs/faq.md" l="33" /> | 默认的 `LitellmModel` 每次调用都传入 `tools=[BASH_TOOL]` <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="64-71" /> <Src {...MSA} p="src/minisweagent/models/__init__.py" l="110-113" /> |
+| 容器中的系统信息 | ProgramBench 模板以 `<system_information>` 填入 `{{system}}` 等变量，环境为 `docker` <Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="135-137" /> <Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="187" /> | Docker 环境取的是宿主 Python 进程的 `platform.uname()`，描述的是宿主而非容器 <Src {...MSA} p="src/minisweagent/environments/docker.py" l="61-62" /> |
+
+## 未解决的问题
+
+1. **是否会加入压缩，以及采用何种形式。** `src/` 下没有压缩、摘要、历史处理器或 token 计数代码。已检索 `summar`、`compact`、`context`，并通读 `agents/default.py` 与全部模型类。issue [#965](https://github.com/SWE-agent/mini-swe-agent/issues/965) 尚未确定范围。
+2. **超窗后能否从轨迹续跑。** `run/mini.py`、`agents/default.py` 与 `agents/interactive.py` 中没有恢复或分叉单次运行的代码。基于已保存轨迹回放的提议见 issue [#982](https://github.com/SWE-agent/mini-swe-agent/issues/982)，调研时仍未关闭。
+3. **各模型的窗口大小。** `src/` 下搜索 `max_input_tokens` 与 `context_window` 没有结果，源码也不含窗口表，因此无法从源码得知某个模型多少步后超窗。

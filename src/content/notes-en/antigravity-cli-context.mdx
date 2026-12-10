@@ -1,0 +1,178 @@
+---
+title: "Antigravity CLI: Rule Budgets and Compaction"
+dek: "Antigravity CLI gives always-on rules and customizations a 20,000-token budget each and demotes the largest files to one-line pointers when over; the default compaction threshold is not published."
+summary: "From the changelog, the open Python SDK and the official docs: how Antigravity CLI 1.5.27 counts context, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "google-antigravity/antigravity-cli @ d1e3e30 · antigravity-sdk-python @ 97c5c53 · docs fetched 2026-12-10"
+tags:
+  - Context
+  - Compaction
+  - Closed source
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigAntigravityCliContext from '../../components/FigAntigravityCliContext.astro';
+
+export const SDK = { repo: 'google-antigravity/antigravity-sdk-python', rev: '97c5c53d0741c601ea8c2401497cad3b5ee8dc98' };
+
+The subject is how Google Antigravity CLI (command `agy`) 1.5.27 counts context, compacts it and caches prompts; it is a closed-source binary. The sources are the changelog at pinned commit `d1e3e30`, the open Python SDK that drives the same engine (`97c5c53`), and the official docs (fetched 2026-12-10); the SDK's protocol file shows which settings the engine accepts, not how the engine uses them. Always-on rules and customizations each have a 20,000-token budget, and when it is exceeded the largest files are demoted to one-line pointers ([rules](https://antigravity.google/docs/rules)). The default automatic compaction threshold is not published, and users measured about 250K to 276K on a model with a 1M window ([#2353](https://github.com/google-antigravity/antigravity-cli/issues/2353)). After compaction, recent requests and attachments are kept verbatim and the full history stays on disk, because compaction "only shortens what's sent" ([/compact](https://antigravity.google/docs/commands/compact)).
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | The engine sets the window per model; usage comes from the API's prompt and cache-read tokens | Gemini 4 Neon up to 512K; no published output reserve for cloud models | [CHANGELOG 1.5.21](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L211) |
+| Trigger | Automatic near the window; an environment variable overrides the threshold; manual `/compact` | Default threshold unpublished; SDK lightweight preset 65,536 | <Src {...SDK} p="google/antigravity/types.py" l="864-875" /> |
+| Compaction method | The session model writes a checkpoint summary, and the request keeps the tool declarations | Summary prompt unpublished; the docs list six kinds of content to keep | [/compact](https://antigravity.google/docs/commands/compact) |
+| What survives | Checkpoint summary plus recent requests, attachments, background tasks, subagents and artifacts | One checkpoint in context at a time | [/context](https://antigravity.google/docs/cli/commands/context) |
+| Rule files and budgets | Rules from the start folder up to the repo root all accumulate; subfolders never load on demand | Always-on rules 20,000 tokens, 24,000 bytes per file; customizations another 20,000 tokens | [rules](https://antigravity.google/docs/rules) |
+| Prompt caching | No breakpoints; relies on server-side prefix caching; rules and paths sorted deterministically | Usage reports `cache_read_tokens` | [CHANGELOG 1.1.6](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L1445) |
+
+## Window and counting: the window set per model, usage taken from the API
+
+The closed engine sets the window size per model. The docs give Gemini 4 Neon a window of "Up to 512K tokens" ([models](https://antigravity.google/docs/models)). `/context` draws a grid of "the active model's context window limit", but whether the window comes from a built-in table or provider metadata is not visible in public material ([/context](https://antigravity.google/docs/cli/commands/context)). `/context` lists the system prompt, system tools and system overhead as three rows, and shows checkpoint summaries separately as a "Checkpoint buffer" outside the grid's usage percentage.
+
+Usage comes from numbers the API returns. Version 1.5.21 fixed direct `GEMINI_API_KEY` sessions summing prompt and cache-read tokens across multi-hop continuations, which inflated usage and triggered early compaction ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L211)). Counting therefore rests on prompt tokens and cache-read tokens. <Infer lang="en" />The engine may also have an estimate path, since the protocol's compaction config has a `use_model_reported_token_count` flag. <Src {...SDK} p="google/antigravity/proto/localharness.proto" l="928-934" /> Tool output truncation counts "estimated tokens", which also points to a local estimate. <Src {...SDK} p="google/antigravity/types.py" l="215-223" />
+
+Only the local-model path has an explicit output reserve. The SDK's LiteRT path serves on-device models, and the constants below give its compaction ceiling.
+
+```python title="google/antigravity/connections/local/litert_connection_config.py · constants and ceiling · 29–36, 71–74"
+# Default maximum KV-cache capacity (in tokens) for LiteRT engine allocation.
+_DEFAULT_MAX_KV_CACHE_TOKENS = 65536
+# Maximum output tokens per turn.
+_DEFAULT_MAX_OUTPUT_TOKENS = 16384
+# Safety headroom to prevent KV-cache overflow during turn generation.
+_COMPACTION_BUFFER_TOKENS = 8192
+# Minimum floor for derived compaction context ceiling.
+_MIN_COMPACTION_CEILING_TOKENS = 1024
+# ... (omitted: the rest of the config class)
+  ceiling = max(
+      _MIN_COMPACTION_CEILING_TOKENS,
+      max_kv_cache_tokens - max_output_tokens - _COMPACTION_BUFFER_TOKENS,
+  )
+```
+<Src {...SDK} p="google/antigravity/connections/local/litert_connection_config.py" l="71-74" />
+
+This code subtracts 16,384 output tokens and 8,192 tokens of headroom from a 65,536-token cache, giving a 40,960-token compaction ceiling. The comment says the headroom prevents cache overflow during generation. Cloud models have no matching public number; neither the docs nor the changelog mention an output reserve.
+
+## Trigger: an unpublished default, overridable by environment variable
+
+The docs give only the rough position of the trigger. They say Antigravity "automatically compacts older turns when a conversation approaches the model's context limit" ([/compact](https://antigravity.google/docs/commands/compact)). The actual threshold is not published. Users measured compaction at about 250K to 276K on a 1M-window model in 1.3.5, and at about 512K in `agy acp` on 1.5.25 ([#2353](https://github.com/google-antigravity/antigravity-cli/issues/2353)). Issue [#1245](https://github.com/google-antigravity/antigravity-cli/issues/1245) reports the same early compaction at about 250K and notes that it invalidates the prompt cache.
+
+An environment variable overrides the threshold. Since 1.5.15, `AGY_CLI_AUTO_COMPACT_OVERRIDE` applies to all eligible models and accepts a token count (`700000`), a `K` or `M` shorthand (`800K`, `0.5M`) or a percentage (`80%`), up to the window ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L297)). The same release added a threshold row to `/context`. Issue [#2028](https://github.com/google-antigravity/antigravity-cli/issues/2028), however, reports that `100%` displays 1.0M while compaction actually happens around 786K to 800K.
+
+The SDK can set only one threshold. `CompactionConfig(token_threshold=...)` falls back to the engine's default when empty, and the lightweight preset sets 65,536. <Src {...SDK} p="google/antigravity/types.py" l="864-875" /> <Src {...SDK} p="google/antigravity/connections/connection.py" l="354-357" /> The protocol itself accepts more fields, as the definition below shows.
+
+```protobuf title="google/antigravity/proto/localharness.proto · CompactionConfig · 922–935"
+message CompactionConfig {
+  message StepCompaction {
+    int32 max_inline_frames = 1;
+    int64 media_byte_threshold = 2;
+    string note_line_prefix = 3;
+  }
+  uint32 token_threshold = 1;
+  uint32 checkpoint_interval_tokens = 2;
+  uint32 max_context_tokens = 3;
+  string summary_prompt_override = 4;
+  bool use_model_reported_token_count = 5;
+  bool include_last_user_message = 6;
+  .antigravity.localharness.CompactionConfig.StepCompaction step_compaction = 7;
+}
+```
+
+This code shows the engine can accept a replacement summary prompt, periodic checkpoints and step-level media compaction. When the SDK builds this message it fills in only `token_threshold` and leaves the rest at their defaults. <Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="121-125" /> The defaults and effects of the other fields can therefore only be guessed from their names.
+
+Manual compaction is `/compact`, supported by the CLI since 1.2.15 ([/compact](https://antigravity.google/docs/commands/compact)). A bare `/compact` writes the checkpoint and stops; with text after it, the text first guides the summary and the agent then answers it on the compacted context. Esc or Ctrl+C cancels and leaves context unchanged, and the command also works in headless mode (`-p`) on a resumed conversation. The docs' example of one compaction reads "142 steps summarized · context 182.4k → ~31.2k (5.1k summary)".
+
+Compaction after the API reports an overflow is not documented. Two related fixes exist: a single oversized message, tool output or attachment caused repeated compaction (1.4.7, [CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L673)), and very large files read before the first compaction made it fire too early (1.5.10, [CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L409)). The SDK's `BudgetConfig.max_input_tokens` is a session spending cap that stops the turn with `MAX_INPUT_TOKENS_EXCEEDED`, not a window guard. <Src {...SDK} p="google/antigravity/types.py" l="1343-1358" />
+
+## Compaction method: the session model writes a checkpoint, keeping tool declarations
+
+The summary request keeps the conversation's tool declarations. Since 1.4.4, `/compact` and automatic compaction retain tool declarations on summarization requests so the API reuses the cached prefix ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L717)). <Infer lang="en" />A shared prefix implies the session model itself writes the summary. Since 1.5.21, after a model switch the history is serialized for the "checkpoint target model", which fixed an HTTP 400 on thinking-block signatures ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L209)).
+
+The summary prompt is not published, but the docs list what the summary must contain ([/compact](https://antigravity.google/docs/commands/compact)):
+
+- the task overview and success criteria;
+- completed progress, including file paths, commands run and verification results;
+- key findings and decisions;
+- errors met and how they were fixed, including approaches tried and abandoned;
+- active context and remaining next steps;
+- standing rules and constraints.
+
+A checkpoint quoted by a user begins with "# Resuming from a compaction" and has a "# User Requests" section ([#2407](https://github.com/google-antigravity/antigravity-cli/issues/2407)). The summary's budgets have also changed. Since 1.2.8, the user-request budget is spread across all captured prompts, so a long first instruction is no longer cut to a small fixed slice ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L989)). Since the same release, summary and truncation budgets are sized from the model's full window rather than the compaction threshold ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L990)).
+
+Failure handling is recorded only piecemeal. A cancelled compaction writes no checkpoint ([/compact](https://antigravity.google/docs/commands/compact)). Version 1.2.9 fixed compaction failing when the tool configuration for checkpoints was rejected ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L980)). The compaction step in the protocol carries an opaque `signature` field, while the SDK hook receives a plain-text `summary`. <Src {...SDK} p="google/antigravity/proto/steps.proto" l="72-74" /> <Src {...SDK} p="google/antigravity/proto/localharness.proto" l="785-789" /> <Infer lang="en" />This suggests the summary may carry a model signature.
+
+Some cuts need no model call. Tool output truncation (`ToolOutputTruncation`) keeps the start of a result, drops the end and appends a notice when the result is stored; its strategies are truncate (optionally saving the full output) or error, set per engine or per tool. <Src {...SDK} p="google/antigravity/proto/localharness.proto" l="859-873" /> MCP output over `mcp_max_output_bytes` (4,096 bytes by default) is written to a file on disk instead of entering context. <Src {...SDK} p="google/antigravity/types.py" l="749-752" /> Images are not dropped, but each side is capped at 2,000 pixels and large PNGs are sent as JPEGs (1.4.10, [CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L627)). Clearing old tool outputs and deduplicating repeated reads are both undocumented; issue [#1661](https://github.com/google-antigravity/antigravity-cli/issues/1661) asks for "zero-LLM, recoverable tool-output pruning".
+
+## What survives: recent requests verbatim, full history on disk
+
+A checkpoint combines a structured summary with deterministic session snapshots ([/compact](https://antigravity.google/docs/commands/compact)). The snapshots keep recent user requests verbatim with their attached images, PDFs and files, along with running background tasks, live subagents and session artifacts such as implementation plans. The SDK docs likewise say recent turns are kept verbatim ([SDK sessions](https://antigravity.google/docs/sdk/sessions)). Since 1.4.6, images, PDFs and files the user attached stay visible after compaction ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L684)). Rules, skills, tools and MCP servers stay active after compaction.
+
+Subagent summaries have their own rules. A subagent's compaction keeps the parent's 10 most recent messages so the subagent does not lose its task and the parent's ID (1.4.10, [CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L626)). The parent's summary keeps only each subagent's type, role and result, not its full initial prompt (1.4.3, [CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L738)).
+
+Only one checkpoint is in context at a time. `/context` shows the active checkpoint and a count of historical checkpoints that have already been summarized ([/context](https://antigravity.google/docs/cli/commands/context)). <Infer lang="en" />Each new checkpoint presumably folds in the previous one. In [#2407](https://github.com/google-antigravity/antigravity-cli/issues/2407), a user reports that the summary repeats the client's prompt boilerplate for every request, crowding out the real requests, and omits files already read.
+
+Compaction does not delete history. The docs say earlier messages remain in scrollback and saved session history ([/compact](https://antigravity.google/docs/commands/compact)). The SDK's `history` also keeps every step. <Src {...SDK} p="google/antigravity/conversation/conversation.py" l="260-291" /> Each conversation is stored in its own SQLite database, plus `transcript.jsonl` and `transcript_full.jsonl` ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L61)). On resume the SDK sends `InitializeConversationEvent`, and the engine returns the stored history steps and cumulative usage. <Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="1728-1745" />
+
+## Rule files and budgets: 20,000 tokens each for always-on rules and customizations
+
+Rule files load from the start folder up through every parent to the repository root ([rules](https://antigravity.google/docs/rules)). They are `AGENTS.md`, `GEMINI.md` (also under `.agents/`) and `.agents/rules/*.md`, and the legacy `.agent/rules/` still works. Rules in subfolders are never loaded on demand, even when the agent reads or edits files there. Global rules are `AGENTS.md` and `GEMINI.md` under `~/.gemini/` and `~/.gemini/config/`, plus `~/.gemini/config/rules/*.md`; rules shipped in plugins are active too.
+
+Rules accumulate rather than override. The docs say "Rules don't replace each other": every rule found is concatenated and none wins ([rules](https://antigravity.google/docs/rules)). Version 1.4.4 reworded the system prompt so that `GEMINI.md` and `AGENTS.md` rules "explicitly override earlier built-in instructions" ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L725)). Skills and agents with the same name are taken in this order: the personal repo folder, the workspace, `~/.gemini/config`, then built-ins ([customization discovery](https://antigravity.google/docs/customization-discovery)).
+
+Rules have four activation modes ([rules](https://antigravity.google/docs/rules)). `always_on` puts the full text into the system prompt every turn; `model_decision` puts in only the path and description; `glob` loads when the agent touches a matching file; `manual` works only by @-mention, which the CLI does not support. `@[label](path)` inlines the target file before the size checks, while `@file` only rewrites the path.
+
+Always-on rules and customizations each have a fixed budget.
+
+<FigAntigravityCliContext lang="en" />
+
+The two gold boxes in the figure are the two budgets. All global and `always_on` rules share 20,000 tokens; when that is exceeded, the largest rule files are demoted from full text to `- <path>: <description>` pointers that the agent reads on demand ([rules](https://antigravity.google/docs/rules)). A single rule file over 24,000 bytes after expanding includes is truncated. Skills, subagents, workflows and MCP tools share a separate 20,000 tokens; when it is exceeded, the largest items are evicted first, down to their names ([skills](https://antigravity.google/docs/skills)). Since 1.5.24, eviction removes global `~/.gemini` entries before workspace entries ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L112)).
+
+Other request content is also loaded on demand where possible. MCP tools are deferred by default: the prompt lists only tool names and a schema directory, and the agent reads `<toolName>.json` there before calling `call_mcp_tool`; only `"eager": true` sends the full schema every turn ([MCP](https://antigravity.google/docs/mcp)). Skills show only names and descriptions each turn, and the full `SKILL.md` is read on activation ([skills](https://antigravity.google/docs/skills)). The system prompt is built inside the closed engine, and the SDK can only append sections or replace it whole. <Src {...SDK} p="google/antigravity/proto/localharness.proto" l="190-237" /> The default prompt carries workspace information, but whether it includes the OS, the date or git status is not documented ([personas](https://antigravity.google/docs/sdk/personas)).
+
+## Prompt caching: server-side prefix caching, with a fixed sort order
+
+Antigravity has no published cache breakpoints. Headless usage reports include `cache_read_tokens` ([headless](https://antigravity.google/docs/cli/headless)). The SDK protocol has a single `cached_content_token_count` field and no API for creating caches. <Src {...SDK} p="google/antigravity/proto/localharness.proto" l="658-662" /> <Infer lang="en" />Caching therefore relies on the provider's server-side prefix caching.
+
+The prefix is kept stable on purpose. Since 1.1.6, rules and discovered paths are sorted deterministically to avoid needless cache misses from changing prompt order ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L1445)). The summary request keeps tool declarations for the same reason ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L717)). History is append-only: messages injected by hooks stay in the conversation, so the docs warn against injecting the same text every turn ([hooks](https://antigravity.google/docs/hooks)).
+
+The on-device path has its own cache. The SDK's LiteRT path added multi-turn KV prefix caching. <Src {...SDK} p="google/antigravity/CHANGELOG.md" l="12" />
+
+## Design assessment
+
+### What works well
+
+- **Rules cannot crowd out the conversation.** Always-on rules and customizations each have a hard 20,000-token budget, and overflow is demoted to pointers or names instead of growing without bound ([rules](https://antigravity.google/docs/rules)).
+- **The eviction order is explicit.** Global entries go before workspace entries, so the project's own rules are kept longest ([CHANGELOG 1.5.24](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L112)).
+- **The summary's checklist is published.** The docs list six kinds of content the summary must include and say which state is kept verbatim by deterministic snapshot ([/compact](https://antigravity.google/docs/commands/compact)).
+- **Compaction does not delete history.** The full history stays on disk and in the SDK's `history`; compaction only shortens what is sent. <Src {...SDK} p="google/antigravity/conversation/conversation.py" l="260-291" />
+- **Rule order is fixed.** Rules and paths are sorted deterministically, so changing order does not cause cache misses ([CHANGELOG 1.1.6](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L1445)).
+
+### Costs and risks
+
+- **The default threshold is unpublished and low.** Users measured compaction at about 250K on a 1M window, so precise early content enters the summary early and the cache is lost with it ([#1245](https://github.com/google-antigravity/antigravity-cli/issues/1245)).
+- **The override's display does not match behavior.** At 100% the display says 1.0M, yet compaction happens around 786K to 800K ([#2028](https://github.com/google-antigravity/antigravity-cli/issues/2028)).
+- **Demoting a rule gives no explicit signal.** Once a rule becomes a pointer, its full text appears only if the agent chooses to read it; the docs say only "allowing the agent to read them on demand" ([rules](https://antigravity.google/docs/rules)).
+- **Summary boilerplate crowds out requests.** The summary repeats the prompt template for every request, truncating the real requests and omitting files already read ([#2407](https://github.com/google-antigravity/antigravity-cli/issues/2407)).
+- **The SDK exposes one knob.** The protocol accepts seven compaction fields, but the SDK sends only `token_threshold`. <Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="121-125" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation | User measurements or reports |
+|---|---|---|
+| When automatic compaction runs | "automatically compacts older turns when a conversation approaches the model's context limit" ([/compact](https://antigravity.google/docs/commands/compact), fetched 2026-12-10) | Models with a 1M window compact at about 250K to 276K ([#2353](https://github.com/google-antigravity/antigravity-cli/issues/2353), [#1245](https://github.com/google-antigravity/antigravity-cli/issues/1245)) |
+| Percentage override | 1.5.15 changelog: a percentage "up to" the window ([CHANGELOG](https://github.com/google-antigravity/antigravity-cli/blob/d1e3e30a7cd0212dfbb4862e04d7e5148707c081/CHANGELOG.md#L297)) | `100%` displays 1.0M but compacts around 786K to 800K ([#2028](https://github.com/google-antigravity/antigravity-cli/issues/2028)) |
+
+The right column comes from user reports, not source code; the engine is closed, so the origin of the actual threshold cannot be confirmed.
+
+## Open questions
+
+1. **The system prompt's text and size, and whether it includes the date, OS or git status.** The engine is closed and the docs say only "workspace context".
+2. **The default automatic compaction threshold per model, and the source of the window table.** None of the docs, the changelog or the SDK give them; only user measurements of about 250K and about 512K exist.
+3. **The summary prompt's text, and whether a cheaper model writes the summary.** The protocol shows only the field name `summary_prompt_override`.
+4. **Compaction after the API reports an overflow.** Neither the docs nor the changelog record such a path.
+5. **Model-free clearing of old tool outputs and deduplication of repeated reads.** None appear in the docs, the changelog or the SDK; there is only the feature request in issue [#1661](https://github.com/google-antigravity/antigravity-cli/issues/1661).

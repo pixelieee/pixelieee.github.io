@@ -1,0 +1,401 @@
+---
+title: "Goose：上下文计数、压缩与缓存"
+titleEn: "Goose: Context Counting, Compaction and Caching"
+dek: "Goose 在窗口 80% 与 225,000 token 中先到者处触发压缩，默认让当前模型在原对话末尾写摘要，以复用提示缓存。"
+summary: "依据 aaif-goose/goose 固定提交 20a5a9e 的源码，说明 Goose 怎样确定窗口与计数、何时压缩、压缩后模型还能看到什么，以及规则文件和提示缓存的处理方式。"
+summaryEn: "From the aaif-goose/goose source at commit 20a5a9e: how Goose sizes and counts the context window, when it compacts, what the model still sees afterwards, and how it handles rule files and the prompt cache."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "aaif-goose/goose @ 20a5a9e"
+tags:
+  - 上下文
+  - 压缩
+  - 提示缓存
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigGooseContext from '../../components/FigGooseContext.astro';
+
+export const GOOSE = { repo: 'aaif-goose/goose', rev: '20a5a9ec57934db486aca430753877676585a998' };
+
+研究对象是 Goose 在固定提交 `20a5a9e` 上的 Rust 源码，范围是上下文窗口的计数、压缩、规则文件与提示缓存。相关逻辑分布在 `goose` crate 与两个共享 crate 中，即 `oi-kit-agent` 和 `oi-kit-context-management`。自动压缩在用量超过窗口 80% 或 225,000 token 时触发，取两者中先到的一个。<Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="27-57" /> 默认的压缩方式是在原对话末尾追加一条请求，由当前模型写出结构化摘要，从而复用已缓存的前缀。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="1-8" /> 压缩后旧消息只对模型隐藏、不被删除，模型可见的原文只剩最新一条用户提示。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="48-108" />
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口按覆盖值、模型配置、提供方查询、规范模型表、默认值依次解析；用量以上次上报值为主，加上之后工具结果的本地估算 | 默认窗口 128,000 token；本地估算一律用 `o200k_base` | <Src {...GOOSE} p="crates/oi-kit-provider-types/src/context_limit.rs" l="54-86" /> |
+| 触发条件 | 每步推理前检查；阈值取窗口比例与 token 上限中较早者；超限报错后另行压缩并重试 | 0.8 与 225,000 token；每轮最多 2 次超限压缩 | <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="553-607" /> |
+| 压缩方式 | 默认带内：追加压缩请求，由当前模型写 JSON 摘要；回复不可用时改发独立请求 | 独立请求超限时依次去掉 0/10/20/50/100% 的工具结果 | <Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="13-74" /> |
+| 压缩后保留的内容 | 旧消息标为模型不可见；模型只见摘要、续接说明、重发的最新提示与本轮 turn-context | 逐字保留的原文只有最新一条用户提示；摘要无长度上限 | <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="61-107" /> |
+| 规则文件与预算 | `.goosehints` 与 `AGENTS.md`，全局与 git 根到工作目录逐级拼接，子目录按需加载 | 未见 token 预算；`@` 引用最深 3 层、64 次、1 MiB | <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="260-330" /> |
+| 提示缓存 | 按提供方与模型声明缓存语义；Anthropic 类使用 4 个断点；时间与目录放在追加消息中 | 默认 TTL 5 分钟，1 小时需显式开启 | <Src {...GOOSE} p="crates/oi-kit-provider-types/src/formats/anthropic.rs" l="127-137" /> |
+
+## 窗口与计数：上报值为主，估算补差
+
+上下文上限（context limit）是 Goose 认定的模型窗口大小，触发阈值按它换算。解析顺序有五级：`GOOSE_CONTEXT_LIMIT` 覆盖值、该模型的配置值、提供方运行时查询、规范模型表，最后是默认值。<Src {...GOOSE} p="crates/oi-kit-provider-types/src/context_limit.rs" l="54-86" /> 默认值为 128,000 token。<Src {...GOOSE} p="crates/oi-kit-provider-types/src/model.rs" l="12" /> 规范模型表 `canonical_models.json` 由 OpenRouter 的模型元数据生成。<Src {...GOOSE} p="crates/oi-kit-provider-types/src/canonical/README.md" l="1-18" />
+
+运行时查询多数情况下并不发生。提供方接口的默认实现 `get_context_limit` 直接返回 `Ok(None)`。<Src {...GOOSE} p="crates/oi-kit-provider-types/src/base.rs" l="569-573" /> Ollama 只对云端模型查询，注释说明本地守护进程报告的是训练时的最大长度，而不是实际生效的 `num_ctx`。<Src {...GOOSE} p="crates/oi-kit-providers/src/ollama.rs" l="560-580" /> 因此，本地模型的窗口通常来自规范模型表或默认值。
+
+用量计数采用混合方式。会话记录上一次调用由提供方上报的 `total_tokens`，即输入与输出之和。<Src {...GOOSE} p="crates/goose/src/session/session_manager.rs" l="2723-2747" /> 判断是否压缩时，Goose 先取这个上报值，再加上该次调用之后产生的工具结果的估算值。
+
+```rust title="crates/oi-kit-agent/src/compaction/mod.rs · proactive_compaction_tokens · 108–128"
+pub async fn proactive_compaction_tokens<S: MachineSession + ?Sized>(
+    session: &S,
+    conversation: &Conversation,
+    estimator: &dyn TokenEstimator,
+    context_limit: usize,
+    threshold: f64,
+) -> Result<Option<i64>> {
+    if threshold <= 0.0 || threshold >= 1.0 {
+        return Ok(None);
+    }
+    if last_effective_role(messages_since_kickoff(conversation)?)? == EffectiveRole::Assistant {
+        return Ok(None);
+    }
+    let tokens = match session.reported_context_tokens() {
+        Some(reported) => {
+            reported.saturating_add(unreported_tool_tokens(conversation, estimator).await?)
+        }
+        None => agent_visible_tokens(estimator, conversation.messages()).await,
+    };
+    Ok((tokens > 0 && tokens as f64 / context_limit as f64 > threshold).then_some(tokens))
+}
+```
+
+这段代码说明计数有两条路径。有上报值时，`unreported_tool_tokens` 只估算最后一次工具调用之后的消息，因为上报用量截止于发起工具调用的那次推理。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="91-106" /> 没有上报值时，才对全部模型可见消息做本地估算。阈值不在 (0, 1) 区间内时函数直接返回 `None`，即关闭自动压缩。
+
+本地估算器对所有模型都使用 tiktoken 的 `o200k_base` 编码，并带一个 LRU 缓存。<Src {...GOOSE} p="crates/goose/src/token_counter.rs" l="213-221" /> 每条消息另计 4 token。工具定义按 OpenAI 的格式加固定开销，例如每个函数起始 7 token、结束 12 token。<Src {...GOOSE} p="crates/goose/src/token_counter.rs" l="14-23" /> 压缩完成后，会话中保存的用量被替换成对新对话的估算值。<Src {...GOOSE} p="crates/goose/src/agents/state_machine/session.rs" l="86-93" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/usage.rs" l="73-76" />
+
+触发判断中没有为输出预留 token 的计算。检查过的位置是 `context_mgmt/mod.rs` 与 `oi-kit-agent/src/compaction/`。<Infer />默认阈值 0.8 留出的 20% 窗口实际承担了这一作用。另有一个上下文报告接口，用同一估算器分别统计系统提示词、工具定义和消息，供界面显示占用明细。<Src {...GOOSE} p="crates/goose/src/agents/context_report.rs" l="157-198" />
+
+## 触发条件：80% 与 225,000 取先到者
+
+自动压缩阈值由两个配置项共同决定。比例阈值 `GOOSE_AUTO_COMPACT_THRESHOLD` 默认 0.8，绝对上限 `GOOSE_AUTO_COMPACT_TOKEN_LIMIT` 默认 225,000。<Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="172-181" /> <Src {...GOOSE} p="crates/oi-kit-context-management/src/lib.rs" l="34" /> 构建状态机时，两者按下面的函数合成一个比例。<Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="958-962" />
+
+<CodeTr>
+
+```rust title="crates/goose/src/context_mgmt/mod.rs · 常量与 capped_compaction_threshold · 27–29、47–57"
+/// Starts compaction with headroom below OpenAI's long-context price tier
+/// (above 272k input tokens). This is not a maximum request size.
+pub const DEFAULT_AUTO_COMPACT_TOKEN_LIMIT: usize = 225_000;
+// ...（省略：批大小常量与 auto_compact_threshold）
+/// `threshold` of the context, but never more than `token_limit` tokens.
+pub fn capped_compaction_threshold(
+    threshold: f64,
+    token_limit: usize,
+    context_limit: usize,
+) -> f64 {
+    if threshold <= 0.0 || threshold >= 1.0 || context_limit == 0 {
+        return threshold;
+    }
+    threshold.min(token_limit as f64 / context_limit as f64)
+}
+```
+
+<div slot="tr">
+
+```rust title="crates/goose/src/context_mgmt/mod.rs · 常量与 capped_compaction_threshold · 27–29、47–57"
+/// 在 OpenAI 长上下文计价档（输入超过 272k token）以下留出余量时开始压缩。
+/// 这不是单次请求的最大长度。
+pub const DEFAULT_AUTO_COMPACT_TOKEN_LIMIT: usize = 225_000;
+// ...（省略：批大小常量与 auto_compact_threshold）
+/// 取窗口的 `threshold` 比例，但不超过 `token_limit` 个 token。
+pub fn capped_compaction_threshold(
+    threshold: f64,
+    token_limit: usize,
+    context_limit: usize,
+) -> f64 {
+    if threshold <= 0.0 || threshold >= 1.0 || context_limit == 0 {
+        return threshold;
+    }
+    threshold.min(token_limit as f64 / context_limit as f64)
+}
+```
+
+</div>
+</CodeTr>
+
+这段代码把绝对上限折算成比例，再与比例阈值取较小者。窗口为 200,000 token 时，折算出的比例大于 0.8，触发点仍是 160,000 token。窗口为 1,000,000 token 时，比例降为 0.225，测试用例断言的正是这两个值。<Src {...GOOSE} p="crates/goose/tests/auto_compact_token_limit.rs" l="78-79" /> 注释写明，225,000 的取值是为了停在 OpenAI 输入超过 272k 的长上下文计价档之下。
+
+检查发生在每一步推理之前，以下四种情况跳过。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="577-607" />
+
+1. 模型在本轮已经作出回复，此时不再压缩。
+2. 上一次摘要之后模型尚未回复，注释称此时压缩「would only summarize the summary」。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="130-142" />
+3. 除本轮提示外没有其他历史。
+4. 仍有未得到结果的工具调用，压缩会使这些结果失去对应的请求。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="144-148" />
+
+自行管理上下文的提供方不参与压缩，例如 `claude_code`、`gemini_cli` 与 ACP Agent。<Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="141-170" /> <Src {...GOOSE} p="crates/goose/src/providers/claude_code.rs" l="688-690" /> 手动压缩用 `/compact`，旧名 `/summarize` 仍作为别名保留。命令按整串匹配，因此不能附带指令；CLI 执行前还会请用户确认。<Src {...GOOSE} p="crates/goose-cli/src/session/input.rs" l="234-235" /> <Src {...GOOSE} p="crates/goose-cli/src/session/mod.rs" l="1312-1343" /> Agent 侧的命令处理同样忽略参数，只发送固定的请求模板。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="479-506" />
+
+上下文超限错误走另一条路径。最后一条消息是 `ContextLengthExceeded` 错误时，Goose 改用独立请求压缩，然后重试。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="553-575" /> 上限为 `MAX_CONTEXT_ERROR_COMPACTIONS = 2`，一轮之内这类错误超过 2 次后不再压缩。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="45" />
+
+## 压缩方式：当前模型在原对话末尾写摘要
+
+压缩之前，有两处不调用模型的裁剪作用于单个工具结果。所有工具结果都经过 `process_tool_response`。文本块超过 200,000 字符时写入临时文件，模型只得到一句指向该文件的说明。<Src {...GOOSE} p="crates/goose/src/agents/large_response_handler.rs" l="5-36" /> shell 工具的输出超过 2,000 行或 50,000 字节时，只保留最后 50 行，且不超过 10,000 字节。<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/developer/shell.rs" l="1004-1029" /> 已进入历史的旧工具结果，不会在未调用模型的情况下被清除。
+
+工具对摘要（tool-pair summarization）是逐个压缩旧工具调用与结果的可选机制，默认关闭。<Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="59-63" /> 开启后，工具调用数超过「保留数 + 10」时，最早的 10 对各由当前模型写一段摘要，本轮的调用不在其列。<Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="239-270" /> 保留数按 `3 × 有效上限 / 20,000` 计算，并限制在 10 到 500 之间。<Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="229-237" /> 以 200,000 token 窗口、阈值 0.8 为例，有效上限 160,000，保留数为 24。
+
+完整压缩分为带内与独立两种模式，默认是带内（`GOOSE_STANDALONE_COMPACTION=false`）。<Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="178-180" /> 带内压缩（in-band compaction）是在现有对话末尾追加一条仅模型可见的请求，由正常推理生成摘要。摘要随后从这次回复中取出。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="244-256" /> 请求模板的开头是「This conversation is being compacted to free up context」。<Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="1" /> 模块注释说明，这样做是为了让摘要请求沿用现有的缓存前缀。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="1-8" />
+
+独立压缩（standalone compaction）发出一次不带工具的单独请求，模型与当前会话相同。历史被渲染进系统提示词 `compaction.md`，用户消息只有一句固定的总结请求。<Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="160-192" /> <Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="15-16" /> 带内回复不可用时退回独立压缩。不可用指回复为空、调用了工具、触及输出上限或以错误结束。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="421-465" /> 其中，非超限类错误会放弃本次压缩，并恢复被隐藏的用户提示。
+
+请求模板规定摘要为一个 JSON 代码块，共九个字段。其中包括 `user_intent`、`files`、`errors_and_fixes`、`user_messages`、`pending_tasks` 与 `next_step`。<Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="7-27" /> 模板要求逐字引用错误信息与失败的测试输出，并允许摘要写得「much longer than a normal summary」。<Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="33-34" /> JSON 随后经 `compaction_summary.md` 渲染成 Markdown，标题为「# Conversation Summary」。解析失败时保留原始文本。<Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="76-97" /> 四份模板都可以在 `~/.config/goose/prompts/` 下覆盖。<Src {...GOOSE} p="crates/goose/src/prompt_template.rs" l="138-147" />
+
+独立请求本身也可能超出窗口。这时 Goose 最多重试 5 次，依次去掉 0%、10%、20%、50% 与 100% 的工具结果。<Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="13" />
+
+<CodeTr>
+
+```rust title="crates/oi-kit-context-management/src/summarize.rs · filter_tool_responses · 35–66"
+/// Drops tool responses from the middle outwards, where context is least
+/// likely to matter, to fit an oversized history into the summarizer.
+fn filter_tool_responses(messages: &[Message], remove_percent: u32) -> Vec<&Message> {
+    if remove_percent == 0 {
+        return messages.iter().collect();
+    }
+
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| has_tool_response(msg))
+        .map(|(i, _)| i)
+        .collect();
+    // ...（省略：没有工具结果时原样返回）
+    let num_to_remove = ((tool_indices.len() * remove_percent as usize) / 100).max(1);
+    let middle = tool_indices.len() / 2;
+    let mut indices_to_remove = Vec::new();
+
+    for i in 0..num_to_remove {
+        let offset = i / 2;
+        if i % 2 == 0 {
+            if middle > offset {
+                indices_to_remove.push(tool_indices[middle - offset - 1]);
+            }
+        } else if middle + offset < tool_indices.len() {
+            indices_to_remove.push(tool_indices[middle + offset]);
+        }
+    }
+```
+
+<div slot="tr">
+
+```rust title="crates/oi-kit-context-management/src/summarize.rs · filter_tool_responses · 35–66"
+/// 从中间向两侧删除工具结果（那里的上下文最不可能重要），
+/// 使过长的历史能放进摘要请求。
+fn filter_tool_responses(messages: &[Message], remove_percent: u32) -> Vec<&Message> {
+    if remove_percent == 0 {
+        return messages.iter().collect();
+    }
+
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| has_tool_response(msg))
+        .map(|(i, _)| i)
+        .collect();
+    // ...（省略：没有工具结果时原样返回）
+    let num_to_remove = ((tool_indices.len() * remove_percent as usize) / 100).max(1);
+    let middle = tool_indices.len() / 2;
+    let mut indices_to_remove = Vec::new();
+
+    for i in 0..num_to_remove {
+        let offset = i / 2;
+        if i % 2 == 0 {
+            if middle > offset {
+                indices_to_remove.push(tool_indices[middle - offset - 1]);
+            }
+        } else if middle + offset < tool_indices.len() {
+            indices_to_remove.push(tool_indices[middle + offset]);
+        }
+    }
+```
+
+</div>
+</CodeTr>
+
+这段代码从工具结果序列的中点出发，交替向前、向后删除。例如共有 20 个工具结果、删除比例为 10% 时，删去的是第 10 与第 11 个，最早和最新的结果都得以保留。历史中没有任何工具结果而请求仍然超限时，函数不再重试，报错建议换用更大窗口的模型、减少扩展或新开会话。<Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="161-172" /> 摘要失败时，用户看到「Ran into this error trying to compact」开头的提示。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="191-203" />
+
+## 压缩后保留的内容：摘要加最新一条提示
+
+压缩不删除消息，而是改变消息的可见性。每条旧消息都被标为模型不可见，但对用户仍然可见。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="61-68" /> 会话存放在 SQLite 中，压缩时原地更新每条消息的 `agent_visible` 标记，不删除行。<Src {...GOOSE} p="crates/goose/src/session/session_manager.rs" l="2317-2348" /> 因此，用户在界面里仍能翻到完整历史，模型则只看到下列新消息。
+
+<FigGooseContext />
+
+图中左列是压缩前模型可见的内容，右列是压缩后的内容，金色框是摘要。新消息由下面的函数拼接。
+
+```rust title="crates/oi-kit-agent/src/compaction/layout.rs · compacted_conversation · 61–87"
+    let mut compacted: Vec<Message> = messages
+        .iter()
+        .map(|message| {
+            message
+                .clone()
+                .with_metadata(message.metadata.clone().with_agent_invisible())
+        })
+        .collect();
+
+    let continuation_text = if manual {
+        MANUAL_COMPACT_CONTINUATION_TEXT
+    } else if prompt_is_latest {
+        CONVERSATION_CONTINUATION_TEXT
+    } else {
+        TOOL_LOOP_CONTINUATION_TEXT
+    };
+    let continuation = Message::assistant()
+        .with_text(continuation_text)
+        .with_metadata(MessageMetadata::agent_only());
+    let continuation_created = continuation.created;
+    let (merged, _issues) = merge_consecutive_messages(vec![summary, continuation]);
+    compacted.extend(merged);
+
+    if let Some(index) = prompt {
+        let mut reissued = reissued(&messages[index]);
+        reissued.created = continuation_created;
+        compacted.push(reissued);
+```
+
+这段代码依次做三件事：旧消息全部改为模型不可见；追加摘要与一条助手角色的续接说明；再把最新一条用户提示复制一份追加在后。续接说明有三种文本，分别对应手动压缩、提示是最新消息和工具循环进行中。三种文本都要求模型「Do not mention that you read a summary」。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="5-18" /> 函数随后把本轮的 `<turn-context>` 复制到末尾，较早轮次的 turn-context 不再携带。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="89-104" />
+
+摘要本身是 user 角色的消息，带有 `compaction_summary` 标记。<Src {...GOOSE} p="crates/oi-kit-context-management/src/summarize.rs" l="94-96" /> 除最新一条用户提示外，没有任何旧消息被逐字保留，最近几轮的工具结果也不例外。请求模板要求摘要排除 turn-context，也不复述系统提示词和工具定义，理由是这两者每次请求都会重新发送。<Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="38-40" />
+
+再次压缩时，上一份摘要只是一条普通的可见消息。模板要求把已有的「# Conversation Summary」当作检查点，保留仍然成立的事实，合并成一份新摘要。<Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="42" /> 活动历史中的图片不会被移除，检查过的位置是 `agents/state_machine/` 与 `oi-kit-agent/src/`。图片进入摘要输入时写成 `[image: <mime>]`。<Src {...GOOSE} p="crates/oi-kit-context-management/src/format.rs" l="4-14" />
+
+恢复会话时，系统提示词、规则文件和 Skill 列表在每次请求时重新构建，不随会话存储。<Src {...GOOSE} p="crates/goose/src/agents/state_machine/inference_preparation.rs" l="58-61" /> <Infer />所以恢复后模型看到的是最近一份摘要及其后的可见消息，外加按当前文件重建的系统提示词。
+
+## 规则文件与预算：逐级拼接，未设 token 预算
+
+规则文件在 Goose 中称为 hints。默认文件名是 `.goosehints` 与 `AGENTS.md`，可用配置项 `CONTEXT_FILE_NAMES` 替换。<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="10-24" /> 全局文件取 Goose 配置目录下的每个文件名，另加「agents home」目录中的 `AGENTS.md`。<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="332-343" /> 项目文件取 git 根目录到当前工作目录之间的每一级，根目录在前；没有 git 根时只取当前目录。<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="215-237" />
+
+```rust title="crates/goose/src/hints/load_hints.rs · load_hint_files 的拼接部分 · 313–329"
+    let mut hints = String::new();
+    if !global_hints_contents.is_empty() {
+        hints.push_str("\n### Global Hints\nThese are my global goose hints.\n");
+        hints.push_str(&global_hints_contents.join("\n"));
+    }
+
+    if !local_hints_contents.is_empty() {
+        if !hints.is_empty() {
+            hints.push_str("\n\n");
+        }
+        hints.push_str(
+            "### Project Hints\nThese are hints for working on the project in this directory.\n",
+        );
+        hints.push_str(&local_hints_contents.join("\n"));
+    }
+
+    hints
+}
+```
+
+这段代码说明各文件只是按顺序拼接：先是全局文件，再是从根到当前目录的项目文件。源码中未见去重或冲突时的优先规则，模型看到全部内容，层级越深的文件越靠后。拼接结果经 `with_hints` 进入系统提示词。<Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="90-100" />
+
+规则文件本身没有长度或 token 预算，主文件用 `read_to_string` 整体读入。<Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="514-520" /> 预算只约束 `@` 引用的展开。引用最深 3 层，每个规则文件最多展开 64 次、共 1 MiB，且不能越过 git 根目录。<Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="14-16" /> <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="292-305" /> 例如 `AGENTS.md` 中写有 `@docs/guide.md` 时，这一处会被替换成该文件的内容。替换内容的首尾是「--- Content from …」与「--- End of …」两行。<Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="424-429" />
+
+子目录的规则文件按需加载。每次请求前，Goose 扫描模型可见的工具调用，提取 `path` 参数和 shell 命令中像路径的片段。<Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="20-40" /> 当前目录之下被触及的子目录里如有规则文件，就作为额外的提示片段加入，键名为 `subdir_hints:<dir>`。<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="60-123" />
+
+系统提示词的其他部分也按需控制体积。基础模板 `system.md` 共 39 行，会话路径跳过其中的扩展段落。扩展说明改为提示片段，追加在「# Additional Instructions:」之下。<Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="174-189" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="218-231" /> Skill 只列名称与描述，正文经 `load_skill` 工具读取。<Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="307-327" /> 设置 `GOOSE_TOOL_DEFERRAL=lookup` 后，扩展工具的定义可以延后到查找时再加载。<Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="161-171" />
+
+每轮还有一条仅模型可见的 `<turn-context>` 用户消息。其中包含精确到分钟的当前时间、工作目录、轮次预算与扩展提供的片段。<Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="87-129" /> 窗口小于 32,000 token 的模型不加这条消息。<Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="104-106" /> 操作系统与 git 状态不在系统提示词或 turn-context 中。检查过的位置是 `moim.rs`、`prompt_manager.rs` 与 `system.md`。
+
+## 提示缓存：前缀稳定是显式设计目标
+
+缓存语义（cache semantics / `CacheSemantics`）是按「提供方, 模型」组合声明的缓存行为。它分为显式断点、隐式宽松、隐式严格与无缓存四类。<Src {...GOOSE} p="crates/oi-kit-provider-types/src/cache_semantics.rs" l="8-18" /> Anthropic 使用最多 4 个显式断点。经 Bedrock、Vertex、OpenRouter 等平台调用的 Claude 模型同样如此。<Src {...GOOSE} p="crates/oi-kit-provider-types/src/cache_semantics.rs" l="20-46" /> 未列出的组合默认按隐式严格处理，注释称这对任何缓存都安全。
+
+Anthropic 格式下，4 个断点分别放在最后一个工具定义、系统提示词块，以及最近两条用户消息的最后一个内容块上。<Src {...GOOSE} p="crates/oi-kit-provider-types/src/formats/anthropic.rs" l="594-619" />
+
+<CodeTr>
+
+```rust title="crates/oi-kit-provider-types/src/formats/anthropic.rs · 消息断点 · 540–558"
+    // The last two user messages extend the cached prefix each turn.
+    let mut user_count = 0;
+    for message in anthropic_messages.iter_mut().rev() {
+        if message.get(ROLE_FIELD) != Some(&json!(USER_ROLE)) {
+            continue;
+        }
+        if let Some(block) = message
+            .get_mut(CONTENT_FIELD)
+            .and_then(|content| content.as_array_mut())
+            .and_then(|content_array| content_array.last_mut())
+            .and_then(|b| b.as_object_mut())
+        {
+            block.insert(CACHE_CONTROL_FIELD.to_string(), options.cache_control());
+            user_count += 1;
+            if user_count >= 2 {
+                break;
+            }
+        }
+    }
+```
+
+<div slot="tr">
+
+```rust title="crates/oi-kit-provider-types/src/formats/anthropic.rs · 消息断点 · 540–558"
+    // 最近两条用户消息让缓存前缀每轮向后延伸。
+    let mut user_count = 0;
+    for message in anthropic_messages.iter_mut().rev() {
+        if message.get(ROLE_FIELD) != Some(&json!(USER_ROLE)) {
+            continue;
+        }
+        if let Some(block) = message
+            .get_mut(CONTENT_FIELD)
+            .and_then(|content| content.as_array_mut())
+            .and_then(|content_array| content_array.last_mut())
+            .and_then(|b| b.as_object_mut())
+        {
+            block.insert(CACHE_CONTROL_FIELD.to_string(), options.cache_control());
+            user_count += 1;
+            if user_count >= 2 {
+                break;
+            }
+        }
+    }
+```
+
+</div>
+</CodeTr>
+
+这段代码从末尾向前找 user 角色的消息，给其中两条的最后一个内容块加上 `cache_control`。在 Anthropic 格式中，工具结果也以 user 角色发送。<Infer />因此在工具循环中，断点随每次请求后移，上一次请求写入的缓存可以在下一次被读取。缓存有效期默认 5 分钟，1 小时需要显式开启。注释给出的理由是 1 小时写入按输入价的 2 倍计费，5 分钟为 1.25 倍。<Src {...GOOSE} p="crates/oi-kit-provider-types/src/formats/anthropic.rs" l="127-137" />
+
+前缀稳定在源码中多处有意维护。扩展按名称排序。一处注释写「Stable tool ordering is important」。另一处注释说，HashMap 的顺序「would bust the prompt cache」。<Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="114-115" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_toolcalling.rs" l="264-265" /> 时间和工作目录放在追加的 turn-context 消息里，不放进系统提示词。<Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="37-102" /> 一组测试断言第 N 次请求的字节始终是第 N+1 次请求的前缀。<Src {...GOOSE} p="crates/oi-kit-provider-types/tests/prefix_invariance.rs" l="1-8" /> 带内压缩同样服务于这一目标。环境变量文档写明，独立请求「cannot reuse the conversation's prompt cache」。<Src {...GOOSE} p="documentation/docs/guides/environment-variables.md" l="157" />
+
+子目录规则文件是前缀稳定的一个例外。它以提示片段的形式加入系统提示词。<Infer />所以会话中途读到新的子目录时，系统提示词发生变化，此前缓存的前缀随之失效。<Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="20-40" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **摘要请求复用缓存。** 带内压缩让摘要请求与正常推理共享同一个缓存前缀，不必为摘要重新发送整段历史。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="1-8" /> 回复不可用时退回独立请求，独立请求超限时再逐级删减工具结果。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="421-465" />
+- **触发点有明确的成本依据。** 225,000 token 的上限在注释和文档中都写明是为避开 272k 以上的长上下文计价档。<Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="27-29" />
+- **压缩不丢历史。** 旧消息只改可见性标记，用户仍能查看完整记录。<Src {...GOOSE} p="crates/goose/src/session/session_manager.rs" l="2317-2348" />
+- **摘要要求逐字保留错误信息。** 模板要求错误、panic 文本与失败的测试输出原样引用，并要求列出全部用户消息。<Src {...GOOSE} p="crates/oi-kit-context-management/src/prompts/compaction_request.md" l="20-34" />
+- **前缀稳定有测试保护。** 扩展排序、turn-context 外置与前缀不变性测试共同约束请求字节。<Src {...GOOSE} p="crates/oi-kit-provider-types/tests/prefix_invariance.rs" l="1-8" />
+
+### 代价与风险
+
+- **原文只保留一条提示。** 最近几轮的工具结果和助手回复都只以摘要形式存在，细节取决于模型写摘要的质量。<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="61-107" />
+- **大窗口模型很早压缩。** 在 1,000,000 token 的窗口上，触发点只有 22.5%。issue [#13369](https://github.com/aaif-goose/goose/issues/13369) 报告大窗口模型远低于阈值就触发压缩。<Src {...GOOSE} p="crates/goose/tests/auto_compact_token_limit.rs" l="78-79" />
+- **规则文件没有预算。** 主文件整体读入，多级文件全部拼接且没有优先规则，冲突的指令同时交给模型。<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="313-329" />
+- **计数包含输出。** 上报值是输入与输出之和。<Src {...GOOSE} p="crates/goose/src/session/session_manager.rs" l="2723-2747" /> <Infer />下一次请求中，上一次的输出确实成为输入的一部分，但推理模型的思考 token 未必回传，这时计数偏高。
+- **压缩相关的已知问题。** 以下 issue 在 2026-12-10 查询时仍未关闭。最新消息本身超过阈值时，压缩会反复发生（[#13569](https://github.com/aaif-goose/goose/issues/13569)）。带内压缩不限制思考 token，并会使缓存失效（[#13912](https://github.com/aaif-goose/goose/issues/13912)）。工具运行期间发生压缩，会话可能无法恢复（[#13934](https://github.com/aaif-goose/goose/issues/13934)）。截断会话可能删除压缩摘要（[#13817](https://github.com/aaif-goose/goose/issues/13817)）。
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或注释原文 | 代码实际 |
+|---|---|---|
+| 旧工具输出摘要 | 「goose summarizes older tool call outputs in the background」<Src {...GOOSE} p="documentation/docs/guides/sessions/smart-context-management.md" l="51-53" /> | `GOOSE_TOOL_PAIR_SUMMARIZATION` 默认为 `false`<Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="59-63" /> |
+| 关闭自动压缩的取值 | 「Float between 0.0 and 1.0 (disabled at 0.0)」<Src {...GOOSE} p="documentation/docs/guides/environment-variables.md" l="155" /> | 阈值小于等于 0 或大于等于 1 时都关闭，1.0 同样关闭<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="115-117" /> |
+| `GOOSE_CONTEXT_LIMIT` 的作用 | 「only affects the displayed token usage and progress indicators」<Src {...GOOSE} p="documentation/docs/guides/sessions/smart-context-management.md" l="302-304" /> | 该值是窗口解析的第一级，并参与换算压缩阈值<Src {...GOOSE} p="crates/oi-kit-provider-types/src/context_limit.rs" l="64-66" /> <Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="958-962" /> |
+| 超限策略 | 文档列出 `GOOSE_CONTEXT_STRATEGY` 的 `summarize`、`truncate`、`clear`、`prompt` 四种取值<Src {...GOOSE} p="documentation/docs/guides/sessions/smart-context-management.md" l="109-120" /> | `crates/` 下检索不到 `GOOSE_CONTEXT_STRATEGY`；超限错误一律走独立压缩<Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/mod.rs" l="553-575" /> |
+| 默认窗口 | 示例注释「Override the 32k default」<Src {...GOOSE} p="documentation/docs/guides/sessions/smart-context-management.md" l="350" /> | `DEFAULT_CONTEXT_LIMIT` 为 128,000<Src {...GOOSE} p="crates/oi-kit-provider-types/src/model.rs" l="12" /> |
+| 系统提示词中的时间 | 注释：「Use the fixed current date time so that prompt cache can be used」<Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="191-198" /> | `system.md` 不引用该时间戳，时间只出现在 turn-context 中<Src {...GOOSE} p="crates/goose/src/prompts/system.md" l="1-39" /> |
+
+第五行是同一页文档内部的出入：该页的优先级列表写的是「Global default (128,000 tokens)」。<Src {...GOOSE} p="documentation/docs/guides/sessions/smart-context-management.md" l="313-319" />
+
+## 未解决的问题
+
+1. **输出 token 的预留。** 触发判断中未见从窗口中扣除最大输出长度的计算。检查过 `context_mgmt/mod.rs` 与 `oi-kit-agent/src/compaction/`。
+2. **操作系统、shell 与 git 状态。** 系统提示词和 turn-context 中都未见这些信息。检查过 `moim.rs`、`prompt_manager.rs` 与 `system.md`，也未找到说明不注入的理由。
+3. **活动历史中的图片与重复读取。** 未见移除旧图片或合并重复文件读取的代码。检查过 `agents/state_machine/` 与 `oi-kit-agent/src/`。
+4. **规则文件冲突时的优先顺序。** 各文件只做拼接，`load_hints.rs` 中未见优先规则，也未见提示词告诉模型以哪一份为准。
+5. **`/compact` 的自定义指令。** 命令按整串匹配，模板固定。`goose-cli/src/session/input.rs` 与 `compaction/mod.rs` 中未见传入额外指令的途径。

@@ -1,11 +1,11 @@
 ---
-title: "五家 Harness 的执行循环与工具调度：流式派发、并发锁与异常闭合"
-titleEn: "Agent Loops & Tool Execution Across Five Harnesses: Streaming Dispatch, Concurrency Locks, and Recovery"
-dek: "把同一个 while 循环拆开看，真正的工程分水岭不在调模型，而在流中抢跑、写冲突隔离、输出截断与中断后怎样补齐未闭合的工具记录。"
-summary: "对照 Codex、DeepSeek Harness、Hermes Agent、OpenCode 与 Pi 源码，拆解流式派发与整批调度、RwLock 与路径重叠锁、输出截断策略，以及中断或崩溃后的工具结果闭合机制。"
-summaryEn: "Compare Codex, DeepSeek Harness, Hermes Agent, OpenCode, and Pi source code on mid-stream tool dispatch, concurrency locks, output truncation, and crash-safe tool-call closure."
+title: "五个编码 Agent 的执行循环：派发、并发与中断"
+titleEn: "The Execution Loop in Five Coding Agents: Dispatch, Concurrency and Interruption"
+dek: "Codex 与 OpenCode 在模型输出期间就启动工具，其余三家收齐整条消息再调度；并发锁的粒度与中断后的补写方式各不相同。"
+summary: "依据 Codex、OpenCode、Pi、Hermes Agent 与 DeepSeek Harness 的固定提交源码，比较执行循环中的工具派发时机、并发控制、输出截断与留存，以及中断和崩溃后怎样补写工具结果。"
+summaryEn: "From the pinned source of Codex, OpenCode, Pi, Hermes Agent and DeepSeek Harness: when the execution loop dispatches tools, how it controls concurrency, how it truncates and retains output, and how it writes tool results after an interruption or a crash."
 date: "2026-12-07"
-updated: "2026-12-07"
+updated: "2026-12-10"
 topic: "Agent 工程"
 status: "published"
 pinned: "codex @ 6271f35 · dsh @ 2e39e70 · hermes @ 0d5fdd6 · opencode @ d33b578 · pi @ 653f332"
@@ -24,151 +24,105 @@ export const hermes = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153
 export const opencode = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
 export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
 
-**一句话结论：** 五家开源 Harness 看似都是「调模型 → 跑工具」的循环，但工具何时启动、并发写怎样防冲突、超大输出如何裁剪、中断后如何闭合未完成调用，各走了一条截然不同的工程路线。
+研究对象是五个开源编码 Agent：Codex、OpenCode、Pi、Hermes Agent 与 DeepSeek Harness（下称 DSH）。固定提交依次为 `6271f35`、`d33b578`、`653f332`、`0d5fdd6` 与 `2e39e70`，观察范围是从调用模型到写回工具结果的执行循环。Codex 与 OpenCode 在模型流式输出期间即启动工具，Pi、Hermes 与 DSH 等整条消息收齐后再调度。并发控制的粒度从 Codex 的一把回合级读写锁，到 Pi 的同文件写队列，各不相同。中断或崩溃后，DSH、Hermes 与 Pi 为未完成的调用补写合成结果，使历史中的每个工具调用都有对应结果。
 
-读完这篇，你应该能回答四个问题：
+## 概览
 
-1. 模型还在流式吐字时，哪些 Harness 会**立刻拉起工具**，哪些坚持**等整条消息收齐再排批**？
-2. 当模型一轮发出多个读写工具调用时，五家分别用什么锁或队列防止**同文件写冲突与读脏数据**？
-3. 工具打印出几万行日志时，**保留前段、保留首尾、还是落盘留链接**，各自在什么场景会丢关键线索？
-4. 用户中途按 Ctrl+C 或进程崩溃时，各家怎样处理**已经写进历史但没有结果的 `tool_call`**？
+| 机制 | Codex | OpenCode | Pi | Hermes Agent | DeepSeek Harness |
+|---|---|---|---|---|---|
+| 循环结构 | 回合内有序队列 `in_flight`，结束时按序写回 | 每个 step 先抓快照，流结束后 `Fiber.awaitAll` 收口 | 双层循环，每轮准备阶段拉取插话 | 流结束后按工具类别分流执行 | 流结束后交 `executeToolBatch` 排批 |
+| 工具派发时机 | 流中收到 `OutputItemDone` 即派发 | 流中收到 `tool-call` 即 `forkScoped` | 流结束后；`stopReason=length` 时全部拒绝 | 流结束后 | 流结束后 |
+| 并发控制 | 回合级 `RwLock`：读并行、写独占 | Effect fiber 并发，step 开始时抓工作区快照 | 含串行工具则整批串行；同文件写按 `realpath` 排队 | 禁并发屏障、只读白名单、路径重叠检查 | 有界并发池、独占屏障、启动前重新分类 |
+| 结果截断与留存 | 保留首尾、裁去中间，注明原始 token 数 | 2,000 行或 50 KiB；全文保存 7 天 | 2,000 行或 50 KB；`bash` 全文存临时文件 | 默认 50,000 字符，首 40% 尾 60%；全文另存 | 可选插件，超长结果存到上下文之外，事件日志保留原文 |
+| 中断、插话与恢复 | 取消令牌中止，排空有序队列 | `Fiber.interruptAll`，写回中止事件 | 跳过未执行的调用，补合成错误结果 | 3 秒宽限后分离线程，补取消结果 | 中止补 `TOOL_ABORTED_BEFORE_DISPATCH`；崩溃补 `TOOL_OUTCOME_UNKNOWN` |
 
-## 一张图看懂：循环里的四处分水岭
+## 循环结构：模型与工具交替，分歧集中在四处
+
+五家的执行循环由同一组步骤构成：调用模型，收集工具调用，执行工具，把结果写回历史，再进入下一轮。在一次常规编码回合中，模型常在一条消息里发出 3 到 5 个调用，例如读取 `package.json` 与 `tsconfig.json`，修改 `src/index.ts`，再运行 `pnpm test`。这组调用在真实环境中引出四个问题。流未结束时能否先执行，哪些调用可以并发，5 MB 的输出怎样放进上下文，中途被中断时怎样保持历史完整。五家的分歧集中在这四处。
 
 <FigLoopTools />
 
-先建立一个最小心智模型。一次常规编码回合里，模型往往会在单条助手消息里同时吐出 3 到 5 个工具调用——比如先读 `package.json` 和 `tsconfig.json`，再修改 `src/index.ts`，最后跑一次 `pnpm test`。
+循环的组织单位也不相同。Codex 在一个回合内维护有序队列 `in_flight`，回合结束时按模型的原始顺序写回结果。<Src {...codex} p="codex-rs/core/src/session/turn.rs" l="3148-3150" /> OpenCode 以 step 为单位：每个 step 开始时并行抓取一次文件系统快照，流结束后等待全部工具完成。<Src {...opencode} p="packages/core/src/session/runner/step.ts" l="80-82" /> Pi 采用双层循环，每一轮的准备阶段都拉取用户插话。<Src {...pi} p="packages/agent/src/agent-loop.ts" l="184-216" /> DSH 与 Hermes 则在消息收齐后把整批调用交给调度函数，其做法见后两节。
 
-如果只看伪代码，所有 Harness 都像一个 `while (hasToolCalls)`。但只要你把上面这 4 个工具放进真实生产环境，立刻会撞上四道躲不开的问题：**流还没结束能不能先跑**、**哪些工具能并发**、**单次输出 5 MB 怎么不撑爆上下文**、**跑到一半被中断怎么不弄坏下一轮 API 请求**。
+## 工具派发时机：两家流中启动，三家流后调度
 
-下面这张全景表先对齐五家开源 Harness（外加 Claude Code 公开文档行为）在这四道问题上的位置：
+派发时机决定模型输出期间的等待能否省去。假设模型先输出 `read_file("src/a.ts")`，4 秒后才输出第二个读取调用和一段解释。流中派发（mid-stream dispatch）是指每收到一个完整的工具调用就立即执行，不等整条消息结束。Codex 与 OpenCode 采用这种做法；DSH、Hermes 与 Pi 等消息收齐后再调度。
 
-| Harness | 工具何时启动 | 并发与写冲突隔离 | 默认输出截断策略 | 中断 / 崩溃闭合方式 |
+Codex 的流式接收器每收到一个完整的 `ResponseEvent::OutputItemDone`，就把对应的工具调用放进有序队列 `FuturesOrdered` 并开始执行。<Src {...codex} p="codex-rs/core/src/session/turn.rs" l="3334-3472" /> 回合结束时，`drain_in_flight` 按模型的原始顺序把结果写回历史。<Src {...codex} p="codex-rs/core/src/session/turn.rs" l="3928-3940" /> 因此，执行可以并发，而历史中的顺序与模型输出一致。OpenCode 遇到非 provider 内置的 `tool-call` 事件时，立即用 `Effect.forkScoped` 派生一个 fiber 执行。流结束后，它用 `Fiber.awaitAll` 等待全部 fiber。<Src {...opencode} p="packages/core/src/session/runner/step.ts" l="145-186" />
+
+流后调度的收益是在执行前看到整批调用。调度器可以先做全局冲突规划，例如 Hermes 的路径重叠检查；也可以拦下因输出上限而被截断的调用。当 `message.stopReason` 为 `"length"` 时，流式 JSON 补全解析器可能把半截参数补成合法 JSON，使参数通过 schema 校验而内容不完整。Pi 因此调用 `failToolCallsFromTruncatedMessage`，把这条消息中的所有工具调用标为错误退回，由模型重新发出。<Src {...pi} p="packages/agent/src/agent-loop.ts" l="276-280" /> <Src {...pi} p="packages/agent/src/agent-loop.ts" l="481-513" />
+
+两种做法的取舍在延迟与确定性之间。流中派发节省模型仍在输出时的等待时间，但执行前看不到整批调用。流后调度多等一段时间，换来整批冲突规划和参数完整性校验。
+
+## 并发控制：锁的粒度从整个回合到单个文件
+
+一轮允许并发多个工具后，需要防止同一轮中的 `edit("a.ts")` 与 `read("a.ts")` 交错，或两个 `edit("a.ts")` 互相覆盖。Codex、Pi、Hermes 与 DSH 给出了四种粒度不同的方案。OpenCode 的工具以 Effect fiber 并发执行，每个 step 开始时另抓一次工作区快照。<Src {...opencode} p="packages/core/src/session/runner/step.ts" l="80-82" />
+
+### Codex：一把回合级读写锁
+
+读写锁（read-write lock / `RwLock`）允许多个读者同时持有，写者则独占。Codex 在 `ToolCallRuntime` 中只放一把 `Arc<RwLock<()>>`，字段名为 `parallel_execution`。<Src {...codex} p="codex-rs/core/src/tools/parallel.rs" l="53-61" /> 工具路由表为每个工具声明 `supports_parallel`：可并发的工具申请 `lock.read()`，可以同时运行；独占工具申请 `lock.write()`，须等全部读锁释放，并阻挡其后的调用。<Src {...codex} p="codex-rs/core/src/tools/parallel.rs" l="347-359" /> 这种设计实现简单，但粒度较粗：一个独占工具会让同一回合的其他工具在其前后排队。
+
+### Pi：整批降级与同文件写队列
+
+Pi 的并发判断偏保守。只要一批调用中有一个工具声明 `executionMode === "sequential"`，或配置要求串行，整批都走 `executeToolCallsSequential`；全部非串行时才走 `executeToolCallsParallel`。<Src {...pi} p="packages/agent/src/agent-loop.ts" l="518-533" /> 在并行模式下，Pi 另设文件级写队列 `withFileMutationQueue`。它先用 `realpath` 解析符号链接，得到规范路径；文件尚未创建时，回退到 `resolve` 的结果。<Src {...pi} p="packages/coding-agent/src/core/tools/file-mutation-queue.ts" l="16-61" /> 针对同一真实文件的写操作被串成一条 Promise 链，不同文件的写操作仍可并发。
+
+### Hermes Agent：三类准入与路径重叠检查
+
+Hermes 在 `tool_dispatch_helpers.py` 中把工具分为三类，按类别决定能否并发。<Src {...hermes} p="agent/tool_dispatch_helpers.py" l="31-52" />
+
+- **禁止并发（`_NEVER_PARALLEL_TOOLS`）**：`clarify`、`manage_connections`、`manage_catalog`、`setup_beat`、`set_theme` 等交互工具作为屏障，在主线程内联执行，不进线程池。<Src {...hermes} p="agent/tool_executor.py" l="944-946" />
+- **只读白名单（`_PARALLEL_SAFE_TOOLS`）**：`read_file`、`search_files`、`session_search`、`skill_view`、`web_search` 等无状态工具直接并发。
+- **路径级检查（`_PATH_SCOPED_READERS` / `_PATH_SCOPED_WRITERS`）**：同一目录或子树下的多个读者可以并发；`write_file` 或 `patch` 则与任何路径重叠的读写冲突。<Src {...hermes} p="agent/tool_dispatch_helpers.py" l="48-52" />
+
+对 V4A 格式的 `patch`，源码注释要求从补丁正文的头部解析目标路径，而不采信外层可能不实的 `path=` 参数。<Src {...hermes} p="agent/tool_dispatch_helpers.py" l="3-6" /> 执行线程方面，Hermes 不用标准库的 `ThreadPoolExecutor`，而用 `DaemonThreadPoolExecutor`。注释给出的理由是：标准线程池在 `atexit` 时阻塞等待线程结束，一个卡住的工具线程就会使进程无法退出。<Src {...hermes} p="agent/tool_executor.py" l="1521-1534" />
+
+### DeepSeek Harness：有界并发池与启动前重新分类
+
+DSH 的 `executeToolBatch` 把一轮调用分为并行组和独占屏障。并行组受 `maxParallelToolCalls` 上限约束，传入非法值时抛出 `RangeError`。<Src {...dsh} p="packages/core/tools/src/batch.ts" l="50-86" /> <Src {...dsh} p="packages/core/tools/src/batch.ts" l="185-190" /> 与静态分组不同，DSH 在每个屏障结束后、启动后续调用之前，重新分类尚未启动的调用。<Src {...dsh} p="packages/core/tools/src/batch.ts" l="1-6" /> <Src {...dsh} p="packages/core/tools/src/batch.ts" l="76-82" /> 原因是前一个工具可能切换了工具集，改变了注册表中的执行模式。重新分类使未启动的调用使用最新策略，而策略检查、结果事件与附加上下文仍按模型输出顺序提交。
+
+四种方案在吞吐量与实现复杂度之间取了不同的位置。Codex 用一把读写锁换取简单的规则，Pi 只串行化同一文件的写操作。Hermes 通过路径重叠分析，允许互不相关的写操作并发；DSH 把执行模式的动态变化也纳入调度。<Infer /> 四种方案都只能依据工具参数判断路径，无法识别 shell 命令内部隐式写入的文件。
+
+## 结果截断与留存：上限相近，保留的段落不同
+
+一次全量测试可能打印 30,000 行日志，报错通常在最后 50 行，命令和环境信息则在开头。截断策略因此决定模型下一轮能否直接定位原因。五家的上限相近，分歧在于保留哪一段，以及被截掉的部分能否取回。
+
+| Agent | 上限 | 保留的部分 | 全文留存 | 出处 |
 |---|---|---|---|---|
-| **Codex** | 流中收到 `OutputItemDone` 即派发 | 回合级 `RwLock`（并行读锁 / 独占写锁） | 保留首尾、裁剪中间（按字节或 token 预算） | 取消令牌中止 + 排空有序队列 |
-| **DeepSeek Harness** | 流完后交 `executeToolBatch` 排批 | 有界滚动池 + 独占屏障 + 启动前动态重分类 | 插件化裁剪器（保留原事件日志） | 跳过调用补 `TOOL_ABORTED_BEFORE_DISPATCH`；崩溃补 `TOOL_OUTCOME_UNKNOWN` |
-| **Hermes Agent** | 流完后按安全集合分流执行 | 禁并发屏障 + 只读白名单 + 路径重叠检查 | 工具层与上下文层按字符/预算裁剪 | 3 秒宽限后分离守护线程 + 合成取消/超时结果 |
-| **OpenCode** | 流中收到 `tool-call` 即 `Effect.forkScoped` | Effect Fiber 并发，启动前异步抓工作区快照 | 2,000 行 / 50 KiB 硬截断，全文落盘留 7 天 | `Fiber.interruptAll` 协作停止 + 写回中止事件 |
-| **Pi** | 流完后执行；`stopReason=length` 全拒 | 任一串行工具整批降级 + 同文件 `realpath` 串行队列 | 2,000 行 / 50 KB（先撞线者生效） | 跳过未跑调用并补合成错误结果 |
-| **Claude Code** | 闭源；公开行为支持只读工具并行、写入与交互串行 | 官方文档未公开内部锁实现 | 长输出截断并提示分页/路径读取 | 官方文档未公开内部日志修复实现 |
+| **Codex** | `TruncationPolicy`：字节或近似 token 预算，另加 20% 序列化余量 | 首尾，裁去中间（`truncate_middle_chars`） | 头部注明原始 token 数与总行数 | <Src {...codex} p="codex-rs/utils/output-truncation/src/lib.rs" l="20-69" /> |
+| **OpenCode** | 2,000 行或 50 KiB（51,200 字节） | 统一截断 | 全文写入 `tool-output/tool_*`，保留 7 天 | <Src {...opencode} p="packages/core/src/tool-output.ts" l="13-17" /> <Src {...opencode} p="packages/core/src/tool-output.ts" l="93-115" /> |
+| **Pi** | 2,000 行或 50 KB，先到者生效，默认不截半行 | 由工具决定：`read` 留头，`bash` 留尾 | `bash` 截断时写入临时文件并返回路径 | <Src {...pi} p="packages/coding-agent/src/core/tools/truncate.ts" l="4-13" /> |
+| **Hermes Agent** | 终端输出默认 50,000 字符，可在 `tool_output` 中配置 | 首 40%、尾 60% | 超出捕获窗口时全文另存，返回路径 | <Src {...hermes} p="tools/tool_output_limits.py" l="13-15" /> <Src {...hermes} p="tools/tool_output_truncate.py" l="1-8" /> |
+| **DeepSeek Harness** | 设置 `maxInlineTokens` 后开启，默认不启用 | 预览加定位符 | 全文存到上下文之外；存储失败时保留原结果 | <Src {...dsh} p="packages/spill/README.md" l="12" /> |
 
-## 流中抢跑 vs 流后排批：延迟与安全性的第一道取舍
+三家的数值接近。OpenCode 与 Pi 都以 2,000 行和 50 KB 为上限。Hermes 的终端输出上限为 50,000 字符，`read_file` 的分页上限为 2,000 行。<Src {...hermes} p="tools/tool_output_limits.py" l="1-15" /> 分歧在保留哪一段。<Infer /> 只保留开头会丢掉测试末尾的汇总报错，只保留结尾会丢掉最早触发连锁失败的原因。Codex 与 Hermes 同时保留首尾，Hermes 的注释写明了比例的理由：开头的报错先出现，结尾的输出最新。<Src {...hermes} p="tools/tool_output_truncate.py" l="1-8" />
 
-假设模型先输出一个 `read_file("src/a.ts")`，接着又花了 4 秒才输出第二个 `read_file("src/b.ts")` 和一段解释文字。要不要等那 4 秒？
+被截掉的部分能否取回，取决于全文是否留存。OpenCode 把全文保存 7 天；Pi 只对 `bash` 另存临时文件；DSH 需要开启溢出插件。Hermes 在输出超出捕获窗口时另存全文，并在结果中提示模型用 `search_files` 或 `read_file` 查看，而不是重新运行命令。<Src {...hermes} p="tools/terminal_tool_result.py" l="181-204" /> 保存前，Hermes 对文件做与终端输出相同的脱敏处理；处理失败时，删除该文件并丢弃路径。
 
-**流中抢跑派（Codex、OpenCode）选择不等。** Codex 在主循环里维护一个有序未来队列 `FuturesOrdered`，流式接收器每收到一个完整的 `ResponseEvent::OutputItemDone`，立刻把工具调用放进 `in_flight` 并发执行，同时在结尾通过 `drain_in_flight` 保证结果严格按模型原始顺序写回历史。<Src {...codex} p="codex-rs/core/src/session/turn.rs" l="3148-3150" /> <Src {...codex} p="codex-rs/core/src/session/turn.rs" l="3334-3472" /> <Src {...codex} p="codex-rs/core/src/session/turn.rs" l="3928-3940" />
+## 中断、插话与恢复：为未完成的调用补写结果
 
-OpenCode 走得更彻底。每个 step 一开始，它就用 `Effect.forkScoped` 并行抓一次文件系统快照；流式消费模型事件时，只要遇到非 provider 内置的 `tool-call` 事件，立刻 `Effect.forkScoped` 派生一个 Fiber 开跑，等整条流结束后再用 `Fiber.awaitAll` 收口。<Src {...opencode} p="packages/core/src/session/runner/step.ts" l="80-82" /> <Src {...opencode} p="packages/core/src/session/runner/step.ts" l="145-186" />
+多数模型 API 要求工具调用与结果成对出现。历史中每个 `tool_call` 之后，都必须有同一 `call_id` 的 `tool_result`，否则下一次请求返回 400 错误。因此，用户按 Ctrl+C、中途插话或进程崩溃时，循环必须为已写入历史的调用补齐结果。合成结果（synthetic result）是循环代替工具写入的一条错误结果，用于满足这一约束。五家的做法分为三类：中止时补写，崩溃后修复日志，以及在固定时点接收插话。
 
-**流后排批派（DeepSeek Harness、Hermes Agent、Pi）选择先看全貌再动手。** 等完整消息落地再调度，换来的是两个直接好处：可以提前做全局冲突规划（比如 Hermes 的路径重叠检查），也能拦住「输出被 token 上限腰斩」的危险调用。
+中止时，DSH 与 Hermes 都停止新的执行，并为没有结果的调用写入合成结果。DSH 在 `signal.aborted` 为真时不再向并发池补充任务，等已启动的调用结束，再为未派发的调用写入 `TOOL_ABORTED_BEFORE_DISPATCH`。<Src {...dsh} p="packages/core/tools/src/batch.ts" l="8-10" /> <Src {...dsh} p="packages/core/tools/src/batch.ts" l="225-278" /> Hermes 先向所有已登记的工作线程广播中断信号，只等待 3.0 秒。<Src {...hermes} p="agent/tool_executor.py" l="970-992" /> 仍未返回的线程不再等待，守护线程池被分离，消息流中写入 `[Tool execution cancelled — ...]` 或超时结果。<Src {...hermes} p="agent/tool_executor.py" l="1500-1555" />
 
-Pi 源码里就明确防住了一个极易忽略的陷阱：当 `message.stopReason === "length"` 时，流式 JSON 补全解析器可能把半截工具参数「强行修成合法 JSON」，于是参数能过 schema 校验但内容实际残缺。Pi 在 `agent-loop.ts` 里直接调用 `failToolCallsFromTruncatedMessage`，把整条消息里的**所有工具调用全部标错退回**，宁可让模型重发，绝不执行半截参数。<Src {...pi} p="packages/agent/src/agent-loop.ts" l="276-280" /> <Src {...pi} p="packages/agent/src/agent-loop.ts" l="481-513" />
+进程崩溃时来不及写入结果，DSH 在恢复会话时修复日志。`repair.ts` 区分两种情况：确定未启动的调用补 `TOOL_NOT_STARTED`，已启动但没有保存结果的调用补 `TOOL_OUTCOME_UNKNOWN`。<Src {...dsh} p="packages/core/session/src/repair.ts" l="1-28" /> 后者的措辞提醒模型，不能假定副作用没有发生。OpenCode 则在用户拒绝审批或位置关闭时，对被拒的调用逐一调用 `publisher.failTool`，把中止状态保存为标准事件。<Src {...opencode} p="packages/core/src/session/runner/step.ts" l="262-270" /> 因此，下次续跑时不会缺少对应的工具结果。
 
-一句话总结：**流中抢跑省的是「模型还在吐字时」的空等时间，流后排批换的是「看到完整批次再做冲突规划与截断校验」的确定性。**
+插话（steering）是用户在 Agent 运行期间追加的指令。Pi 在双层循环每一轮的准备阶段调用 `getSteeringMessages()` 拉取插话。<Src {...pi} p="packages/agent/src/agent-loop.ts" l="184-216" /> 在耗时较长的 `prepareNextTurn`（例如压缩）结束后，Pi 会再轮询一次，并避免在「一次一条」模式下重复投递两条插话。
 
-## 并发控制：防止「边读边写」与「双写踩踏」的四套方案
+## 设计取舍
 
-一旦允许一轮并发多个工具，真正的难点就不再是开几个协程，而是如何防止同一轮里 `edit("a.ts")` 和 `read("a.ts")` 互相踩脚，或者两个 `edit("a.ts")` 同时覆盖文件。四家开源实现给出了四种粒度完全不同的锁模型：
-
-### 1. Codex：一把回合级 `RwLock` 划开并行与独占
-
-Codex 在 `ToolCallRuntime` 里只放了一把 `Arc<RwLock<()>>`（字段名 `parallel_execution`）。工具路由表为每个工具声明 `supports_parallel`：允许并发的工具申请 `lock.read()`，可以多个同时运行；不允许并发的独占工具申请 `lock.write()`，必须等当前所有读锁释放后才能独享执行，同时拦住后面新来的调用。<Src {...codex} p="codex-rs/core/src/tools/parallel.rs" l="53-61" /> <Src {...codex} p="codex-rs/core/src/tools/parallel.rs" l="347-359" />
-
-这种设计极其干净，代价是粒度较粗——只要出现一个独占工具，整个回合里的其他并行工具都得在它前后排队。
-
-### 2. DeepSeek Harness：有界滚动池 + 启动前动态重分类
-
-DSH 的 `executeToolBatch` 把一轮工具分成「并行组」和「独占屏障」两类，并行组受 `maxParallelToolCalls` 上限控制（传入非法值直接抛 `RangeError`）。<Src {...dsh} p="packages/core/tools/src/batch.ts" l="50-86" /> <Src {...dsh} p="packages/core/tools/src/batch.ts" l="185-190" />
-
-它比静态分组多了一步极其细致的保护：**每跑完一个屏障或准备启动后续调用前，重新分类未启动的调用（reclassify before start）**。<Src {...dsh} p="packages/core/tools/src/batch.ts" l="1-6" /> <Src {...dsh} p="packages/core/tools/src/batch.ts" l="76-82" /> 原因是某个前置工具（例如动态插件或工具集切换）可能改变了工具注册表的执行模式；重新分类确保未启动的调用立刻看到最新策略，而所有工具的策略检查、结果事件与附加上下文依然严格按模型输出顺序提交。
-
-### 3. Hermes Agent：三层准入 + 路径重叠冲突检查
-
-Hermes 在 `tool_dispatch_helpers.py` 里把工具拆成三类：<Src {...hermes} p="agent/tool_dispatch_helpers.py" l="31-52" />
-
-- **绝对禁止并发（`_NEVER_PARALLEL_TOOLS`）**：`clarify`、`manage_connections`、`manage_catalog`、`setup_beat`、`set_theme` 等交互式工具直接当成屏障，在主线程内联执行，不进线程池。<Src {...hermes} p="agent/tool_executor.py" l="944-946" />
-- **无状态只读白名单（`_PARALLEL_SAFE_TOOLS`）**：`read_file`、`search_files`、`session_search`、`skill_view`、`web_search` 等直接放行并发。
-- **路径级读写冲突检查（`_PATH_SCOPED_READERS` / `_PATH_SCOPED_WRITERS`）**：同目录或子树下的多个读者可以共享并发，但只要出现 `write_file` 或 `patch`，就会与任何路径重叠的读写冲突；源码注释特别点明，V4A 格式的 `patch` 必须解析 patch 正文头里的目标路径，而不是轻信外层可能造假的 `path=` 参数。<Src {...hermes} p="agent/tool_dispatch_helpers.py" l="3-6" /> <Src {...hermes} p="agent/tool_dispatch_helpers.py" l="48-52" />
-
-执行线程上，Hermes 刻意不用 Python 标准库的 `ThreadPoolExecutor`，而是用 `DaemonThreadPoolExecutor`，注释理由很直白：标准线程池在 `atexit` 时会阻塞 join，一个卡死的工具线程就足以让整个进程退出不了。<Src {...hermes} p="agent/tool_executor.py" l="1521-1534" />
-
-### 4. Pi：整批降级 + 同文件 `realpath` 串行队列
-
-Pi 的并发判断极其克制。在 `agent-loop.ts` 中，只要整批调用里**有任何一个**工具声明 `executionMode === "sequential"`（或配置强制串行），整批全部退化为 `executeToolCallsSequential`；只有全员非串行时才走 `executeToolCallsParallel`。<Src {...pi} p="packages/agent/src/agent-loop.ts" l="518-533" />
-
-即便在并行模式下，Pi 也补了一道文件级防踩踏锁：`withFileMutationQueue` 会先通过 `realpath` 解析符号链接得到规范路径（文件尚未创建时回退到 `resolve` 路径），再把针对同一真实文件的写操作串成 Promise 链，而不同文件的写操作依然可以并发。<Src {...pi} p="packages/coding-agent/src/core/tools/file-mutation-queue.ts" l="16-61" />
-
-一句话总结：**高吞吐与低实现复杂度是一对反比——Codex 用一把读写锁换极简心智，Pi 用 `realpath` 队列精准锁住同文件写，Hermes 靠路径重叠分析允许互不相关的写并发，DSH 则连工具模式动态变化都纳入了调度屏障。**
-
-## 截断与留证：输出爆表时该留哪一段
-
-跑一次全量测试打印出 30,000 行日志，真正的报错往往躺在最后 50 行，而命令头部的环境信息在最前 30 行。不同 Harness 的截断策略直接决定模型下一轮能不能一次定位根因：
-
-| Harness | 触发上限 | 截断方向 | 原文是否留档 | 源码位置 |
-|---|---|---|---|---|
-| **Codex** | 按 `TruncationPolicy`（字节或近似 token 预算，另加 20% 序列化余量） | **裁中间、留首尾**（`truncate_middle_chars`） | 头部附原始 token 数与总行数提示 | <Src {...codex} p="codex-rs/utils/output-truncation/src/lib.rs" l="20-69" /> |
-| **Pi** | **2,000 行** 或 **50 KB**（先到者触发，默认不截半行） | 工具自选留头或留尾（`read` 留头，`bash` 留尾） | `bash` 截断时落盘临时文件并给路径 | <Src {...pi} p="packages/coding-agent/src/core/tools/truncate.ts" l="4-13" /> |
-| **OpenCode** | **2,000 行** 或 **50 KiB**（`51,200` 字节） | 统一截断并写入外部文件 | 完整输出落盘至 `tool-output/tool_*`，保留 **7 天** | <Src {...opencode} p="packages/core/src/tool-output.ts" l="13-17" /> <Src {...opencode} p="packages/core/src/tool-output.ts" l="181-196" /> |
-
-这里有一个很实用的工程经验：OpenCode 和 Pi 都不约而同收拢到了「2,000 行 / 50 KB」这条经验线，而 Codex 选择了「留首尾、裁中间」——在 CLI 报错里，堆栈头部通常包含命令和首因，堆栈尾部包含最终失败摘要，裁掉中段重复日志往往比只留头或只留尾更省下一轮 `read` 调用。<Infer />
-
-## 中断、插话与崩溃恢复：绝不能留下「悬空的 `tool_call`」
-
-绝大多数模型 API 都有一条硬协议：历史消息里只要出现了一个 `assistant` 的 `tool_call`，紧随其后就**必须**有对应 `call_id` 的 `tool_result`，否则下一次请求直接 400 报错。
-
-当用户中途按 Ctrl+C、发出插话（steering），或者进程突然崩溃时，循环必须把这笔账结清：
-
-1. **跳过但补写合成错误结果（DSH、Pi、Hermes）**：
-   - DSH 在 `batch.ts` 里，一旦 `signal.aborted` 为真，立刻停止向并发池补新任务，排空已经启动的调用，并为所有尚未派发的调用补写 `TOOL_ABORTED_BEFORE_DISPATCH` 合成结果。<Src {...dsh} p="packages/core/tools/src/batch.ts" l="8-10" /> <Src {...dsh} p="packages/core/tools/src/batch.ts" l="225-278" />
-   - 进程直接崩溃没来得及写完结果时，DSH 在恢复日志的 `repair.ts` 里区分两类语义：确定未启动的补 `TOOL_NOT_STARTED`，已启动但没留下落盘结果的补 `TOOL_OUTCOME_UNKNOWN`，用保守措辞提醒模型不要盲目假设副作用没发生。<Src {...dsh} p="packages/core/session/src/repair.ts" l="1-28" />
-   - Hermes 在 `tool_executor.py` 里遇到中断时，先向所有已登记的工作线程广播中断信号，只给 **3.0 秒**宽限期等待优雅退出；超时还没返回的线程直接放弃等待、分离守护线程池，并在消息流里补写 `[Tool execution cancelled — ...]` 或 `timed out` 合成结果。<Src {...hermes} p="agent/tool_executor.py" l="970-992" /> <Src {...hermes} p="agent/tool_executor.py" l="1500-1555" />
-2. **插话（steering）何时生效（Pi、Codex）**：
-   - Pi 在双层循环的每轮准备阶段通过 `getSteeringMessages()` 拉取用户插话，甚至在长时间 `prepareNextTurn`（比如压缩）结束后再轮询一次，避免在「一次发一条」模式下重复投递两条插话。<Src {...pi} p="packages/agent/src/agent-loop.ts" l="184-216" />
-   - OpenCode 遇到用户拒绝审批或位置关闭时，在 `step.ts` 中对被拒调用逐一调用 `publisher.failTool`，把中止状态持久化为标准事件，避免下次续跑时找不到对应工具结果。<Src {...opencode} p="packages/core/src/session/runner/step.ts" l="251-271" />
-
-## 选型与自研决策表：什么时候该选哪一套
-
-下面这张表归纳的是上面五家源码机制对应的工程边界，方便你在选型或自研 Agent 循环时直接对齐：
-
-| 你要解决的问题 | 推荐借鉴的做法 | 能解决什么 | 不能解决什么（边界） |
+| 问题 | 可选做法 | 各自的代价 | 采用者 |
 |---|---|---|---|
-| 想压低多工具首轮延迟 | Codex `FuturesOrdered` / OpenCode `Effect.forkScoped` 流中派发 | 模型边说边跑只读工具，省去等待整条流结束的时间 | 必须配合参数完整性校验，无法在流完前做整批路径规划 |
-| 防止流被 `max_tokens` 截断导致跑脏参数 | Pi `stopReason === "length"` 全批拒绝 | 杜绝 JSON 补全解析器放行残缺参数 | 整批工具都需要模型在下一轮重新发起 |
-| 并发执行同时防写冲突 | 轻量选 Codex 单 `RwLock` 或 Pi `realpath` 队列；精细选 Hermes 路径重叠检查 | 在不牺牲只读并发的前提下杜绝同文件写竞态 | 无法捕获 shell 命令内部隐式改写的文件路径 |
-| 长命令输出既不撑爆上下文又不丢线索 | Codex 裁中间留首尾 + OpenCode 落盘保留 7 天并给路径 | 一次拿到首尾报错，同时保留完整日志供后续检索 | 仍需工具层明确向模型提示「已截断及完整文件路径」 |
-| 崩溃重启不把会话弄坏 | DSH `repair.ts` 区分 `TOOL_NOT_STARTED` / `TOOL_OUTCOME_UNKNOWN` | 永远满足模型 API 的 `call/result` 成对约束，且不误导重试 | 只能恢复协议一致性，不能自动回滚已执行的外部副作用 |
+| 工具何时启动 | 流中派发；流后调度 | 流中派发在执行前看不到整批调用，须另行保证写回顺序；流后调度要等整条消息结束 | 流中：Codex、OpenCode；流后：Pi、Hermes、DSH |
+| 消息被输出上限截断时的调用 | 整批拒绝并要求重发 | 参数完整的调用也要在下一轮重发 | Pi |
+| 同一轮的并发写冲突 | 回合级读写锁；同文件写队列；路径重叠检查；启动前重新分类 | 独占工具使整回合排队；只约束经文件工具的写操作；须维护三类工具清单；每个屏障后都要重新分类 | Codex；Pi；Hermes；DSH |
+| 长输出保留哪一段 | 首尾保留；由工具选择留头或留尾 | 首尾保留丢失中段；单边保留丢失另一端 | 首尾：Codex、Hermes；单边：Pi |
+| 被截掉的输出能否取回 | 全文另存并返回路径；不另存 | 另存需要清理与脱敏；不另存时只能重新运行命令 | 另存：OpenCode、Hermes、Pi（`bash`）、DSH（插件） |
+| 崩溃后的未闭合调用 | 区分「未启动」与「结果未知」 | 只恢复协议一致性，不回滚已执行的副作用 | DSH |
 
-## 回看开篇的四个问题
+## 文档与实现不一致之处
 
-**1. 模型还在流式吐字时，哪些 Harness 会立刻拉起工具，哪些坚持等整条消息收齐再排批？**
-**Codex 和 OpenCode 在流中抢跑，DSH、Hermes 和 Pi 等整条消息收齐再排批。** Codex 每收到一个 `ResponseEvent::OutputItemDone` 就推入 `FuturesOrdered` 立即执行，OpenCode 每收到一个 `tool-call` 事件就用 `Effect.forkScoped` 起 Fiber 执行；DSH、Hermes、Pi 则在流结束后才进入批调度，其中 Pi 还在 `stopReason === "length"` 时直接把整批工具标错退回，防止半截参数被误执行。
+未发现。
 
-**2. 当模型一轮发出多个读写工具调用时，五家分别用什么锁或队列防止同文件写冲突与读脏数据？**
-**四家开源实现对应四种不同粒度的锁。** Codex 用一把回合级 `RwLock` 区分并行读与独占写；DSH 用有界并发池加独占屏障，并在屏障后重新分类未启动工具；Hermes 把交互工具设为绝对屏障，并对 `read_file`/`search_files`/`write_file`/`patch` 做文件路径重叠检查；Pi 只要批内含串行工具就整批退化为串行，并行写文件时按 `realpath` 串行排队。
+## 未解决的问题
 
-**3. 工具打印出几万行日志时，保留前段、保留首尾、还是落盘留链接，各自在什么场景会丢关键线索？**
-**单边截断最容易丢首因或尾错，最佳实践是「留首尾 + 原文落盘」。** Pi 和 OpenCode 统一把阈值定在 2,000 行 / 50 KB（OpenCode 完整输出落盘保留 7 天），Codex 用 `truncate_middle_chars` 裁剪中段保留首尾并汇报原始 token 数与总行数；只留头会丢测试末尾的汇总报错，只留尾会丢最前面触发连锁失败的根因。
-
-**4. 用户中途按 Ctrl+C 或进程崩溃时，各家怎样处理已经写进历史但没有结果的 `tool_call`？**
-**核心红线是「任何已入历史的 `tool_call` 都必须补齐对应的合成错误结果」。** DSH 在中止时补 `TOOL_ABORTED_BEFORE_DISPATCH`，崩溃恢复时按是否已启动分别补 `TOOL_NOT_STARTED` 与 `TOOL_OUTCOME_UNKNOWN`；Hermes 给运行中线程 3.0 秒宽限后分离守护线程池并补写取消/超时结果；OpenCode 用 `Fiber.interruptAll` 收尾并把拒批/中止写入事件流。
-
-## 附录
-
-<details>
-<summary>展开看：五家固定提交与源码核对命令</summary>
-<div class="d-body">
-
-| Harness | 仓库 | 固定提交 SHA | 核心入口文件 |
-|---|---|---|---|
-| Codex | `openai/codex` | `6271f35f527b` | `codex-rs/core/src/session/turn.rs`, `codex-rs/core/src/tools/parallel.rs` |
-| DeepSeek Harness | `deepseek-ai/deepseek-harness` | `2e39e70496aa` | `packages/core/tools/src/batch.ts`, `packages/core/session/src/repair.ts` |
-| Hermes Agent | `NousResearch/hermes-agent` | `0d5fdd60da58` | `agent/tool_executor.py`, `agent/tool_dispatch_helpers.py` |
-| OpenCode | `anomalyco/opencode` | `d33b5783338b` | `packages/core/src/session/runner/step.ts`, `packages/core/src/tool-output.ts` |
-| Pi | `earendil-works/pi` | `653f332b6fe2` | `packages/agent/src/agent-loop.ts`, `packages/coding-agent/src/core/tools/file-mutation-queue.ts` |
-
-```bash title="按固定提交抽查 Codex 并发读写锁"
-git show 6271f35f527bf7709b9af5e4e752e9f122706a17:codex-rs/core/src/tools/parallel.rs | sed -n '346,360p'
-```
-
-</div>
-</details>
+无。

@@ -1,0 +1,142 @@
+---
+title: "Claude Code：压缩阈值、重新注入与缓存"
+titleEn: "Claude Code: Compaction Thresholds, Re-injection and Caching"
+dek: "1M 窗口的模型默认在约 367K token 时压缩；摘要之后，项目规则、自动记忆与最近的文件从磁盘重新注入。"
+summary: "依据官方文档与更新日志，说明 Claude Code 2.1.337 怎样计算上下文、何时压缩、压缩后保留什么，以及怎样维持提示缓存。"
+summaryEn: "From the official docs and the changelog: how Claude Code 2.1.337 counts context, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "npm @anthropic-ai/claude-code@2.1.337 · docs fetched 2026-12-10 · anthropics/claude-code CHANGELOG @ 4b1d6d2"
+tags:
+  - 上下文
+  - 压缩
+  - 闭源
+---
+import Infer from '../../components/Infer.astro';
+import FigClaudeCodeContext from '../../components/FigClaudeCodeContext.astro';
+
+研究对象是闭源产品 Claude Code 2.1.337 的上下文计数、压缩与提示缓存，它只发布二进制程序。依据是官方文档（2026-12-10 抓取）与固定提交 `4b1d6d2` 上的更新日志，日志最新一版为 2.1.341。对原生 1M 窗口的模型，自动压缩窗口默认为 400K，压缩约在 367K token 时发生（[模型配置](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)）。摘要由会话模型在原有前缀上写成，之后根目录 CLAUDE.md、自动记忆和最近修改的文件从磁盘重新注入（[上下文窗口](https://code.claude.com/docs/en/context-window#what-survives-compaction)）。超过 200K token 的会话闲置约 54 分钟后，会在一小时缓存过期前主动压缩（[更新日志 2.1.299](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L4266)）。
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 按型号查内置表；用量取最近一次响应的三项输入 token 之和 | 未识别的型号假定 1M；输出余量未公开，推算约 33K | [状态栏字段](https://code.claude.com/docs/en/statusline#context-window-fields) |
+| 触发条件 | 接近自动压缩窗口时压缩；另有闲置压缩、超限后压缩与手动 `/compact` | 1M 模型默认窗口 400K，约 367K 压缩；闲置压缩门槛 200K | [默认阈值](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds) |
+| 压缩方式 | 单独请求，沿用系统提示词、工具与历史，末尾附摘要指令 | 摘要提示词未公开；`PreCompact` Hook 输出上限 10,000 字符 | [压缩请求](https://code.claude.com/docs/en/prompt-caching#compacting-the-conversation) |
+| 压缩后保留的内容 | 摘要加未摘要的近期消息；规则、记忆、最近的文件从磁盘重新注入 | 至多 5 个文件；Skill 正文每个 5,000、合计 25,000 token | [保留内容](https://code.claude.com/docs/en/context-window#what-survives-compaction) |
+| 规则文件与预算 | 当前目录及各级父目录的 CLAUDE.md 全部拼接；子目录按需加载 | 按需文件截断于 40,000 字符（200K 窗口）；记忆前 200 行或 25 KB | [CLAUDE.md 加载](https://code.claude.com/docs/en/memory#how-claude-md-files-load) |
+| 提示缓存 | `cache_control` 断点；三层前缀，新内容只追加 | 订阅额度内主对话 1 小时，其余 5 分钟 | [缓存时长](https://code.claude.com/docs/en/prompt-caching#which-ttl-each-request-gets) |
+
+## 窗口与计数：按型号查表，按接口用量计数
+
+窗口大小来自按型号编号建立的内置表。表中没有的编号（如网关别名）使用假定的窗口，并给出警告（[纠正窗口](https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id)）。纠正的办法是在编号后加 `[1m]`，或设置 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`。2.1.323 起，未识别编号的假定窗口由 200K 改为 1M（[更新日志](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L2902)）。所以使用自定义网关时，窗口设错会直接改变压缩时机。
+
+用量取自接口返回的数字。状态栏的 `total_input_tokens` 等于最近一次响应的 `input_tokens`、`cache_creation_input_tokens` 与 `cache_read_input_tokens` 之和（[状态栏字段](https://code.claude.com/docs/en/statusline#context-window-fields)）。2.1.336 起，`used_percentage` 以自动压缩窗口为分母，而不是模型窗口。此外还有一个本地估算：遇到「Prompt is too long」时，Claude Code 会把接口的数字与「its own estimate」相比较（[报错说明](https://code.claude.com/docs/en/errors#prompt-is-too-long)）。估算方法没有公开。
+
+输出余量没有文档说明，只能从两个数字推算。400K 窗口约在 367K 压缩，1M 窗口约在 967K 压缩（[模型配置](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)）。<Infer />两者都比窗口少约 33K token，这部分应是为输出与摘要请求预留的空间。2.1.247 的更新日志写到 Sonnet 5 的压缩点从「about 934K」改为「about 967K」，说明这一余量调整过（[更新日志](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L7343)）。输出上限由 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 控制，未识别型号默认 32,000，上限 128,000（[环境变量](https://code.claude.com/docs/en/env-vars)）。
+
+## 触发条件：1M 模型默认在 400K 窗口内压缩
+
+自动压缩窗口（auto-compact window）是会话接近时触发压缩的容量，可以小于模型窗口。默认值 `auto` 由 Anthropic 按型号设定（[默认阈值](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds)）。原生 1M 窗口的型号（Fable、Sonnet 5 及以后、Haiku 5.5、Opus 4.7 及以后）默认为 400K。未开扩展窗口的 Sonnet 4.6 与 Opus 4.6 为 200K，其余型号取完整窗口。文档说明 400K 的目的是让后续请求更小，从而降低长会话的成本。
+
+默认窗口在两种情况下自动放大（[超过 400K 的会话](https://code.claude.com/docs/en/model-config#sessions-that-run-past-400k-by-default)）。一是每次请求的系统提示词、工具与说明文件合计超过约 180K token。二是恢复的会话已经超过 400K，这时在下一次压缩前按 1M 计。前一种情况针对的是固定内容过大时，压缩后马上又被填满的问题。
+
+窗口可以由四处设置，都不能超过模型窗口（[设置自动压缩窗口](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window)）。`/autocompact <tokens>` 按型号保存在 `modelSettings` 中；另有设置项 `autoCompactWindow` 与启动参数 `--autocompact`。环境变量 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 优先级最高，且不能低于 100K。`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 改用窗口的百分比；`DISABLE_AUTO_COMPACT=1` 只关自动压缩，`DISABLE_COMPACT=1` 关闭全部压缩（[环境变量](https://code.claude.com/docs/en/env-vars)）。
+
+闲置压缩（idle compaction）是为缓存而设的触发方式。2.1.299 起，超过 200K token 的会话闲置约 54 分钟后，会在一小时缓存过期前压缩（[更新日志](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L4266-L4267)）。这样下一条消息只需处理摘要，不必冷启动处理全部历史。门槛可由 `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` 调整，最低 100K；`idleCompaction: false` 关闭这一功能（[环境变量](https://code.claude.com/docs/en/env-vars)）。
+
+其余触发方式有四种。
+
+- **手动压缩。** `/compact` 后可以写重点说明（[命令](https://code.claude.com/docs/en/commands)）；`/rewind` 中的「Summarize from here」与「Summarize up to here」只压缩一部分对话（[检查点](https://code.claude.com/docs/en/checkpointing#rewind-and-summarize)）。
+- **Hook。** `PreCompact` Hook 以退出码 2 阻止压缩，标准输出作为附加摘要指令，上限 10,000 字符（[Hook](https://code.claude.com/docs/en/hooks#precompact)）。
+- **超限后压缩。** 接口返回「Prompt is too long」时自动压缩：通常概括最旧的部分、保留最新的部分，最后手段是只原样保留最新一条请求（[报错说明](https://code.claude.com/docs/en/errors#prompt-is-too-long)）。2.1.142 起，第一次重试按接口报告的超出量确定压缩幅度（[更新日志](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L9507)）。
+- **换用小窗口模型。** 对话对新模型过长时，先由原模型写摘要（[更新日志 2.1.301](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L4159)）。
+
+## 压缩方式：会话模型沿用原前缀写摘要
+
+摘要由一次单独的请求生成。这次请求重复对话自己的系统提示词、工具与历史，末尾加上一条摘要指令（[压缩请求](https://code.claude.com/docs/en/prompt-caching#compacting-the-conversation)）。因此它使用会话模型，并能读取已经预热的缓存。2.1.326 起，计划模式下的压缩改用正在回答的模型，例如 `opusplan` 中的 Opus（[更新日志](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L2518)）。配置了后备模型链时，压缩不会退到窗口比主模型小的模型（[后备模型](https://code.claude.com/docs/en/model-config#fallback-model-chains)）。
+
+摘要提示词没有公开，文档只描述了它保留什么。文档说压缩保留「your requests and key code snippets」（[上下文填满时](https://code.claude.com/docs/en/how-claude-code-works#when-context-fills-up)）。CLAUDE.md 中的「Compact Instructions」一节与 `/compact` 后的说明都会引导摘要的重点。2.1.304 起，摘要中还会列出此前调用过的工具名（[更新日志](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L3976)）。
+
+失败有三层处理。回复中没有摘要时，Claude Code 通常会再要一次（[更新日志 2.1.311](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L3725)）。摘要请求出错时，报错为 `Prompt is too long · automatic compaction failed: <error>`（[报错说明](https://code.claude.com/docs/en/errors#prompt-is-too-long)）。每次压缩后上下文又立刻填满时，自动压缩在几次尝试后停止，提示「Autocompact is thrashing」（[故障排查](https://code.claude.com/docs/en/troubleshooting#auto-compaction-stops-with-a-thrashing-error)）。
+
+有几种裁剪不调用模型。Claude Code 会清除上下文中较早的工具结果，并把由此产生的缓存未命中记为「expected rebuild」（[成本](https://code.claude.com/docs/en/costs#prompt-cache-statistics)）。清除的时机、数量与占位文字都没有公开。下一次请求将超过图片或 PDF 的数量或总大小上限时，最早的一批图片与 PDF 被移除（[图片](https://code.claude.com/docs/en/prompt-caching#accumulating-many-images)）。2.1.317 删除了 Read 的「file unchanged since your last Read」占位，此后重复读取返回完整内容，没有去重（[更新日志](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L3424)）。
+
+工具结果在写入时已有上限，这些上限决定了压缩前上下文的增长速度：
+
+| 结果类型 | 上限 | 超出后 | 出处 |
+|---|---|---|---|
+| Bash 有效结果 | 约 30,000 字符 | 给文件路径与 2,000 字符预览 | [输出上限](https://code.claude.com/docs/en/tools-reference#output-limits) |
+| Bash 失败结果 | 约 10,000 字符 | 只给首尾摘录 | [输出上限](https://code.claude.com/docs/en/tools-reference#output-limits) |
+| Read | 每次 25,000 token | 返回第一页并标注 `PARTIAL view` | [大文件](https://code.claude.com/docs/en/tools-reference#large-files) |
+| MCP 结果 | 25,000 token | 超过 50,000 字符的文本存为文件 | [环境变量](https://code.claude.com/docs/en/env-vars) |
+
+## 压缩后保留的内容：摘要之后从磁盘重新注入
+
+压缩后的上下文不只有摘要。文档列出了各类内容在压缩后的去向，其中几类不经概括，而是从磁盘重新读取（[保留内容](https://code.claude.com/docs/en/context-window#what-survives-compaction)）。
+
+<FigClaudeCodeContext />
+
+图中金色框是摘要，虚线是从磁盘重新读取的内容。系统提示词与输出风格保持不变。根目录 CLAUDE.md、无路径限定的规则、自动记忆与计划文件从磁盘重新注入；会话开始时有 git 状态快照的，会重新读取一份新的。Skill 描述按当前的 Skill 重建，需要 2.1.304 或更高版本。
+
+最近的文件按修改时间重新读取。Claude Code 从会话中读过或改过的文件里，选出最近修改的至多 5 个重新读取。超过 5,000 token 的文件只回填路径，显示为「Referenced file」。已调用的 Skill 正文每个保留前 5,000 token，合计 25,000 token，超出时先丢最早的（[Skill](https://code.claude.com/docs/en/skills)）。
+
+有几类内容并入摘要，不再自动回来。带 `paths:` 的规则和子目录中的 CLAUDE.md 在触发文件被读写时才加载，因此压缩时随对话一起被概括（[保留内容](https://code.claude.com/docs/en/context-window#what-survives-compaction)）。Hook 早先添加的上下文同样被概括。2.1.333 起，上传的文件与保存的工具结果在压缩后不再自动附回，需要时由 Claude 重新读取（[更新日志](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L1199)）。
+
+近期消息有一部分原样保留，但数量没有公开。会话文档写明，压缩后的会话由「the last compaction's summary, the messages that compaction left unsummarized, and every message since」组成（[会话](https://code.claude.com/docs/en/sessions#what-a-resumed-session-restores)）。<Infer />再次压缩时，上一份摘要也在被概括的范围内，所以新摘要是在旧摘要之上再次概括。全屏模式的回滚区自 2.1.224 起保留压缩前的全部历史，但这只影响显示（[更新日志](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L7896)）。
+
+## 规则文件与预算：CLAUDE.md 全部拼接，子目录按需加载
+
+CLAUDE.md 从当前目录与每一级父目录加载，根目录除外（[CLAUDE.md 加载](https://code.claude.com/docs/en/memory#how-claude-md-files-load)）。所有文件拼接在一起，不互相覆盖：最上层的目录在前，离当前目录越近的越靠后。同一目录中 `CLAUDE.local.md` 排在 `CLAUDE.md` 之后。子目录中的 CLAUDE.md 在 Claude 读写该目录的文件时才加载，经 Bash 运行 `cat` 也算。
+
+按需加载的文件有长度上限。200K 窗口下截断于 40,000 字符，1M 窗口下截断于 150,000 到 200,000 字符，并附一句提示让 Claude 用 Read 读取其余部分（[子目录文件被截断](https://code.claude.com/docs/en/memory#claude-ignores-the-end-of-my-subdirectory-claude-md)）。`@path` 导入至多递归四层，HTML 块注释被删去，超过 4 MiB 的文件被跳过（[导入](https://code.claude.com/docs/en/memory#import-additional-files)）。规则冲突没有裁决规则，文档写明「Claude may pick one arbitrarily」（[写法建议](https://code.claude.com/docs/en/memory#write-effective-instructions)）。
+
+AGENTS.md 只在没有 CLAUDE.md 时读取。默认设置 `claude-md-or-agents-md` 下，当前目录及以上没有任何 CLAUDE.md 类文件时才读 AGENTS.md（[AGENTS.md](https://code.claude.com/docs/en/memory#agents-md)）。改为 `claude-md-and-agents-md` 后两者都读，同一目录中 CLAUDE.md 在前。这一功能由内置插件 `cc-plugin-agents-md@builtin` 提供，需要 2.1.277 或更高版本。
+
+说明文件与环境信息不在系统提示词中。工作目录、平台、shell 与系统版本，和 CLAUDE.md 一样以系统提醒的形式放在对话里（[系统提示词之外的上下文](https://code.claude.com/docs/en/agent-sdk/modifying-system-prompts#context-claude-code-adds-outside-the-system-prompt)）。会话开始时还会读取当前分支、主分支、`git status` 与最近的提交，可用 `includeGitInstructions: false` 关闭（[设置](https://code.claude.com/docs/en/settings-reference#includegitinstructions)）。文档示例中的系统提示词为 4,200 token，这只是示意值，不是实测。
+
+其他固定内容各有预算。自动记忆在开始时加载 `MEMORY.md` 的前 200 行或前 25 KB，主题文件按需读取（[自动记忆](https://code.claude.com/docs/en/memory#how-it-works)）。Skill 列表只含名称与描述，预算为窗口的 1%；超出时去掉描述，名称始终保留（[Skill](https://code.claude.com/docs/en/skills)）。MCP 工具定义默认延后加载，使用前只有工具名与服务器说明在上下文中；MCP 工具描述截断于 4,096 字符（[环境变量](https://code.claude.com/docs/en/env-vars)）。
+
+## 提示缓存：三层前缀，新内容只追加
+
+缓存按三层组织，顺序是系统提示词、项目上下文与对话（[缓存的组织](https://code.claude.com/docs/en/prompt-caching#how-the-cache-is-organized)）。系统提示词层包括核心指令与工具定义；项目上下文层包括 CLAUDE.md、自动记忆与无路径规则。断点用接口的 `cache_control` 标记，对话中途追加的系统内容（如文件变更提示）是单独标记的一块（[缓存位置](https://code.claude.com/docs/en/prompt-caching#where-the-cache-lives)）。网关对 `cache_control` 返回 400 时，标记移到最后一条对话消息上。
+
+前缀被有意保持稳定。新内容追加在末尾；计划模式、Skill、命令与输出风格的切换都以对话消息送达，不改动已缓存的前缀（[缓存的组织](https://code.claude.com/docs/en/prompt-caching#how-the-cache-is-organized)）。会话中途修改 CLAUDE.md 不会立即生效，要到 `/clear` 或 `/compact` 之后才重新加载（[中途修改 CLAUDE.md](https://code.claude.com/docs/en/prompt-caching#editing-claude-md-mid-session)）。系统提示词在第一次请求时构建并记入会话，之后的请求（包括 `--resume`）都沿用它，直到压缩（[CLI 参考](https://code.claude.com/docs/en/cli-reference#system-prompt-flags-in-resumed-conversations)）。开启工具搜索时，第一次请求的工具列表在整个对话中保持不变，后连上的 MCP 服务器不会使缓存失效（[MCP 与缓存](https://code.claude.com/docs/en/prompt-caching#connecting-or-removing-an-mcp-server)）。
+
+以下操作会使缓存失效：换模型、改推理强度（多数模型）、切换快速模式、改变工具集合、压缩、移除图片以及升级版本（[使缓存失效的操作](https://code.claude.com/docs/en/prompt-caching#actions-that-invalidate-the-cache)）。`/rewind` 则会命中较早的缓存条目。缓存时长因请求而异：订阅且在额度内时，主对话为 1 小时，其余请求为 5 分钟；子 Agent、压缩与分叉属于「其余」一类（[缓存时长](https://code.claude.com/docs/en/prompt-caching#which-ttl-each-request-gets)）。两者分别由 `promptCacheTtl` 与 `subagentPromptCacheTtl` 设置。
+
+跨用户共享缓存需要拆分提示词。`excludeDynamicSections` 或 `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` 把自定义提示词分成静态与动态两块，各有一个断点（[缓存静态部分](https://code.claude.com/docs/en/agent-sdk/modifying-system-prompts#cache-the-static-part-of-a-custom-prompt)）。2.1.334 起，在 Bedrock、网关等环境下，这一分界线以上的文本获得自己的断点（[更新日志](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L870)）。
+
+## 设计评价
+
+### 做得好的地方
+
+- **规则与记忆不经概括。** 根目录 CLAUDE.md、自动记忆与计划文件在压缩后从磁盘重新注入，用户写下的规则不会被摘要改写（[保留内容](https://code.claude.com/docs/en/context-window#what-survives-compaction)）。
+- **压缩时机配合缓存。** 闲置压缩在一小时缓存过期前执行，下一条消息只处理摘要（[更新日志 2.1.299](https://github.com/anthropics/claude-code/blob/4b1d6d2175039c9271f45084c4c2c1a853ecde3e/CHANGELOG.md#L4266)）。
+- **摘要请求沿用原前缀。** 它重复对话的系统提示词、工具与历史，能读取已预热的缓存（[压缩请求](https://code.claude.com/docs/en/prompt-caching#compacting-the-conversation)）。
+- **压缩窗口可按型号设置。** 四种设置方式的优先级明确，且都以模型窗口为上限（[设置自动压缩窗口](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window)）。
+- **固定内容过大时自动放大窗口。** 每次请求的固定内容超过约 180K token 时，窗口自动放大，避免压缩后立即再次填满（[超过 400K 的会话](https://code.claude.com/docs/en/model-config#sessions-that-run-past-400k-by-default)）。
+
+### 代价与风险
+
+- **摘要提示词不可见。** 提示词在二进制程序中，文档未引用，用户无法判断摘要会漏掉什么。
+- **工具结果的清除规则未公开。** 文档只在成本与状态栏中提到它，触发时机和占位文字都没有说明（[成本](https://code.claude.com/docs/en/costs#prompt-cache-statistics)）。
+- **重新注入的内容可能引起反复压缩。** issue [#85489](https://github.com/anthropics/claude-code/issues/85489) 的报告者在每次压缩后看到约 122K token 的规则被重新注入。云端会话中每压缩一次，三四次工具调用后又会填满，见 [#105086](https://github.com/anthropics/claude-code/issues/105086)。
+- **子 Agent 的压缩用错了窗口。** issue [#83355](https://github.com/anthropics/claude-code/issues/83355) 报告子 Agent 按主会话的窗口判断是否压缩，小窗口模型上的子 Agent 因此不被压缩，最终报 400。三个 issue 在 2026-12-10 查询时均未关闭。
+- **400K 默认值提前压缩。** 1M 模型在约 367K 处压缩，早期细节比使用完整窗口时更早进入摘要；改用完整窗口需要显式运行 `/autocompact 1M`（[模型配置](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)）。
+
+## 文档与实现不一致之处
+
+未发现。Claude Code 的实现不公开，可对照的只有文档与更新日志。两者在压缩阈值、闲置压缩与重新注入范围上的说法一致；更新日志中与现行文档不同的数字（如 Sonnet 5 的 967K）属于后来版本的调整。
+
+## 未解决的问题
+
+1. **摘要提示词、系统提示词的原文与实际长度。** 它们在原生二进制程序中，npm 包只含一个 500 字节的占位文件；文档只给出示意值。
+2. **清除旧工具结果的规则。** 何时执行、清除多少、用什么占位，在成本、状态栏、提示缓存与上下文窗口四篇文档及更新日志中都未见说明。
+3. **原样保留的近期消息数量。** 文档只说超限压缩时「概括最旧、保留最新」，未给数量。
+4. **本地估算方法。** 文档与更新日志都未写明使用每 4 字符 1 token 还是分词器。
+5. **输出余量的大小。** 文档未给出数字，约 33K 只是从 367K 与 967K 两个压缩点推算的结果。
+6. **说明文件冲突时的优先级。** 文档只给出加载顺序，没有裁决规则。

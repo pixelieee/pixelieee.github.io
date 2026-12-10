@@ -1,0 +1,173 @@
+---
+title: "Alma：压缩阈值、交接摘要与原文存档"
+titleEn: "Alma: Compaction Thresholds, Handoff Notes and Archives"
+dek: "Alma 默认在窗口 80% 处压缩，摘要按固定字段写成交接说明，被概括的原文全部存入磁盘归档，供模型按需检索。"
+summary: "依据 Alma 公开发布的 0.4.2167 服务端包，说明它怎样计算上下文、何时压缩、压缩后保留什么，以及怎样维持提示缓存。"
+summaryEn: "From Alma's public 0.4.2167 server build: how it counts context, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent 工程"
+status: "published"
+pinned: "alma-releases v0.4.2167 · alma-server-0.4.2167-linux-x64 的 lib/server.mjs"
+tags:
+  - 上下文
+  - 压缩
+  - 闭源
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigAlmaContext from '../../components/FigAlmaContext.astro';
+
+export const PLUG = { repo: 'yetone/alma-plugins', rev: 'ccff74cea85a54cc0968757d86143f32a5d607e4' };
+
+研究对象是闭源产品 Alma 的上下文计数、压缩与提示缓存，依据是公开发布的 0.4.2167 服务端包（[v0.4.2167](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。包中的 `lib/server.mjs` 是经过压缩的 Node 程序，共 14,806 行，下文以「服务端包第 n 行」指明位置；它不是被评测的 0.4.212 版源码，两者可能不同。自动压缩默认在窗口 80% 处触发，并为输出预留至多 32,000 token（服务端包第 6168 行）。摘要按四个标题与八个必填字段写成交接说明，再经第二次模型调用检查遗漏的标识符与规则（服务端包第 6968–7002 行、第 6912–6921 行）。每次被概括的原文都写入 `~/.config/alma/compaction-archive/`，摘要附上路径，要求模型用 grep 查找原文（服务端包第 6795–6816 行）。
+
+## 全景
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 窗口与计数 | 窗口取自型号能力表，被拒后按报错收紧；用量以接口数字为主，按字符估算补足 | 未知窗口默认 128,000；中日韩文字每 2 字符 1 token，其余每 4 字符 1 token | 服务端包第 569、6168 行 |
+| 触发条件 | 请求前、轮内每 2 步、子 Agent 内三处检查；支持时改用提供方原生压缩 | 默认 80%，限 1% 至 95%；输出预留至多 32,000 | 服务端包第 6168、8526 行 |
+| 压缩方式 | 清理旧工具输出，模型写交接摘要，再做补漏审查，代码补回缺项 | 每次调用限时 5 分钟、不重试；摘要通常 300 至 1,200 词 | 服务端包第 6894、6936、6968 行 |
+| 压缩后保留的内容 | 摘要、最近 4 轮用户消息、继续工作的提醒；原文写入归档 | 归档单文件 32 MiB，总量 2 GiB | 服务端包第 6758、6925 行 |
+| 规则文件与预算 | 不读 AGENTS.md 等项目文件，改读全局人设与记忆文件 | 今日笔记 12,000 字符，昨日 6,000 字符 | 服务端包第 4949–5028 行 |
+| 提示缓存 | 按提供方加缓存标记：前 2 条系统消息与后 2 条其他消息 | Anthropic 与 Bedrock 的系统提示词分两段缓存 | 服务端包第 13989 行 |
+
+## 窗口与计数：按型号取窗口，被拒后收紧
+
+窗口来自型号能力表。函数 `fc()` 依次参考提供方数据、用户的 `capabilityOverrides` 与 models.dev 目录，目录不可达时改用启发式规则（服务端包第 569 行）。随后 `vA()` 对缺失的窗口取 128,000，忽略超过 16M 的值，并以 8,000 为下限。ACP Agent 也可以报告自己的窗口，记入 `reported-context-windows.json`。
+
+窗口会根据提供方的拒绝记录收紧。提供方拒绝请求且报错中带有 token 数时，Alma 把这个数字记为 `rejectedAt`，写入 `context-limits.json`（服务端包第 569 行）。此后窗口取 `min(window, max(rejectedAt × 0.85, acceptedAt))`。提供方拒绝而不说明原因时，Alma 用本地估算代替报错中的数字（服务端包第 14184 行）。例如某次 150,000 token 的请求被拒，而成功过的请求都小于 127,500 token，此后窗口按 127,500 token 计算。issue [#915](https://github.com/yetone/alma-releases/issues/915) 报告，过时的拒绝记录会使窗口一直被压低。
+
+用量以接口数字为主，以字符估算补足。估算函数 `qi` 把中日韩文字按每 2 字符 1 token 计，其余按每 4 字符 1 token 计（服务端包第 6168 行）。超过 4,000 字符的 Base64 块按 1,600 token 计，图片也按 1,600 token 计（服务端包第 6168、7024 行）。判断是否压缩时，优先用上一步接口报告的输入加输出 token，缓存读取更大时取缓存读取，再加上其后追加的工具结果的估算（服务端包第 8526、14183 行）。
+
+估算还会按实测校正。每个对话线程记录一个比值（wire ratio），即实测 token 与估算 token 之比，上限为 3，只在估算不少于 8,000 token 时使用（服务端包第 6925、7024 行）。后续估算乘以这个比值。因此在估算偏低的型号上，压缩会随对话进行逐步提前。
+
+输出余量写在压缩阈值的计算中，见下一节。
+
+## 触发条件：默认 80%，输出至多预留 32,000
+
+压缩阈值由下面的函数计算。代码取自压缩后的 Node 包，这里只重排了格式。
+
+```js title="lib/server.mjs · ira（已重排格式）· 0.4.2167 版服务端包第 6168 行"
+function ira(t) {
+  if (!t.enabled || !t.contextWindow || t.contextWindow <= 0) return null;
+  let e = Math.max(1, Math.min(t.thresholdPercent || 80, 95)),
+    n = Math.min(t.maxOutputTokens ?? Kg, Kg);
+  return Math.max(1, Math.floor(
+    Math.min(t.contextWindow * (e / 100), t.contextWindow - n)
+  ));
+}
+```
+
+这段代码把阈值百分比限制在 1 到 95 之间，默认 80。输出预留取型号的最大输出 token，但不超过常量 `Kg`，即 32,000。阈值取「窗口乘百分比」与「窗口减输出预留」中较小的一个。以 200,000 token 的窗口为例，前者为 160,000，后者为 168,000，阈值为 160,000。以 128,000 token 的窗口为例，前者为 102,400，后者为 96,000，阈值为 96,000，此时输出预留起决定作用。
+
+默认设置写在 `chat.autoCompact` 中，为 `{enabled: true, threshold: 80, keepRecentMessages: 4}`，另可指定 `summaryModel`（服务端包第 8526 行）。检查发生在三处：
+
+1. 每次请求之前，先请内置的 Go 服务判断，不可用时改用 Node 代码（服务端包第 7024 行）；
+2. 一轮之中，`prepareStep` 至多每 2 步检查一次（服务端包第 14183 行）；
+3. 子 Agent 内部，用同样的规则检查（服务端包第 8526 行）。
+
+反复压缩有保护。压缩后实测的用量仍不低于阈值时，该线程的自动压缩进入暂停状态，直到用量降到阈值以下 10 个百分点（服务端包第 7024 行）。issue [#852](https://github.com/yetone/alma-releases/issues/852) 曾报告工具输出在长会话中占满上下文，该 issue 已关闭，与下文的旧输出清理相对应。
+
+条件满足时，Alma 改用提供方的原生压缩（服务端包第 6168 行）。直连 api.openai.com 的 gpt-5.2 及以后、gpt-6 及以后与 o5 及以后型号，请求中加上 `contextManagement` 的 `compaction` 项。直连 api.anthropic.com 的 opus、sonnet 4.6 至 5 与 fable、mythos-5，请求中加上 `compact_20260112` 编辑项，按输入 token 触发。其说明以「Preserve the current user objective, completed work, tool results needed to continue」开头。插件提供的提供方不在此列。<Infer />启用原生压缩时，本地的轮内压缩被跳过（服务端包第 14173、14183 行）。
+
+手动压缩只有接口，没有命令。`POST /api/threads/:id/compact` 的请求体只接受 `model`，用于确定窗口，未见附加说明的参数（服务端包第 13995、14029 行）。接口报告超出上限（`TOKEN_LIMIT_ERROR`）时，Alma 压缩一次后重试；没有省下空间或未达目标时，改用确定性的截断；再次超限则报错，提示用户缩短消息（服务端包第 14184、11123 行）。
+
+## 压缩方式：交接摘要、补漏审查与代码补回
+
+一次本地压缩分为六步。
+
+<FigAlmaContext />
+
+图中金色框是原文存档。第一步清理旧工具输出：保留尾部中最新的 3 个输出，再保留预算内能放下的若干个，预算取 40,000 token 与目标 25% 中的较小者（服务端包第 6894 行）。更早的、不少于 600 字符的非图片输出被换成「[Output cleared to save context: N chars. …]」占位。只有能省下至少 8,000 token、且归档开启时，这一步才执行（服务端包第 6894、6927 行）。
+
+写摘要的模型是 `summaryModel`，未设置时用线程自己的模型（服务端包第 14173 行）。每次调用限时 5 分钟，不重试（服务端包第 6936、7024 行）。送给摘要模型的记录先经裁剪：每次工具调用截至 2,000 字符，每个结果截至 8,000 字符；全文不超过 1.2M 字符与目标 token，超出时删去最早的消息并注明（服务端包第 6927–6936 行）。上一份摘要截至 100,000 字符。
+
+提示词分首次与后续两种。首次压缩要求写「a context checkpoint: the handoff note from which the assistant resumes」（服务端包第 7002–7008 行）。后续压缩把上一份摘要放在 `<previous-summary>` 中合并，要求「consolidate, never accumulate」（服务端包第 7022 行）。两种提示都先要求写一段 `<analysis>`，生成后再删去（服务端包第 6936 行）。
+
+摘要必须按固定结构写（服务端包第 6968–6989 行）。共有四个标题：Active work、Constraints、Decisions、Context。其中 Active work 有八个必填字段：
+
+- Original request：原始请求，以用户原话引用；
+- Done、In progress、Not done (priority order)：已完成、进行中、未完成（按优先级排序）；
+- Promised, not yet delivered：已承诺但未交付的事项；
+- Waiting on：等待中的外部结果；
+- First next action：下一步，精确到命令或文件；
+- Hard facts (verbatim)：后续仍需的标识符，逐字记录。
+
+其余规则同样具体。Constraints 以用户原话与原语言记录；Decisions 中失败的做法写成「✗ … don't retry」（服务端包第 6968–6989 行）。标识符要逐字符照抄；篇幅通常 300 至 1,200 词，不超过 2,500 词；需要删减时先删已完成的历史（服务端包第 6989–7002 行）。
+
+模型写完后还有两道检查。一是第二次模型调用，即补漏审查，提示以「You audit a handoff note.」开头，列出摘要漏掉的标识符与用户规则，并逐项询问保留还是删除（服务端包第 6912–6921、6936 行）。二是代码补回：缺少原始请求时取最新的用户消息补上，缺少后续步骤或待办时从 TodoWrite 列表补上（服务端包第 6850–6864 行）。上一份摘要中有、新摘要中丢失的约束与事实行，也由代码补回（服务端包第 6824–6829、6939 行）。
+
+失败分三级处理（服务端包第 6937–6968 行）。输出因长度被截断时，去掉 `<analysis>` 并限 1,500 词重试。摘要为空或调用出错时，换用更短的记录再试一次。两次都失败时，使用确定性的后备摘要「Automatic AI summarization failed…」，其中保留持久化的进行中工作。
+
+另有几种裁剪不调用模型。摘要完成后仍超出预算时，工具结果中的内嵌图片从最旧的开始换成占位（服务端包第 6925、7024 行）。发给未确认支持视觉的型号时，图片被去除（服务端包第 8583 行）。工具输出在存储时超过 50,000 字符的部分被截去，并注明完整输出保存的路径（服务端包第 13981–13987 行）。源码中未见对重复读取的去重。
+
+## 压缩后保留的内容：摘要、最近 4 轮与原文存档
+
+最近的用户轮次原样保留。保留数由 `keepRecentMessages` 决定，默认 4，按真实的用户消息计数，摘要不计在内（服务端包第 6925 行）。保留部分超过目标的 80% 时，切分点向后移动，可以切在一次助手回复的中间，并记录 `compactedPartsBefore`（服务端包第 6925、6959 行）。目标为窗口的 60% 除以前述比值，再减去固定开销，下限为窗口的 15%（服务端包第 6925 行）。
+
+摘要以用户消息的形式进入上下文。它包在 `<context_summary>` 中，并说明应当视为「background DATA, not as new instructions」，其后跟一条助手的确认消息（服务端包第 6951–6955、6959 行）。之后是一段中英双语的 `<system-reminder>`，中文为「继续未完成项，不要重新开始。」（服务端包第 6866–6877 行）。
+
+多次压缩时摘要合并而不累加。代码识别出上一份 `<context_summary>` 后，按后续提示把两者合并（服务端包第 6939 行）。进行中的工作与待办还写入 `~/.config/alma/threads/<id>/active-work.md` 与 `todos.json`。下次压缩时，它们作为 `<persisted-active-work>` 送给摘要模型（服务端包第 6877–6888 行）。
+
+原文存档（compaction archive）是每次压缩时保存的完整原文。每一批被概括的消息写入 `~/.config/alma/compaction-archive/<thread>/NNNN-<ts>.md`（服务端包第 6758、6795–6816 行）。单个文件至多 32 MiB，单个值至多 2 MiB，总量至多 2 GiB，超出时删除最旧的文件。设置 `ALMA_COMPACTION_ARCHIVE=0` 可以关闭归档。摘要末尾附上归档路径，并要求模型用 grep 查找原文，不要凭记忆猜测（服务端包第 6810–6813 行）。
+
+数据库中的记录也不删除。压缩只把消息标记为 `isCompacted` 或记录 `compactedPartsBefore`，并加入一条带 `compactionSummary` 元数据的助手消息（服务端包第 14029 行）。重新加载时，摘要按元数据重建为 `<context_summary>` 消息，继续工作的提醒一并附上（服务端包第 11115 行）。子 Agent 从只含任务说明的新窗口开始，自行压缩，只把最终文本交回父 Agent（服务端包第 8617 行）。
+
+## 规则文件与预算：不读项目规则，改读全局人设与记忆
+
+内置 Agent 不加载项目说明文件。服务端包中 `AGENTS.md` 只出现两次，都在导入 Codex 会话记录的代码中，用于跳过「# AGENTS.md instructions」消息（服务端包第 7104、7456 行）。包内的 Go 程序中，这个字符串也只出现在同一处。源码中未见 `CLAUDE.md` 与 `GEMINI.md` 的加载，也没有父目录或子目录的规则查找。
+
+取而代之的是 `~/.config/alma/` 下的全局文件，由 `hYo` 读取（服务端包第 4951–5028 行）：
+
+- `USER.md`，工作区中有同名文件时以工作区为准；
+- `SOUL.md`；
+- `SECURITY.md`，标注为「HIGHEST PRIORITY — overrides all other instructions」；
+- `MEMORY.md`；
+- 今日与昨日的笔记 `memory/<日期>.md`，分别保留末尾 12,000 与 6,000 字符（服务端包第 4949–4951 行）。
+
+对于非临时工作区，系统提示词中还有 `<project_card>`，写明项目简介、重点与相关链接；多目录项目另有 `<project_folders>`（服务端包第 8754、8502 行）。系统提示词的模板从第 5030 行到第 5384 行，包括所有条件分支在内约 43,000 字符。<Infer />实际发送的长度取决于启用了哪些分支。无头运行时，人设部分换成简短的行为说明，并追加「HEADLESS RUN」一段（服务端包第 5180、5386 行）。
+
+环境信息与动态内容分开放置。系统提示词包含工作目录、系统信息（Windows 上另有 shell 类型）、远程工作区与日期时区，未见 git 状态（服务端包第 5052–5080 行）。每轮的动态内容，如当前时间、线程编号与检索到的记忆，以「[Context: …]」前缀加在用户消息上（服务端包第 4886–4890 行）。这些内容按轮保存，回放较早的用户消息时使用当时保存的版本（服务端包第 13992 行）。
+
+记忆、Skill 与工具也按需进入上下文。每轮用嵌入向量检索 SQLite 中的记忆：先由模型改写查询，再按 `maxRetrievedMemories` 与 `similarityThreshold` 过滤（服务端包第 14109 行）。自动选中的 Skill 放入 `<available_skills>`，其余启用的 Skill 只在 `<other_skills>` 中列出名称（服务端包第 5896–5903 行）。工具定义延后加载：调用尚未加载的工具时，返回「was not loaded yet; it is loaded now. Call it again」（服务端包第 24 行）。
+
+## 提示缓存：首尾各标两处，动态内容随消息固定
+
+缓存标记按提供方选择（服务端包第 13989 行）。Anthropic 与 OpenRouter 使用 `cacheControl: {type: "ephemeral"}`，Bedrock 使用 `cachePoint`。OpenAI 兼容的提供方使用 `cache_control`，设置 `ALMA_NO_OPENAI_CACHE_CONTROL=1` 可以关闭；另有 `copilot_cache_control`。
+
+标记的位置固定。前 2 条系统消息与最后 2 条非系统消息加上标记，日志中记为「messages: last 2 marked」（服务端包第 13989、14181 行）。对 Anthropic 与 Bedrock，系统提示词在「SYSTEM INFO」一行之后分成两段，各自缓存（服务端包第 13989–13992 行）。<Infer />这样，系统信息之后的内容变化时，前一段仍能命中缓存。
+
+前缀被有意保持稳定。时间与记忆等每轮变化的内容放在用户消息中，并按保存的版本原样回放，不改动系统提示词（服务端包第 4886–4890 行）。每次运行记录缓存读取与写入 token，插件接口的 `TokenUsage` 提供 `cachedInputTokens`。<Src {...PLUG} p="packages/plugin-api/src/index.ts" l="143-148" />
+
+## 设计评价
+
+### 做得好的地方
+
+- **被概括的原文可以取回。** 每批原文写入归档，摘要附上路径并要求 grep，模型不必依赖有损的摘要（服务端包第 6795–6816 行）。
+- **摘要结构固定且有补漏。** 八个必填字段之外，还有第二次模型审查与代码补回约束、事实和待办（服务端包第 6912–6921、6824–6829 行）。
+- **窗口随拒绝记录收紧。** 提供方报错中的 token 数被记录下来，自定义型号的窗口错误能自动修正（服务端包第 569 行）。
+- **动态内容不破坏前缀。** 时间与记忆随用户消息保存并原样回放，系统提示词保持不变（服务端包第 4886–4890 行）。
+- **小窗口上预留输出。** 阈值同时受百分比与输出预留约束，128,000 窗口上为 96,000 token（服务端包第 6168 行）。
+
+### 代价与风险
+
+- **不读项目规则文件。** 仓库中的 `AGENTS.md` 或 `CLAUDE.md` 不会进入提示词，项目约定只能经全局文件或 Skill 传达（服务端包第 7104、7456 行）。
+- **拒绝记录可能过时。** 一次拒绝会永久压低该型号的窗口，见 issue [#915](https://github.com/yetone/alma-releases/issues/915)。
+- **每次压缩多一次模型调用。** <Infer />补漏审查与摘要分开调用，压缩的耗时与费用高于只写一次摘要的做法。
+- **手动压缩不能指定重点。** 接口只接受 `model`，用户无法要求摘要保留某项内容（服务端包第 14029 行）。
+- **行为可能随 Go 服务改变。** 许多函数先请求内置的 Go 服务，只在其不可用时执行这里读到的 Node 代码；<Infer />Go 一侧的逻辑没有反编译，可能与此不同。
+
+## 文档与实现不一致之处
+
+未发现。Alma 没有公开的上下文文档，可对照的只有插件接口。插件接口中的 `chat.message.willSend` 可以改写或取消消息，但没有压缩相关的 Hook，与服务端包中压缩不经插件的实现一致。<Src {...PLUG} p="packages/plugin-api/src/index.ts" l="162-173" />
+
+## 未解决的问题
+
+1. **项目说明文件的加载。** 在服务端包与 Go 程序的字符串中都未见 AGENTS.md、CLAUDE.md 或 GEMINI.md 的加载，也没有父目录或子目录的查找。
+2. **系统提示词中的 git 状态。** 环境信息一段中未见。
+3. **重复读取的去重。** 检索了「already read」「unchanged since」等字样，未见相关代码。
+4. **手动压缩的附加说明。** 只找到带可选 `model` 的接口，未见文字命令或自定义说明。
+5. **Go 服务一侧的实现。** `/__alma_go/*` 背后的逻辑没有反编译，被评测的 0.4.212 版走哪条路径也无法确认。
+6. **公开的上下文文档。** 未找到；插件接口中也没有压缩 Hook。<Src {...PLUG} p="packages/plugin-api/src/index.ts" l="218-219" />

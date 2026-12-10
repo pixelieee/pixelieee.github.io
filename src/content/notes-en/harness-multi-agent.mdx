@@ -1,16 +1,15 @@
 ---
-title: "Multi-Agent Orchestration Across Five Harnesses: Spawning, Messaging Topologies, and Worktree Isolation"
-dek: "Everyone claims multi-agent support, yet the code diverges sharply on prefix-preserving forks, offline mailboxes, TUI approval deadlocks, and why only one of five ships native subagent git worktrees."
-summary: "Compare Codex, DeepSeek Harness, Hermes Agent, OpenCode, and Pi on subagent spawning and log forking, star vs. mailbox topologies, recursion and deadlock guards, and native git worktree isolation."
+title: "Sub-agents in Five Coding Agents: Dispatch, Communication and Isolation"
+dek: "Most sub-agents start from an empty context, and DSH can copy the parent's log; only Hermes ships sub-agent-level git worktree isolation, and it is off by default."
+summary: "From the pinned source of Codex, OpenCode, Pi, Hermes Agent and DeepSeek Harness: how sub-agents are dispatched and seeded, how they communicate, how their workspaces are isolated, how failures and resumes are handled, and how depth, concurrency and budget are capped."
 date: "2026-12-07"
-updated: "2026-12-07"
+updated: "2026-12-10"
 topic: "Agent engineering"
 status: "published"
 pinned: "codex @ 6271f35 · dsh @ 2e39e70 · hermes @ 0d5fdd6 · opencode @ d33b578 · pi @ 653f332"
 tags:
   - Multi-agent
   - Subagent
-  - Orchestration
   - Worktree
 ---
 import Src from '../../components/Src.astro';
@@ -23,96 +22,83 @@ export const hermes = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153
 export const opencode = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
 export const pi = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
 
-**The short version:** What separates multi-agent harnesses is not whether they can spawn a child, but how they fork context, buffer mail for evicted sessions, stop recursion and TUI approval deadlocks, and isolate parallel git writers.
+The subjects are five open-source coding agents: Codex, OpenCode, Pi, Hermes Agent and DeepSeek Harness (DSH below). The pinned commits are `6271f35`, `d33b578`, `653f332`, `0d5fdd6` and `2e39e70` respectively, and the scope is how sub-agents are dispatched, how they communicate, how they are isolated, how failures are handled, and how concurrency is capped. Most sub-agents start from an empty context; DSH can also cut the parent session's log at the last complete turn and use it as the sub-agent's starting point. Communication falls into three kinds: OpenCode pushes a message when a sub-agent goes idle, Codex and DSH exchange messages within the agent tree, and Hermes additionally hands tasks over through an SQLite board. Of the five, only Hermes ships git worktree isolation at the sub-agent level, and it is off by default.
 
-By the end you should be able to answer four questions:
+## Overview
 
-1. When spawning a subagent, what are the real trade-offs among **fresh context, balanced log forking, and cold child processes**?
-2. Once children are running, why does OpenCode forbid polling while Codex builds an **offline mailbox for evicted sessions**?
-3. How do these five codebases block three real production failures: **resumed children resetting depth to 0, worker approvals deadlocking the parent TUI, and tight-loop `wait` polling**?
-4. When three subagents need to edit one repo in parallel, **which harness ships native git worktree isolation** and why must the other four rely on an outer orchestrator?
-
-## One map: four real problems in multi-agent orchestration
+| Mechanism | Codex | OpenCode | Pi | Hermes Agent | DeepSeek Harness |
+|---|---|---|---|---|---|
+| Dispatch and context | V1: `spawn`/`send_input`/`wait`/`close_agent`; V2 adds `followup_task` and others | `subagent` tool; a new session starts from scratch and can be continued by `sessionID` | Not in the core; an example extension cold-starts `pi` child processes | `delegate_task` asynchronous delegation with an empty context | `spawn`; `fork` cut at the last `turn/end`; `workflow` script fan-out; bridges to external agents |
+| Communication | V1 parent–child star; V2 addresses agents across the tree by `AgentPath` | Pushes a `<subagent>` message when a child goes idle; polling forbidden | Chain mode passes the previous output via `{previous}` | 15 `kanban_*` tools over a shared SQLite board | `send_message`: injected at the next step while running, starts a new turn when idle |
+| Isolation | None; sub-agents inherit the parent `cwd` | None; shared project directory | Separate process and context; no worktree | `delegation.worktree_isolation`, off by default | None; shared parent directory |
+| Failure and recovery | Mail held while a session is unloaded and delivered in order on reload | Depth computed along the persisted `parentID` chain | Not found | Child-thread approvals denied by default; no wall-clock timeout, heartbeat detection instead | `delegationDepth` stored in the session header; not reset on resume |
+| Scheduling and concurrency limits | `wait` defaults to 30 s with a floor; one budget shared across the tree | Depth 1 by default | Example caps at 8 tasks, 4 concurrent, 50 KB output per task | 10 concurrent and depth 1 by default | `workflow` output capped at 50,000 characters |
 
 <FigMultiAgentTopology lang="en" />
 
-Suppose a parent agent launches three parallel writers on `auth/`, `billing/`, and `tests/`. Sharing one working directory invites clobbered files, noisy `git diff` output, and `.git/index.lock` races.
+## Dispatch and context: most start empty, DSH can copy the parent's log
 
-| Harness | Native multi-agent surface | Messaging & wakeup | Default caps | Subagent git worktree |
-|---|---|---|---|---|
-| **Codex** | **V1** (`spawn`/`send_input`/`wait`/`close_agent`) + **V2** (`followup_task`/`send_message`/`list_agents`/`interrupt_agent`) | V1 star; V2 tree `AgentPath` + offline `Mailboxes` for evicted sessions | Shared rollout token budget; 30s default `wait` with min-timeout floor | **No** (inherits parent `cwd`) |
-| **DeepSeek Harness** | Plugin suite: `spawn`, `fork`, `workflow` (JS fan-out), `ralph` + external bridges (`codex`/`claude-code`/`acp`) | Tree `send_message` (steer running / start turn on idle) + `wait_agent` + `interrupt_agent` | Persisted monotone `delegationDepth`; `workflow` result cap 50,000 chars | **No** (shared parent dir) |
-| **Hermes Agent** | **`delegate_task`** async delegation + **15 in-process SQLite `kanban_*` tools** | Hub delegation + shared SQLite Kanban board | Default **10 concurrent**, **depth 1**, **no default wall-clock cap** (heartbeat check) | **Yes (opt-in)** `delegation.worktree_isolation` (default `False`) |
-| **OpenCode** | Built-in `subagent` tool (custom `agent`/`model` + `sessionID` resume) | **Always background**: returns `sessionID` immediately, pushes `<subagent>` on idle | Walks `parentID` ancestors; default `subagent_depth = 1` | **No** (shared workspace) |
-| **Pi** | Deliberately **none in core**; reference extension `examples/extensions/subagent` | Cold `pi` child processes (Single, Parallel, `{previous}` Chain) | Reference cap: **8 tasks / 4 concurrent**, **50 KB** output cap per task | **No** |
-| **Claude Code** | Documented subagents + experimental Agent Teams | Tool-result subagents; direct teammate messages in Agent Teams | Docs note in-process teammates do not survive `/resume` | External/configured worktrees |
+A sub-agent is an agent dispatched by the main agent to complete a subtask in its own context. The central question at dispatch is what the sub-agent sees in its first turn. The five agents follow three routes: starting from an empty context, copying the parent session's log, and fanning out in bulk from a script. Most dispatch takes the first route; DSH offers all three.
 
-## Spawning & context: fresh vs. balanced log fork vs. scripted fan-out
+The description of OpenCode's `subagent` tool states that a new child session starts from scratch, so the parent agent must supply all background in the `prompt`. <Src {...opencode} p="packages/core/src/tool/plugin/subagent.ts" l="51-57" /> Passing back the returned `sessionID` appends instructions to the same child session; if the sub-agent is running, the instructions are merged into its current execution. Hermes's `delegate_task` and DSH's `spawn` also start from an empty context.
 
-- **Fresh context (OpenCode, Hermes `delegate_task`, DSH `spawn`, Pi example)**: OpenCode starts every new child with empty context (so the parent must pack all context into `prompt`), while passing a returned `sessionID` continues that child—even joining an active run.<Src {...opencode} p="packages/core/src/tool/plugin/subagent.ts" l="51-57" /> Pi's reference extension spawns cold `pi` child processes in JSON mode (Single, Parallel capped at 8 tasks / 4 concurrent / 50 KB per task, or `{previous}` Chain), isolating completely at the cost of zero prefix-cache reuse.<Src {...pi} p="packages/coding-agent/examples/extensions/subagent/index.ts" l="1-42" />
-- **Balanced prefix log fork (DSH `subagent-fork-in-process`)**: Slices the parent's session log strictly up to the **last `turn/end`**—excluding the in-flight unbalanced tool-call turn—so the child inherits full prior context and warm KV prefixes without breaking replay invariants.<Src {...dsh} p="packages/subagent/subagent-fork-in-process/src/index.ts" l="1-45" />
-- **Scripted JS fan-out + heterogeneous bridges (DSH `tool-workflow`)**: Lets the model run a JavaScript orchestration script that fans out subagents (`run_in_background: true` attaches to `ctx.jobs`; `maxResultChars = 50_000`), alongside external bridges (`subagent-codex`, `subagent-claude-code`, `subagent-acp`).<Src {...dsh} p="packages/workflow/tool-workflow/src/index.ts" l="1-55" />
+Pi's core includes no sub-agents; the official example extension cold-starts a separate `pi` process with `child_process.spawn` and switches it to JSON mode to capture structured events. <Src {...pi} p="packages/coding-agent/examples/extensions/subagent/index.ts" l="1-42" /> The example supports three forms: Single, Parallel and Chain. This isolates the context window completely, at the cost that every cold start forgoes the parent session's prefix cache.
 
-## Messaging topologies: push, steer, offline mailbox, and Kanban
+When a subtask needs much of the background the parent session has already read, restating it in the `prompt` is slow and error-prone. DSH's `subagent-fork-in-process` cuts the parent session's log at the last `turn/end` and uses it as the sub-agent's initial context. <Src {...dsh} p="packages/subagent/subagent-fork-in-process/src/index.ts" l="1-45" /> The cut deliberately excludes a tool-call turn still in progress, because an unclosed `tool_call` cannot be replayed as a valid child session. The sub-agent therefore inherits the full background and can still use the prefix cache.
 
-- **Reactive push, zero polling (OpenCode)**: `subagent` always runs in the background and explicitly instructs the parent *"DO NOT sleep, poll, proactively check on its progress"*—instead delivering a `<subagent>` message every time the child goes idle.<Src {...opencode} p="packages/core/src/tool/plugin/subagent.ts" l="19-28" /> <Src {...opencode} p="packages/core/src/tool/plugin/subagent.ts" l="52-56" />
-- **Steer-or-wake messaging (DSH `tool-subagent-control`)**: `send_message` injects into a working agent at its next step or starts a fresh turn if the agent is idle.<Src {...dsh} p="packages/subagent/tool-subagent-control/src/index.ts" l="40-60" />
-- **Eviction-safe tree mailbox (Codex V2)**: `multi_agents_v2.rs` addresses peers across the tree via `AgentPath`,<Src {...codex} p="codex-rs/core/src/tools/handlers/multi_agents_v2.rs" l="28-67" /> while `agent/control/mailbox.rs` buffers mail for evicted local sessions and prepends returned eviction mail (`splice(..0, mail)`) ahead of newer arrivals so delivery order never scrambles.<Src {...codex} p="codex-rs/core/src/agent/control/mailbox.rs" l="1-60" />
-- **In-process SQLite Kanban (Hermes `kanban_tools.py`)**: Exposes 15 structured board tools (`create`, `show`, `comment`, `request_review`, `request_changes`, `complete`, `heartbeat`, etc., list default 50 / max 200) inside the agent process so workers inside Docker/SSH backends reach `kanban.db` with structured JSON errors instead of brittle shell quoting.<Src {...hermes} p="tools/kanban_tools.py" l="1-34" />
+DSH also abstracts bulk scheduling of sub-agents into a `workflow` tool. The model writes a short JavaScript program that fans out several sub-agents concurrently in a sandboxed engine and returns the aggregated results. With `run_in_background: true`, the workflow runs as a background task and streams its progress. Separate DSH plugins bridge directly to external agents over Codex, Claude Code and the ACP protocol. <Src {...dsh} p="packages/workflow/tool-workflow/src/index.ts" l="1-55" />
 
-## Three real production traps and how source code stops them
+## Communication: push, in-tree messages and a shared board
 
-1. **Resumed children resetting depth to 0 (DSH & OpenCode)**: DSH persists `delegationDepth` in the session header and computes `Math.max(agent.session.header.delegationDepth ?? 0, runtime ?? 0)` so a resumed child can never lower its depth.<Src {...dsh} p="packages/subagent/subagent/src/depth.ts" l="19-37" /> OpenCode walks persisted `parentID` links to enforce `subagent_depth` (default `1`).<Src {...opencode} p="packages/core/src/session/subagent-depth.ts" l="8-21" />
-2. **Worker approval deadlocking the parent TUI (Hermes)**: Subagent threads do not inherit the CLI's `threading.local` approval callback; falling back to `input()` would deadlock `prompt_toolkit`. Hermes installs `_subagent_auto_deny` via `ThreadPoolExecutor(initializer=...)` (opt-in `delegation.subagent_auto_approve: true`), and sets `DEFAULT_CHILD_TIMEOUT = None` so heartbeat staleness—not fixed wall-clock timers—catches truly stuck children.<Src {...hermes} p="tools/delegate_tool_config.py" l="26-55" /> <Src {...hermes} p="tools/delegate_tool_config.py" l="187-194" />
-3. **Tight-loop `wait` polling & runaway tree spend (Codex)**: `multi_agents_common.rs` enforces `MIN_WAIT_TIMEOUT_MS` (default `30_000` ms) to stop tight polling, while `agent/control/budget.rs` accounts token and hook spend across the whole rollout tree.<Src {...codex} p="codex-rs/core/src/tools/handlers/multi_agents_common.rs" l="21-24" /> <Src {...codex} p="codex-rs/core/src/agent/control/budget.rs" l="1-40" />
+Once sub-agents run concurrently in the background, results, follow-up instructions and review feedback must travel between the two sides. The five agents communicate in three ways: the sub-agent pushes to the parent, agents exchange messages within the tree, or work is handed over through a shared board. Pi's example extension has no two-way communication; only Chain mode passes the previous step's output to the next through `{previous}`. <Src {...pi} p="packages/coding-agent/examples/extensions/subagent/index.ts" l="1-42" />
 
-## The hard split for parallel writers: git worktree isolation
+OpenCode's `subagent` always runs in the background and returns a `sessionID` immediately. The tool's return value and description both tell the parent agent not to sleep, poll or query progress. <Src {...opencode} p="packages/core/src/tool/plugin/subagent.ts" l="19-28" /> <Src {...opencode} p="packages/core/src/tool/plugin/subagent.ts" l="52-56" /> Each time a sub-agent becomes idle, the runtime pushes a `<subagent>` message into the parent session and wakes the parent agent.
 
-Read-only research scales easily in one folder; parallel code edits do not. Across all five open-source codebases, **only Hermes Agent ships native per-child git worktree isolation** (`delegation.worktree_isolation`, opt-in, default `False`), creating one worktree off parent `HEAD` per parallel child.<Src {...hermes} p="tools/delegate_tool_config.py" l="163-166" /> Codex, DSH, OpenCode, and Pi's reference extension all share the parent directory.
+DSH controls its sub-agent tree with four tools: `list_agents`, `wait_agent`, `send_message` and `interrupt_agent`. <Src {...dsh} p="packages/subagent/tool-subagent-control/src/index.ts" l="40-60" /> The meaning of `send_message` depends on the target's state: if the target is running, the message is injected at its next step; if it is idle, the message starts a new turn. Codex V2, in `multi_agents_v2.rs`, addresses agents anywhere in the tree by `AgentPath`. <Src {...codex} p="codex-rs/core/src/tools/handlers/multi_agents_v2.rs" l="28-67" /> Its tools include `spawn`, `followup_task`, `send_message`, `interrupt_agent`, `list_agents` and `wait`, and it distinguishes plaintext from encrypted message sources. V1 supports only star-shaped communication between parent and children.
 
-<Infer lang="en" /> That points to a clean architectural split: let an outer orchestrator own git worktree isolation and role boundaries, and use each harness's lightweight in-session parallelism inside a single worktree.
+Codex also handles the case of a receiver that is not in memory. In `agent/control/mailbox.rs`, when a local child session is temporarily evicted under memory pressure, messages sent to it are held in `Mailboxes` rather than lost. <Src {...codex} p="codex-rs/core/src/agent/control/mailbox.rs" l="1-60" /> Returned old mail is put back at the head of the queue with `splice(..0, mail)`, so delivery order is preserved at the next load.
 
-## Decision table
+Besides `delegate_task`, Hermes provides a shared board. `tools/kanban_tools.py` registers 15 in-process board tools, including `create`, `list`, `show`, `comment`, `request_review`, `request_changes`, `complete`, `block`, `unblock`, `heartbeat` and `schedule`; listings return 50 entries by default and 200 at most. <Src {...hermes} p="tools/kanban_tools.py" l="1-34" /> A source comment explains why these are not shell calls to `hermes kanban`: in-process tools reach the local `kanban.db` across Docker or SSH terminal backends, avoid shell quoting, and return structured JSON errors. The board's state machine, review handoff and crash recovery are covered in [Hermes Kanban](/notes/hermes-kanban/).
 
-| Scenario | Best-fit pattern | Why it works | Boundary to respect |
+## Isolation: only Hermes ships sub-agent-level worktrees
+
+Read-only research can run many sub-agents concurrently, but when two sub-agents edit code at once, a shared working directory lets them overwrite each other. Consider a main agent that sends three sub-agents to refactor `auth/`, `billing/` and `tests/` at the same time. If they share a working directory, A has just changed a shared type, B is running `git diff`, and C's test run triggers a formatter, so the writes overwrite each other. A git worktree is an additional working directory of the same repository with its own checkout and index.
+
+Of the five, only Hermes ships worktree isolation at the sub-agent level. `delegation.worktree_isolation` is a boolean switch that defaults to `False`. <Src {...hermes} p="tools/delegate_tool_config.py" l="163-166" /> When enabled, every parallel sub-agent gets its own git worktree created from the parent branch's `HEAD`, which avoids concurrent file writes and `git index.lock` conflicts. Sub-agents in Codex, DSH, OpenCode and the Pi example extension share the parent's working directory by default. Codex offers worktrees only for top-level sessions; spawned sub-agents inherit the parent `cwd`. In addition, Hermes sub-agents cannot write the shared `MEMORY.md` by default.
+
+<Infer /> When several sub-agents edit code in parallel, it is therefore more robust for an outer orchestrator to own worktree isolation and the division of work than to push cross-module collaboration into a single agent. Within one worktree, each agent's lightweight parallel tools can then be used as needed. Examples are DSH's fork for parallel research, OpenCode's background `subagent` for asynchronous exploration, or Hermes with `worktree_isolation` enabled for parallel refactoring.
+
+## Failure and recovery: child threads deny approval by default, and depth survives resume
+
+Once multiple agents run in real projects, the common failures come from three system problems rather than from model capability. They are: a sub-agent's approval request blocking the parent terminal, long tasks killed by a fixed timeout, and a resumed sub-agent losing its depth count. Hermes addresses the first two; DSH and OpenCode address the third.
+
+Hermes runs sub-agents in a Python thread pool, and worker threads do not inherit the approval callback stored in the CLI main thread's `threading.local`. Left alone, a sub-agent calling `prompt_dangerous_approval()` would fall back to a bare `input()`, compete with the parent session's `prompt_toolkit` interface for standard input, and deadlock. Hermes therefore injects a non-interactive callback into every child thread through `ThreadPoolExecutor(initializer=...)` in `tools/delegate_tool_config.py`. <Src {...hermes} p="tools/delegate_tool_config.py" l="31-55" /> The default callback, `_subagent_auto_deny`, refuses the request, writes an audit log entry and returns a recoverable error to the sub-agent. Only an explicit `delegation.subagent_auto_approve: true` lets such requests through.
+
+The same file sets `DEFAULT_CHILD_TIMEOUT` to `None`, so there is no wall-clock timeout by default. <Src {...hermes} p="tools/delegate_tool_config.py" l="26-29" /> The comment notes that thorough code reviews and slow reasoning models were often killed by fixed timeouts. A sub-agent that is truly stuck is instead detected by a heartbeat staleness monitor. <Src {...hermes} p="tools/delegate_tool_config.py" l="187-194" />
+
+Delegation depth is a sub-agent's level in the dispatch chain, used to prevent unbounded nesting. If depth is passed only as an in-memory `depth + 1` argument, a sub-agent restarted with default arguments after a crash returns to depth 0 and regains top-level dispatch rights. DSH writes `delegationDepth` into the persisted session header in `packages/subagent/subagent/src/depth.ts`. <Src {...dsh} p="packages/subagent/subagent/src/depth.ts" l="19-37" /> It reads the value as `Math.max(agent.session.header.delegationDepth ?? 0, runtime ?? 0)`, so depth can only grow. OpenCode, in `subagent-depth.ts`, counts ancestors by walking the `parentID` chain of persisted sessions, which likewise does not depend on in-memory arguments. <Src {...opencode} p="packages/core/src/session/subagent-depth.ts" l="8-21" />
+
+## Scheduling and concurrency limits: depth, concurrency and waiting are capped
+
+The concurrency limit decides how many sub-agents can be dispatched at once, and the depth limit decides whether they can dispatch further. Hermes allows at most 10 concurrent sub-agents and a depth of 1 by default, both configurable. OpenCode's `subagent_depth` defaults to `1`, allowing a single level of parent and child. <Src {...opencode} p="packages/core/src/session/subagent-depth.ts" l="8-21" /> The Pi example extension hard-codes 8 tasks and 4 concurrent runs, and truncates each task's output at 50 KB. <Src {...pi} p="packages/coding-agent/examples/extensions/subagent/index.ts" l="1-42" /> DSH's `workflow` tool caps its output at `maxResultChars = 50_000` characters. <Src {...dsh} p="packages/workflow/tool-workflow/src/index.ts" l="1-55" />
+
+Codex caps how agents wait and how much they consume in total. In `multi_agents_common.rs`, `DEFAULT_WAIT_TIMEOUT_MS` is 30,000 ms and `MIN_WAIT_TIMEOUT_MS` sets a floor, so the model cannot poll repeatedly with very short timeouts. <Src {...codex} p="codex-rs/core/src/tools/handlers/multi_agents_common.rs" l="21-24" /> `agent/control/budget.rs` accounts for the token and hook consumption of the whole agent tree in a shared `rollout_budget`, warns as the limit approaches, and stops new work when it is reached. <Src {...codex} p="codex-rs/core/src/agent/control/budget.rs" l="1-40" /> However many sub-agents are dispatched, the tree as a whole therefore stays within one budget.
+
+## Design trade-offs
+
+| Question | Options | Cost of each | Used by |
 |---|---|---|---|
-| Parallel read-only exploration needing parent context | DSH `subagent-fork-in-process` | Seeds up to last `turn/end`, preserving context & KV prefix | Shared working directory; avoid overlapping writes |
-| Async background helper while main chat stays responsive | OpenCode `subagent` (always async + `<subagent>` push) | Zero blocking, follow-ups via `sessionID` join active runs | Default depth 1; shared workspace |
-| Deep tree collaboration with eviction & spend control | Codex V2 `AgentPath` + offline `Mailboxes` + `rollout_budget` | Preserves mail across eviction and caps total rollout spend | Subagents inherit parent `cwd`; split write scopes explicitly |
-| Large parallel refactors & review handoffs | Hermes `delegate_task` (`worktree_isolation: true`) + `kanban_*` | Native per-child worktrees, 10 concurrent default, SQLite review flow | `worktree_isolation` is off by default; children cannot write `MEMORY.md` |
-| Clean isolated baseline or linear pipelines | Pi reference extension (cold `pi` JSON processes) | Total process/context isolation; Single / Parallel / Chain modes | No prefix cache reuse; 50 KB per-task output cap |
+| A sub-agent's initial context | Empty context; copy the parent log up to the last complete turn; cold-start a separate process | Empty: the parent must spell out all background; copy: shared directory, suited only to read-only or non-conflicting tasks; cold start: no prefix-cache reuse | Empty: OpenCode, Hermes, DSH `spawn`; copy: DSH `fork`; cold start: Pi example |
+| How results reach the parent | Push on idle; parent calls `wait`; shared board | Push requires telling the parent not to poll; `wait` needs a timeout floor; a board needs a state machine and leases | Push: OpenCode; `wait`: Codex, DSH; board: Hermes |
+| Several sub-agents writing code at once | Sub-agent-level worktrees; shared directory | Worktrees must be enabled explicitly; a shared directory requires clear file boundaries | Worktrees: Hermes (off by default); shared: Codex, DSH, OpenCode, Pi |
+| A sub-agent triggers approval | Deny by default; allow by explicit configuration | Denial leaves the sub-agent only an error to return; allowing bypasses approval | Hermes |
+| Where the depth count lives | Persisted session header; computed along the `parentID` chain | Both depend on session persistence; an in-memory argument alone resets on resume | Session header: DSH; `parentID` chain: OpenCode |
+| How total consumption is capped | One budget shared across the tree | <Infer /> One sub-agent's consumption eats into the whole tree's remaining budget | Codex |
 
-## Answering the four opening questions
+## Where documentation and implementation disagree
 
-**1. What are the trade-offs among fresh context, balanced log forking, and cold child processes?**
-**Fresh context is leanest, log forking reuses context and KV prefixes, and cold processes maximize isolation.** OpenCode, Hermes, and DSH `spawn` start fresh; DSH `subagent-fork-in-process` seeds up to the last balanced `turn/end`; Pi's reference extension spawns cold `pi` processes (8 tasks / 4 concurrent / 50 KB cap) with zero cache reuse.
+None found.
 
-**2. Why does OpenCode forbid polling while Codex builds an offline mailbox?**
-**Push delivery avoids wasted turns; offline mailboxes survive session eviction in long-lived trees.** OpenCode pushes `<subagent>` messages when children go idle; DSH `send_message` steers active children or wakes idle ones; Codex V2 buffers mail in `Mailboxes` while sessions are evicted and prepends evicted mail first; Hermes adds 15 in-process SQLite Kanban tools.
+## Open questions
 
-**3. How do these repos prevent depth resets, TUI approval deadlocks, and tight polling?**
-**Persisted monotone depth, default auto-deny worker callbacks, and clamped wait floors.** DSH takes `max(header.delegationDepth, runtime)`; OpenCode walks `parentID` links; Hermes injects `_subagent_auto_deny` on worker threads (preventing `input()` TUI deadlocks) and replaces fixed wall-clock kills with heartbeat staleness checks; Codex clamps `MIN_WAIT_TIMEOUT_MS` and tracks shared `rollout_budget`.
-
-**4. Which harness ships native git worktree isolation for parallel subagents?**
-**Only Hermes Agent ships native per-child git worktree isolation (`delegation.worktree_isolation`, opt-in, default `False`).** Codex, DSH, OpenCode, and Pi's reference extension share the parent directory, so multi-writer parallelism requires an outer orchestrator or disjoint file ownership.
-
-## Appendix
-
-<details>
-<summary>Pinned commits and verification commands</summary>
-<div class="d-body">
-
-| Harness | Repository | Pinned SHA | Core files |
-|---|---|---|---|
-| Codex | `openai/codex` | `6271f35f527b` | `codex-rs/core/src/tools/handlers/multi_agents_v2.rs`, `multi_agents_common.rs`, `agent/control/mailbox.rs`, `agent/control/budget.rs` |
-| DeepSeek Harness | `deepseek-ai/deepseek-harness` | `2e39e70496aa` | `packages/subagent/subagent/src/depth.ts`, `subagent-fork-in-process/src/index.ts`, `tool-subagent-control/src/index.ts`, `workflow/tool-workflow/src/index.ts` |
-| Hermes Agent | `NousResearch/hermes-agent` | `0d5fdd60da58` | `tools/delegate_tool_config.py`, `tools/kanban_tools.py` |
-| OpenCode | `anomalyco/opencode` | `d33b5783338b` | `packages/core/src/tool/plugin/subagent.ts`, `packages/core/src/session/subagent-depth.ts` |
-| Pi | `earendil-works/pi` | `653f332b6fe2` | `packages/coding-agent/examples/extensions/subagent/index.ts` |
-
-```bash title="Verify Hermes worktree_isolation and TUI-deadlock auto-deny callback"
-git show 0d5fdd60da58153b07f6197d95664389a28e4cb5:tools/delegate_tool_config.py | sed -n '19,56p;160,170p'
-```
-
-</div>
-</details>
+None.

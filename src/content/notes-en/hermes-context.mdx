@@ -1,0 +1,250 @@
+---
+title: "Hermes Agent: Context Counting, Compaction and Caching"
+dek: "Hermes counts context from provider usage, compacts windows under 512K at 75%, quotes user messages verbatim in the summary, and keeps the originals searchable in a soft archive."
+summary: "From the NousResearch/hermes-agent source at commit 2944df7: how Hermes Agent counts context, when it compacts, what survives compaction, and how it keeps the prompt cache warm."
+date: "2026-12-10"
+updated: "2026-12-10"
+topic: "Agent engineering"
+status: "published"
+pinned: "NousResearch/hermes-agent @ 2944df7"
+tags:
+  - Context
+  - Compaction
+  - Prompt caching
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigHermesContext from '../../components/FigHermesContext.astro';
+
+export const HM = { repo: 'NousResearch/hermes-agent', rev: '2944df72c96f488e57f2c8a95f94c4f5516d5111' };
+
+The subject is the Hermes Agent source at pinned commit `2944df7`, and the scope is context counting, compaction, rule files and prompt caching. Context usage is the provider's last reported `prompt_tokens`; Hermes estimates locally only the messages appended since. <Src {...HM} p="agent/usage_anchor.py" l="1-14" /> The default threshold is written as 50% of the window, but windows under 512K are raised to 75%. <Src {...HM} p="agent/context_compressor.py" l="2636-2640" /> Compaction first shortens old tool results, then writes a structured summary that quotes user messages verbatim and gives a call to recover the originals. <Src {...HM} p="agent/context_compressor.py" l="892-936" /> The original messages are soft-archived in the same session, and the system prompt is rebuilt only at compaction, to keep the prompt cache warm. <Src {...HM} p="AGENTS.md" l="18-20" />
+
+## Overview
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Window and counting | Config first, then catalogs and probes in order; usage is the provider's `prompt_tokens` plus a local estimate of the delta | Unknown models fall back to 256,000 tokens; models under 64,000 tokens are rejected; the local estimate counts 1 token per CJK character and UTF-8 bytes ÷ 4 for the rest | <Src {...HM} p="agent/model_metadata.py" l="2184-2193" /> |
+| Trigger | Compact when usage reaches a ratio of "window minus output reservation"; on an overflow error, compact and retry | 50% by default, raised to 75% under 512K; at most 3 overflow retries | <Src {...HM} p="agent/context_compressor.py" l="2636-2682" /> |
+| Compaction method | Deduplicate and cut old tool results to one line, then an auxiliary model writes a structured summary; on failure a deterministic fallback summary is inserted | Summary budget is 20% of the compacted content, 2,000–10,000 tokens | <Src {...HM} p="agent/context_compressor.py" l="747-750" /> |
+| What survives compaction | System prompt, first 3 messages, summary and a recent tail; compacted messages are soft-archived and retrievable via the footer | Tail is 2.5% of the window, 10K–25K tokens; quoted user messages ≤ 24,000 chars in total | <Src {...HM} p="agent/context_compressor_tail.py" l="26-39" /> |
+| Rule files and budgets | Only one kind of project rule file loads, first found wins; subdirectory rules are injected with tool results | Each file is capped at 6% of the window, 20,000–500,000 chars; subdirectory files at 32,000 chars | <Src {...HM} p="agent/prompt_builder.py" l="1043-1066" /> |
+| Prompt caching | 4 `cache_control` breakpoints for Anthropic models; the prompt is ordered stable, context, volatile | TTL `auto`: 1 h for human-paced sessions, 5 min for machine-paced ones | <Src {...HM} p="agent/prompt_caching.py" l="505-540" /> |
+
+## Window and counting: provider usage is authoritative
+
+The window size is resolved through ten steps, and the config key `model.context_length` comes first. <Src {...HM} p="agent/model_metadata.py" l="2184-2193" /> Next come overrides, a persistent cache, and a custom endpoint's `/models` or a local probe. After those come Anthropic `/v1/models` and catalogs such as models.dev and OpenRouter. The last two steps are a hard-coded table of model families and a 256,000-token fallback. <Src {...HM} p="agent/model_metadata.py" l="301-304" /> <Src {...HM} p="agent/model_metadata.py" l="265-266" /> When the fallback is used, Hermes warns once per model and endpoint and asks the user to set the window in config. <Src {...HM} p="agent/model_metadata.py" l="270-279" /> Sessions reject models with windows under 64,000 tokens; the comment's reason is too little working memory. <Src {...HM} p="agent/model_metadata.py" l="282-283" />
+
+The usage anchor (`_usage_anchor`) is the provider's last reported `prompt_tokens` plus a local estimate of the messages appended since. <Src {...HM} p="agent/usage_anchor.py" l="1-14" /> The anchor is stored on the session row, so a restarted process can restore it, but only while the transcript fingerprint still matches. Compaction, splices and rewinds replace the last priced message, so the fingerprint stops matching and counting falls back to a full estimate. In preflight, Hermes uses the anchor first, then the last `prompt_tokens`, and only then an estimate of the whole request. <Src {...HM} p="agent/turn_preflight.py" l="284-305" /> `completion_tokens` are left out of the pressure figure; the comment says thinking models inflate them with reasoning that uses no context.
+
+The local estimate uses no tokenizer: `agent/model_metadata.py` and `agent/usage_anchor.py` show no tiktoken-style dependency. The estimate comes from this function.
+
+```python title="agent/model_metadata.py · estimate_tokens_rough · 2321, 2331–2338"
+def estimate_tokens_rough(text: str) -> int:
+    # ... (omitted: docstring)
+    if not text:
+        return 0
+    text = str(text)
+    if text.isascii():  # flag check on CPython; ASCII cannot contain token-dense CJK
+        return (len(text) + 3) // CHARS_PER_TOKEN
+    stripped = _CJK_DENSE_RE.sub("", text)
+    dense = len(text) - len(stripped)
+    return dense + ((len(stripped.encode("utf-8", "replace")) + 3) // CHARS_PER_TOKEN)
+```
+<Src {...HM} p="agent/model_metadata.py" l="2308-2338" />
+
+This code counts text in two classes. Each CJK character counts as 1 token, and the rest is UTF-8 bytes divided by 4, rounded up; `CHARS_PER_TOKEN` is 4. So 400 Chinese characters estimate to 400 tokens, while 400 ASCII characters estimate to 100. The docstring says counting bytes rather than characters corrects a roughly twofold undercount of Cyrillic and Arabic text.
+
+The trigger is computed on the window minus the output reservation. <Src {...HM} p="agent/context_compressor.py" l="2642-2647" /> The docstring gives an example: with `max_tokens` at 65,536 on a custom provider, a threshold based on the full window lets the provider reject the request with a 400 first. <Src {...HM} p="agent/context_compressor.py" l="2650-2670" /> When `max_tokens` is unset, Hermes assumes no reservation and uses the whole window.
+
+## Trigger: windows under 512K compact at 75%
+
+The config default for `threshold` is 0.50, and the comment adds that windows under 512K have a raise-only floor of 0.75. <Src {...HM} p="hermes_cli/config_defaults.py" l="573-580" /> The actual trigger comes from the two pieces of code below.
+
+```python title="agent/context_compressor.py · _effective_threshold_percent and _compute_threshold_tokens · 2636–2640, 2670–2682"
+    def _effective_threshold_percent(context_length: int, threshold_percent: float) -> float:
+        """Raise-only small-context threshold floor: models under 512K trigger at >= 75%."""
+        if context_length and context_length < _SMALL_CTX_WINDOW_LIMIT:
+            return max(threshold_percent, _SMALL_CTX_THRESHOLD_PERCENT)
+        return threshold_percent
+    # ... (omitted: _effective_input_window, and the signature and docstring of _compute_threshold_tokens)
+        effective_window = ContextCompressor._effective_input_window(context_length, max_tokens)
+        pct_value = int(effective_window * threshold_percent)
+        floored = max(pct_value, MINIMUM_CONTEXT_LENGTH)
+        # The floor must not consume output headroom: cap at 85% when it is the binding term. Near-minimum windows
+        # otherwise trigger at ~98%, and providers that silently clip over-window prompts (ollama) never raise the
+        # overflow backstop, so the session wedges. An explicit threshold_percent above 85% is user intent; not capped.
+        trigger_cap = int(effective_window * ContextCompressor._MIN_CTX_TRIGGER_RATIO)
+        if effective_window > 0 and floored > pct_value and floored > trigger_cap:
+            floored = max(pct_value, trigger_cap)
+        # A percentage at/above the window is unreachable; trigger at 85% instead.
+        if effective_window > 0 and floored >= effective_window:
+            return max(1, min(trigger_cap, effective_window - 1))
+        return floored
+```
+<Src {...HM} p="agent/context_compressor.py" l="2636-2682" />
+
+This code first raises the ratio to 75% for windows under 512K, then multiplies it by the window minus the output reservation. A product below 64,000 tokens is raised to 64,000, but that floor may not exceed 85% of the window. <Src {...HM} p="agent/context_compressor.py" l="1087-1088" /> At the defaults, a 200K window compacts at 150,000 tokens and a 1M window at 500,000. A 64,000-token local model compacts at 54,400 tokens, which is 85% of its window.
+
+The threshold can be overridden in three ways. `threshold_tokens` is an absolute cap; when set, the lower of it and the ratio threshold applies. <Src {...HM} p="hermes_cli/config_defaults.py" l="577-580" /> `model_thresholds` matches model-name substrings, the longest key wins, and keys with a `provider:` prefix apply to one route only. <Src {...HM} p="hermes_cli/config_defaults.py" l="673-677" /> <Src {...HM} p="agent/context_compressor.py" l="1958-1971" /> The 0.75 floor under 512K still applies on top of these overrides. The ChatGPT Codex OAuth route caps some gpt models at a 272K window, so those models compact at 85% by default. <Src {...HM} p="hermes_cli/config_defaults.py" l="651-655" />
+
+The anti-thrash breaker stops auto-compaction when compaction keeps failing to help. After two provider-confirmed verdicts that compaction did not get under the threshold, auto-compaction is blocked. <Src {...HM} p="agent/context_compressor.py" l="2880-2908" /> The verdict is judged on real usage, not on message count. The comment explains why: the system prompt and tool schemas cannot be compacted, and with 50+ tools they take about 20K–30K tokens. <Src {...HM} p="agent/context_compressor.py" l="2798-2804" /> When that floor alone reaches the threshold, every pass removes many messages yet leaves the prompt above the line.
+
+Two optional triggers are both off by default. `idle_compact_after_seconds` makes a session that resumes after idle time compact before replying; `prepare_ahead` writes the next summary in the background near the trigger. <Src {...HM} p="hermes_cli/config_defaults.py" l="678-683" /> The manual `/compress` command (alias `/compact`) accepts `here [N]` to keep the last N turns, a free-text focus topic, or `--preview`. <Src {...HM} p="hermes_cli/commands.py" l="118-119" /> With a focus topic, the prompt gives "roughly 60-70%" of the summary budget to that topic. <Src {...HM} p="agent/context_compressor.py" l="3685-3688" /> Manual compaction is called with `force=True`, which clears the cooldown left by an earlier failure. <Src {...HM} p="agent/conversation_compression_manual.py" l="1-7" />
+
+When the API reports a context overflow, the response depends on the error. If the error states the real limit, Hermes adopts and persists it, then compacts and retries; otherwise it keeps the window and compacts. <Src {...HM} p="agent/turn_overflow.py" l="334-376" /> A "max_tokens too large" error shrinks only the output cap and does not compact. <Src {...HM} p="agent/turn_overflow.py" l="297-331" /> A local server that rejects a request below half the window is treated as a busy shared slot, and nothing is compacted. <Src {...HM} p="agent/turn_overflow.py" l="412-436" /> After `max_attempts` (3 by default), the turn fails with a hint to use `/new` or `/compress`. <Src {...HM} p="hermes_cli/config_defaults.py" l="594-596" /> <Src {...HM} p="agent/turn_overflow.py" l="136-155" />
+
+## Compaction method: cut tool results, then summarize
+
+The context engine (`context.engine`) is the replaceable component that compacts; a plugin can replace it whole, and the default is `ContextCompressor`. <Src {...HM} p="agent/context_engine.py" l="1-8" /> The default `compress()` runs in four phases: pruning without a model call, choosing the head and tail boundaries, then the summary. <Src {...HM} p="agent/context_compressor.py" l="4988-4990" /> If the summary fails, the fourth phase inserts a deterministic fallback summary. <Src {...HM} p="agent/context_compressor.py" l="5032-5058" />
+
+Pruning rewrites tool results only. Identical results of at least 200 characters are matched by md5, and only the newest copy is kept. Older copies become a line saying "same content as a more recent call". <Src {...HM} p="agent/context_compressor.py" l="3040-3055" /> Old tool results before the protected tail become one-line stubs, and tool-call arguments are never rewritten. <Src {...HM} p="agent/context_compressor.py" l="3093-3134" /> A terminal stub, for example, reads ``[terminal] ran `cmd` -> exit N, K lines output``, plus the last non-empty output line if the command failed. <Src {...HM} p="agent/context_compressor_prune.py" l="32-48" />
+
+Under pressure, pruning reaches into the protected tail. Large outputs there are demoted too, and only the last 3 messages stay verbatim. <Src {...HM} p="agent/context_compressor.py" l="1074-1076" /> Images are handled separately: compaction keeps the newest 3 image-bearing tool results, older ones become text placeholders, and user uploads are left alone. <Src {...HM} p="agent/context_compressor.py" l="1077-1081" /> <Src {...HM} p="agent/context_compressor.py" l="1389-1412" /> A separate send-path pass drops stale screenshots from each request copy only, never from persisted history. <Src {...HM} p="agent/context_compressor.py" l="1439-1452" />
+
+Tool results are already capped when they are stored. A single result defaults to 100,000 characters, and a turn to 200,000 in total. <Src {...HM} p="tools/results.py" l="18-23" /> The excess is saved to `$HERMES_HOME/cache/spillover/` and the history keeps a preview and the path; `read_file` has an infinite threshold and is exempt. <Src {...HM} p="tools/results.py" l="52-60" /> Proactive pruning (`proactive_prune_tokens`) and micro-compaction (`micro_compact`) are off by default; the config comments say each pass rewrites history that was already sent. <Src {...HM} p="hermes_cli/config_defaults.py" l="597-613" />
+
+An auxiliary task is a model call outside the main loop whose model can be configured separately; the summary comes from the `compression` task. Its provider defaults to `auto`, which inherits the main model. <Src {...HM} p="hermes_cli/config_defaults.py" l="742-751" /> Each attempt makes one model call without `max_tokens`, because a hard cap truncates summaries. <Src {...HM} p="agent/context_compressor.py" l="3453-3468" /> If a separately configured summary model fails, Hermes retries once on the main model. <Src {...HM} p="agent/context_compressor.py" l="3824-3833" />
+
+The summary prompt begins "You are a summarization agent creating a context checkpoint." It treats the turns as data rather than instructions and replaces secrets with `[REDACTED]`. <Src {...HM} p="agent/context_compressor.py" l="3644-3654" /> Instructions go in the `system` slot and turns in the `user` slot, so injected text in the turns ranks no higher than a user message. <Src {...HM} p="agent/context_compressor.py" l="3630-3640" /> The summary must contain a dozen fixed sections, such as Goal, Active State and Errors & Fixes. <Src {...HM} p="agent/context_compressor.py" l="3707-3765" /> Errors & Fixes must keep the exact error text and the user's corrections.
+
+The summary budget is 20% of the compacted content, at least 2,000 tokens and at most the lower of 5% of the window and 10,000. <Src {...HM} p="agent/context_compressor.py" l="747-750" /> <Src {...HM} p="agent/context_compressor.py" l="2154-2158" /> <Src {...HM} p="agent/context_compressor.py" l="3206-3210" /> Compacting a 30,000-token middle, for example, gives a budget of 6,000 tokens. The summarizer's input is bounded as well. Each message is cut to at most 6,000 characters, keeping the first 4,000 and the last 1,500, and the total stays under 160,000. <Src {...HM} p="agent/context_compressor.py" l="3212-3219" /> <Src {...HM} p="agent/context_compressor.py" l="3568-3572" /> Above the total cap, lean mode samples records evenly instead of cutting the middle.
+
+On a repeat compaction, the prompt receives "PREVIOUS SUMMARY" plus the new turns. It is told to "PRESERVE all existing information" and to continue the numbering. <Src {...HM} p="agent/context_compressor.py" l="3657-3671" /> Repeated compaction is therefore an incremental update of the old summary, not a summary of a summary.
+
+Summary failures are handled by kind. Empty, refused and `finish_reason=length` (truncated) responses are rejected and never written to history. <Src {...HM} p="agent/context_compressor.py" l="3517-3538" /> A failure arms a cooldown of 30–60 seconds; repeated timeouts escalate it to 60, 300 and 900 seconds. <Src {...HM} p="agent/context_compressor.py" l="722" /> <Src {...HM} p="agent/context_compressor.py" l="3836-3852" /> Access or quota, network, truncation and empty-content failures always abort, leaving the messages unchanged. <Src {...HM} p="agent/context_compressor.py" l="4738-4769" /> Other failures insert a deterministic fallback summary of locally extracted asks, actions, files and errors, unless `abort_on_summary_failure` is set. <Src {...HM} p="agent/context_compressor.py" l="3326-3330" /> A summary route that stalls twice is pinned to the fallback from then on. <Src {...HM} p="agent/context_compressor.py" l="125-139" />
+
+OpenAI server-side compaction is a separate, optional path. The gpt-5.6 family on api.openai.com or the Codex backend can enable `codex_responses_native`; it is off by default, and local compaction stays as the fallback. <Src {...HM} p="hermes_cli/config_defaults.py" l="662-664" /> <Src {...HM} p="agent/native_compaction.py" l="1-8" /> When enabled, the server-side trigger sits 8,192 tokens below the local one, so the server acts first. <Src {...HM} p="agent/native_compaction.py" l="23-24" />
+
+## What survives compaction: user words are kept verbatim
+
+<FigHermesContext lang="en" />
+
+The top row is the request before compaction, the bottom row the request after, and the gold boxes are the two places where the originals stay reachable. The head keeps the system prompt and the first 3 non-system messages verbatim, a count set by `protect_first_n`. <Src {...HM} p="hermes_cli/config_defaults.py" l="644-646" /> In the default lean mode, the tail budget is 2.5% of the window, clamped to 10K–25K tokens and held to half the trigger. <Src {...HM} p="agent/context_compressor_tail.py" l="26-39" /> In either mode, the tail never exceeds 20% of the window. <Src {...HM} p="agent/context_compressor.py" l="860-865" /> At the defaults, a 200K window keeps a 10,000-token tail and a 1M window a 25,000-token tail.
+
+The config comments compare the two tail modes. The old legacy mode keeps 20% of the threshold as the tail, which is 100K–240K tokens on large windows. Lean mode keeps about a third of that. <Src {...HM} p="hermes_cli/config_defaults.py" l="582-590" /> Lean mode makes up for the shorter tail with three additions to the summary: verbatim user messages, an anchor index and a recovery footer. <Src {...HM} p="agent/context_compressor.py" l="856-857" />
+
+User messages are attached to the summary as written. Lean mode collects every real user message in the compacted region, newest first, and skips scaffolding rows the system injected. <Src {...HM} p="agent/context_compressor.py" l="892-919" /> Each message is capped at 4,000 characters and the section at 24,000. <Src {...HM} p="agent/context_compressor.py" l="866-869" /> The section closes by stating that these words override any paraphrase of them in the summary. The summary also carries a mechanically extracted anchor index. <Src {...HM} p="agent/context_compressor.py" l="3401-3412" />
+
+```python title="agent/context_compressor.py · _build_recovery_footer · 922–936"
+def _build_recovery_footer(session_id: str, region_len: int) -> str:
+    """Deterministic pointer to the compacted region in session history.
+    state.db keeps every pre-compaction message; naming the session_search re-access path lets the model
+    treat compaction as deferred retrieval, not loss."""
+    if not session_id:
+        return ""
+    return (
+        "\n\n" + _LEAN_RECOVERY_HEADING + "\n"
+        f"The {region_len} compacted message(s) remain fully preserved in "
+        "session history. If you need any detail this summary does not carry "
+        "(exact command output, file contents, error text, earlier reasoning), recover it with: "
+        f"session_search(query='<keywords>', session_id='{session_id}', "
+        "role_filter='user,assistant,tool', detail='full') — "
+        "do not guess at lost specifics when you can look them up."
+    )
+```
+<Src {...HM} p="agent/context_compressor.py" l="922-936" />
+
+This code builds the recovery footer at the end of the summary. The footer states how many messages were compacted and gives a ready-to-run `session_search` call that carries the current session id. It also tells the model not to guess at lost details, such as exact command output or error text, when it can look them up. Without a session id, the footer is empty.
+
+A soft archive marks messages inactive without deleting them. The default in-place compaction keeps the session id, and the pre-compaction messages stay in the same session as `active=0, compacted=1`, still searchable. <Src {...HM} p="hermes_cli/config_defaults.py" l="668-672" /> The default transcript view loads only active rows, that is, the post-compaction history. <Src {...HM} p="hermes_state.py" l="109-114" /> <Src {...HM} p="hermes_state.py" l="461-470" />
+
+The summary itself carries a fixed prefix that starts "[CONTEXT COMPACTION — REFERENCE ONLY]". <Src {...HM} p="agent/context_compressor.py" l="282-322" /> The prefix tells the model to answer only the latest user message after the summary, not requests mentioned inside it. It also states that MEMORY.md and USER.md remain authoritative, and that tools "remain fully active". A comment records why the last clause was added: one production deployment showed 7 narration-only turns in a row after a compaction.
+
+The file-read tool returns a stub, "File unchanged since last read…", for an unchanged file. <Src {...HM} p="tools/file_tools_write_guards.py" l="575-578" /> After a compaction, the first re-read returns the full content again. <Src {...HM} p="agent/conversation_compression.py" l="3255-3270" /> <Infer lang="en" />This rule avoids the case where a file's content has been summarized away and the model gets only a stub.
+
+## Rule files and budgets: one kind loads, capped by window
+
+The system prompt is built once per session and reused every turn; only compaction rebuilds it. <Src {...HM} p="agent/system_prompt.py" l="1-9" /> It joins three tiers in order. The stable tier holds identity, guidance and the coding brief; the context tier holds the workspace snapshot and project rule files; the volatile tier holds the skills index, memory and the timestamp. <Src {...HM} p="agent/system_prompt.py" l="774-837" /> Identity comes from `SOUL.md` in HERMES_HOME, or a built-in default when it is absent. <Src {...HM} p="agent/system_prompt.py" l="576-582" /> A caller's `ephemeral_system_prompt` is injected at request time and never enters the cached prompt. <Src {...HM} p="agent/system_prompt.py" l="808-812" />
+
+Only one kind of project rule file loads, and the search stops at the first kind found. <Src {...HM} p="agent/prompt_builder.py" l="1773-1806" /> The order is `.hermes.md` or `HERMES.md`, then the AGENTS.md chain, then `CLAUDE.md`, and last `.cursorrules` with `.cursor/rules/*.mdc`. For `.hermes.md`, the nearest one between the current directory and the git root wins. <Src {...HM} p="agent/prompt_builder.py" l="144-153" /> The AGENTS.md chain collects every level from the git root down to the current directory, taking the first non-empty `AGENTS.override.md`, `AGENTS.md` or `agents.md` at each level. <Src {...HM} p="agent/prompt_builder.py" l="1626-1652" /> In the merge, deeper files come later, identical copies are deduplicated, and the merged chain is capped once more. <Src {...HM} p="agent/prompt_builder.py" l="1729-1750" /> `CLAUDE.md` and `.cursorrules` are read from the current directory only. <Src {...HM} p="agent/prompt_builder.py" l="1655-1677" /> So in a repository with both `HERMES.md` and `AGENTS.md`, `AGENTS.md` never reaches the prompt.
+
+Each rule file's cap is derived from the window. The window's token count is converted to characters at 4 per token and 6% of that is taken, clamped to 20,000–500,000 characters. <Src {...HM} p="agent/prompt_builder.py" l="1043-1066" /> A 200K window, for example, gives 48,000 characters, and a 1M window 240,000. The config key `context_file_max_chars` overrides the value. A file over the cap keeps its first 70% and last 20%; the marker in between lists the omitted sections and points to `read_file` for the full text. <Src {...HM} p="agent/prompt_builder.py" l="1476-1507" /> Every file also passes a prompt-injection scan, and a match is blocked. <Src {...HM} p="agent/prompt_builder.py" l="1600-1603" />
+
+Subdirectory rule files load on demand. When a tool call enters a subdirectory, that directory's AGENTS.md and similar files are appended to the tool result instead of the system prompt. <Src {...HM} p="agent/subdirectory_hints.py" l="1-5" /> The module docstring says this keeps the prompt cache intact. Each subdirectory file is capped at 32,000 characters, matching Codex's `project_doc_max_bytes` default. <Src {...HM} p="agent/subdirectory_hints.py" l="20-26" />
+
+Memory and skills have fixed budgets too. Memory enters the prompt as a frozen load-time snapshot, with MEMORY.md capped at 2,200 characters and USER.md at 1,375. <Src {...HM} p="tools/memory_tool_store.py" l="187-193" /> Writes to memory during the session do not change the prompt. <Src {...HM} p="tools/memory_tool_store.py" l="657-660" /> The skills index opens the volatile tier; skills listed in `skills.auto_load` are resolved once and placed in the stable tier. <Src {...HM} p="agent/system_prompt.py" l="316-329" /> <Src {...HM} p="agent/system_prompt.py" l="332-356" />
+
+Environment information and tool schemas fill the rest. With the local backend, the prompt gives the host OS, home directory, current directory and a scratch directory. <Src {...HM} p="agent/prompt_builder.py" l="915-945" /> The workspace snapshot comes from `git status --porcelain=2 --branch`, and its header says it reflects session start and should be re-checked with git. <Src {...HM} p="agent/coding_context.py" l="535-566" /> The snapshot is pinned per session, so a prompt rebuild does not call git again. <Src {...HM} p="agent/system_prompt.py" l="702-731" /> MCP and plugin tools, and some event-triggered core tools, can be hidden behind three bridge tools, `tool_search`, `tool_describe` and `tool_call`, with BM25 retrieval. <Src {...HM} p="tools/deferral.py" l="1-15" />
+
+Subagents get their own windows, and only their final summary returns to the parent. <Src {...HM} p="tools/delegate_task_tool.py" l="62-64" /> They are built without rule files or memory and with their own `ephemeral_system_prompt`. <Src {...HM} p="agent/subagents/spawn.py" l="313-318" /> In the parent's history, an old `delegate_task` result is later cut to a line such as `[delegate_task] 'goal' (N chars result)`. <Src {...HM} p="agent/context_compressor_prune.py" l="51-58" />
+
+## Prompt caching: a stable prefix, with compaction as the one exception
+
+Prompt caching is a provider mechanism that reuses the computation for an unchanged request prefix and bills it at a lower rate. Hermes's project guide, AGENTS.md, calls per-conversation prompt caching "sacred". <Src {...HM} p="AGENTS.md" l="18-20" /> The guide lists what breaks the cached prefix: rewriting past context, swapping toolsets, reloading memories and rebuilding the system prompt mid-conversation. The one exception is context compaction.
+
+The prompt's layout follows that rule. The three tiers are ordered stable, context, volatile, so an implicit longest-prefix cache keeps the unchanged part. <Src {...HM} p="agent/system_prompt.py" l="840-849" /> The timestamp carries the date only, so the prompt is byte-identical all day. A rebuild on a later day adds a line marked "as of the last context rebuild". <Src {...HM} p="agent/system_prompt.py" l="521-545" /> The frozen memory and the subdirectory rules carried in tool results, described above, serve the same goal.
+
+For Anthropic models, Hermes sets 4 `cache_control` breakpoints that share one TTL. <Src {...HM} p="agent/prompt_caching.py" l="1-5" /> The function below places them.
+
+```python title="agent/prompt_caching.py · apply_anthropic_cache_control · 505–509, 519–537"
+def apply_anthropic_cache_control(
+    api_messages: list[dict[str, Any]], cache_ttl: str = "5m", native_anthropic: bool = False,
+    static_system_prefix: str | None = None, tool_part_markers: bool = True,
+    session_system_prompt: str | None = None,
+) -> list[dict[str, Any]]:
+    # ... (omitted: docstring)
+    if not api_messages:
+        return api_messages
+
+    messages = _strip_prior_decoration(list(api_messages))
+    marker = _build_marker(cache_ttl)
+
+    non_sys = [i for i, m in enumerate(messages) if m.get("role") != "system"
+               and _can_carry_marker(m, native_anthropic=native_anthropic, tool_part_markers=tool_part_markers)]
+    breakpoints_used = 0
+    if messages[0].get("role") == "system":
+        messages[0] = copy.deepcopy(messages[0])
+        # The session-prompt boundary takes the breakpoint a first call has spare (it has a single
+        # message to mark): that write is what lets a session with a different tail read the index.
+        breakpoints_used = _apply_system_cache_markers(
+            messages[0], marker, static_system_prefix, native_anthropic=native_anthropic,
+            session_system_prompt=session_system_prompt, mark_session_end=len(non_sys) < 2)
+    for idx in non_sys[-(4 - breakpoints_used):]:
+        messages[idx] = copy.deepcopy(messages[idx])
+        _apply_cache_marker(messages[idx], marker, native_anthropic=native_anthropic, tool_part_markers=tool_part_markers)
+```
+<Src {...HM} p="agent/prompt_caching.py" l="505-540" />
+
+This code first strips any existing cache markers, so repeated calls never exceed 4 breakpoints. The system message is marked first by `_apply_system_cache_markers`, which returns the number of breakpoints used, and the rest go to the newest non-system messages. Per the module docstring, with a static system prefix the prefix and the end of the system prompt take one each and the last two messages take the other two. Without a static prefix, the system prompt takes one and the last three messages take one each.
+
+The TTL defaults to `auto`. Human-paced sessions such as the CLI, TUI, desktop app and messaging platforms get 1 hour; machine-paced ones such as subagents, cron and batch get 5 minutes. <Src {...HM} p="hermes_cli/config_defaults.py" l="685-689" /> <Src {...HM} p="agent/prompt_caching.py" l="161-170" /> One-shot requests, such as the summary call, get no marker. <Src {...HM} p="agent/prompt_caching.py" l="37-50" /> The comment notes that such a cache write is never read back, yet costs 1.25x the input price at 5 minutes and 2x at 1 hour.
+
+Compaction is the only point where the prefix changes, and the system prompt is always rebuilt there. <Src {...HM} p="agent/conversation_compression.py" l="3006-3021" /> If the rebuild is byte-identical to the old prompt, the old object is kept so that caches keyed on object identity survive; if it differs, the comment argues the cache was stale anyway and propagating the change is the point. On resume, Hermes reuses the stored system-prompt bytes verbatim so the Anthropic cache prefix still matches. <Src {...HM} p="agent/conversation_loop.py" l="896-916" /> The tool array is likewise pinned to the order the session already sent, without re-probing.
+
+## Design assessment
+
+### What works well
+
+- **Provider usage is authoritative.** Counting anchors on the provider's `prompt_tokens`, estimates only the delta locally, and leaves out `completion_tokens`. <Src {...HM} p="agent/turn_preflight.py" l="284-305" /> The local estimate counts bytes, which reduces the undercount of non-Latin scripts. <Src {...HM} p="agent/model_metadata.py" l="2321-2338" />
+- **Compaction deletes no originals.** Compacted messages are soft-archived in the same session, and the summary footer gives a call to recover them. <Src {...HM} p="hermes_cli/config_defaults.py" l="668-672" /> <Src {...HM} p="agent/context_compressor.py" l="922-936" />
+- **User words are not paraphrased.** User messages in the compacted region are quoted verbatim in the summary and declared to override any paraphrase. <Src {...HM} p="agent/context_compressor.py" l="892-919" />
+- **A failed summary is never written half-done.** Truncated, empty and refused responses are rejected, and the failure class decides between aborting and the fallback summary. <Src {...HM} p="agent/context_compressor.py" l="3517-3538" /> <Src {...HM} p="agent/context_compressor.py" l="4738-4769" />
+- **The cache constraint is written into the project guide.** A day-only date, frozen memory and subdirectory rules in tool results all serve a stable prefix. <Src {...HM} p="AGENTS.md" l="18-20" /> <Src {...HM} p="agent/subdirectory_hints.py" l="1-5" />
+
+### Costs and risks
+
+- **The default threshold differs from how the docs state it.** Config says 0.50, but windows under 512K compact at 75%, and several docs still give 50% examples (see the next section). <Src {...HM} p="agent/context_compressor.py" l="2636-2640" />
+- **The local estimate has no tokenizer.** When a provider returns no usage, counting relies entirely on the bytes ÷ 4 estimate. <Src {...HM} p="agent/turn_preflight.py" l="300-304" /> The calibration data in the docstring gives an estimate-to-real ratio of 1.24 for Russian and 0.68 for Greek. <Src {...HM} p="agent/model_metadata.py" l="2321-2330" />
+- **The summary appears in the user role.** Issue [#163162](https://github.com/NousResearch/hermes-agent/issues/163162) reports that the summary is injected as a user turn and rendered as "You:", which can stall or misdirect the agent. The issue was still open at the time of research.
+- **Compaction can leave usage above the threshold.** Issue [#148103](https://github.com/NousResearch/hermes-agent/issues/148103) reports a compacted result still at or above the threshold, which wastes one over-threshold request and triggers an immediate re-compaction. After two ineffective passes the anti-thrash breaker blocks auto-compaction. <Src {...HM} p="agent/context_compressor.py" l="2880-2908" /> <Infer lang="en" />The session then keeps growing until an overflow error or a manual `/compress`.
+- **Only one kind of rule file loads.** In a repository with both `HERMES.md` and `AGENTS.md`, the latter never reaches the prompt. <Src {...HM} p="agent/prompt_builder.py" l="1773-1806" />
+- **The main model writes the summary by default.** The `compression` task's provider defaults to `auto`, so each compaction is billed at the main model's rate. <Src {...HM} p="hermes_cli/config_defaults.py" l="742-751" />
+
+## Where documentation and implementation disagree
+
+| Topic | Documentation | What the code does |
+|---|---|---|
+| Trigger for a 200K window | Developer guide: "threshold_tokens = 200,000 × 0.50 = 100,000" <Src {...HM} p="apps/docs/content/en/developer-guide/context-compression-and-caching.md" l="548-555" />; user guide: "Compress at 50% of context limit by default" <Src {...HM} p="apps/docs/content/en/user-guide/cli.mdx" l="625" /> | Windows under 512K are raised to 0.75, so a 200K window compacts at 150,000 tokens <Src {...HM} p="agent/context_compressor.py" l="2636-2640" /> |
+| Trigger for a 262,144-token window | "262,144 × 0.50 = 131,072" <Src {...HM} p="apps/docs/content/en/developer-guide/context-compression-and-caching.md" l="557-565" /> | Same rule: 0.75 gives 196,608 <Src {...HM} p="agent/context_compressor.py" l="1087-1088" /> |
+| Tail budget | "tail_token_budget = 100,000 × 0.20 = 20,000" <Src {...HM} p="apps/docs/content/en/developer-guide/context-compression-and-caching.md" l="553" /> | The default `tail_mode` is lean: 2.5% of the window clamped to 10K–25K, so 10,000 for 200K <Src {...HM} p="agent/context_compressor_tail.py" l="26-38" /> |
+| Summary cap | "max_summary_tokens = min(200,000 × 0.05, 12,000)" <Src {...HM} p="apps/docs/content/en/developer-guide/context-compression-and-caching.md" l="554" /> | `_SUMMARY_TOKENS_CEILING = 10_000` <Src {...HM} p="agent/context_compressor.py" l="747-750" /> |
+| Whether every tool schema is sent | AGENTS.md: "Every model tool is sent on every API call" <Src {...HM} p="AGENTS.md" l="22-23" /> | MCP tools, plugin tools and some core tools can be replaced by three bridge tools <Src {...HM} p="tools/deferral.py" l="1-15" /> |
+
+For the first two rows, the parameter table in the same document says "floored at 0.75 below 512K windows", which matches the code. <Src {...HM} p="apps/docs/content/en/developer-guide/context-compression-and-caching.md" l="324" /> Only the worked examples in the "Computed Values" section and the note after it disagree. In the fourth row, both formulas give 10,000 for a 200K window. Above 200K, the documented cap becomes 12,000 while the code stays at 10,000.
+
+## Open questions
+
+1. **The real size of the default system prompt.** The only figure is a comment at `agent/context_compressor.py` lines 2798–2804, "20-30K tokens" with 50+ tools; no measured value exists. The code was read, not run, so it was not measured here either.
+2. **How `/branch` rebuilds the forked context.** Only the command definition at `hermes_cli/commands.py` lines 113–114 was read, not its handler.
+3. **Whether issue #113322 is fixed.** The issue reports that a truncated summary is retried identically, leaving the session permanently uncompacted ([#113322](https://github.com/NousResearch/hermes-agent/issues/113322)). At the pin, truncation has its own escalating cooldown counter, which appears to cover that case. <Src {...HM} p="agent/context_compressor.py" l="3838-3841" /> The issue was still open at the time of research.
