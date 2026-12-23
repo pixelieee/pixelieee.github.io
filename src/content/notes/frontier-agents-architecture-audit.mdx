@@ -1,0 +1,252 @@
+---
+title: "八个前沿 Coding Agent 架构横评：依赖图、代码城市与演进防退化"
+titleEn: "Architecture Audit of Eight Frontier Coding Agents: Dependency Graphs, Code Cities and Guardrails"
+dek: "结合 CrommaCode VibeMap 可视化扫描与源码级 Tarjan 强连通分量分析，实测 8 个 Coding Agent 仓库的真实边界健康度，拆清可视化盲区、可复用架构模式与反面避坑教训。"
+summary: "横向体检 Pure Agent、Pi、OpenCode、Orca、Hermes Agent、OpenAI Codex、Grok Build 与 FlowInk 八个仓库，对照可视化评分与生产代码真实依赖图，提炼 6 组可落地架构模式、3 类治理陷阱，以及 Pure Agent 与 FlowInk 的工程防退化路线。"
+summaryEn: "A source-level architecture audit of eight frontier coding agent repositories (Pure Agent, Pi, OpenCode, Orca, Hermes Agent, OpenAI Codex, Grok Build, and FlowInk), combining CrommaCode VibeMap renders with static Tarjan SCC analysis to expose visualization blind spots, reusable patterns, failure modes, and actionable guardrails."
+date: "2026-12-23"
+updated: "2026-12-23"
+topic: "Agent 工程"
+status: "published"
+pinned: "pure-agent @ 35f96f9b2 · pi @ 6f7551516 · opencode @ 03e67171a · codex @ 44fe510ce · grok-build @ 2bdd1d6a6 · hermes-agent @ 0d5fdd60d（FlowInk @ d7ee91355 与 Orca @ f437f3077 为非公开仓库快照，正文以路径加行号引用）"
+tags:
+  - 架构
+  - 依赖治理
+  - 运行时
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import CodeCityLightbox from '../../components/CodeCityLightbox.astro';
+
+export const PA = { repo: 'pixelieee/pure-agent', rev: '35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea' };
+export const PI = { repo: 'earendil-works/pi', rev: '6f7551516b84278eb9da1c340c8e7bc66be1a6ba' };
+export const OC = { repo: 'anomalyco/opencode', rev: '03e67171ab2dc1e7f16e8cebfbc7f778f61b89f0' };
+export const CX = { repo: 'openai/codex', rev: '44fe510ce3ee61c8ef623adcbf89b901c73ddd61' };
+export const GB = { repo: 'xai-org/grok-build', rev: '2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8' };
+export const HM = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
+
+**一句话结论：** 物理拆包只能保证跨包无环，真正决定 Coding Agent 扩容后是否腐化的，是包内单向分层门禁、合理的文件预算与不靠懒加载掩盖的真实解耦。
+
+动笔之前，先抛出 5 个直接影响工程决策的问题：
+
+1. 同样拆出了上百个 Rust Crate，为什么 OpenAI Codex 和 Grok Build 只拿到 VibeMap C 级，而 7 个 npm 包的 Pure Agent 拿到全场最高的 A 级 82 分？
+2. 直接照着代码城市可视化评分去拆代码，会在哪三类统计口径和静态分析盲区上误判？
+3. 为什么机械的 300 行文件上限会逼出 251 层抽象子类继承链，而多 Mixin 叠加函数内懒加载会让 65.0% 的生产模块塌成 1 个超级环？
+4. 从 Pi、Codex、OpenCode、Grok Build、Hermes Agent 与 Orca 的源码里，哪些架构边界机制可以直接复用进其他 Agent 工程？
+5. 面对 5–10 倍的代码扩容，Pure Agent 最该补哪几条零依赖防退化门禁，FlowInk 又如何用极小改动砍掉主进程与前端 90% 以上的模块级循环依赖？
+
+## 先建立标尺：三个核心概念与两套统计口径
+
+在进入 8 个仓库的数据之前，先统一三个贯穿全文的度量概念，避免读后面的数字时产生歧义。
+
+- **AAI（Architecture Adaptability Index，架构适配指数）**：由可视化扫描工具给出的 0–100 综合分，由 **独立性**（Independence）与 **信息质量**（Information Quality）两项共同构成，用来衡量模块之间是否容易隔离修改。
+- **Tarjan 强连通分量（SCC，Strongly Connected Component）**：把文件和导入关系看成一张有向图后，任意两个节点都能沿导入边互相到达的最大集合。只要一个 SCC 包含 2 个及以上文件，就意味着这些文件锁死在同一个循环依赖圈里，牵一发动全身。
+- **最小割集（minimum cut set）**：为了把一个大 SCC 彻底拆成有向无环图（DAG），最少需要切断的导入边集合。这个数字直接决定重构成本有多低。
+
+还需要分清**两套统计口径**。第一套是 **CrommaCode VibeMap** 的全仓扫描口径：它把测试文件、JSON、Markdown 和部分配置文件一起算进文件数与有效代码行（SLOC），适合快速鸟瞰项目全貌。第二套是**源码静态依赖图实测口径**：剔除测试与非代码资产，只对真实生产源码做 AST 导入解析与 Tarjan SCC 计算，用来定位准确的循环边与单文件体量。
+
+下面是 8 个前沿 Coding Agent 仓库在 2026-12-23 完成横评时的双口径硬指标。其中 Pure Agent、Orca 和 FlowInk 检出当日最新 `origin/main`，其余 5 个仓库如实标注本地只读快照的精确提交哈希与日期，不虚报为远端最新版本。
+
+**第一张表：8 个仓库的快照基线与 VibeMap 全仓指标**
+
+| 仓库 | 扫描提交与快照性质 | 主语言 | 等级 / AAI | 独立性 / 信息质量 | VibeMap 环数与城市规模 |
+|---|---|---|---:|---:|---|
+| **Pure Agent** | `35f96f9b2` (2026-12-23, `origin/main`) | TypeScript (ESM, Node 20+) | **A / 82** | **85 / 79** | 3 环 · 13 区 / 50 楼 / 306 文件 / 38.4K SLOC |
+| **Pi** | `6f7551516` (2026-09-28, 本地快照) | TypeScript 95.8% (Node 22+) | **B / 74** | 76 / 71 | 12 环 · 29 区 / 212 楼 / 1,896 文件 / 400.7K SLOC |
+| **OpenCode** | `03e67171a` (2026-09-28, 本地快照) | TS + TSX 93.7% (Bun + Effect 4) | **B / 74** | 75 / 73 | 22 环 · 41 区 / 284 楼 / 6,506 文件 / 1.1M SLOC |
+| **Orca** | `f437f3077` (2026-12-23, `origin/main`) | TS + TSX + Rust/Swift/C | **C / 61** | 63 / 70 | Partial scan · 41 区 / 305 楼 / 50,000 文件（截断） / 6.6M SLOC |
+| **Hermes Agent** | `0d5fdd60d` (2026-11-19, 本地快照) | Python + TS/TSX (Electron/Ink) | **C / 61** | 70 / 67 | 9 环 · 40 区 / 293 楼 / 26,878 文件 / 4.0M SLOC |
+| **OpenAI Codex** | `44fe510ce` (2026-09-28, 本地快照) | Rust 84.2% + TS/Python SDK | **C / 60** | 53 / 70 | 10 环 · 41 区 / 311 楼 / 8,531 文件 / 2.1M SLOC |
+| **Grok Build** | `2bdd1d6a6` (2026-09-29, 本地快照) | Rust 99.6% (Ed. 2024) | **C / 59** | 55 / 65 | 16 环 · 41 区 / 293 楼 / 4,467 文件 / 1.8M SLOC |
+| **FlowInk** | `d7ee91355` (2026-12-23, `origin/main`) | TypeScript 77.5% + Vue 20.5% | **C / 56** | **46 / 73** | 5 环 · 39 区 / 254 楼 / 6,824 文件 / 1.1M SLOC |
+
+**第二张表：8 个仓库的源码实测生产规模、边界门禁与真实循环依赖**
+
+| 仓库 | 源码实测生产规模与边界机制 | 源码实测真实环依赖 | 最大生产单文件 |
+|---|---|---|---|
+| **Pure Agent** | 7 个 npm 包、3 个运行期外部包；`check-deps.mjs` 按文档校验跨包 DAG；生产 133 `.ts` 文件 / 17,198 行 SLOC | 跨包 0 环；包内 1 个运行期环（`tui`）与 4 个类型/混合环（含 `code` 27 文件环） | `agent.ts`（1,753 行） |
+| **Pi** | 20 个 npm 包；`check-entry-graphs.mjs` 按导出入口限文件预算；代码 1,663 文件 / 357,594 行 SLOC | 跨包 0 环；包内 3 个运行期多文件环（最大 13 文件） | `interactive-mode.ts`（6,864 行） |
+| **OpenCode** | 39 个 Bun 包；V1 `opencode` 与 V2 `core` 并行迁移；缺少自动化边界 lint；代码 3,593 文件 / 641,834 行 SLOC | 跨包 0 环（UI 包违规依赖 `core`）；包内 10 个运行期多文件环（V1 最大 82 文件，V2 最大 42 文件） | `codemode/runtime.ts`（3,465 行） |
+| **Orca** | 单体 TS 仓配 4 层机械门禁（`oxlint` 300 行上限、`esbuild` 零 `electron`、Worker 预算、债务棘轮）；生产 39,292 文件 / 4.91M SLOC | 核心 10 大子系统 11,270+ 文件仅 1 个 2 文件运行期环；`OrcaRuntimeService` 出现 251 层继承链 | `assignment-store.ts`（9,831 行） |
+| **Hermes Agent** | 根级多包 Python 加 `apps/` Electron/Web；仅 `persistence/` 与 `tools/registry.py` 边界清晰；全仓 26,821 文件 / 4.36M SLOC | 顶层 import 有 15 个文件环；计入 22,372 条函数内懒加载后 2,025 / 3,115 个生产 `.py` 模块（65.0%）塌成 1 个超级环 | `apps/desktop/electron/main.ts`（17,851 行） |
+| **OpenAI Codex** | 153 个 Cargo Crate；`codex-protocol` 入度 76；`memories-read/write` 物理读写分离；全仓 8,688 文件 / 2.16M SLOC | 常规 Crate 0 环（测试依赖 23 Crate 环）；`codex-core` 内 53 / 96 个模块互成 1 个大环 | `chat_composer.rs`（13,002 行） |
+| **Grok Build** | 107 个 Cargo Crate；`clippy.toml` 强禁裸网络与进程调用；核心协议 Crate 启用 `#![forbid(unsafe_code)]`；代码 3,703 文件 / 1.88M SLOC | Crate 依赖 0 环；前 4 大 Crate 占全仓 70% 体量，TUI 仍直连 `shell` 与 `tools` | `extensions_modal.rs`（8,047 行） |
+| **FlowInk** | Electron 加 Vue 3 与 3 套内核 Provider；生产 2,260 文件 / 356,238 行 SLOC，测试 1,732 文件 / 318,828 行 SLOC（测试比 1 : 0.89） | 文件级静态运行期 0 环；动态运行期 2 环（含 9 文件 UI 环）；模块级有 42 模块 `src/` 环与 28 模块 `electron/` 环 | `browserUseRuntime.ts`（5,049 行） |
+
+一句话总结：规模变大之后，靠仓库拆包维持的“跨包 0 环”只是最低门槛，真正拉开分差的是包内有没有形成大环与巨型文件。
+
+## 代码城市全景与可视化工具的三个盲区
+
+以下 10 张代码城市渲染图均由 **CrommaCode VibeMap** 生成，包含 8 个仓库的全局鸟瞰图，以及 FlowInk `modules/browser-use/main` 与 Pure Agent `core/src` 两处单楼缺陷剖析面板。
+
+<CodeCityLightbox lang="zh" />
+
+把这 10 张可视化实拍和我们自己跑出来的源码静态依赖图逐项对照后，立刻暴露出 **3 个直接影响重构判断的真实盲区**。如果不看源码只信面板分数，很容易拆错地方。
+
+**盲区一：同置单元测试计入楼高，既拉高视觉塔楼又拉低模块评分。** 放大上面第 9 张 FlowInk 单楼剖析图 `modules/browser-use/main`，VibeMap 将该楼统计为 32,319 行 / 84 个文件，右侧文件清单直接列出了 `browserUseRuntime.test.ts`（3,984 行）与 `browserUseCoordinator.test.ts`（2,717 行）。更典型的例子在 FlowInk 另外两座高塔：`electron/mainProcess/runtime` 的生产代码只有 19 个文件 / 3,498 行，同置测试却有 43 个文件 / 9,714 行，**测试占比高达 73.5%**；`opencode/runtime` 同样如此，16 个生产文件 / 4,563 行配了 27 个测试文件 / 8,153 行，**测试占比 64.1%**。Hermes 的 `tests/gateway` 也在全景图中立成显眼高塔。把测试覆盖率高带来的高塔误当成架构膨胀，强行拆碎原本干净的状态机，只会破坏内聚性。
+
+**盲区二：静态可视化容易漏检 Python 函数体内的懒加载循环依赖。** Hermes Agent 在 VibeMap 全景图里拿到 C 级 61 分、独立性 70，只报出 9 个环。但当我们用 Python AST 对全部生产 `.py` 文件做完整导入解析时，测出代码里藏着 **22,372 条函数内懒加载 `import`**。把这些运行期真实发生的依赖边纳入有向图后，**3,115 个生产 Python 模块中有 2,025 个（占比 65.0%）塌缩进同一个巨型强连通分量**。这种通过把 `import` 挪进函数体来规避启动期报错的做法，骗过了顶层扫描器，却把整个代码库锁成了紧耦合的一团。
+
+**盲区三：50,000 文件扫描上限触发截断，且左下角摘要卡不展开全局环清单。** Orca 仓库实际超过 50,443 个文件，VibeMap 撞到 50,000 文件上限后自动切入 `Partial scan` 模式，右上角标出 `50000 FILES · PARTIAL`，左下角不再计算全局环数。此外，VibeMap 左下角的 Repository score 卡片属于静态摘要视图，无法直接点出全仓环列表；要查看具体的 `Cross-district SCC` 或 `Intra-district SCC` 缺陷明细，必须逐栋点选高楼进入详情面板。
+
+<Infer />可视化代码城市非常适合做“第一眼体检”和跨仓库宏观对照，但一旦进入拆分排期，必须叠加剔除测试、覆盖动态导入的源码级 Tarjan SCC 审计。
+
+## 六大前沿仓值得直接借鉴的架构模式
+
+剥离掉不同语言与产品形态的表层差异后，六个大型前沿仓库里有 6 组已经跑过大规模验证的工程设计，拿来就能用。
+
+### 1. Pi：导出入口文件数预算与截断防错执行
+
+Pi 的两个轻量脚本把包边界管到了“冷启动内存”级别。<Src {...PI} p="scripts/check-entry-graphs.mjs" l="1-44" /> <Src {...PI} p="scripts/check-runtime-deps.mjs" l="1-133" /> `check-entry-graphs.mjs` 按 `package.json#exports` 追踪每个子入口的纯运行期导入图，直接规定最大传递文件数（例如纯状态归约器 `reducer.ts` 硬限为 1 个文件）和禁止碰触的目录。一条随手写下的 `export *` 只要拉进来多余模块，CI 当场报错。
+
+在核心循环里，Pi 对模型输出被长度截断的场景非常克制。<Src {...PI} p="packages/agent/src/agent-loop.ts" l="263-269" /> <Src {...PI} p="packages/agent/src/agent-loop.ts" l="469-500" /> 当收到 `stopReason === "length"` 时，Pi 不会尝试用正则或容错解析器“尽力修复”残缺的工具参数去执行，而是直接返回明确错误结果，让模型在下一轮重新发起完整调用，避免半截参数写出破坏性副作用。此外，Pi 把前端视图快照收束进单文件纯状态归约函数 `reducer.ts`，把事件流和界面状态彻底隔开。<Src {...PI} p="packages/agent/src/harness/runtime/reducer.ts" l="22-232" />
+
+### 2. OpenAI Codex：单把读写锁屏障、有界提交队列与垂直分库 SQLite
+
+并发工具调度往往容易写出一堆复杂的锁状态机，Codex 只用了一把共享读写锁 `Arc<RwLock<()>>` 就把问题收干净了。<Src {...CX} p="codex-rs/core/src/tools/parallel.rs" l="205-209" /> 只读类工具（读文件、搜索）获取 `read()` 锁并行执行；有副作用的写工具（改文件、跑命令）获取 `write()` 锁，自动等前面所有读操作结束并排他执行，再配合 `AbortOnDropHandle` 保证取消即清理。
+
+在会话控制面，Codex 把用户消息、中断、权限回复、配置修改全部收敛进一条容量 512 的有界 `Submission` 队列。<Src {...CX} p="codex-rs/core/src/session/mod.rs" l="404-412" /> <Src {...CX} p="codex-rs/core/src/session/mod.rs" l="585-586" /> 需要调用方等待确认的配置变更指令携带 `oneshot` 应答信道，与普通回合输入在同一个队列里严格按序消费，彻底消灭并发改配置带来的竞态。<Src {...CX} p="codex-rs/protocol/src/protocol.rs" l="625-661" />
+
+在持久化与嵌入边界上，Codex 还有两处硬功夫。一是 `StateRuntime` 按读写负载把 SQLite 垂直拆成 `state.db`、`logs.db`（单线程分区限 10 MiB / 1,000 行）、`memories.db` 与 `queue.db`，根治多窗口并发写入触发的 `SQLITE_BUSY` 锁竞争。<Src {...CX} p="codex-rs/state/src/runtime.rs" l="80-150" /> 二是 `in_process.rs` 坚持本地内嵌也不绕过协议（注释直称 `transport-local but not protocol-free`），用内存通道承载同一套 JSON-RPC 信封，并且强制规定终态事件与审批请求绝不静默丢弃。<Src {...CX} p="codex-rs/app-server/src/in_process.rs" l="1-40" />
+
+### 3. OpenCode：保护 Prompt Cache 的增量上下文与 Deferred 挂起式权限门禁
+
+Agent 工程里最容易浪费推理成本的操作，是每轮把动态变化的 Git 状态、技能清单直接拼进 system prompt，导致前缀缓存每轮失效。OpenCode 在 V2 `core` 里抽象了一套带 `baseline` 与 `update(prev, curr)` 的 `SystemContext` 模型，将首次快照持久化为稳定基线，后续只输出变更增量，系统提示词前缀保持稳定。<Src {...OC} p="packages/core/src/system-context/index.ts" l="32-250" />
+
+会话调度同样克制：`run-coordinator.ts` 仅用 100 行代码实现了先落盘输入队列（区分 `steer` 插话与 `queue` 排队）再唤醒单会话串行循环。<Src {...OC} p="packages/core/src/session/run-coordinator.ts" l="5-104" /> 遇到需要人工确认的敏感工具时，`permission.ts` 用 Effect `Deferred` 把当前工具协程挂起，并清晰区分两种拒绝结果：`DeclinedError` 直接终止当前回合，而 `CorrectedError` 携带用户的纠偏意见让模型调整后继续，不再把“用户拒绝”伪装成模糊的工具报错。<Src {...OC} p="packages/core/src/permission.ts" l="76-250" /> 桌面端主进程里，OpenCode 还把 `ipcMain` 收窄到纯操作系统能力，并在文件选择器中校验 `sender.id` 对应的能力令牌，防止渲染进程越权读盘。<Src {...OC} p="packages/desktop/src/main/ipc.ts" l="33" /> <Src {...OC} p="packages/desktop/src/main/ipc.ts" l="186-197" />
+
+### 4. Grok Build：四 Trait 安全压缩、静态禁裸调用与网络盘防崩 SQLite
+
+上下文压缩最怕把成对的 `tool_use` 和 `tool_result` 从中间一刀切开，导致下一次请求直接报协议格式错误。Grok Build 的独立压缩库 `xai-grok-compaction` 用 4 个极小的 Trait 把压缩策略与具体消息格式解耦，并在尾部保留逻辑中强制保证工具调用配对完整。<Src {...GB} p="crates/common/xai-grok-compaction/src/lib.rs" l="1-82" />
+
+在全局代码纪律上，Grok Build 用 `clippy.toml` 机械禁止整个工作区直接调用裸 `reqwest`、`std::fs::canonicalize`、`home_dir` 与 `Command::spawn`，统一收口到带代理、Windows 路径规范化和子进程生命周期管理的封装层，杜绝子进程变成孤儿泄漏。<Src {...GB} p="clippy.toml" l="40-55" /> 在本地存储层，`xai-sqlite-journal` 会检测目标目录是否位于网络盘或云同步盘，自动规避 SQLite WAL 模式的 `-shm` 共享内存文件，防止映射失效引发 `SIGBUS` 崩溃。<Src {...GB} p="crates/codegen/xai-sqlite-journal/src/lib.rs" l="1-169" />
+
+### 5. Hermes Agent：31 细分错误纯函数分类器与 2 KiB 工具报错硬截断
+
+对接多家模型供应商后，主循环里极易堆满零散的 HTTP 状态码和字符串 `if/else`。Hermes 把这些实战异常收进纯函数模块 `error_classifier.py`，将 402 额度耗尽、上游 429 限流、WAF 403 拦截、`thinking_signature` 失效、坏图报错等场景统一归为 **31 种 `FailoverReason`**，输出带明确恢复动作的结构化结果。<Src {...HM} p="agent/error_classifier.py" l="35-104" />
+
+在防失控细节上有两处很实用：一是上下文压缩器显式拦截 `finish_reason="length"` 的截断摘要，并在流式摘要连续卡死时自动降级到确定性摘要，保证压缩链路自身不会死锁；<Src {...HM} p="agent/context_compressor.py" l="93-138" /> <Src {...HM} p="agent/context_compressor.py" l="180-200" /> 二是 `tools/registry.py` 在派发边界将所有工具异常 JSON 硬截断在 **2 KiB** 以内，防止一次失控的堆栈打印撑爆整轮上下文窗口。<Src {...HM} p="tools/registry.py" l="51-82" />
+
+### 6. Orca：传递依赖零 `electron` 门禁、Worker 字节预算与只减不增棘轮
+
+作为 4.91M SLOC 的超大型桌面端 Agent 仓库，Orca 在 Electron 进程边界与内存控制上沉淀了 4 个高价值机械工具：
+
+- **传递依赖零 `electron` 校验**：`orca@f437f3077:config/scripts/static-analysis/process-boundaries/check-runtime-electron-ratchet.mjs:15-144` 用 `esbuild` 做内存打包，验证核心运行时与 CLI 的全部传递依赖里不含 `electron`，窗口、托盘和系统弹窗一律通过 `RuntimeDesktopSurface` 接口反转注入。
+- **V8 内存与 Worker 字节预算**：`orca@f437f3077:electron.vite.config.ts:209-210` 开启 `charset: 'ascii'`，避免 V8 把整个脚本文本升格为 UTF-16 字符串存储；`orca@f437f3077:config/build-plugins/main-chunk-budget-guard.ts:74-303` 为每个后台 Worker 设精确字节上限，并强制轻量 Worker 零 `zod` 传递依赖，避免在每个独立 V8 隔离体中重复吃掉 12–20 MB 内存。
+- **启动期能力声明强校验**：`orca@f437f3077:src/main/native-chat/agent-session-wire/providers/structured-agent-registry.ts:41-48` 在注册 Provider 时立即校验声明支持的能力（如 `fork`、`compact`、`rewind`）是否全部有真实方法实现，杜绝“声明支持、运行报错”。
+- **只减不增的历史债务棘轮**：`orca@f437f3077:config/scripts/static-analysis/ratchet-runner/run-ratchets.mjs` 对同步文件读写、主进程阻塞 SQLite 和宽粒度状态订阅记录基线数字，只允许减少、不允许新增，让老代码在不做大重写的前提下持续收敛。
+
+## 三个真实反面教训：为什么好心治债会治出新病灶
+
+看清优秀模式之后，更有价值的是看清这 6 个前沿仓库在规模化过程中真实踩过的坑。下面 3 个教训全有源码实证。
+
+### 教训 1：拆出一百多个包，不等于内部架构健康（Codex 与 Grok Build）
+
+Rust 的 Cargo 编译器天然禁止 Crate 之间出现循环依赖，因此 Codex（153 个 Crate）和 Grok Build（107 个 Crate）在跨包层面都做到了 0 环。但只要把镜头拉进核心 Crate 内部，问题立刻显现：
+
+- **Codex**：`codex-core` 单包体量约 40 万行 SLOC，内部 96 个模块里有 **53 个模块互成 1 个大环**；`codex-core` 还反向依赖了上层传输协议 `codex-app-server-protocol`；<Src {...CX} p="codex-rs/core/Cargo.toml" l="25" /> TUI 里的单文件 `chat_composer.rs` 膨胀到 **13,002 行**。<Src {...CX} p="codex-rs/tui/src/bottom_pane/chat_composer.rs" l="1-20" />
+- **Grok Build**：前 4 大 Crate 吃掉了全仓 70% 的代码量，单文件 `extensions_modal.rs` 达 **8,047 行**，`permission/manager/mod.rs` 达 **7,772 行**；<Src {...GB} p="crates/codegen/xai-grok-pager/src/views/extensions_modal.rs" l="1-20" /> <Src {...GB} p="crates/codegen/xai-grok-workspace/src/permission/manager/mod.rs" l="1-20" /> 尽管已经设计了 ACP 协议，TUI 包 `xai-grok-pager` 依然在 `Cargo.toml` 中直接依赖 `xai-grok-shell` 和工具内部实现。<Src {...GB} p="crates/codegen/xai-grok-pager/Cargo.toml" l="118" />
+
+结论很直接：物理拆包只能守住“跨包不打结”的下限，若缺少包内子目录分层规则和单文件预算，大包内部照样会长成巨石。
+
+### 教训 2：机械 300 行文件限长触发古德哈特定律（Orca）
+
+Orca 用 `oxlint` 对单 `.ts` 文件施加了极其严苛的 300 行有效代码上限，配合其他门禁确实把核心 10 大子系统 11,270 多个模块压到了仅剩 1 个 2 文件运行期环。但机械卡死 300 行带来了剧烈的结构扭曲：
+
+- 原本庞大的 `OrcaRuntimeService`（`orca@f437f3077:src/main/runtime/orca-runtime.ts:66`）为了不触发行数报错，没有被真正拆解成组合服务，而是被一层层切成了 **251 层抽象子类继承链**；
+- `src/main/bots/` 目录下平铺出 **580 个碎片文件**，巨量细碎文件拖慢了常规 TypeScript 类型检查；
+- 与此同时，被 `.oxlintrc.json:688` 豁免检查的 `cloud/**` 目录，悄悄长出了 **9,831 行（9,537 行有效代码）** 的单文件巨石 `assignment-store.ts`。
+
+当一个量化指标被设为不留余地的硬红线，又没有配套限制继承深度与豁免后门时，代码就会长出“满足检查器却折磨阅读者”的畸形结构。
+
+### 教训 3：多继承 Mixin 加函数内懒加载击穿全部层级（Hermes Agent）
+
+为了在不改坏旧单元测试 `mock.patch` 路径的前提下把大文件拆小，Hermes 采取了多 Mixin 与函数内懒加载组合拳：
+
+- 主代理类 `AIAgent` 拼装了 **14 个 Mixin**，<Src {...HM} p="run_agent.py" l="215-219" /> 命令行入口 `cli.py` 拼装了 **17 个 Mixin**；<Src {...HM} p="cli.py" l="34-50" />
+- `tui_gateway/method_ctx.py` 甚至在运行期篡改拆分函数的 `__globals__` 指针，强行把局部函数重新绑回 `server.py` 的作用域；<Src {...HM} p="tui_gateway/method_ctx.py" l="16-120" />
+- 为了消除拆完之后的导入报错，全仓塞进了 **22,372 条函数内懒加载 `import`**，最终导致 65.0% 的生产 Python 模块坍缩进 1 个超级环，外加 Electron 桌面端入口 `apps/desktop/electron/main.ts` 膨胀到 **17,851 行**。<Src {...HM} p="apps/desktop/electron/main.ts" l="1-20" />
+
+除了上面三类主教训，OpenCode 与 Pi 还留下了两个高频边界警示：
+
+- **OpenCode 双栈税与插件注册环**：在 V1（82 文件运行期大环，单模块 `prompt.ts` 注入 27 个服务 <Src {...OC} p="packages/opencode/src/session/prompt.ts" l="116-143" />）之外平行重写 V2，结果 V2 第一天就在 `plugin/internal.ts` 里把 `define()` 与 41 个插件导入写进同一个文件，自己造出了一个 **42 文件运行期大环**。<Src {...OC} p="packages/core/src/plugin/internal.ts" l="11-35" /> <Src {...OC} p="packages/core/src/plugin/internal.ts" l="59" />
+- **Pi 主题渗透与根桶自引**：交互模式的 `theme` 渗进了核心引擎 `agent-session.ts` 与无头 `rpc-mode.ts`，`core/tools/bash.ts` 导入了 TUI 渲染器，且 `virtual-modules.ts` 反向自导入包根 `../../index.ts`，把 13 个核心文件拉进运行期循环。<Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="52" /> <Src {...PI} p="packages/coding-agent/src/modes/rpc/rpc-mode.ts" l="29" /> <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="18" /> <Src {...PI} p="packages/coding-agent/src/core/extensions/virtual-modules.ts" l="11" />
+
+## 给 Pure Agent 与 FlowInk 的工程落地启发
+
+把上述标杆模式和避坑教训映射回本次重点体检的两个仓库——轻量开源运行时 **Pure Agent** 与桌面端工作台 **FlowInk**，落地路径非常清晰。
+
+### Pure Agent（A 级 82 分）：趁体量轻，用零依赖脚本锁死 5–10 倍扩容边界
+
+Pure Agent 目前仅有 7 个 npm 包、133 个生产 `.ts` 文件（17,198 行 SLOC）和 3 个运行期外部包，靠 `scripts/check-deps.mjs` 按文档校验跨包有向无环图，拿到了全场最高分。<Src {...PA} p="scripts/check-deps.mjs" l="1-40" /> 但静态审计已经抓出 3 类早期苗头：
+
+1. **包内循环盲区**：`scripts/check-deps.mjs` 目前只检查跨包、不检查包内，导致 `@pure-agent/tui` 出现全仓唯一 1 处真实运行期双向环（`blocks.ts` 与 `diff.ts` 互引），<Src {...PA} p="packages/tui/src/blocks.ts" l="4" /> <Src {...PA} p="packages/tui/src/diff.ts" l="4" /> 而 `@pure-agent/code` 因 `cli/args.ts` 顶层运行期导入 `commandHelp`、加上 `modes/context.ts` 回引 `CliOptions` 与 `LineInput`，把 4 个子目录共 **27 个文件**绑成一个大环。<Src {...PA} p="packages/code/src/cli/args.ts" l="7" /> <Src {...PA} p="packages/code/src/modes/context.ts" l="5-8" /> 另有 `core/src/types.ts`、`ai/src/models/index.ts` 与 `tui/src/theme.ts` 3 处类型环，其中 `core/src/types.ts` 正是 VibeMap 单楼面板报出 `Intra-district SCC (2)` 的源头。<Src {...PA} p="packages/core/src/types.ts" l="3-6" />
+2. **双核心大文件开始集中**：`packages/core/src/agent.ts`（1,753 行 / 1,405 行 SLOC）与 `packages/code/src/modes/interactive/app.ts`（1,025 行 / 859 行 SLOC）两个文件就占了全仓生产源码的 **13.0%**。<Src {...PA} p="packages/core/src/agent.ts" l="1-30" /> <Src {...PA} p="packages/code/src/modes/interactive/app.ts" l="1-30" />
+3. **SDK 围栏与错误码契约出现渗漏**：`packages/code/src/config/endpoint.ts` 深入导入 `@anthropic-ai/sdk/core/credentials`，迫使 `packages/code/package.json` 直接依赖该 SDK；<Src {...PA} p="packages/code/src/config/endpoint.ts" l="2" /> <Src {...PA} p="packages/code/package.json" l="12" /> `packages/bench/src/cases.ts` 使用了全仓唯一一处动态 `await import("@anthropic-ai/sdk")`；<Src {...PA} p="packages/bench/src/cases.ts" l="198-200" /> `packages/core/src/retry.ts` 靠裸字符串 `"ANSWER_TIMEOUT"` 与 `"STREAM_STALLED"` 匹配 `packages/ai/src/providers/http.ts` 的私有错误码，存在改名静默失效风险。<Src {...PA} p="packages/core/src/retry.ts" l="10-20" /> <Src {...PA} p="packages/ai/src/providers/http.ts" l="125" />
+
+对应防退化方案完全不需要引入重型框架，**零新增外部依赖**即可落地：
+
+- **扩展 `scripts/check-deps.mjs`**：加入包内文件级 Tarjan SCC 检查（运行期环零容忍）、`packages/code/src/` 子目录单向层规则（`config` ← `cli` / `session` ← `commands` ← `modes` ← `modes/interactive` ← `main.ts`）、参考 Pi 的子入口 `maxFiles` 预算，以及 `@anthropic-ai/sdk` 只允许出现在 `packages/ai/src/providers/anthropic.ts` 与 `registry.ts` 的围栏检查。
+- **新增 `scripts/check-file-budget.mjs`**：采用 **450 行软告警 / 700 行硬拦截** 的温和预算（吸取 Orca 300 行逼出 251 层继承链的教训），对存量 `agent.ts` 与 `app.ts` 设只降不升基线，抽离 `replay.ts`、`subagent.ts`、`system-state.ts` 与 `permissions.ts` 后分别压到 650 行与 550 行以内。
+- **立即清掉两处高收益结构债**：拆开 `tui` 的 `blocks.ts` 与 `diff.ts` 实现全仓 0 运行期环；把 `commandHelp` 改为 `main.ts` 注入并将 `LineInput` 移出 `ModeContext`，瓦解 27 文件大环；由 `@pure-agent/ai` 统一导出凭据探测与强类型重试错误码，从 `packages/code` 彻底移除 SDK 依赖。
+
+### FlowInk（C 级 56 分）：用极小最小割集砍掉 90% 以上模块环，绝不乱拆健康状态机
+
+FlowInk 的 VibeMap 分数在 8 仓中最低（C 级 56 分，独立性 46），但源码级全量依赖图（2,260 个生产文件、7,709 条依赖边）给出的诊断结果远比分数乐观：**FlowInk 在文件级静态运行期已经做到 0 个循环依赖**，比 Pi 和 OpenCode 更干净。拖垮模块独立性的病灶高度集中在三处，且最小割集小到惊人：
+
+1. **切断 `electron/storage` → `electron/modules/*` 的 13 条向上边**：`electron/storage` 是主进程唯一同时具备高入度（24 个模块 / 92 条边）和高出度（23 个模块 / 32 条边）的失衡枢纽，通过 `flowink@d7ee91355:electron/storage/app/resourceDetailRepositories.ts:1-6` 等文件向上重导出 6 个业务模块，把 28 个主进程模块和 80 个文件锁死成大环。其实 `flowink@d7ee91355:electron/storage/app/appStorageHost.ts:48` 已经预留了 `resourceProviders` 注入参数。把组合代码上移到装配层并切断这 **13 条向上边**，**28 模块主进程大环直接清零为 0**。
+2. **迁出误放在 `src/renderer/app/` 的 4 个共享叶文件**：`appThemeContext.ts`、`routes.ts`、`createRepositoryDesktopCapabilities.ts` 与 `createExternalSourceDesktopCapabilities.ts` 放在路由根目录下，导致 `design-system` 反向引用路由根，把 42 个前端模块拖进大环。只迁出这 **4 个文件（改 11 处 import）**，42 模块大环立刻崩解，18 个模块瞬间归零为 DAG；再下沉业务模块反向引用的 5 个页面组件或 Hook（改 15 处 import），全仓唯一的 9 文件动态运行期 UI 环也彻底消失。
+3. **抽出 `CdpCommandTransport` 消除 `browser-use/main` 双轨重复**：嵌入式运行时 `flowink@d7ee91355:electron/modules/browser-use/main/browserUseRuntime.ts`（5,049 行）与外部扩展运行时 `chromeBrowserUseRuntime.ts`（3,300 行）合计 8,349 行，静态比对测出 **34 块 / 369 行逐字相同的复制代码**，外加 8 组结构孪生的核心 CDP 动作函数。抽出一层薄的 `CdpCommandTransport` 接口后，可净削减 **1,500–2,200 行**重复代码，并为后续独立剥离无 Electron 依赖的纯 CDP 内核铺平道路。
+
+最后一条反直觉的纪律同样重要：**绝对不要为了刷高 AAI 分数去硬切 `electron/mainProcess/runtime`（测试占 73.5%）和 `opencode/runtime`（测试占 64.1%）**。前者新建的启动器本身就是标准的薄装配器，后者除了 1,656 行的核心状态机外其余 15 个生产文件都在 18–457 行之间；保留干净的内聚边界，比追求好看的雷达图重要得多。
+
+## 回看开篇的几个问题
+
+**1. 同样拆出了上百个 Rust Crate，为什么 OpenAI Codex 和 Grok Build 只拿到 VibeMap C 级，而 7 个 npm 包的 Pure Agent 拿到全场最高的 A 级 82 分？**
+
+**物理拆包只保证跨包 0 环，拦不住核心单包内部的模块互锁与巨型文件。** Codex 的 `codex-core` 内仍有 53 / 96 个模块构成 1 个大环、`chat_composer.rs` 达 13,002 行；Grok Build 的前 4 大 Crate 占全仓 70% 体量、`extensions_modal.rs` 达 8,047 行且 TUI 直连引擎。Pure Agent 靠 7 包严格 DAG、仅 3 个运行期外部包和 `scripts/check-deps.mjs` 自动化门禁守住了高独立性（85 分），但同样需要尽早收口包内 1 处运行期环和 `agent.ts` 等大文件。
+
+**2. 直接照着代码城市可视化评分去拆代码，会在哪三类统计口径和静态分析盲区上误判？**
+
+**同置测试虚高、Python 懒加载漏检与 50,000 文件扫描截断，是最容易误导重构排期的三个盲区。** FlowInk 的 `electron/mainProcess/runtime`（测试占 73.5%）与 `opencode/runtime`（测试占 64.1%）因同置测试被算成高塔；Hermes Agent 的 22,372 条函数内懒加载骗过了顶层扫描，真实生产模块有 65.0% 塌成一个超级环；Orca 超过 50,443 个文件触发 `Partial scan` 截断，必须结合剔除测试、覆盖动态导入的源码级 Tarjan SCC 分析交叉验证。
+
+**3. 为什么机械的 300 行文件上限会逼出 251 层抽象子类继承链，而多 Mixin 叠加函数内懒加载会让 65.0% 的生产模块塌成 1 个超级环？**
+
+**脱离真组合约束的单一静态指标，只会迫使代码用绕过规则的技巧去迎合检查器。** Orca 的 300 行硬红线未限制继承深度，又放开了 `cloud/**` 豁免后门，结果既有 251 层 `OrcaRuntimeService` 继承链与 580 个碎片文件，又在豁免区长出 9,831 行巨石；Hermes Agent 为保旧单测 `mock.patch` 路径叠出 14/17 个 Mixin、篡改 `__globals__` 并塞入 22,372 条懒加载，彻底击穿模块层级。
+
+**4. 从 Pi、Codex、OpenCode、Grok Build、Hermes Agent 与 Orca 的源码里，哪些架构边界机制可以直接复用进其他 Agent 工程？**
+
+**最值得复用的 6 组机制都以极低心智成本换取强确定性边界。** 分别是 Pi 的导出入口文件预算与 `stopReason === "length"` 拒执行、Codex 的单把 `RwLock` 并发工具屏障与有界 `Submission` 队列及垂直分库 SQLite、OpenCode 的 `SystemContext` 基线加增量缓存保护与 Deferred 权限挂起、Grok Build 的 4-Trait 工具对安全压缩与 `clippy.toml` 禁裸系统调用、Hermes 的 31 细分 `FailoverReason` 分类器与 2 KiB 报错硬截断，以及 Orca 的 `esbuild` 传递依赖零 `electron` 门禁、Worker 字节预算与只减不增棘轮。
+
+**5. 面对 5–10 倍的代码扩容，Pure Agent 最该补哪几条零依赖防退化门禁，FlowInk 又如何用极小改动砍掉主进程与前端 90% 以上的模块级循环依赖？**
+
+**Pure Agent 应升级 `scripts/check-deps.mjs` 并补上 450/700 行温和文件预算，FlowInk 只需切掉三处极小割集并避免误拆高测试占比状态机。** Pure Agent 补齐包内 Tarjan SCC、`code` 子目录单向层、入口预算与 `@anthropic-ai/sdk` 围栏，并拆开 `tui` `blocks.ts` 与 `diff.ts` 及 `code` 27 文件环即可封死退化；FlowInk 切断 `electron/storage` 13 条向上边清零 28 模块大环，迁出 `src/renderer/app/` 4 个叶文件瓦解 42 模块大环，再抽出 `CdpCommandTransport` 削减 1,500–2,200 行重复代码即可完成低风险减负。
+
+<details>
+<summary>附录：8 仓快照基线、公私仓引用规则与 FlowInk 四座高塔实测明细</summary>
+<div class="d-body">
+
+### 1. 八仓快照基线与源码链接核验规则
+
+| 仓库 | 精确提交哈希 | 提交日期与来源 | 公开状态与引用方式 |
+|---|---|---|---|
+| **Pure Agent** | `35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea` | 2026-12-23 (`origin/main`) | 公开 GitHub 仓库（`pixelieee/pure-agent`），正文提供固定提交直链 |
+| **Pi** | `6f7551516b84278eb9da1c340c8e7bc66be1a6ba` | 2026-09-28（本地只读快照） | 公开 GitHub 仓库（`earendil-works/pi`），正文提供固定提交直链 |
+| **OpenCode** | `03e67171ab2dc1e7f16e8cebfbc7f778f61b89f0` | 2026-09-28（本地只读快照） | 公开 GitHub 仓库（`anomalyco/opencode`），正文提供固定提交直链 |
+| **OpenAI Codex** | `44fe510ce3ee61c8ef623adcbf89b901c73ddd61` | 2026-09-28（本地只读快照） | 公开 GitHub 仓库（`openai/codex`），正文提供固定提交直链 |
+| **Grok Build** | `2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8` | 2026-09-29（本地只读快照） | 公开 GitHub 仓库（`xai-org/grok-build`），正文提供固定提交直链 |
+| **Hermes Agent** | `0d5fdd60da58153b07f6197d95664389a28e4cb5` | 2026-11-19（本地只读快照） | 公开 GitHub 仓库（`NousResearch/hermes-agent`），正文提供固定提交直链 |
+| **FlowInk** | `d7ee91355cdfea8a739970397e9ede1b1a333c3f` | 2026-12-23 (`origin/main`) | 私有仓库，不发布外链，正文统一以 `flowink@d7ee91355:路径:行号` 标注 |
+| **Orca** | `f437f307760805693f19c31ed3658fbc21c659bf` | 2026-12-23 (`origin/main`) | 非公开源码，不发布外链，正文统一以 `orca@f437f3077:路径:行号` 标注 |
+
+### 2. FlowInk 四座 VibeMap 高塔源码级定性表
+
+| VibeMap 高塔 | 生产代码（文件 / 行数） | 同置测试（文件 / 行数） | 测试占比 | 定性结论与处理建议 |
+|---|---:|---:|---:|---|
+| `electron/modules/browser-use/main` | 70 文件 / 25,935 行 | 61 文件 / 21,610 行 | 45.5% | 头号重复区，前 5 个文件占生产代码 53.4%；优先抽出 `CdpCommandTransport` 合并双轨重复 |
+| `renderer/workspace` | 66 文件 / 17,669 行 | 68 文件 / 18,754 行 | 51.5% | 复杂度集中在 `WorkspaceProductShell.vue`（3,277 行，`<script setup>` 占 86.1%）与 `useWorkspaceHomeState.ts`（2,313 行），拆出 4 个独立 Composable |
+| `electron/mainProcess/runtime` | 19 文件 / 3,498 行 | 43 文件 / 9,714 行 | 73.5% | 同置测试拉高的视觉塔楼；仅瘦身历史文件 `startCodexKernelRuntime.ts`（1,261 行），新建薄启动器保持现状 |
+| `opencode/runtime` | 16 文件 / 4,563 行 | 27 文件 / 8,153 行 | 64.1% | 自然协议状态机配高密度契约测试；只解 3 模块小环并清理 1 个零引用孤立文件，切忌硬拆状态机 |
+
+</div>
+</details>
