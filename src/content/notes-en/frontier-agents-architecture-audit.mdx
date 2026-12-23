@@ -1,0 +1,248 @@
+---
+title: "Architecture Audit of Eight Frontier Coding Agents: Dependency Graphs, Code Cities and Guardrails"
+titleEn: "Architecture Audit of Eight Frontier Coding Agents: Dependency Graphs, Code Cities and Guardrails"
+dek: "Combining CrommaCode VibeMap visualizations with source-level Tarjan strongly connected component analysis across eight coding agent repositories reveals why crate splitting alone fails, where visual scores mislead, and which mechanical guardrails hold up at scale."
+summary: "A source-level architecture audit of Pure Agent, Pi, OpenCode, Orca, Hermes Agent, OpenAI Codex, Grok Build, and FlowInk, contrasting code-city metrics with production dependency graphs to distill six reusable patterns, three failure lessons, and concrete guardrails for Pure Agent and FlowInk."
+summaryEn: "A source-level architecture audit of Pure Agent, Pi, OpenCode, Orca, Hermes Agent, OpenAI Codex, Grok Build, and FlowInk, contrasting code-city metrics with production dependency graphs to distill six reusable patterns, three failure lessons, and concrete guardrails for Pure Agent and FlowInk."
+date: "2026-12-23"
+updated: "2026-12-23"
+topic: "Agent Engineering"
+status: "published"
+pinned: "pure-agent @ 35f96f9b2 · pi @ 6f7551516 · opencode @ 03e67171a · codex @ 44fe510ce · grok-build @ 2bdd1d6a6 · hermes-agent @ 0d5fdd60d (FlowInk @ d7ee91355 and Orca @ f437f3077 are non-public snapshots cited by repo@sha:path:line)"
+tags:
+  - Architecture
+  - Dependency Governance
+  - Runtime
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import CodeCityLightbox from '../../components/CodeCityLightbox.astro';
+
+export const PA = { repo: 'pixelieee/pure-agent', rev: '35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea' };
+export const PI = { repo: 'earendil-works/pi', rev: '6f7551516b84278eb9da1c340c8e7bc66be1a6ba' };
+export const OC = { repo: 'anomalyco/opencode', rev: '03e67171ab2dc1e7f16e8cebfbc7f778f61b89f0' };
+export const CX = { repo: 'openai/codex', rev: '44fe510ce3ee61c8ef623adcbf89b901c73ddd61' };
+export const GB = { repo: 'xai-org/grok-build', rev: '2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8' };
+export const HM = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
+
+**One-sentence takeaway:** Splitting packages only enforces zero cross-package cycles; what keeps a coding agent healthy as it scales is intra-package layering checks, pragmatic file budgets, and real decoupling without lazy-import workarounds.
+
+Five concrete engineering questions frame this audit:
+
+1. Why do OpenAI Codex and Grok Build score Grade C in VibeMap despite splitting into more than a hundred Rust crates, while seven-package Pure Agent scores Grade A (82)?
+2. Which three measurement and static-analysis blind spots cause wrong refactoring decisions if you trust code-city scores without checking the source?
+3. Why did a mechanical 300-line file limit produce a 251-level inheritance chain in Orca, while Mixins plus lazy imports collapsed 65.0% of production Python modules into one cycle in Hermes Agent?
+4. Which concrete boundary patterns from Pi, Codex, OpenCode, Grok Build, Hermes Agent, and Orca can be adopted directly in smaller or desktop coding agent codebases?
+5. Before scaling 5–10×, which zero-dependency guardrails should Pure Agent add, and how can FlowInk eliminate over 90% of its module-level cycles with minimal targeted cuts?
+
+## First, the Yardsticks: Three Concepts and Two Scopes
+
+Before reading the cross-repository table, three terms need exact definitions:
+
+- **AAI (Architecture Adaptability Index):** A 0–100 composite score from the code-city scanner combining **Independence** and **Information Quality** to estimate how safely modules can evolve in isolation.
+- **Tarjan Strongly Connected Component (SCC):** Given a directed graph of files and imports, a maximal subset of nodes where every node can reach every other node. Any SCC with 2 or more files is a cycle where changes ripple across the whole group.
+- **Minimum cut set:** The smallest set of import edges you must sever to break an SCC back into a directed acyclic graph (DAG). Its size measures the true refactoring cost.
+
+Two separate counting scopes appear side by side below. **CrommaCode VibeMap** scans the entire workspace—including tests, JSON, and Markdown—giving a fast bird's-eye map. Our **static production audit** excludes tests and non-code assets, parsing production AST imports to compute exact Tarjan SCCs and real file sizes.
+
+All eight repositories were audited on 2026-12-23. Pure Agent, Orca, and FlowInk were checked out at latest `origin/main`; the other five repositories are explicitly marked with their local read-only snapshot commits and dates.
+
+**Table 1: Snapshot Baselines and VibeMap City Metrics**
+
+| Repository | Scanned Commit & Snapshot Type | Primary Language | Grade / AAI | Independence / Info Quality | VibeMap Cycles & City Scale |
+|---|---|---|---:|---:|---|
+| **Pure Agent** | `35f96f9b2` (2026-12-23, `origin/main`) | TypeScript (ESM, Node 20+) | **A / 82** | **85 / 79** | 3 cycles · 13 districts / 50 buildings / 306 files / 38.4K SLOC |
+| **Pi** | `6f7551516` (2026-09-28, local snapshot) | TypeScript 95.8% (Node 22+) | **B / 74** | 76 / 71 | 12 cycles · 29 districts / 212 buildings / 1,896 files / 400.7K SLOC |
+| **OpenCode** | `03e67171a` (2026-09-28, local snapshot) | TS + TSX 93.7% (Bun + Effect 4) | **B / 74** | 75 / 73 | 22 cycles · 41 districts / 284 buildings / 6,506 files / 1.1M SLOC |
+| **Orca** | `f437f3077` (2026-12-23, `origin/main`) | TS + TSX + Rust/Swift/C | **C / 61** | 63 / 70 | Partial scan · 41 districts / 305 buildings / 50,000 files (capped) / 6.6M SLOC |
+| **Hermes Agent** | `0d5fdd60d` (2026-11-19, local snapshot) | Python + TS/TSX (Electron/Ink) | **C / 61** | 70 / 67 | 9 cycles · 40 districts / 293 buildings / 26,878 files / 4.0M SLOC |
+| **OpenAI Codex** | `44fe510ce` (2026-09-28, local snapshot) | Rust 84.2% + TS/Python SDK | **C / 60** | 53 / 70 | 10 cycles · 41 districts / 311 buildings / 8,531 files / 2.1M SLOC |
+| **Grok Build** | `2bdd1d6a6` (2026-09-29, local snapshot) | Rust 99.6% (Ed. 2024) | **C / 59** | 55 / 65 | 16 cycles · 41 districts / 293 buildings / 4,467 files / 1.8M SLOC |
+| **FlowInk** | `d7ee91355` (2026-12-23, `origin/main`) | TypeScript 77.5% + Vue 20.5% | **C / 56** | **46 / 73** | 5 cycles · 39 districts / 254 buildings / 6,824 files / 1.1M SLOC |
+
+**Table 2: Static Production Scale, Boundary Checks, Real Cycles, and Largest Files**
+
+| Repository | Production Scale & Boundary Checks | Real Cycle Findings | Largest Production File |
+|---|---|---|---|
+| **Pure Agent** | 7 npm packages, 3 runtime deps; `check-deps.mjs` enforces cross-package DAG; 133 prod `.ts` files / 17,198 SLOC | 0 cross-pkg cycles; 1 intra-pkg runtime cycle (`tui`) + 4 type/mixed cycles (incl. 27-file `code` SCC) | `agent.ts` (1,753 lines) |
+| **Pi** | 20 npm packages; `check-entry-graphs.mjs` caps per-export file graphs; 1,663 code files / 357,594 SLOC | 0 cross-pkg cycles; 3 intra-pkg runtime multi-file cycles (largest 13 files) | `interactive-mode.ts` (6,864 lines) |
+| **OpenCode** | 39 Bun packages; parallel V1 `opencode` + V2 `core`; no automated boundary lint; 3,593 code files / 641,834 SLOC | 0 cross-pkg cycles (UI imports `core` directly); 10 runtime multi-file cycles (V1 max 82 files, V2 max 42 files) | `codemode/runtime.ts` (3,465 lines) |
+| **Orca** | Monolithic TS repo with 4-layer mechanical gates (`oxlint` 300-line cap, `esbuild` zero-`electron`, worker byte budgets, debt ratchets); 39,292 prod files / 4.91M SLOC | Only 1 two-file runtime cycle across 11,270+ core files; `OrcaRuntimeService` split into 251-level inheritance chain | `assignment-store.ts` (9,831 lines) |
+| **Hermes Agent** | Multi-package Python + `apps/` Electron/Web; only `persistence/` and `tools/registry.py` keep clean boundaries; 26,821 files / 4.36M SLOC | 15 top-level file cycles; including 22,372 lazy imports collapses 2,025 / 3,115 prod `.py` modules (65.0%) into 1 super-SCC | `apps/desktop/electron/main.ts` (17,851 lines) |
+| **OpenAI Codex** | 153 Cargo crates; `codex-protocol` in-degree 76; physical `memories-read/write` split; 8,688 files / 2.16M SLOC | 0 regular crate cycles (23-crate `dev-deps` cycle); 53 / 96 modules inside `codex-core` form 1 SCC | `chat_composer.rs` (13,002 lines) |
+| **Grok Build** | 107 Cargo crates; `clippy.toml` bans raw HTTP/spawn/path syscalls; `#![forbid(unsafe_code)]` on core protocol crates; 3,703 code files / 1.88M SLOC | 0 crate cycles; top 4 crates hold 70% of codebase; TUI depends directly on `shell` and `tools` | `extensions_modal.rs` (8,047 lines) |
+| **FlowInk** | Electron + Vue 3 + 3 kernel providers; 2,260 prod files / 356,238 SLOC vs 1,732 test files / 318,828 SLOC (test ratio 1 : 0.89) | 0 static runtime file cycles; 2 dynamic runtime cycles (incl. 9-file UI cycle); 42-module `src/` SCC + 28-module `electron/` SCC | `browserUseRuntime.ts` (5,049 lines) |
+
+Takeaway: cross-package acyclicity is only the floor; internal cycles and giant files inside core packages separate clean architectures from fragile ones.
+
+## Code City Gallery and Three Visualization Blind Spots
+
+All ten renders below were captured with **CrommaCode VibeMap**, covering the eight repository overviews plus two building-level defect panels (`FlowInk · modules/browser-use/main` and `Pure Agent · core/src`).
+
+<CodeCityLightbox lang="en" />
+
+Cross-checking these ten renders against our static production dependency graphs uncovered **three real blind spots** that will mislead refactoring if left unverified.
+
+**Blind spot 1: Co-located unit tests inflate building height and drag down scores.** Inspecting FlowInk's `modules/browser-use/main` defect card above shows 32,319 lines across 84 files, explicitly listing `browserUseRuntime.test.ts` (3,984 lines) and `browserUseCoordinator.test.ts` (2,717 lines). The distortion is even sharper in two other FlowInk towers: `electron/mainProcess/runtime` contains 19 production files (3,498 lines) alongside 43 co-located test files (9,714 lines)—**73.5% tests**—while `opencode/runtime` pairs 16 production files (4,563 lines) with 27 test files (8,153 lines)—**64.1% tests**. Hermes's `tests/gateway` similarly towers over its city. Shattering clean state machines just to shrink test-inflated towers destroys cohesion.
+
+**Blind spot 2: Static scanners miss Python function-body lazy-import cycles.** VibeMap grades Hermes Agent C (61, Independence 70) with only 9 cycles. A full Python AST pass across all production `.py` files tells a different story: Hermes contains **22,372 lazy imports inside function bodies**. Including those real runtime edges collapses **2,025 of 3,115 production Python modules (65.0%) into a single super-SCC**. Pushing imports into functions avoids import-time crashes and fools top-level scanners while coupling most of the repository into one knot.
+
+**Blind spot 3: The 50,000-file scan ceiling truncates giant repositories, and summary cards do not expand cycle lists.** Orca contains over 50,443 files, hitting VibeMap's 50,000-file cap and switching to `Partial scan`, where global cycle counts stop computing. Moreover, the bottom-left Repository score card is a static summary overlay; inspecting actual `Cross-district SCC` or `Intra-district SCC` defects requires opening individual buildings.
+
+<Infer />Code-city maps excel at fast triage and cross-repo comparison, but refactoring roadmaps always need a production-only static Tarjan SCC pass that accounts for dynamic imports.
+
+## Six Reusable Architecture Patterns from Frontier Codebases
+
+Stripping away language and product differences, six battle-tested boundary mechanisms stand out across these repositories.
+
+### 1. Pi: Per-Export File Budgets and Truncated Tool-Call Refusal
+
+Pi enforces package boundaries down to cold-start memory via two small scripts. <Src {...PI} p="scripts/check-entry-graphs.mjs" l="1-44" /> <Src {...PI} p="scripts/check-runtime-deps.mjs" l="1-133" /> `check-entry-graphs.mjs` traces the value-only import graph of each `package.json#exports` entry against strict `maxFiles` budgets (the pure state reducer is capped at 1 file) and forbidden directories, immediately catching accidental barrel bloat.
+
+Inside the agent loop, Pi refuses to execute malformed tool arguments when output is cut off. <Src {...PI} p="packages/agent/src/agent-loop.ts" l="263-269" /> <Src {...PI} p="packages/agent/src/agent-loop.ts" l="469-500" /> On `stopReason === "length"`, it never attempts best-effort JSON repair; it returns an explicit error result asking the model to retry cleanly. For UI state, Pi restricts event-to-snapshot reduction to a single pure file `reducer.ts`. <Src {...PI} p="packages/agent/src/harness/runtime/reducer.ts" l="22-232" />
+
+### 2. OpenAI Codex: Single `RwLock` Tool Barrier, Bounded Submission Queue, and Vertical SQLite Split
+
+Instead of a bespoke concurrency scheduler, Codex guards tool execution with a single `Arc<RwLock<()>>`. <Src {...CX} p="codex-rs/core/src/tools/parallel.rs" l="205-209" /> Read-only tools acquire `read()` concurrently, while mutating tools acquire `write()` to wait for in-flight reads and run exclusively, paired with `AbortOnDropHandle` for cancellation cleanup.
+
+On the control plane, Codex funnels prompts, interrupts, approvals, and settings mutations through one bounded `Submission` queue (capacity 512). <Src {...CX} p="codex-rs/core/src/session/mod.rs" l="404-412" /> <Src {...CX} p="codex-rs/core/src/session/mod.rs" l="585-586" /> Operations that need synchronous confirmation embed a `oneshot` reply channel so configuration changes stay strictly ordered relative to turns. <Src {...CX} p="codex-rs/protocol/src/protocol.rs" l="625-661" />
+
+For storage and embedding, `StateRuntime` splits SQLite vertically into `state.db`, `logs.db` (10 MiB / 1,000 rows per partition), `memories.db`, and `queue.db` to eliminate multi-window `SQLITE_BUSY` contention. <Src {...CX} p="codex-rs/state/src/runtime.rs" l="80-150" /> Meanwhile, `in_process.rs` keeps local embedding on the exact same JSON-RPC protocol (`transport-local but not protocol-free`) and forbids silently dropping terminal events or approval requests. <Src {...CX} p="codex-rs/app-server/src/in_process.rs" l="1-40" />
+
+### 3. OpenCode: Prompt-Cache-Safe `SystemContext` and Deferred Permission Parking
+
+Rewriting the system prompt every turn with fresh Git status or skill lists invalidates prefix caches. OpenCode V2 models dynamic system context with a persisted `baseline` plus `update(prev, curr)` deltas so the prefix stays stable. <Src {...OC} p="packages/core/src/system-context/index.ts" l="32-250" />
+
+Its serial `run-coordinator.ts` takes just 100 lines to persist `steer` and `queue` inputs before waking the session loop. <Src {...OC} p="packages/core/src/session/run-coordinator.ts" l="5-104" /> When approval is required, `permission.ts` parks the tool fiber on an Effect `Deferred` and separates hard rejection (`DeclinedError`, halting the turn) from guided redirection (`CorrectedError`, letting the model continue with user feedback). <Src {...OC} p="packages/core/src/permission.ts" l="76-250" /> On desktop, Electron `ipcMain` narrows to OS capabilities and verifies `sender.id`-bound capability tokens for file pickers. <Src {...OC} p="packages/desktop/src/main/ipc.ts" l="33" /> <Src {...OC} p="packages/desktop/src/main/ipc.ts" l="186-197" />
+
+### 4. Grok Build: 4-Trait Tool-Pair-Safe Compaction, Syscall Clippy Bans, and Network-Drive-Safe SQLite
+
+Cutting between a `tool_use` and its matching `tool_result` during compaction breaks subsequent model requests. Grok Build's `xai-grok-compaction` decouples compaction logic via four focused traits while guaranteeing intact tool pairs in the retained tail. <Src {...GB} p="crates/common/xai-grok-compaction/src/lib.rs" l="1-82" />
+
+Workspace-wide `clippy.toml` rules prohibit bare `reqwest`, `std::fs::canonicalize`, `home_dir`, and `Command::spawn`, routing every call through proxy-, Windows-path-, and process-scope-aware wrappers that prevent orphan processes. <Src {...GB} p="clippy.toml" l="40-55" /> In storage, `xai-sqlite-journal` detects network or sync folders and avoids WAL `-shm` mappings to prevent `SIGBUS` crashes. <Src {...GB} p="crates/codegen/xai-sqlite-journal/src/lib.rs" l="1-169" />
+
+### 5. Hermes Agent: 31-Variant `FailoverReason` Classifier and 2 KiB Tool Error Cap
+
+Supporting multiple model providers quickly turns main loops into tangled string-matching branches. Hermes isolates error classification into a pure function mapping billing exhaustion, upstream rate limits, WAF blocks, invalid `thinking_signature`, and corrupt images into **31 `FailoverReason` variants** with explicit recovery flags. <Src {...HM} p="agent/error_classifier.py" l="35-104" />
+
+Two operational safeguards stand out: the context compressor rejects `finish_reason="length"` truncated summaries and falls back to deterministic summarization if streaming stalls twice; <Src {...HM} p="agent/context_compressor.py" l="93-138" /> <Src {...HM} p="agent/context_compressor.py" l="180-200" /> and `tools/registry.py` hard-caps every tool exception JSON payload at **2 KiB** so runaway tracebacks cannot blow up the context window. <Src {...HM} p="tools/registry.py" l="51-82" />
+
+### 6. Orca: Transitive Zero-`electron` Gate, Worker Byte Budgets, and Debt Ratchets
+
+At 4.91M SLOC, Orca relies on four mechanical desktop guardrails:
+
+- **Transitive zero-`electron` runtime check:** `orca@f437f3077:config/scripts/static-analysis/process-boundaries/check-runtime-electron-ratchet.mjs:15-144` runs an in-memory `esbuild` bundle verifying that neither the core runtime nor the CLI transitively imports `electron`, isolating desktop UI behind `RuntimeDesktopSurface`.
+- **V8 memory and Worker byte budgets:** `orca@f437f3077:electron.vite.config.ts:209-210` sets `charset: 'ascii'` so V8 avoids promoting script buffers to UTF-16, while `orca@f437f3077:config/build-plugins/main-chunk-budget-guard.ts:74-303` enforces exact byte limits and zero transitive `zod` imports in lightweight workers (saving 12–20 MB per V8 isolate).
+- **Startup capability verification:** `orca@f437f3077:src/main/native-chat/agent-session-wire/providers/structured-agent-registry.ts:41-48` checks at registration time that every declared capability (`fork`, `compact`, `rewind`) maps to a concrete method.
+- **Monotonic debt ratchets:** `orca@f437f3077:config/scripts/static-analysis/ratchet-runner/run-ratchets.mjs` tracks counts of synchronous I/O, main-thread SQLite blocking, and broad store subscriptions—allowing counts only to decrease.
+
+## Three Failure Lessons: How Well-Meant Governance Backfires
+
+### Lesson 1: 100+ Crates Do Not Guarantee Internal Health (Codex and Grok Build)
+
+Cargo forbids cross-crate cycles, so Codex (153 crates) and Grok Build (107 crates) both achieve zero crate cycles. Inside the core crates, however, monoliths still grow:
+
+- **Codex:** `codex-core` (~400K SLOC) entangles **53 of 96 modules in one SCC**, reverse-depends on `codex-app-server-protocol`, <Src {...CX} p="codex-rs/core/Cargo.toml" l="25" /> and its TUI holds a **13,002-line** `chat_composer.rs`. <Src {...CX} p="codex-rs/tui/src/bottom_pane/chat_composer.rs" l="1-20" />
+- **Grok Build:** Four crates hold 70% of the repository, with `extensions_modal.rs` at **8,047 lines** and `permission/manager/mod.rs` at **7,772 lines**, <Src {...GB} p="crates/codegen/xai-grok-pager/src/views/extensions_modal.rs" l="1-20" /> <Src {...GB} p="crates/codegen/xai-grok-workspace/src/permission/manager/mod.rs" l="1-20" /> while the TUI crate `xai-grok-pager` still directly depends on `xai-grok-shell` and internal tools. <Src {...GB} p="crates/codegen/xai-grok-pager/Cargo.toml" l="118" />
+
+Cross-package acyclicity must be paired with intra-package layering and file budgets.
+
+### Lesson 2: Mechanical 300-Line Caps Trigger Goodhart's Law (Orca)
+
+Orca's `.oxlintrc.json` 300-line SLOC cap helped hold 11,270+ core TS modules to a single 2-file runtime cycle, but produced severe structural side effects:
+
+- `OrcaRuntimeService` (`orca@f437f3077:src/main/runtime/orca-runtime.ts:66`) was sliced into a **251-level abstract subclass chain** rather than composed services;
+- `src/main/bots/` shattered into **580 micro-files**, straining standard TypeScript checking;
+- Meanwhile, the lint-exempt `cloud/**` workspace (`.oxlintrc.json:688`) quietly grew a **9,831-line (9,537 SLOC)** monolith in `assignment-store.ts`.
+
+Line limits need breathing room (such as 450 soft / 700 hard) paired with shallow inheritance limits and zero blanket workspace exemptions.
+
+### Lesson 3: Multi-Mixin Splitting + Lazy Imports Dissolve All Layers (Hermes Agent)
+
+To split large files without breaking legacy `mock.patch` test targets, Hermes leaned on heavy Mixins and deferred imports:
+
+- `AIAgent` inherits **14 Mixins**, <Src {...HM} p="run_agent.py" l="215-219" /> and `cli.py` inherits **17 Mixins**; <Src {...HM} p="cli.py" l="34-50" />
+- `tui_gateway/method_ctx.py` patches function `__globals__` pointers at runtime to bind extracted helpers back into `server.py`; <Src {...HM} p="tui_gateway/method_ctx.py" l="16-120" />
+- **22,372 function-level lazy imports** hide dependency cycles until 65.0% of production Python modules merge into one super-SCC, alongside a **17,851-line** `apps/desktop/electron/main.ts`. <Src {...HM} p="apps/desktop/electron/main.ts" l="1-20" />
+
+Two shorter boundary warnings reinforce these lessons:
+
+- **OpenCode dual-stack tax and plugin registry cycle:** Alongside V1's 82-file cycle around 27-dependency `prompt.ts`, <Src {...OC} p="packages/opencode/src/session/prompt.ts" l="116-143" /> V2 created a **42-file runtime cycle on day one** by mixing `define()` with 41 plugin imports in `plugin/internal.ts`. <Src {...OC} p="packages/core/src/plugin/internal.ts" l="11-35" /> <Src {...OC} p="packages/core/src/plugin/internal.ts" l="59" />
+- **Pi theme leakage and root-barrel self-import:** Interactive `theme` leaked into `agent-session.ts` and headless `rpc-mode.ts`, `core/tools/bash.ts` imported TUI renderers, and `virtual-modules.ts` pulled 13 core files into a runtime cycle by importing the package root `../../index.ts`. <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="52" /> <Src {...PI} p="packages/coding-agent/src/modes/rpc/rpc-mode.ts" l="29" /> <Src {...PI} p="packages/coding-agent/src/core/tools/bash.ts" l="18" /> <Src {...PI} p="packages/coding-agent/src/core/extensions/virtual-modules.ts" l="11" />
+
+## Actionable Guardrails for Pure Agent and FlowInk
+
+### Pure Agent (Grade A · 82): Lock Down Boundaries Before 5–10× Growth
+
+Pure Agent currently stays lean at 7 npm packages, 133 production `.ts` files (17,198 SLOC), and 3 external runtime dependencies, guarded by `scripts/check-deps.mjs`. <Src {...PA} p="scripts/check-deps.mjs" l="1-40" /> Static analysis still flags early drift:
+
+1. **Intra-package cycle blind spot:** `check-deps.mjs` only validates cross-package edges. Inside packages, `@pure-agent/tui` has 1 real runtime cycle (`blocks.ts` ↔ `diff.ts`), <Src {...PA} p="packages/tui/src/blocks.ts" l="4" /> <Src {...PA} p="packages/tui/src/diff.ts" l="4" /> while `@pure-agent/code` binds **27 files** across four subdirectories into one SCC via top-level `commandHelp` import in `cli/args.ts` and back-references in `modes/context.ts`. <Src {...PA} p="packages/code/src/cli/args.ts" l="7" /> <Src {...PA} p="packages/code/src/modes/context.ts" l="5-8" /> Three type cycles remain, including `core/src/types.ts`—the exact cause of VibeMap's `Intra-district SCC (2)` defect. <Src {...PA} p="packages/core/src/types.ts" l="3-6" />
+2. **Gravity-well files:** `packages/core/src/agent.ts` (1,753 lines / 1,405 SLOC) and `packages/code/src/modes/interactive/app.ts` (1,025 lines / 859 SLOC) already represent **13.0%** of all production code. <Src {...PA} p="packages/core/src/agent.ts" l="1-30" /> <Src {...PA} p="packages/code/src/modes/interactive/app.ts" l="1-30" />
+3. **SDK and error-code leakage:** `packages/code/src/config/endpoint.ts` deep-imports `@anthropic-ai/sdk/core/credentials`, forcing a direct dependency in `packages/code/package.json`; <Src {...PA} p="packages/code/src/config/endpoint.ts" l="2" /> <Src {...PA} p="packages/code/package.json" l="12" /> `packages/bench/src/cases.ts` holds the repo's lone dynamic `await import("@anthropic-ai/sdk")`; <Src {...PA} p="packages/bench/src/cases.ts" l="198-200" /> and `packages/core/src/retry.ts` matches raw strings `"ANSWER_TIMEOUT"` / `"STREAM_STALLED"` against `packages/ai/src/providers/http.ts`. <Src {...PA} p="packages/core/src/retry.ts" l="10-20" /> <Src {...PA} p="packages/ai/src/providers/http.ts" l="125" />
+
+Zero new npm dependencies are required to lock these down:
+
+- **Extend `scripts/check-deps.mjs`:** Add intra-package Tarjan SCC checks (zero tolerance for runtime cycles), one-way `packages/code/src/` subdirectory layers (`config` ← `cli` / `session` ← `commands` ← `modes` ← `modes/interactive` ← `main.ts`), Pi-style per-export `maxFiles` budgets, and a fence restricting `@anthropic-ai/sdk` strictly to `packages/ai/src/providers/anthropic.ts` and `registry.ts`.
+- **Add `scripts/check-file-budget.mjs`:** Set a **450-line soft warning / 700-line hard cap** (avoiding Orca's 300-line trap), with monotonic baselines bringing `agent.ts` under 650 lines and `app.ts` under 550 lines.
+- **Execute three quick cleanups:** Break `tui` `blocks.ts` ↔ `diff.ts` to reach zero runtime cycles repo-wide; inject `commandHelp` from `main.ts` and pull `LineInput` out of `ModeContext` to dissolve the 27-file SCC; export typed retry constants and credential helpers from `@pure-agent/ai` to drop the SDK from `packages/code`.
+
+### FlowInk (Grade C · 56): Tiny Minimum Cut Sets, Zero Unnecessary Rewrites
+
+Despite scoring lowest in VibeMap (Grade C, 56 AAI, Independence 46), FlowInk's static production graph (2,260 files, 7,709 edges) is far healthier than the headline suggests: **static file-level runtime cycles are already 0**. Module coupling stems from three compact cut sets:
+
+1. **Sever 13 upward edges from `electron/storage` → `electron/modules/*`:** `electron/storage` is the sole hub with both high fan-in (24 modules / 92 edges) and high fan-out (23 modules / 32 edges), re-exporting six feature barrels via `flowink@d7ee91355:electron/storage/app/resourceDetailRepositories.ts:1-6`. Since `flowink@d7ee91355:electron/storage/app/appStorageHost.ts:48` already accepts an injected `resourceProviders` factory, moving composition up and cutting those **13 edges zeroes out the entire 28-module / 80-file main-process cycle**.
+2. **Relocate 4 misplaced leaf files out of `src/renderer/app/`:** Moving `appThemeContext.ts`, `routes.ts`, `createRepositoryDesktopCapabilities.ts`, and `createExternalSourceDesktopCapabilities.ts` (just **11 import edits**) collapses the **42-module frontend cycle** and immediately turns 18 modules—including `design-system`—into a clean DAG. Sinking 5 page components/hooks referenced by feature modules (15 imports) eliminates the remaining 9-file dynamic UI cycle.
+3. **Extract `CdpCommandTransport` in `browser-use/main`:** `flowink@d7ee91355:electron/modules/browser-use/main/browserUseRuntime.ts` (5,049 lines) and `chromeBrowserUseRuntime.ts` (3,300 lines) share **34 verbatim duplicated blocks (369 lines)** plus 8 twin CDP action functions. Introducing a thin `CdpCommandTransport` interface trims **1,500–2,200 lines** of dual-track duplication and creates a clean Electron-free CDP core.
+
+Equally important: **do not split `electron/mainProcess/runtime` (73.5% tests) or `opencode/runtime` (64.1% tests) just to chase higher AAI numbers.** Their visual height reflects dense co-located test coverage around cohesive state machines and thin bootstrappers.
+
+## Revisiting the Opening Questions
+
+**1. Why do OpenAI Codex and Grok Build score Grade C in VibeMap despite splitting into more than a hundred Rust crates, while seven-package Pure Agent scores Grade A (82)?**
+
+**Physical crate splitting only guarantees zero cross-package cycles and does not stop internal monoliths or intra-crate cycles.** Codex still tangles 53 of 96 modules inside `codex-core` with a 13,002-line `chat_composer.rs`; Grok Build concentrates 70% of its code in four crates with an 8,047-line `extensions_modal.rs` and direct TUI-to-engine dependencies. Pure Agent scores 82 AAI (85 Independence) via a 7-package DAG, 3 runtime deps, and `scripts/check-deps.mjs`, though it still needs intra-package checks before scaling.
+
+**2. Which three measurement and static-analysis blind spots cause wrong refactoring decisions if you trust code-city scores without checking the source?**
+
+**Co-located test inflation, missed Python lazy-import cycles, and the 50,000-file scan ceiling are the three primary traps.** FlowInk's `electron/mainProcess/runtime` (73.5% tests) and `opencode/runtime` (64.1% tests) look tall because tests are counted; Hermes Agent hides 22,372 lazy imports that collapse 65.0% of production Python modules into one SCC; Orca exceeds 50,443 files and triggers `Partial scan`. Always cross-check visual scores with production-only Tarjan SCC graphs.
+
+**3. Why did a mechanical 300-line file limit produce a 251-level inheritance chain in Orca, while Mixins plus lazy imports collapsed 65.0% of production Python modules into one cycle in Hermes Agent?**
+
+**Rigid single-metric rules without structural guardrails incentivize compliance workarounds instead of real decoupling.** Orca's 300-line cap without inheritance depth limits—combined with a `cloud/**` exemption—yielded the 251-level `OrcaRuntimeService` chain, 580 bot micro-files, and a 9,831-line exempt monolith. Hermes Agent stacked 14/17 Mixins, runtime `__globals__` patching, and 22,372 lazy imports to preserve legacy `mock.patch` targets, erasing all module layering.
+
+**4. Which concrete boundary patterns from Pi, Codex, OpenCode, Grok Build, Hermes Agent, and Orca can be adopted directly in smaller or desktop coding agent codebases?**
+
+**Six low-ceremony patterns offer the highest leverage per line of code.** They are Pi's per-export file budgets and `stopReason === "length"` refusal; Codex's single-`RwLock` tool barrier, bounded `Submission` queue, and vertical SQLite split; OpenCode's cache-preserving `SystemContext` baseline+delta and Deferred permission gate; Grok Build's 4-trait tool-pair-safe compaction and `clippy.toml` syscall bans; Hermes's 31-variant `FailoverReason` classifier and 2 KiB tool-error cap; and Orca's transitive zero-`electron` `esbuild` gate, worker byte budgets, and monotonic debt ratchets.
+
+**5. Before scaling 5–10×, which zero-dependency guardrails should Pure Agent add, and how can FlowInk eliminate over 90% of its module-level cycles with minimal targeted cuts?**
+
+**Pure Agent needs intra-package Tarjan checks plus a 450/700-line budget, while FlowInk only needs three surgical cuts and discipline not to split healthy state machines.** Extending `scripts/check-deps.mjs` with intra-package SCCs, `code` subdirectory layers, export budgets, and an `@anthropic-ai/sdk` fence—plus breaking `tui` `blocks.ts` ↔ `diff.ts` and the 27-file `code` SCC—keeps Pure Agent clean. In FlowInk, cutting 13 upward edges from `electron/storage` zeroes the 28-module cycle, relocating 4 files from `src/renderer/app/` collapses the 42-module frontend cycle, and extracting `CdpCommandTransport` trims 1,500–2,200 duplicated lines.
+
+<details>
+<summary>Appendix: Snapshot Baselines, Public/Private Citation Policy, and FlowInk Tower Breakdown</summary>
+<div class="d-body">
+
+### 1. Snapshot Baselines and Citation Policy
+
+| Repository | Exact Commit SHA | Commit Date & Source | Visibility & Citation Format |
+|---|---|---|---|
+| **Pure Agent** | `35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea` | 2026-12-23 (`origin/main`) | Public GitHub (`pixelieee/pure-agent`), pinned `<Src>` links |
+| **Pi** | `6f7551516b84278eb9da1c340c8e7bc66be1a6ba` | 2026-09-28 (local snapshot) | Public GitHub (`earendil-works/pi`), pinned `<Src>` links |
+| **OpenCode** | `03e67171ab2dc1e7f16e8cebfbc7f778f61b89f0` | 2026-09-28 (local snapshot) | Public GitHub (`anomalyco/opencode`), pinned `<Src>` links |
+| **OpenAI Codex** | `44fe510ce3ee61c8ef623adcbf89b901c73ddd61` | 2026-09-28 (local snapshot) | Public GitHub (`openai/codex`), pinned `<Src>` links |
+| **Grok Build** | `2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8` | 2026-09-29 (local snapshot) | Public GitHub (`xai-org/grok-build`), pinned `<Src>` links |
+| **Hermes Agent** | `0d5fdd60da58153b07f6197d95664389a28e4cb5` | 2026-11-19 (local snapshot) | Public GitHub (`NousResearch/hermes-agent`), pinned `<Src>` links |
+| **FlowInk** | `d7ee91355cdfea8a739970397e9ede1b1a333c3f` | 2026-12-23 (`origin/main`) | Private repository; no external URL, cited as `flowink@d7ee91355:path:line` |
+| **Orca** | `f437f307760805693f19c31ed3658fbc21c659bf` | 2026-12-23 (`origin/main`) | Non-public source; no external URL, cited as `orca@f437f3077:path:line` |
+
+### 2. FlowInk Four Tallest VibeMap Towers Breakdown
+
+| VibeMap Tower | Production Code (Files / Lines) | Co-located Tests (Files / Lines) | Test Share | Assessment & Action |
+|---|---:|---:|---:|---|
+| `electron/modules/browser-use/main` | 70 files / 25,935 lines | 61 files / 21,610 lines | 45.5% | Primary duplication hotspot (top 5 files = 53.4% of prod code); extract `CdpCommandTransport` |
+| `renderer/workspace` | 66 files / 17,669 lines | 68 files / 18,754 lines | 51.5% | Complexity concentrated in `WorkspaceProductShell.vue` (3,277 lines, 86.1% `<script setup>`) and `useWorkspaceHomeState.ts` (2,313 lines); extract 4 composables |
+| `electron/mainProcess/runtime` | 19 files / 3,498 lines | 43 files / 9,714 lines | 73.5% | Test-inflated tower; trim legacy `startCodexKernelRuntime.ts` (1,261 lines) only, keep thin bootstrappers intact |
+| `opencode/runtime` | 16 files / 4,563 lines | 27 files / 8,153 lines | 64.1% | Cohesive protocol state machine with dense contract tests; break 3-module mini-cycle and delete 1 unused file only |
+
+</div>
+</details>
