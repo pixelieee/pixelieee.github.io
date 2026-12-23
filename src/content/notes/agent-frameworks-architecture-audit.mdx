@@ -1,0 +1,229 @@
+---
+title: "四大开源通用编排与长期记忆 Agent 框架架构横评：运行时抽象、依赖环与选型边界"
+titleEn: "Architecture Audit of Four Open-Source Agent Frameworks: Runtimes, Dependency Cycles, and Adoption Boundaries"
+dek: "用统一的 Python AST 静态扫描与 Tarjan 强连通分量标尺，拆解 LangGraph、Letta (MemGPT)、AutoGen 与 Dapr Agents 四种截然不同的运行时抽象、真实架构债与工程选型边界。"
+summary: "横向实测 LangGraph、Letta (MemGPT)、AutoGen 与 Dapr Agents 四个开源框架的精确源码快照，对比 Pregel 超步图、虚拟上下文记忆服务端、异步 Actor 路由与 Dapr 持久化工作流，揭示 Python 懒加载循环依赖、隐式跨包导入与上帝文件等真实代价，给出面向 Coding Agent 工程的选型边界与可移植清单。"
+summaryEn: "A source-level static audit of LangGraph, Letta (MemGPT), AutoGen, and Dapr Agents comparing Pregel supersteps, virtual-memory servers, async actor routing, and Dapr durable workflows through unified Python AST Tarjan SCC analysis, surfacing real architectural debt and engineering adoption boundaries."
+date: "2026-12-24"
+updated: "2026-12-24"
+topic: "Agent 工程"
+status: "published"
+pinned: "langgraph @ 7830b91a2 · letta @ 56ba9c255 (archive 分支；main @ 8816d3a85 迁至 letta-code) · autogen @ 839098510 · dapr-agents @ 80288c59c"
+tags:
+  - 架构
+  - 依赖治理
+  - 运行时
+  - 记忆
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import AgentFrameworkArchMatrix from '../../components/AgentFrameworkArchMatrix.astro';
+
+export const LG = { repo: 'langchain-ai/langgraph', rev: '7830b91a24e657a8167e2dbf40c3fa5a77ef5d93' };
+export const LT = { repo: 'letta-ai/letta', rev: '56ba9c25552605eec89de8ed3dc6394b625c1993' };
+export const LT_MAIN = { repo: 'letta-ai/letta', rev: '8816d3a8516893bfdc0fa14bfb1235226012e295' };
+export const AG = { repo: 'microsoft/autogen', rev: '8390985108cb1e3881f5f7297765758d8ad2540c' };
+export const DA = { repo: 'dapr/dapr-agents', rev: '80288c59c6a0443de60530f109c7bd646b7bafb5' };
+
+**一句话结论：** 通用 Agent 框架以状态图、虚拟内存、Actor 路由与持久化工作流换取长期编排能力，但只有严密类型门禁和清晰边界能挡住懒加载环与巨石文件腐化。
+
+在上一篇[八个前沿 Coding Agent 架构横评](/notes/frontier-agents-architecture-audit/)中，我们用静态依赖图实测了本地终端与桌面编码 Agent 的边界健康度。把镜头从专用的编码工具转向通用编排与长期记忆框架后，问题立刻变得更具体：
+
+1. LangGraph、Letta (MemGPT)、AutoGen 与 Dapr Agents 分别把 Agent 抽象成什么执行模型，各自在状态持久化与断点恢复上做了什么取舍？
+2. 同样是 Python 为主的大规模开源框架，为什么 AutoGen 计入懒加载后只有 2.7% 的模块落入循环依赖，而 Letta 会从 3.2% 骤升到 53.5%？
+3. 物理拆成 8 个子包的 LangGraph 为什么仍会暴露跨包运行期循环依赖，而 Dapr Agents 在低运行期环占比下为何仍长出了 4,372 行的单文件巨石？
+4. 构建真实业务系统或本地 Coding Agent 时，什么时候值得引入重型编排框架，什么时候直接写轻量循环反而更稳？
+5. 四大框架源码里，哪些持久化、记忆整理与工程门禁机制可以直接拆出来移植到轻量终端或桌面 Agent 工程？
+
+## 先建全景图：快照基线、四仓硬指标与交互矩阵
+
+为了避免把不同仓库的示例代码、生成文件和测试代码混在一起，本次静态审计沿用全系列统一的 **Python AST 源码实测口径**：仅扫描各仓工作区内的真实生产包（去除空行与注释后的有效代码行 SLOC），并区分三类导入边——顶层运行期导入、`if TYPE_CHECKING:` 类型导入、以及函数或方法体内的懒加载导入——再分别计算 Tarjan 强连通分量（SCC，任意两个模块都能沿导入边互相到达的最大集合）。
+
+需要特别说明 **Letta 在 2026 年底的仓库演进状态**：`letta-ai/letta` 的 `main` 分支已经将原来的 Python V1 服务端代码归档至 `archive` 分支，最新活跃的 TypeScript 终端与 App Server 运行时迁往独立仓库 `letta-ai/letta-code`。<Src {...LT_MAIN} p="README.md" l="1-38" /> 本文为了在同一套 Python AST 标尺下解剖 MemGPT 经典的三层虚拟内存与睡眠期整理架构，锁定 `letta-ai/letta` 的 `archive` 分支快照进行全量实测，同时如实标注该迁移背景。
+
+下面先通过交互矩阵切换浏览四仓硬指标、运行机制与选型边界；紧随其后的总表给出完整快照基线与量化细节。
+
+<AgentFrameworkArchMatrix lang="zh" />
+
+**四仓静态实测全景表（统一去空行与注释 SLOC 口径，百分比保留 1 位小数）**
+
+| 框架与仓库 | 精确快照与日期 | 语言分布与工作区范围 | 生产文件 / SLOC vs 测试文件 / SLOC（测试占比） | 顶层运行期 SCC vs 计入懒加载 SCC | 最大手写生产单文件 |
+|---|---|---|---|---|---|
+| **LangGraph** (`langchain-ai/langgraph`) | `7830b91a2` (2026-11-19) | Python 99.9%；`libs/` 下 8 个工作区子包 | 206 文件 / 67,750 SLOC vs 222 文件 / 97,249 SLOC（**58.9%**） | 1 环 26/206（12.6%）→ 4 环 45/206（**21.8%**），62 条懒加载，最大 26 | `pregel/main.py`（4,585 行 / 3,983 SLOC） |
+| **Letta (MemGPT)** (`letta-ai/letta`) | `56ba9c255` (2026-08-13, `archive`) | Python 99.7%；单体包 `letta/`（`main` 已迁 `letta-code`） | 536 文件 / 106,183 SLOC vs 167 文件 / 69,938 SLOC（39.7%） | 2 环 17/536（3.2%）→ 1 环 287/536（**53.5%**），683 条懒加载，最大 287 | `agent_manager.py`（3,599 行 / 2,758 SLOC） |
+| **AutoGen** (`microsoft/autogen`) | `839098510` (2026-11-12) | Python 59.3% · C# 22.5% · TSX/TS 16.5%；`python/packages/` 8 生产包 | 336 文件 / 47,127 SLOC vs 119 文件 / 33,014 SLOC（41.2%） | 2 环 6/336（1.8%）→ 3 环 9/336（**2.7%**），35 条懒加载，最大 4 | `_openai_client.py`（1,750 行 / 1,370 SLOC） |
+| **Dapr Agents** (`dapr/dapr-agents`) | `80288c59c` (2026-11-10) | Python 99.4%；`dapr_agents/` 与 `ext/dapr-agents-ext-drasi/` 2 包 | 256 文件 / 41,295 SLOC vs 174 文件 / 37,900 SLOC（47.9%） | 4 环 13/256（5.1%）→ 6 环 17/256（**6.6%**），62 条懒加载，最大 4 | `agents/durable.py`（4,372 行 / 3,535 SLOC） |
+
+一句话总结：四家框架的代码体量集中在 4.1 万到 10.6 万行 Python 生产 SLOC 之间，但依赖健康度从 AutoGen 的 2.7% 拉开到 Letta 的 53.5%，差距主要由拆包策略与静态类型门禁决定。
+
+## 四种截然不同的 Agent 运行时抽象
+
+这四个框架解决的并不是同一个问题。把各自的顶层执行骨架摊开来看，它们代表了四条完全不同的工程路线：图超步状态机、数据库驱动的虚拟内存服务端、异步消息 Actor 内核、以及依托 Sidecar 的分布式持久化工作流。
+
+### 1. LangGraph：Pregel 超步状态机、版本化检查点与重放式人工中断
+
+如果把一次 Agent 执行看成一张棋盘，LangGraph 的核心思路是**离散超步（Superstep）**：每个节点只声明“读哪些状态键、返回哪些局部更新”，所有并发节点在同一轮超步里跑完后，再由频道归约器（Channel Reducer）统一合并状态并落盘快照。
+
+源码结构把构建期和执行期拆得非常清楚。`StateGraph` 作为声明式构建器，把用户定义的状态键映射为不同的状态频道，调用 `compile()` 后生成可执行的 `CompiledStateGraph`，底层直接委托给 `Pregel` 引擎。<Src {...LG} p="libs/langgraph/langgraph/graph/state.py" l="131-175" /> <Src {...LG} p="libs/langgraph/langgraph/graph/state.py" l="1177-1235" /> <Src {...LG} p="libs/langgraph/langgraph/pregel/main.py" l="456" />
+
+真正推动每一步前进的是 `PregelLoop`。<Src {...LG} p="libs/langgraph/langgraph/pregel/_loop.py" l="172" /> 它的主循环由 `tick()` 与 `after_tick()` 两段组成：`tick()` 负责检查步数上限、规划本轮活跃任务、重放上次中断遗留的待提交写入（`_reapply_writes_to_succeeded_nodes`）并检查断点；`after_tick()` 则把本轮所有任务的产出批量写回频道并推进版本快照。<Src {...LG} p="libs/langgraph/langgraph/pregel/_loop.py" l="658-720" />
+
+持久化抽象落在独立包 `langgraph-checkpoint` 的 `BaseCheckpointSaver` 上，通过 `put()`、`put_writes()` 与 `get_tuple()` 按 `thread_id` 存取带版本号的 `Checkpoint` 与中间任务写入。<Src {...LG} p="libs/checkpoint/langgraph/checkpoint/base/__init__.py" l="199-350" /> 当子图嵌套进父图时，`compile(checkpointer=None)` 默认继承父图的检查点器，传入 `False` 则显式隔离，避免子图状态意外污染主线程。<Src {...LG} p="libs/langgraph/langgraph/graph/state.py" l="1195-1203" />
+
+最容易被误解的机制是人工介入接口 `interrupt()`。它并不是把当前 Python 协程挂在内存里等人工点击，而是在第一次执行到 `interrupt(value)` 时直接抛出 `GraphInterrupt` 异常并提交快照；等外部传入 `Command(resume=...)` 恢复时，引擎会**从该节点开头重新执行一遍**，通过 `scratchpad.interrupt_counter()` 按调用序号把已收集的恢复值依次喂回节点，还支持用 Pydantic 或 TypedDict 对人工输入做模式校验。<Src {...LG} p="libs/langgraph/langgraph/types.py" l="913-1058" />
+
+一句话总结：LangGraph 用确定性超步和检查点换来了时间旅行调试与跨进程恢复能力，代价是节点里在 `interrupt()` 之前的代码必须保持幂等。
+
+### 2. Letta (MemGPT)：三层虚拟内存、睡眠期后台整理与服务端沙箱分层
+
+传统 Agent 把上下文窗口当成一块越撑越满的文本缓存，Letta（前身 MemGPT）则直接照着操作系统的“内存—磁盘”分页思路，把 Agent 设计成一个**自带关系数据库与后台记忆整理线程的常驻有状态服务**。
+
+在内存分层上，Letta 把状态切为三层：
+
+- **Core Memory（常驻核心块）**：由 `Memory` 与 `ChatMemory` 管理 `human`、`persona` 及自定义块，每轮调用 `compile()` 按模型类型与 Git 或行号模式渲染进 system prompt；源码还专门注释请求级 `available_skills` 不写入持久化系统提示词，防止动态技能污染常驻存储。<Src {...LT} p="letta/schemas/memory.py" l="68" /> <Src {...LT} p="letta/schemas/memory.py" l="688-732" /> <Src {...LT} p="letta/schemas/memory.py" l="840-855" />
+- **Recall Memory（可检索对话历史）**：由 `MessageManager` 落库并按时间顺序回填工具调用标识，供翻页与搜索。<Src {...LT} p="letta/services/message_manager.py" l="30-65" /> <Src {...LT} p="letta/services/message_manager.py" l="122" />
+- **Archival Memory（长期归档段落）**：由 `PassageManager` 维护长周期知识段落与独立标签关联表，实现去重查询与按标签过滤。<Src {...LT} p="letta/services/passage_manager.py" l="43-70" />
+
+为了让记忆整理不拖慢前台对话响应，Letta 在多 Agent 组中引入了睡眠期后台代理 `SleeptimeMultiAgentV4`。<Src {...LT} p="letta/groups/sleeptime_multi_agent_v4.py" l="24-82" /> 每次前台 `step()` 或 `stream()` 结束后（即使流式响应触发 `GeneratorExit`，也会在 `finally` 块里保底执行），`run_sleeptime_agents()` 会递增分组轮次计数器；每达到 `sleeptime_agent_frequency` 轮，就通过 `_issue_background_task()` 创建独立 `Run` 记录，把最新对话区间异步交给睡眠期 Agent 去提炼并更新共享记忆块。<Src {...LT} p="letta/groups/sleeptime_multi_agent_v4.py" l="108-187" />
+
+在工程分层上，请求先经 FastAPI 路由与 `SyncServer` 汇总，再下沉到 `AgentManager` 等服务层和 SQLAlchemy ORM 表模型。<Src {...LT} p="letta/server/server.py" l="114" /> <Src {...LT} p="letta/services/agent_manager.py" l="121" /> 工具执行则通过 `ToolExecutorFactory` 按 `ToolType` 清晰分流：核心与记忆工具走进程内 `LettaCoreToolExecutor`，外部 MCP 走 `ExternalMCPToolExecutor`，自定义用户代码与多 Agent 工具默认落入 `SandboxToolExecutor`，底层抽象出 `AsyncToolSandboxBase` 以对接本地进程、E2B 与 Modal 沙箱。<Src {...LT} p="letta/services/tool_executor/tool_execution_manager.py" l="32-90" /> <Src {...LT} p="letta/services/tool_sandbox/base.py" l="24-65" />
+
+一句话总结：Letta 把长期记忆和后台整理做成了完整的多租户服务端产品形态，但把 ORM、路由与代理主循环全放进单一 Python 包里，也为后文的依赖塌缩埋下了伏笔。
+
+### 3. AutoGen：异步 Actor 底座、高层团队编排与扩展生态三层解耦
+
+AutoGen 重构到 0.4+ 架构后，最突出的工程特质不是某一种花哨的对话模板，而是**把底层消息运行时、高层多 Agent 协作和第三方生态强行拆成三个单向依赖的物理包**。
+
+- **底层 `autogen-core`（67 文件 / 7,051 SLOC）**：彻底剥离模型供应商 SDK，在 `pyproject.toml` 里只依赖 `pydantic`、`protobuf`、`opentelemetry-api`、`pillow`、`jsonref` 与 `typing-extensions` 6 个基础库。<Src {...AG} p="python/packages/autogen-core/pyproject.toml" l="17-24" /> 它只定义一套异步 Actor 与消息路由契约 `AgentRuntime`（包含点对点 `send_message`、主题广播 `publish_message`、工厂注册 `register_factory` 与状态存取 `save_state` / `load_state`），由 `SingleThreadedAgentRuntime` 提供单进程实现，`RoutedAgent` 用 `@message_handler`、`@event` 与 `@rpc` 装饰器做强类型消息分发。<Src {...AG} p="python/packages/autogen-core/src/autogen_core/_agent_runtime.py" l="21-95" /> <Src {...AG} p="python/packages/autogen-core/src/autogen_core/_single_threaded_agent_runtime.py" l="149-210" /> <Src {...AG} p="python/packages/autogen-core/src/autogen_core/_routed_agent.py" l="56-415" />
+- **中层 `autogen-agentchat`（44 文件 / 8,605 SLOC）**：依赖列表里**只有一条** `autogen-core==0.7.5`。<Src {...AG} p="python/packages/autogen-agentchat/pyproject.toml" l="17-19" /> 面向开发者的 `AssistantAgent` 与群聊基类 `BaseGroupChat` 全部构建在 `AgentRuntime` 之上，把 RoundRobin、Selector、Swarm、MagenticOne 与 GraphFlow 封装成可复用的团队编排组件，并提供显式的 JSON 快照 `save_state()` / `load_state()`。<Src {...AG} p="python/packages/autogen-agentchat/src/autogen_agentchat/teams/_group_chat/_base_group_chat.py" l="40-255" /> <Src {...AG} p="python/packages/autogen-agentchat/src/autogen_agentchat/agents/_assistant_agent.py" l="90-920" />
+- **外层 `autogen-ext`（144 文件 / 23,480 SLOC）**：承接 OpenAI / Anthropic / Azure 模型客户端、ChromaDB / Redis / Mem0 外部记忆、Docker 代码执行器，以及跨进程分布式运行时 `GrpcWorkerAgentRuntime`，通过 gRPC 与主控 Host 建立连接，在协议层也兼容同仓的 .NET（290 个生产 C# 文件 / 16,660 SLOC）运行时。<Src {...AG} p="python/packages/autogen-ext/src/autogen_ext/runtimes/grpc/_worker_runtime.py" l="215-275" />
+
+一句话总结：AutoGen 用极薄的异步 Actor 底座实现了四家中最干净的三层解耦，但代价是它把崩溃恢复交给了显式 `save_state()` 快照，而不是步骤级自动重放。
+
+### 4. Dapr Agents：基于 Dapr Workflow 与 Pub/Sub 的 Durable Execution
+
+Dapr Agents 代表第四条路线：**不自己发明状态机引擎，而是直接把 Agent 编进分布式微服务基础设施的 Durable Execution（持久化执行）引擎里**。
+
+源码设计上，它先把“Agent 行为”和“Dapr 基础设施”在类层次上分开。`AgentBase` 负责提示词装配、LLM 客户端、工具适配和对话记忆（`ConversationDaprStateMemory`、内存列表或向量库），把发布订阅、持久化状态库与服务注册表交给 `DaprInfra`。<Src {...DA} p="dapr_agents/agents/base.py" l="134-195" /> 外部触发与托管由 `AgentRunner` 承接，统一处理 Pub/Sub 订阅（`subscribe()`）、HTTP 服务暴露（`serve()`）和人工审批回调载荷 `_HitlRespondBody`。<Src {...DA} p="dapr_agents/workflow/runners/agent.py" l="76-134" /> <Src {...DA} p="dapr_agents/workflow/runners/agent.py" l="871-911" />
+
+真正跑在生产集群里的是 `DurableAgent`。<Src {...DA} p="dapr_agents/agents/durable.py" l="283-374" /> 它的主入口 `agent_workflow()` 是一个带 `@workflow_entry` 与 `@message_router(message_model=TriggerAction)` 装饰器的确定性生成器函数：记录初始条目、加载注册表工具、调用模型（`self.call_llm`）以及执行每个工具（`self.run_tool`），全部通过 `yield ctx.call_activity(..., retry_policy=self._retry_policy)` 拆成带重试策略的独立 Activity。<Src {...DA} p="dapr_agents/agents/durable.py" l="594-665" /> <Src {...DA} p="dapr_agents/agents/durable.py" l="705-706" /> <Src {...DA} p="dapr_agents/agents/durable.py" l="1005-1022" />
+
+这种拆法在进程崩溃或人工审批时最见功力。当工具前置钩子要求人工审批时，`DurableAgent` 明确用 `uuid.uuid5(uuid.NAMESPACE_DNS, f"{instance_id}:{tool_call_id}")` 生成确定性请求 ID（确保工作流重放时 ID 完全一致），通过 Activity 发布一次审批事件后即刻调用 `wait_for_external_event` 挂起；哪怕期间 Pod 重启，Dapr Sidecar 重放事件日志后也能直接复用已缓存的 Activity 结果，不会重复调用模型或重复发通知。<Src {...DA} p="dapr_agents/agents/durable.py" l="1318-1408" />
+
+一句话总结：Dapr Agents 把高可用、重试与崩溃续跑彻底下沉给 Dapr Sidecar，适合微服务集群，但也让轻量本地场景不得不背上确定性重放和基础设施部署成本。
+
+## 真实架构债与反模式实证
+
+看清四家框架的正面设计后，把 AST 依赖图和大文件清单摊开，四类已经在真实生产代码里成型、且高度具有警示价值的架构债立刻浮出水面。
+
+### 反模式 1：683 条函数内懒加载让 53.5% 的生产模块塌成一个超级环（Letta）
+
+只看顶层 `import`，Letta（`archive` 分支）的表现甚至优于 LangGraph：536 个生产模块里只有 2 个环、17 个模块（占比 3.2%）。但一旦把函数和方法体内的 **683 条懒加载导入**还原进有向图，**287 个生产 Python 模块（占比 53.5%）瞬间坍缩进同一个超级强连通分量**。
+
+这和我们在上一篇横评中测出 Hermes Agent 靠 22,372 条懒加载把 65.0% 模块锁成一团是完全相同的结构退化机理。Letta 里的懒加载集中在三个枢纽层：`letta/server/rest_api/app.py`（27 条）、`letta/services/tool_manager.py`（26 条）与 `letta/services/passage_manager.py`（20 条），其中 `tool_manager.py` 甚至在同一文件的多个方法里反复懒加载 `letta.helpers.tpuf_client`。<Src {...LT} p="letta/server/rest_api/app.py" l="181-284" /> <Src {...LT} p="letta/services/tool_manager.py" l="94-1124" />
+
+更隐蔽的一处缺陷是**真实模块遮蔽**：仓库里同时保留了 1,618 行的旧模块 `letta/schemas/providers.py`（单文件竟含 34 条懒加载）和同名包目录 `letta/schemas/providers/__init__.py`（56 行，下挂 23 个供应商子文件）。<Src {...LT} p="letta/schemas/providers.py" l="1-35" /> <Src {...LT} p="letta/schemas/providers/__init__.py" l="1-35" /> Python 导入解析会优先命中包目录，使整整 1,618 行旧文件变成无法被常规导入触达的幽灵代码。叠加 `agent_manager.py`（3,599 行 / 2,758 SLOC）、`schemas/message.py`（2,710 行 / 2,203 SLOC）与 `routers/v1/agents.py`（2,569 行 / 2,135 SLOC）等上帝文件，单包架构在快速迭代期明显承压——这也在侧面解释了为什么 Letta 最终选择将 Python V1 归档并在新仓 `letta-code` 里重起炉灶。
+
+### 反模式 2：声明上是 8 包 DAG，运行期却有跨包回引与 1 行代码引爆的 26 模块环（LangGraph）
+
+LangGraph 在测试投入上非常扎实（测试占比 58.9%，97,249 SLOC 测试覆盖 67,750 SLOC 生产代码），并把仓库拆成 8 个物理子包，仅看 `pyproject.toml` 声明确实是一张严格 DAG。但源码级 AST 扫描抓出了三处真实裂缝：
+
+1. **未声明的反向跨包导入**：`libs/langgraph/pyproject.toml` 声明了依赖 `langgraph-prebuilt`，`libs/prebuilt/pyproject.toml` 却没有声明 `langgraph`。<Src {...LG} p="libs/langgraph/pyproject.toml" l="26-33" /> <Src {...LG} p="libs/prebuilt/pyproject.toml" l="26-29" /> 然而在源码里，`libs/prebuilt/langgraph/prebuilt/tool_node.py` 顶层直接导入了 `langgraph._internal._constants`、`langgraph.pregel._tools`、`langgraph.types` 与 `langgraph.errors` 等核心内部模块，整个 `langgraph-prebuilt` 指向 `langgraph` 的运行期边多达 26 条。<Src {...LG} p="libs/prebuilt/langgraph/prebuilt/tool_node.py" l="85-111" />
+2. **注释亲口承认的跨包懒加载环**：底层序列化模块 `libs/checkpoint/langgraph/checkpoint/serde/jsonplus.py` 在反序列化 `Send` 对象时，直接写下一行注释 `# ya we have a cyclic import here ¯\_(ツ)_/¯`，接着懒加载 `from langgraph.types import Send`。<Src {...LG} p="libs/checkpoint/langgraph/checkpoint/serde/jsonplus.py" l="559-565" /> 这一条向上边把 `langgraph-checkpoint` 与 `langgraph` 两个包的 6 个核心模块锁进了跨包强连通分量，叠加 `langgraph.pregel` 内部的 11 模块懒加载环，使全仓环占比从 12.6% 升至 21.8%。
+3. **1 行顶层导入拖垮整个 SDK 子包**：LangGraph 顶层运行期唯一的 26 模块大环全部集中在 `langgraph-sdk`。原因简单到令人意外：`langgraph_sdk/__init__.py` 导入 `client.py`，`client.py` 聚合了全部 `_async/*` 与 `_sync/*` 客户端，而所有客户端共享的工具文件 `langgraph_sdk/_shared/utilities.py` 第 16 行反向写了顶层 `import langgraph_sdk`，一行代码把 26 个模块串成闭环。<Src {...LG} p="libs/sdk-py/langgraph_sdk/__init__.py" l="1-6" /> <Src {...LG} p="libs/sdk-py/langgraph_sdk/client.py" l="12-32" /> <Src {...LG} p="libs/sdk-py/langgraph_sdk/_shared/utilities.py" l="14-18" />
+
+此外，核心引擎复杂度高度集中：`pregel/main.py`（4,585 行 / 3,983 SLOC）与 `pregel/_loop.py`（2,208 行 / 1,788 SLOC）两份文件就占了 `langgraph` 主包生产 SLOC 的 24.1%。
+
+### 反模式 3：运行期环虽低，但单文件巨石占 8.6% 且类型层藏着 54 模块环（Dapr Agents）
+
+Dapr Agents 的运行期依赖环控制得不错（顶层 5.1%，计入 62 条懒加载后 6.6%，最大环仅 4 个模块），测试占比也高达 47.9%。但如果只看运行期 SCC 数字，就会漏掉三处真实的演进隐患：
+
+- **极端单文件膨胀**：`dapr_agents/agents/durable.py` 单文件高达 **4,372 行 / 3,535 SLOC**，占全仓生产有效代码的 **8.6%**；加上 `agents/base.py`（2,063 行）、`agents/configs.py`（1,713 行）与 `workflow/runners/agent.py`（1,678 行），前 4 个文件就吞掉了全仓 19.5% 的生产代码。<Src {...DA} p="dapr_agents/agents/durable.py" l="283-345" />
+- **桶文件自引与 54 模块类型环**：运行期里仅有的几个 3–4 模块小环几乎全由子模块回引父目录 `__init__.py` 引起，例如 `dapr_agents/memory/__init__.py` 导出 `ConversationDaprStateMemory`，而 `daprstatestore.py` 第 21 行偏偏写 `from dapr_agents.memory import MemoryBase` 而不是 `from .base import MemoryBase`。<Src {...DA} p="dapr_agents/memory/__init__.py" l="14-17" /> <Src {...DA} p="dapr_agents/memory/daprstatestore.py" l="21-29" /> 更值得注意的是，虽然运行期靠 `if TYPE_CHECKING:` 挡住了报错，但把类型导入边加回图里后，`dapr_agents` 主包内立刻浮现一个横跨 `dapr_agents.agents.*` 及耦合子包的 **54 模块类型级大环**，说明代理状态、配置、执行器与工作流在概念边界上已经高度交织。
+- **可选依赖闭环**：根 `pyproject.toml` 在 `[project.optional-dependencies]` 里声明依赖 `dapr-agents-ext-drasi`，而扩展包 `ext/dapr-agents-ext-drasi/pyproject.toml` 又把 `dapr-agents` 列为运行期依赖，形成了包级可选依赖环。<Src {...DA} p="pyproject.toml" l="84-86" /> <Src {...DA} p="ext/dapr-agents-ext-drasi/pyproject.toml" l="29-31" />
+
+### 标杆对照：AutoGen 如何把全仓依赖环压到 2.7%，又留了哪两道小缝？
+
+四个仓库里，AutoGen 的静态依赖健康度一骑绝尘：336 个 Python 生产模块里只有 35 条懒加载，顶层 SCC 仅 1.8%（6/336），计入懒加载后也只有 **2.7%（9/336，最大环仅 4 个模块）**；如果只看核心三包（`autogen-core`、`autogen-agentchat`、`autogen-ext` 共 255 文件 / 39,136 SLOC），懒加载前后始终稳定在 **2.4%（6/255）**，最大手写文件也只有 1,750 行。
+
+核心原因写在根 `python/pyproject.toml` 里：**它是四家中唯一同时对全部子包开启 `mypy --strict`（含 `disallow_untyped_defs` 与 `disallow_any_unimported`）和 `pyright` 严格模式（`typeCheckingMode = "strict"`），再配 `ruff` 与 `poe check` 全工作区连跑的仓库**。<Src {...AG} p="python/pyproject.toml" l="81-121" /> 双严模式类型检查迫使所有抽象在写第一行代码时就得对齐稳定接口，极大抑制了随手写函数内懒加载绕开循环导入的冲动。
+
+即便如此，扫描还是抓出两处值得顺手修掉的小缝：一是 `autogen-agentchat` 的图编排模块 `_digraph_group_chat.py` 第 17 行回引了桶文件 `from autogen_agentchat.teams import BaseGroupChat`，造出 4 模块小环；<Src {...AG} p="python/packages/autogen-agentchat/src/autogen_agentchat/teams/__init__.py" l="6-17" /> <Src {...AG} p="python/packages/autogen-agentchat/src/autogen_agentchat/teams/_group_chat/_graph/_digraph_group_chat.py" l="9-18" /> 二是 `autogen-ext` 在 `file-surfer`、`web-surfer` 与 `magentic-one` 可选组里依赖了 `autogen-agentchat`（产生 34 条运行期边），把底层模型驱动和高层端到端应用塞在了同一个扩展包里。<Src {...AG} p="python/packages/autogen-ext/pyproject.toml" l="34-65" />
+
+## 工程选型边界与可移植设计清单
+
+看透四个框架的能力与代价后，最关键的问题回到工程选型：**什么时候该上通用编排框架，什么时候根本不该上重框架？**
+
+下面这张决策表直接对应四类框架与“直写轻量 Agent Loop”五条路径的边界。
+
+| 工程场景 | 推荐路径 | 核心收益 | 必须承担的代价与红线 |
+|---|---|---|---|
+| 多分支审批流、人工审核中断、需要状态回溯与时间旅行调试 | **LangGraph** | `StateGraph` + `BaseCheckpointSaver` + `interrupt()` 契约成熟，测试覆盖扎实 | 节点 `interrupt()` 前须幂等；需接受 Pregel 引擎较重的抽象心智成本 |
+| 多租户常驻对话服务、需要模型自编辑记忆块与后台记忆整理 | **Letta 架构思路**（优先评估 `letta-code` 或自建轻量版） | Core/Recall/Archival 三层虚拟内存与睡眠期后台整理范式清晰 | Python V1 已归档且单包耦合重（53.5% 懒加载大环），不宜直接作为新项目依赖 |
+| 多角色群聊编排、严格解耦消息底座、跨进程 gRPC 或 .NET 协同 | **AutoGen** | `autogen-core` 零 LLM 依赖、依赖图最干净（2.7% 环）、双严类型门禁可靠 | 缺少内置步骤级自动重放，长周期任务需自行设计外置检查点与重试 |
+| 已有 Kubernetes + Dapr Sidecar 的企业微服务事件驱动 Agent | **Dapr Agents** | Activity 级自动重试、崩溃续跑与 Pub/Sub 路由原生接入现有集群治理 | 强绑定 Dapr Sidecar 与确定性工作流写法，本地开发与调试链路偏重 |
+| 本地终端 CLI / 桌面 Coding Agent（重冷启动、前缀缓存与细粒度工具控制） | **直写轻量 Agent Loop** | 零框架黑箱、前缀缓存完全可控、工具并发与中断按需裁剪、代码量小 5–10 倍 | 需自建持久化日志、上下文压缩、失败分类与审批队列，但长期维护成本更低 |
+
+<Infer />对于终端与桌面 Coding Agent 而言，直接引入上述任意重型编排框架往往得不偿失——框架自带的图调度、ORM 或 Sidecar 会拖慢冷启动，并削弱对系统提示词前缀缓存和流式工具中断的精细控制。更划算的做法是保持轻量主循环，**把四大框架经受过实战验证的 5 项设计拆出来直接移植**：
+
+1. **采用“追加事件日志 + 确定性重放 ID”做会话持久化**：借鉴 LangGraph `BaseCheckpointSaver` 的 `put_writes` 增量落盘思路与 Dapr Agents 的 `uuid5(instance_id, tool_call_id)` 确定性标识，确保工具审批或进程重启后不重复触发写盘副作用。
+2. **把长期记忆拆成“常驻短块 + 可查历史 + 异步后台整理”**：吸收 Letta 的 Core / Recall / Archival 分层与 `SleeptimeMultiAgentV4` 的按轮次后台触发机制，把耗时的记忆提炼移出前台对话关键路径，同时严格遵循 `memory.py` 中动态技能不污染持久化系统提示词的纪律以保护前缀缓存。
+3. **坚持“协议/消息底座零模型 SDK 依赖”**：照搬 `autogen-core` 的 6 依赖极简底座原则，把主循环、消息类型与具体 LLM 供应商客户端彻底隔开，防止 SDK 升级引发核心层连锁修改。
+4. **对所有子包立起双严静态检查与文件体积预算**：学习 AutoGen 的 `mypy --strict` + `pyright strict` 组合，同时增补一条 CI 规则——检测函数体懒加载数量与包含懒加载后的 Tarjan SCC 占比，并对生产单文件设 600–800 行的温和预警线，避免长出 4,000 行以上的 `pregel/main.py` 或 `durable.py`。
+5. **严禁子模块回引父目录 `__init__.py`**：从 LangGraph SDK 的 1 行引爆 26 模块环、Dapr Agents `memory` 环与 AutoGen `teams` 环可以看出，Python 工程里超过一半的顶层环都是由“子模块导入自身包根桶文件”引起的，只需约定内部引用一律直指具体叶子模块即可一次清零。
+
+## 回看开篇的几个问题
+
+**1. LangGraph、Letta (MemGPT)、AutoGen 与 Dapr Agents 分别把 Agent 抽象成什么执行模型，各自在状态持久化与断点恢复上做了什么取舍？**
+
+**四家分别对应超步状态机、数据库有状态服务、异步 Actor 路由和分布式持久化工作流，恢复粒度差异极大。** LangGraph 用 `PregelLoop` 与 `BaseCheckpointSaver` 实现超步级快照，并通过 `interrupt()` 抛异常后从节点开头重放恢复；Letta 把全部记忆、消息与 `Run` 状态落入关系数据库，并用 `SleeptimeMultiAgentV4` 后台整理记忆；AutoGen 以 `autogen-core` 提供极薄的异步 Actor 路由，只提供显式 `save_state()` / `load_state()` JSON 快照而不内置步骤重放；Dapr Agents 则把每次 LLM 与工具调用包进 Dapr Workflow Activity，靠 Sidecar 事件日志与 `wait_for_external_event` 实现跨崩溃自动续跑。
+
+**2. 同样是 Python 为主的大规模开源框架，为什么 AutoGen 计入懒加载后只有 2.7% 的模块落入循环依赖，而 Letta 会从 3.2% 骤升到 53.5%？**
+
+**物理三层拆包叠加 `mypy --strict` + `pyright strict` 双严门禁，与单体包叠加 683 条函数内懒加载，造就了 20 倍的环占比落差。** AutoGen 把核心底座、团队编排与生态扩展拆成严格单向依赖包，且双严类型检查在编译前就逼着模块理顺接口，全仓仅有 35 条懒加载；Letta（`archive` 分支）把路由、ORM、服务层与记忆工具全装在单体 `letta/` 包下，靠 683 条函数内懒加载规避启动报错，导致顶层看起来只有 3.2%，一还原真实运行期边就有 287 / 536 个模块（53.5%）塌成一个超级环。
+
+**3. 物理拆成 8 个子包的 LangGraph 为什么仍会暴露跨包运行期循环依赖，而 Dapr Agents 在低运行期环占比下为何仍长出了 4,372 行的单文件巨石？**
+
+**因为“声明式拆包”和“无环检查”都不能替代真实的跨包导入门禁与单文件体积预算。** LangGraph 的 `pyproject.toml` 声明是 DAG，但 `langgraph-checkpoint` 在 `jsonplus.py:561` 懒加载 `langgraph.types.Send` 造成 6 模块跨包环，`langgraph-prebuilt`（以 `tool_node.py`、`chat_agent_executor.py` 为代表）存在 26 条未声明向上导入，`langgraph_sdk/_shared/utilities.py:16` 更以一行 `import langgraph_sdk` 卷出 26 模块大环；Dapr Agents 虽然只有 6.6% 的运行期环，却因为缺少文件预算与严格类型约束，把工作流、重试、流式输出和人工审批全堆进了 4,372 行的 `durable.py`（占全仓生产 SLOC 8.6%），并在 `TYPE_CHECKING` 层藏下 54 模块类型环。
+
+**4. 构建真实业务系统或本地 Coding Agent 时，什么时候值得引入重型编排框架，什么时候直接写轻量循环反而更稳？**
+
+**当业务核心是复杂多分支状态流、长周期跨实例中断恢复或已有 Dapr 集群治理时选对应框架；做本地终端或桌面 Coding Agent 时优先直写轻量循环。** 需要显式图状态与时间旅行调试选 LangGraph，需要多角色拓扑与跨进程 Actor 选 AutoGen，已有 Kubernetes + Dapr Sidecar 选 Dapr Agents；而本地编码 Agent 对毫秒级冷启动、提示词前缀缓存稳定性和细粒度工具中断极其敏感，直写轻量循环比背上数万行编排运行时更可控。
+
+**5. 四大框架源码里，哪些持久化、记忆整理与工程门禁机制可以直接拆出来移植到轻量终端或桌面 Agent 工程？**
+
+**五项模式可以直接零框架负担移植。** 分别是 LangGraph 的增量 `put_writes` 检查点与 Dapr Agents 的 `uuid5` 确定性审批重放 ID、Letta 的 Core/Recall/Archival 记忆分层与前台解耦的睡眠期后台整理、`autogen-core` 的零模型 SDK 极简底座、AutoGen 的双严类型门禁加包含懒加载的 Tarjan SCC CI 检查，以及杜绝子模块回引父目录 `__init__.py` 的导入纪律。
+
+<details>
+<summary>附录：四仓完整 40 位 Commit SHA、扫描口径、Top 5 手写大文件与静态分析复现说明</summary>
+<div class="d-body">
+
+### 1. 四仓精确提交基线与公开性核验
+
+四个目标仓库均经公开 GitHub API 核实为公开仓库（`isPrivate: false`），所有分析均基于只读快照执行：
+
+| 框架 | GitHub 仓库 | 精确 40 位 Commit SHA | 快照提交日期 | 扫描子包与说明 |
+|---|---|---|---|---|
+| **LangGraph** | `langchain-ai/langgraph` | `7830b91a24e657a8167e2dbf40c3fa5a77ef5d93` | 2026-11-19 | `libs/` 下 8 个生产子包（`langgraph`、`checkpoint`、`checkpoint-sqlite`、`checkpoint-postgres`、`checkpoint-conformance`、`prebuilt`、`sdk-py`、`cli`）与对应 `tests/`，不含 `examples/` 与 `docs/` |
+| **Letta (MemGPT)** | `letta-ai/letta` (`archive`) | `56ba9c25552605eec89de8ed3dc6394b625c1993` | 2026-08-13 | 单体包 `letta/` 与 `tests/`；另核验 `main` 分支 `8816d3a8516893bfdc0fa14bfb1235226012e295`（2026-10-18，12 文件）确认 Python V1 已归档并迁至 `letta-ai/letta-code` |
+| **AutoGen** | `microsoft/autogen` | `8390985108cb1e3881f5f7297765758d8ad2540c` | 2026-11-12 | `python/packages/` 下 8 个生产包（`autogen-core`、`autogen-agentchat`、`autogen-ext`、`autogen-studio`、`magentic-one-cli`、`agbench`、`component-schema-gen`、`pyautogen`；`autogen-test-utils` 计入测试）；全仓另含 290 个生产 `.cs` 文件（16,660 SLOC）与 Studio 前端 |
+| **Dapr Agents** | `dapr/dapr-agents` | `80288c59c6a0443de60530f109c7bd646b7bafb5` | 2026-11-10 | 2 个工作区包：`dapr_agents/` 与 `ext/dapr-agents-ext-drasi/dapr_agents/`，以及对应 `tests/`，不含 `examples/` 与 `quickstarts/` |
+
+### 2. 统计口径与 AST Tarjan SCC 复现方法
+
+- **SLOC 口径**：使用 Python 标准库 `tokenize` 解析每个 `.py` 文件，剔除纯空行与 `#` 注释行后统计含有效词法 token 的物理行数；C#/TS/JS 文件剔除空行与 `//`、`/* */` 纯注释行。所有大文件同时记录原始总行数与生产 SLOC，自动排除 `*_pb2.py` / `*_pb2_grpc.py` 等生成文件（AutoGen 含 4 个 protobuf 生成文件共 411 SLOC）。
+- **AST 导入分类**：遍历 `ast.Import` 与 `ast.ImportFrom`，按语法上下文严格分为三类——`top_level_runtime`（模块顶层且不在 `if TYPE_CHECKING:` 内）、`type_checking`（位于 `if TYPE_CHECKING:` 内）、`lazy_in_func`（位于 `def` / `async def` 函数或方法体内）。
+- **模块解析与命名空间处理**：支持相对导入（`.` / `..`）与跨子包命名空间包（例如 LangGraph 多个子包共享 `langgraph.*` 命名空间，Dapr Drasi 扩展共享 `dapr_agents.ext.drasi` 命名空间）；当同名 `.py` 与包目录 `__init__.py` 并存时（如 `letta/schemas/providers.py` 与 `letta/schemas/providers/__init__.py`），按 Python 导入规则由 `__init__.py` 获得规范模块名并单独标记被遮蔽文件。
+- **双口径 Tarjan SCC**：分别对 `top_level_runtime` 有向图与 `top_level_runtime + lazy_in_func` 有向图执行迭代式 Tarjan 算法，统计规模不小于 2 的强连通分量个数、落入环的模块数与占比、以及最大 SCC 规模。
+
+### 3. 各仓最大手写生产单文件 Top 5 明细
+
+| 框架 | #1 | #2 | #3 | #4 | #5 |
+|---|---|---|---|---|---|
+| **LangGraph** | `libs/langgraph/langgraph/pregel/main.py`（4,585 行 / 3,983 SLOC） | `libs/cli/langgraph_cli/deploy.py`（3,161 / 2,675） | `libs/langgraph/langgraph/pregel/_loop.py`（2,208 / 1,788） | `libs/prebuilt/langgraph/prebuilt/tool_node.py`（2,082 / 1,607） | `libs/sdk-py/langgraph_sdk/_async/stream.py`（2,037 / 1,687） |
+| **Letta (`archive`)** | `letta/services/agent_manager.py`（3,599 行 / 2,758 SLOC） | `letta/schemas/message.py`（2,710 / 2,203） | `letta/server/rest_api/routers/v1/agents.py`（2,569 / 2,135） | `letta/helpers/tpuf_client.py`（2,150 / 1,632） | `letta/agents/letta_agent_v3.py`（2,134 / 1,660） |
+| **AutoGen (Python)** | `autogen-ext/.../openai/_openai_client.py`（1,750 行 / 1,370 SLOC） | `autogen-agentchat/.../_assistant_agent.py`（1,703 / 1,372） | `autogen-ext/.../anthropic/_anthropic_client.py`（1,416 / 1,036） | `autogen-ext/.../azure/_ai_search.py`（1,137 / 961） | `autogen-ext/.../azure/_azure_ai_agent.py`（1,096 / 883） |
+| **Dapr Agents** | `dapr_agents/agents/durable.py`（4,372 行 / 3,535 SLOC） | `dapr_agents/agents/base.py`（2,063 / 1,712） | `dapr_agents/agents/configs.py`（1,713 / 1,400） | `dapr_agents/workflow/runners/agent.py`（1,678 / 1,404） | `dapr_agents/workflow/utils/subscription.py`（1,004 / 831） |
+
+</div>
+</details>
