@@ -1,7 +1,7 @@
 ---
 title: "七个编码 Agent 的评测体系：隔离、止损、故障分流与确定性回放"
 titleEn: "Evaluation Harnesses in Seven Coding Agents: Isolation, Caps, Failure Triage and Replay"
-dek: "Pi 在双容器内剥离依赖文档并永久降权 UID 防作弊，OpenHands 按异常链区分资源错与协议错决定是否升配，Gemini CLI 把持续 500/503 记入可靠性日志后跳过而非卡死 PR，OpenCode 在 CI 强制盒带回放并禁止遗留未消费交互。"
+dek: "Pi 在双容器构建期剥离依赖文档并永久降权 UID 防作弊，OpenHands 按异常链分流资源错与协议错，Gemini CLI 把持续 500/503 记入可靠性日志后跳过，OpenCode 在默认 auto 模式的真值 CI 中切到盒带回放并检查未消费交互。"
 summary: "依据 mini-SWE-agent、OpenHands Benchmarks、Gemini CLI、Pi、Hermes Agent、Codex 与 OpenCode 七个公开仓库的固定提交源码，拆解编码 Agent 评测链路的四道关口：任务隔离与防作弊、执行驱动与预算止损、评分验证与故障分流，以及轨迹采集与确定性回放。"
 summaryEn: "From the pinned public source of mini-SWE-agent, OpenHands Benchmarks, Gemini CLI, Pi, Hermes Agent, Codex and OpenCode: how coding agent evaluation pipelines handle task isolation and anti-cheat, headless drivers and budget caps, grading and failure triage, and trajectory capture with deterministic replay."
 date: "2026-12-24"
@@ -43,9 +43,9 @@ export const OC = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7d
 
 - **轨迹**（trajectory）：完整记录一轮任务中系统提示词、消息、工具调用、报错与 token 用量的日志文件。
 - **补丁**（git diff patch）：Agent 结束任务后，工作区相对基线提交产生的代码差异文本，供独立测试环境打补丁验收。
-- **防污染**（anti-contamination）：防止被测 Agent 提前读到测试脚本、评分代码、本机用户配置或对照组的参考文档。
+- **防污染**（anti-contamination）：防止被测 Agent 提前读到测试脚本、评分代码、用户配置或对照组的参考文档。
 - **评委模型**（LLM-as-a-judge）：在缺少唯一标准答案的场景下，调用独立模型按固定评分规则打分的机制。
-- **盒带回放**（cassette replay）：将真实模型接口的 HTTP 或 WebSocket 往返录成文件，在离线测试与 CI 中按序重放的技术。
+- **盒带回放**（cassette replay）：将真实模型接口的 HTTP 或 WebSocket 往返录成文件，在离线测试与 CI 中重放的技术。
 
 从代码结构看，七家公开仓库分出三种形态：
 
@@ -58,22 +58,22 @@ export const OC = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7d
 | 仓库 | 定位形态 | 任务隔离与防作弊 | 执行驱动与预算止损 |
 |---|---|---|---|
 | **mini-SWE-agent** | 基准驱动 | 单实例独立 Docker/Singularity/Modal 容器；提交须返回码为 0 | `step_limit=250`、`$3` 费用上限、60 秒命令超时；按 `preds.json` 续跑 |
-| **OpenHands Benchmarks** | 基准驱动（独立仓） | Docker/Apptainer/远端工作区；`--no-verify` 提交并剥离构建文件 | `asyncio` 加有界线程池；单题 4 小时超时；按 `output.jsonl` 续跑 |
-| **Gemini CLI** | 内建行为评测 | `TestRig` 临时目录、路径穿越校验与隔离 `GEMINI_CLI_HOME` | Vitest 5 分钟单测超时；`ALWAYS_PASSES` 进 CI，`USUALLY_PASSES` 受控开启 |
-| **Pi** | 内建 A/B 评测 | `without_docs`/`with_docs` 双镜像、剥内部依赖文档、永久降权 UID | 无头 `print-mode`；奇偶轮交替对照组顺序减少顺序偏差 |
-| **Hermes Agent** | 批采加子系统评测 | 临时 `HERMES_HOME` 并剥离网页抓取凭据；离线复制 `state.db` | 多进程分批 `batch_N.jsonl`；无推理弃用样本写墓碑行防重跑 |
-| **Codex** | 无头入口加离线模拟 | `--ignore-user-config`、`--ignore-rules`、`--ephemeral` 隔离本机状态 | `codex exec` 支持 `--json`、`--output-schema` 与 `--output-last-message` |
-| **OpenCode** | 无头入口加盒带回放 | 独立进程或已有服务；非交互模式自动拒答问询与权限请求 | `opencode run` 监听中止信号，取消会话与后台任务后退出 |
+| **OpenHands Benchmarks** | 基准驱动（独立仓） | Docker/Apptainer/远端工作区；`--no-verify` 提交并剥离构建文件 | `asyncio` 加有界线程池；单题 4 小时超时；按 `output.critic_attempt_{attempt}.jsonl` 续跑 |
+| **Gemini CLI** | 内建行为评测 | `TestRig` 临时目录、路径穿越校验与隔离 `GEMINI_CLI_HOME` | Vitest 5 分钟单测超时；`ALWAYS_PASSES` 与受控开启的 `USUALLY_PASSES` / `USUALLY_FAILS` |
+| **Pi** | 内建 A/B 评测 | `without_docs`/`with_docs` 双镜像、构建期剥依赖文档、永久降权 UID | 评测器直接驱动进程内 `AgentSession`（另有独立无头 `print-mode`）；奇偶轮交替对照组顺序 |
+| **Hermes Agent** | 批采加子系统评测 | 临时 `HERMES_HOME` 并剥离网页抓取凭据；复制 `state.db` 离线重建谱系 | 多进程分批 `batch_N.jsonl`；无推理弃用样本写墓碑行防重跑 |
+| **Codex** | 无头入口加离线模拟 | `--ignore-user-config`、`--ignore-rules`、`--ephemeral` 屏蔽用户配置与规则 | `codex exec` 支持 `--json`、`--output-schema` 与 `--output-last-message` |
+| **OpenCode** | 无头入口加盒带回放 | 独立进程或已有服务；非交互模式默认拒答问询与权限请求（`auto` 放行一次） | `opencode run` 监听中止信号，取消会话、shell 与子 Agent 后退出 |
 
 | 仓库 | 评分验证与故障分流 | 轨迹与确定性回放 |
 |---|---|---|
-| **mini-SWE-agent** | 区分 `Submitted`、`LimitsExceeded`、`TimeExceeded`、`RepeatedFormatError` | 每步落盘 `<id>.traj.json`，提交补丁写 `preds.json` |
-| **OpenHands Benchmarks** | 异常链区分 `RESOURCE`（指数升配）与 `NON_RESOURCE`；前置 `CriticBase` 复核 | `EvalOutput` 含完整事件与费用；接 `swebench.harness` 评分 |
-| **Gemini CLI** | 持续 500/503 重试 3 次后跳过；`LLMJudge` 并行多数投票；禁裁核心工具 | 输出工具调用链日志、`api-reliability.jsonl` 与 `report.json` |
-| **Pi** | 区分 `scored` 与 `errored`/`skipped`；缺臂即扣留提升值并报非零码 | 产出 `schemaVersion: 3` 对比报告与会话 JSONL 快照 |
-| **Hermes Agent** | 压缩评测用 SQLite FTS5 模拟召回并按 0/1/2 分评判，单独核算评测花费 | 逐叶脱敏敏感字段；按 `ALL_POSSIBLE_TOOLS` 补齐固定统计表 |
-| **Codex** | 无内置基准评分器；外接外部编排器消费结构化事件与最终消息 | `ThreadEvent` JSONL 含缓存读写 token；`wiremock` 严格校验调用次数 |
-| **OpenCode** | 无内置基准评分器；测试依赖离线盒带断言协议与状态机 | `http-recorder` 在 CI 强制回放，未消费完的录包在收尾阶段报错 |
+| **mini-SWE-agent** | 区分 `Submitted`、`LimitsExceeded`、`TimeExceeded`、`RepeatedFormatError` | 核心支持设 `output_path` 后每步写盘；SWE-bench 批跑默认在 `finally` 写 `<id>.traj.json` 与 `preds.json` |
+| **OpenHands Benchmarks** | 异常链区分 `RESOURCE`（含未知错，有上限升配）与 `NON_RESOURCE`；前置 `CriticBase` 复核 | `EvalOutput` 含完整事件与费用；聚合写 `output.jsonl` 后接 `swebench.harness` 评分 |
+| **Gemini CLI** | 持续 500/503 重试 3 次后跳过；`LLMJudge` 默认 1 票并支持多票相对多数；禁裁核心工具 | 输出工具调用链日志、`api-reliability.jsonl` 与 `report.json` |
+| **Pi** | 区分 `scored` 与 `errored`/`skipped`；缺臂扣留对应 `evalSet` 提升值并由 CLI 设非零退出码 | 产出 `schemaVersion: 3` 对比报告与会话 JSONL 快照 |
+| **Hermes Agent** | 压缩评测调用真实模型出题/答题/判分，用 SQLite FTS5 模拟召回并分开记录压缩与评测花费 | 逐叶脱敏敏感字段；单批补齐固定键并保留异常键，合并时过滤含未知工具键的整行 |
+| **Codex** | 无内置基准评分器；外接外部编排器消费结构化事件与最终消息 | `ThreadEvent` JSONL 含缓存读写与推理输出 token；`wiremock` 严格校验 HTTP 请求次数 |
+| **OpenCode** | 无内置基准评分器；测试依赖离线盒带断言协议与状态机 | `http-recorder` 默认 `auto` 模式在真值 `CI` 中走回放，正常结束时拦截未消费交互 |
 
 <FigEvalsPipeline />
 
@@ -83,35 +83,35 @@ export const OC = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7d
 
 隔离因此分成三层：**运行环境隔离**、**进程权限与文件可见性隔离**，以及**补丁后处理清洗**。
 
-在**容器与工作区层**，mini-SWE-agent 为每道 SWE-bench 题目拉起独立容器，用 `sleep <container_timeout>` 维持容器存活，再逐条通过 `docker exec` 执行模型发出的 bash 命令；同一套入口支持 `docker`、`swerex_docker`、`swerex_modal`、`singularity` 与 `contree` 五种后端。<Src {...MINI} p="src/minisweagent/environments/docker.py" l="75-125" /> <Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="79-94" /> 提交结果靠显式哨兵信号完成：`_check_finished` 检查命令输出第一行是否严格等于 `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`，且命令返回码必须为 `0`，才把后续内容作为补丁捕获并抛出 `Submitted` 结束循环。<Src {...MINI} p="src/minisweagent/environments/docker.py" l="140-151" /> <Src {...MINI} p="src/minisweagent/config/benchmarks/swebench.yaml" l="75-110" />
+在**容器与工作区层**，mini-SWE-agent 为每道 SWE-bench 题目拉起独立容器，用 `sleep <container_timeout>` 维持容器存活，再逐条通过 `docker exec` 执行模型发出的 bash 命令；同一套入口支持 `docker`、`swerex_docker`、`swerex_modal`、`singularity` 与 `contree` 五种后端。<Src {...MINI} p="src/minisweagent/environments/docker.py" l="75-125" /> <Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="79-94" /> 提交结果靠显式哨兵信号完成：`_check_finished` 去掉前导空白后检查首行是否等于 `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` 且命令返回码为 `0`，才把剩余原始输出作为补丁捕获并抛出 `Submitted` 结束循环；它不在代码里做补丁文件过滤，只靠提示词约束模型不要改动测试与构建文件。<Src {...MINI} p="src/minisweagent/environments/docker.py" l="140-151" /> <Src {...MINI} p="src/minisweagent/config/benchmarks/swebench.yaml" l="80-104" />
 
 OpenHands Benchmarks 同样按题创建 `Docker`、`Apptainer` 或 `APIRemoteWorkspace`，但在补丁提取阶段多做了两道工程防护。第一，在容器内生成提交时显式带上 `git commit --no-verify`，绕过目标仓库自带的 pre-commit 或 husky 钩子，防止钩子失败导致整题拿不到补丁。<Src {...OHB} p="benchmarks/swebench/run_infer.py" l="490-501" /> 第二，在转换为 SWE-bench 预测格式时，调用 `remove_files_from_patch` 剥离 `SETUP_FILES_TO_REMOVE` 清单中的 `pyproject.toml`、`tox.ini` 与 `setup.py`，防止模型改动构建脚本干扰评分环境；面对只评测试补丁的 SWT-bench，另提供 `keep_only_test_files` 过滤非测试路径并刻意排除仓库根目录的临时复现脚本。<Src {...OHB} p="benchmarks/swebench/constants.py" l="34-39" /> <Src {...OHB} p="benchmarks/swebench/eval_infer.py" l="89-103" /> <Src {...OHB} p="benchmarks/utils/patch_utils.py" l="8-120" />
 
 在**防偷看评分代码与文档防污染**上，Pi 的 `packages/evals/` 做得最为彻底。它要测量「带文档是否真的帮模型用好 Pi」，所以从本地工作区打包构建 `without_docs` 与 `with_docs` 两个独立 Docker 镜像：
 
-1. **对称剥离内部依赖文档。** 容器启动入口 `entrypoint.ts` 不仅核对 `without_docs` 镜像绝不含 `pi-coding-agent` 的 `README.md`、`CHANGELOG.md`、`docs` 与 `examples`，还遍历 `@earendil-works` 下所有内部依赖包，确保它们的 `docs`、`examples`、`src`、`test` 与说明文件都被删净，堵死模型从邻包抄答案的旁路。<Src {...PI} p="packages/evals/docker/entrypoint.ts" l="27-63" />
-2. **root 锁权加永久降权 UID。** 评测脚本、夹具与 Vitest 配置全部设为仅 `root` 可读（`uid === 0` 且组和其他权限位 `mode & 0o077 === 0`），启动时用 `assertSandboxCannotRead` 以非特权身份探测读取失败；运行期 `enterToolSandbox` 先把 `/tmp` 下 Vitest 缓存的转译模块全部 `chmod 0o600`，再依次调用 `process.setgroups([])`、`process.setgid` 与 `process.setuid` 永久放弃特权，并逐一验证读取这些文件必报 `EACCES`。<Src {...PI} p="packages/evals/docker/entrypoint.ts" l="73-101" /> <Src {...PI} p="packages/evals/src/harness.ts" l="130-188" />
+1. **构建期剥离与启动期核验分离。** 镜像构建脚本 `install-runtime.mjs` 会在安装内部依赖包后删除非 `pi-coding-agent` 依赖中的 `docs`、`examples`、`src`、`test`、`tests` 以及 readme/changelog 文件；容器启动入口 `entrypoint.ts` 随后核验 `without_docs` 不含 `pi-coding-agent` 的 `README.md`、`CHANGELOG.md`、`docs` 与 `examples`，且所有内部依赖的文档与源码均已清空，堵死模型从邻包抄答案的旁路。<Src {...PI} p="packages/evals/docker/install-runtime.mjs" l="41-53" /> <Src {...PI} p="packages/evals/docker/entrypoint.ts" l="27-63" />
+2. **root 锁权加永久降权 UID。** 评测脚本、夹具与 Vitest 配置全部设为仅 `root` 可读（`uid === 0` 且 `mode & 0o077 === 0`），启动时用 `assertSandboxCannotRead` 以非特权身份探测读取失败；运行期 `enterToolSandbox` 先把 `/tmp` 下 Vitest 缓存的转译模块全部 `chmod 0o600`，再依次调用 `process.setgroups([])`、`process.setgid` 与 `process.setuid` 永久放弃特权，并逐一验证读取这些文件返回 `EACCES` 或 `ENOENT`。<Src {...PI} p="packages/evals/docker/entrypoint.ts" l="73-101" /> <Src {...PI} p="packages/evals/src/harness.ts" l="130-188" />
 3. **环境变量与工具收口。** `applyIsolatedEnvironment` 在会话启动前清掉所有 `PI_EVAL_*` 环境变量并重定向 `HOME` 与 `PI_CODING_AGENT_DIR`；文档评测默认只开放 `read`、`write`、`edit`、`grep`、`find`、`ls` 六个文件工具，不暴露 shell 与联网搜索。<Src {...PI} p="packages/evals/src/harness.ts" l="82-100" /> <Src {...PI} p="packages/evals/README.md" l="71-90" />
 
-没有启用全容器的轻量评测同样必须处理本机状态泄漏。Gemini CLI 的 `prepareWorkspace` 拒绝任何包含 `..` 或绝对路径的测试文件，并临时切换 `GEMINI_CLI_HOME` 到测试沙箱目录写入预置会话。<Src {...GEM} p="evals/test-helper.ts" l="128-165" /> <Src {...GEM} p="evals/test-helper.ts" l="289-307" /> Hermes 的浏览器评测为每个实验单元分配一次性 `HERMES_HOME`，并刻意清空网页抓取凭据，迫使所有对照组真正操作浏览器而不能偷走轻量 HTTP 捷径。<Src {...HM} p="evals/browser_use/README.md" l="9-23" /> Codex 则直接把隔离开关做到无头 CLI 上：`codex exec` 提供 `--ignore-user-config`（不读 `$CODEX_HOME/config.toml`）、`--ignore-rules`（不读用户和项目的 execpolicy 规则）与 `--ephemeral`（不向磁盘写会话文件），让外部基准编排器一键屏蔽开发机残留。<Src {...CODEX} p="codex-rs/exec/src/cli.rs" l="54-74" />
+没有启用全容器的轻量评测同样必须处理本机状态泄漏。Gemini CLI 的 `prepareWorkspace` 拒绝任何包含 `..` 或绝对路径的测试文件，而 `internalEvalTest` 在预置历史会话时临时把 `GEMINI_CLI_HOME` 切到测试沙箱目录，写完后立即还原。<Src {...GEM} p="evals/test-helper.ts" l="122-166" /> <Src {...GEM} p="evals/test-helper.ts" l="289-307" /> Hermes 的浏览器评测为每个实验单元分配一次性 `HERMES_HOME`，并刻意清空网页抓取凭据，迫使所有对照组真正操作浏览器而不能偷走轻量 HTTP 捷径。<Src {...HM} p="evals/browser_use/README.md" l="9-23" /> Codex 在无头入口 `codex exec` 上提供 `--ignore-user-config`（不读 `$CODEX_HOME/config.toml`）、`--ignore-rules`（不读用户和项目的 execpolicy `.rules`）与 `--ephemeral`（不落盘会话文件）；注意这两项只屏蔽用户配置和规则，认证仍读取 `CODEX_HOME`，配置加载器也仍会加载系统级配置层。<Src {...CODEX} p="codex-rs/exec/src/cli.rs" l="63-74" /> <Src {...CODEX} p="codex-rs/config/src/loader/mod.rs" l="275-292" />
 
-一句话总结：容器只解决「不弄脏运行机器」，真正的评测防作弊还必须管住本机配置注入、进程降权读隔离与补丁文件过滤。
+一句话总结：容器只解决「不弄脏运行机器」，真正的评测防作弊还必须管住配置注入、进程降权读隔离与补丁文件过滤。
 
-## 执行驱动与预算止损：无头接口、三道上限与断点续跑
+## 执行驱动与预算止损：无头接口、四道上限与断点续跑
 
 假设你要在 500 道 SWE-bench 题目上跑一轮模型对比。一旦有一道题卡在交互式确认提示上，整批任务就会挂死；如果模型陷入死循环反复改错同一行代码，一晚上就能烧掉几百美元；跑到第 420 题时网络断了，没有续跑机制就只能从头重算。
 
-**非交互式无头入口**是所有自动化评测的底座。Codex 用独立子命令 `codex exec` 承接批跑，提供 `--json`（stdout 输出 JSONL 事件流）、`--output-schema <FILE>`（约束最终输出符合 JSON Schema）与 `--output-last-message <FILE>`（把最后一条回复落到指定文件）。<Src {...CODEX} p="codex-rs/exec/src/cli.rs" l="75-103" /> Pi 的 `print-mode.ts` 支持单次文本或 `--mode json` 事件流，并在收到 `SIGTERM` 或 `SIGHUP` 时主动清理已登记的脱离式子进程（`killTrackedDetachedChildren`），避免批跑中止留下僵尸命令。<Src {...PI} p="packages/coding-agent/src/modes/print-mode.ts" l="1-75" /> OpenCode 的 `runNonInteractivePrompt` 则直面无人值守时最常见的挂起根因：当模型试图向用户提问或发起权限询问时，非交互驱动立刻返回明确的拒答提示（`QUESTION_CANCELLED_FEEDBACK` 与 `PERMISSION_REJECTED_FEEDBACK`），告诉模型「当前无法向用户提问，请自行做出合理假设或跳过该操作继续」。<Src {...OC} p="packages/cli/src/run/noninteractive.ts" l="54-66" />
+**非交互式无头入口**是所有自动化评测的底座。Codex 用独立子命令 `codex exec` 承接批跑，提供 `--json`（stdout 输出 JSONL 事件流）、`--output-schema <FILE>`（约束最终输出符合 JSON Schema）与 `--output-last-message <FILE>`（把最后一条回复落到指定文件）。<Src {...CODEX} p="codex-rs/exec/src/cli.rs" l="75-103" /> Pi 的单发无头入口 `print-mode.ts` 支持文本或 `--mode json` 事件流，并在收到 `SIGTERM` 或 `SIGHUP` 时清理已登记的脱离式子进程（`killTrackedDetachedChildren`）；不过它仓库内的 `packages/evals/src/harness.ts` 并没有经由 `print-mode`，而是在容器进程内直接创建并驱动 `AgentSession`。<Src {...PI} p="packages/coding-agent/src/modes/print-mode.ts" l="1-75" /> <Src {...PI} p="packages/evals/src/harness.ts" l="345-380" /> OpenCode 的 `runNonInteractivePrompt` 针对无人值守挂起做了分层处理：用户提问直接返回 `QUESTION_CANCELLED_FEEDBACK` 催促模型继续；权限请求默认返回 `PERMISSION_REJECTED_FEEDBACK` 拒绝，但传入 `auto`（含 `--yolo`、`--dangerously-skip-permissions`）时会回复 `decision: "once"` 放行；收到中止信号后取消当前会话、shell 与子 Agent 任务，对于 API 无法取消的图像、视频与 Code Mode 后台作业则不再死等，直接退出。<Src {...OC} p="packages/cli/src/run/noninteractive.ts" l="54-66" /> <Src {...OC} p="packages/cli/src/run/noninteractive.ts" l="97-111" /> <Src {...OC} p="packages/cli/src/run/noninteractive.ts" l="259-288" />
 
-**预算止损**至少要同时卡住步数、费用、时长与连续异常四条红线。mini-SWE-agent 的 `AgentConfig` 把四项都写进核心循环：`step_limit`、`cost_limit`、`wall_time_limit_seconds` 与 `max_consecutive_format_errors`（默认 `3`），并在 SWE-bench 默认配置中设为最多 `250` 步、`3` 美元费用上限、单条命令 `60` 秒超时。<Src {...MINI} p="src/minisweagent/agents/default.py" l="20-38" /> <Src {...MINI} p="src/minisweagent/config/benchmarks/swebench.yaml" l="112-118" /> 源码中有一个容易被忽视的计费细节：模型输出解析失败抛出 `FormatError` 时，`query()` 还没来得及累加费用，但调用实际上已经被模型服务端计费了。`DefaultAgent.run` 在 `except FormatError` 分支显式补记 `self.cost += e.messages[0].get("extra", {}).get("cost", 0.0)`，并在连续出错达到上限时写入 `RepeatedFormatError` 退出消息，堵住了模型靠重复输出坏格式绕过费用熔断的漏洞。<Src {...MINI} p="src/minisweagent/agents/default.py" l="105-123" /> <Src {...MINI} p="src/minisweagent/agents/default.py" l="134-156" />
+**四道预算止损**分别卡住步数、费用、墙钟时长与连续格式错。mini-SWE-agent 的 `AgentConfig` 定义了 `step_limit`、`cost_limit`、`wall_time_limit_seconds`（默认 `0` 表示关闭，配置后生效）与 `max_consecutive_format_errors`（默认 `3`），SWE-bench 默认配置将其设为最多 `250` 步、`3` 美元费用上限与单条命令 `60` 秒超时。<Src {...MINI} p="src/minisweagent/agents/default.py" l="20-38" /> <Src {...MINI} p="src/minisweagent/config/benchmarks/swebench.yaml" l="112-118" /> 前三项在每次 `query()` 发起模型请求前校验；第四项则在 `DefaultAgent.run` 捕获 `FormatError` 之后递增计数，并显式补记 `self.cost += e.messages[0].get("extra", {}).get("cost", 0.0)`——因为解析失败前模型服务端已经计费，达到上限即写入 `RepeatedFormatError` 退出消息，堵住模型靠重复输出坏格式绕过费用熔断的漏洞。<Src {...MINI} p="src/minisweagent/agents/default.py" l="105-123" /> <Src {...MINI} p="src/minisweagent/agents/default.py" l="134-156" />
 
 **并发模型与断点续跑**直接决定大规模评测的成本和稳定性：
 
 - **线程异步替代多进程复制内存。** OpenHands Benchmarks 的 `evaluation.py` 在模块文档中写明，改用 `asyncio` 配合有界 `ThreadPoolExecutor`（默认上限 `max_asyncio_thread_workers = 20`，SWE-bench 默认并发 `num_workers = 30`）运行同步 SDK 调用，消除了 `ProcessPoolExecutor` 带来的 30 倍内存膨胀；同时对单题设置 `instance_timeout = 4 * 60 * 60`（14,400 秒），超时后取消对应异步任务并丢弃滞后线程的结果。<Src {...OHB} p="benchmarks/utils/evaluation.py" l="1-9" /> <Src {...OHB} p="benchmarks/utils/evaluation.py" l="134-156" /> <Src {...OHB} p="benchmarks/swebench/config.py" l="17-22" />
-- **续跑前先清理半成品。** mini-SWE-agent 启动时读取 `preds.json` 中已有的 `instance_id` 跳过已跑样本；但只要某题进入 `process_instance` 重跑，第一件事就是先删掉旧的 `preds.json` 条目与 `<id>.traj.json`，防止中途崩溃留下新旧混杂的脏状态。<Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="122-135" /> <Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="229-233" /> OpenHands Benchmarks 则通过扫描 `output.jsonl` 已落盘的 `instance_id` 集合实现续跑。<Src {...OHB} p="benchmarks/utils/evaluation.py" l="196-208" />
-- **被丢弃的样本也要写墓碑行。** Hermes 的 `batch_runner.py` 用多进程池按批写出 `batch_N.jsonl`。当某条样本因全程没有推理内容被过滤丢弃时，如果什么都不写，下次 `--resume` 扫描 `batch_*.jsonl` 时会以为它没跑过，又花全价重新调一遍模型。代码注释引用 `#93527` 解释了这个坑，并专门写入一条包含 `{"discarded": "no_reasoning"}` 的墓碑行供续跑识别，在最终合并轨迹时再排除墓碑。<Src {...HM} p="batch_runner.py" l="340-355" />
+- **按轮次产物续跑并先清理半成品。** mini-SWE-agent 启动时读取 `preds.json` 中已有的 `instance_id` 跳过已跑样本，进入 `process_instance` 重跑前则先删掉旧的 `preds.json` 条目与 `<id>.traj.json`，防止中途崩溃留下脏状态。<Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="122-135" /> <Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="229-233" /> OpenHands Benchmarks 的 `_run_iterative_mode` 统一按轮次写出 `output.critic_attempt_{attempt}.jsonl`，续跑时由 `_get_instances_for_attempt` 从磁盘上的各轮尝试文件推导待跑与重试集合，所有轮次结束后再由 `aggregate_results` 汇总写出最终 `output.jsonl`。<Src {...OHB} p="benchmarks/utils/evaluation.py" l="453-519" /> <Src {...OHB} p="benchmarks/utils/evaluation.py" l="615-693" />
+- **被丢弃的样本也要写墓碑行。** Hermes 的 `batch_runner.py` 用多进程池按批写出 `batch_N.jsonl`。当某条样本因全程没有推理内容被过滤丢弃时，如果什么都不写，下次 `--resume` 扫描 `batch_*.jsonl` 时会以为它没跑过，又花全价重新调一遍模型。代码注释引用 `#93527` 解释了这个坑，并专门写入一条包含 `{"discarded": "no_reasoning"}` 的墓碑行供续跑识别，在最终合并轨迹时再排除墓碑。<Src {...HM} p="batch_runner.py" l="340-355" /> <Src {...HM} p="batch_runner.py" l="745-747" />
 
-一句话总结：无头驱动解决「不会挂死」，预算熔断加带清理和墓碑的续跑机制解决「不会烧穿预算、断了能接着算」。
+一句话总结：无头驱动解决「不会挂死」，四道止损上限加带清理和墓碑的续跑机制解决「不会烧穿预算、断了能接着算」。
 
 ## 评分验证与故障分流：把模型失败和基础设施故障拆开
 
@@ -119,21 +119,21 @@ OpenHands Benchmarks 同样按题创建 `Docker`、`Apptainer` 或 `APIRemoteWor
 
 ### 三类评分验证：确定性测试、行为断言加评委模型、子系统召回考卷
 
-1. **确定性测试与前置 Critic。** OpenHands Benchmarks 把推理与评分拆成两阶段：`run_infer.py` 产出 `output.jsonl`，`eval_infer.py` 转换格式后调用 `swebench.harness.run_evaluation` 在容器或 Modal 上跑目标仓库真实测试套件（默认 12 并发、单题超时 3,600 秒）。<Src {...OHB} p="benchmarks/swebench/eval_infer.py" l="147-174" /> <Src {...OHB} p="benchmarks/swebench/config.py" l="24-31" /> 在进入昂贵的最终评分前，OpenHands 还支持前置 `CriticBase` 复核：默认的 `finish_with_patch` 要求 Agent 既触发了 `AgentFinishAction` 又产出了非空补丁，未满足时可在迭代模式下触发新一轮尝试。<Src {...OHB} p="benchmarks/utils/critics.py" l="28-50" />
-2. **分级行为评测与多数投票评委。** Gemini CLI 在 `evals/README.md` 明确把「行为评测」和传统集成测试、SWE-bench 区分开：集成测试问「写文件工具能不能落盘」，行为评测问「改了一句系统提示词后，模型还会不会主动选择正确工具」。<Src {...GEM} p="evals/README.md" l="13-36" /> 它用 `EvalPolicy` 把用例分成 `ALWAYS_PASSES`（稳定基线，每次 CI 必跑）、`USUALLY_PASSES`（允许偶发波动，用于追踪趋势）与 `USUALLY_FAILS`（用 Vitest `it.fails` 追踪尚未攻克的能力），未设 `RUN_EVALS` 时自动跳过后两类，单测超时 5 分钟。<Src {...GEM} p="evals/test-helper.ts" l="33-53" /> <Src {...GEM} p="evals/test-helper.ts" l="359-390" /> <Src {...GEM} p="evals/vitest.config.ts" l="17-23" /> 更关键的一条工程防线藏在类型定义里：`ForbiddenToolSettings` 把 `tools.core` 设为 `never`，在编译期禁止评测用例裁剪默认核心工具集，避免「关掉干扰工具后测试轻松通过、上线后模型依然选错工具」的假象。<Src {...GEM} p="evals/test-helper.ts" l="414-425" /> 当规则断言难以覆盖语义判断时，Gemini CLI 提供 `LLMJudge.judgeYesNo`（默认模型 `gemini-3-flash-base`），支持 `selfConsistencyRuns` 并行跑 3 次或 5 次取多数票（要求 `yes > no && yes > other`）。<Src {...GEM} p="evals/llm-judge.ts" l="9-113" />
-3. **面向单一子系统的离线考卷。** 很多 Agent 改动（比如调整上下文压缩策略）并不适合每次都跑 500 道端到端编码题。Hermes 的 `evals/compaction/runner.py` 走了一条高信噪比路线：从脱敏复制的真实长会话谱系里截取将被压缩掉的区间，缓存一组具体事实考题（PR 号、路径、报错、决策），再用各套压缩策略分别压缩历史，接着让模型只看压缩后上下文答题（可选通过内存版 SQLite FTS5 BM25 模拟生产环境 `session_search` 找回归档），最后由评委模型按 `0 / 1 / 2` 分严格 JSON 打分，同时把压缩本身的花费与评测出题/判卷花费分开记入 `eval_usage.json`。<Src {...HM} p="evals/compaction/README.md" l="7-15" /> <Src {...HM} p="evals/compaction/README.md" l="84-89" /> <Src {...HM} p="evals/compaction/runner.py" l="37-120" /> <Src {...HM} p="evals/compaction/runner.py" l="330-395" />
+1. **确定性测试与前置 Critic。** OpenHands Benchmarks 把推理与评分拆成两阶段：`run_infer.py` 产出汇总 `output.jsonl`，`eval_infer.py` 转换格式后调用 `swebench.harness.run_evaluation` 在容器或 Modal 上跑目标仓库真实测试套件（默认 12 并发、单题超时 3,600 秒）。<Src {...OHB} p="benchmarks/swebench/eval_infer.py" l="147-174" /> <Src {...OHB} p="benchmarks/swebench/config.py" l="24-31" /> 在进入昂贵的最终评分前，OpenHands 还支持前置 `CriticBase` 复核：默认的 `finish_with_patch` 要求 Agent 既触发了 `AgentFinishAction` 又产出了非空补丁，未满足时可在迭代模式下触发新一轮尝试。<Src {...OHB} p="benchmarks/utils/critics.py" l="28-50" />
+2. **分级行为评测与相对多数投票评委。** Gemini CLI 在 `evals/README.md` 明确把「行为评测」和传统集成测试、SWE-bench 区分开：集成测试问「写文件工具能不能落盘」，行为评测问「改了一句系统提示词后，模型还会不会主动选择正确工具」。<Src {...GEM} p="evals/README.md" l="13-36" /> `EvalPolicy` 在注释里把 `ALWAYS_PASSES` 定义为稳定基线、把 `USUALLY_PASSES` 与 `USUALLY_FAILS`（用 Vitest `it.fails` 包裹）作为默认跳过的观察集，单测超时 5 分钟。<Src {...GEM} p="evals/test-helper.ts" l="33-53" /> <Src {...GEM} p="evals/test-helper.ts" l="359-390" /> <Src {...GEM} p="evals/vitest.config.ts" l="17-23" /> 落到实际 CI 编排里，`.github/workflows/eval-pr.yml` 仅在 PR 改动 `prompts/`、`tools/`、`agents/` 或 `evals/` 路径且通过人工 `eval-gate` 环境审批后才执行，再由 `scripts/run_regression_check.js` 筛选相关用例并注入 `RUN_EVALS=1` 运行。<Src {...GEM} p=".github/workflows/eval-pr.yml" l="4-12" /> <Src {...GEM} p=".github/workflows/eval-pr.yml" l="87-92" /> <Src {...GEM} p="scripts/run_regression_check.js" l="39-43" /> 更关键的一条工程防线藏在类型定义里：`ForbiddenToolSettings` 把 `tools.core` 设为 `never`，在编译期禁止评测用例裁剪默认核心工具集，避免「关掉干扰工具后测试轻松通过、上线后模型依然选错工具」的假象。<Src {...GEM} p="evals/test-helper.ts" l="414-425" /> 当规则断言难以覆盖语义判断时，`LLMJudge.judgeYesNo`（默认模型 `gemini-3-flash-base`、默认 `1` 次投票，可设 `selfConsistencyRuns` 并行跑 3 次或 5 次）按相对多数判定通过（`yes > no && yes > other`）。<Src {...GEM} p="evals/llm-judge.ts" l="9-113" />
+3. **面向单一子系统的真实模型召回考卷。** 很多 Agent 改动（比如调整上下文压缩策略）并不适合每次都跑 500 道端到端编码题。Hermes 的 `evals/compaction/` 用 `reconstruct_lineage.py` 从复制到本地的 `state.db` 还原并去重真实长会话原文（仅剥除合成压缩产物，不做内容脱敏），再由 `runner.py` 调用真实模型生成缓存的事实考题（PR 号、路径、报错、决策），用各套压缩策略分别压缩历史，随后让模型只看压缩后上下文答题（可选通过内存版 SQLite FTS5 BM25 模拟生产环境 `session_search` 找回归档），最后由评委模型按 `0 / 1 / 2` 分严格 JSON 打分；每次策略的压缩花费写在各自结果与 `scorecard.json` 中，而评测器自身出题、答题与判卷的 token 消耗单独写入 `eval_usage.json`。<Src {...HM} p="evals/compaction/scripts/reconstruct_lineage.py" l="62-87" /> <Src {...HM} p="evals/compaction/runner.py" l="37-120" /> <Src {...HM} p="evals/compaction/runner.py" l="156-176" /> <Src {...HM} p="evals/compaction/runner.py" l="330-408" /> <Src {...HM} p="evals/compaction/runner.py" l="466-469" />
 
 ### 故障分流：不能把 503 和 OOM 记在模型头上
 
 同样是执行报错，OpenHands、Gemini CLI 与 Pi 分别针对各自场景设计了防污染的故障分流逻辑：
 
-| 仓库 | 遇到的典型故障 | 分流机制 | 为什么不直接记为 0 分 | 出处 |
+| 仓库 | 典型故障 | 分流机制 | 为什么不直接记为 0 分 | 出处 |
 |---|---|---|---|---|
-| **OpenHands Benchmarks** | 容器 OOM、镜像拉取失败 vs 模型接口 503、ACP 协议错误、格式错调用 | `classify_failure` 沿 `__cause__`/`__context__` 异常链匹配正则，分出 `RESOURCE` 与 `NON_RESOURCE`；仅 `RESOURCE` 错按 `base * 2^n` 指数放大 `resource_factor` | 早期每次重试都翻倍 CPU/内存，结果遇到 503 或模型格式错白白浪费大规格云容器 | <Src {...OHB} p="benchmarks/utils/failure_classifier.py" l="21-132" /> <Src {...OHB} p="benchmarks/utils/evaluation.py" l="877-893" /> <Src {...OHB} p="benchmarks/utils/evaluation.py" l="991-1020" /> |
-| **Gemini CLI** | 上游接口偶发或持续返回 HTTP 500 / 503 | `withEvalRetries` 最多重试 3 次，把每次重试与最终 `SKIP` 同步落盘到 `evals/logs/api-reliability.jsonl`，持续接口故障时跳过失败；真实断言错误立刻抛出 | 避免上游临时抖动阻塞所有正常 PR 合并，同时保留日志事后统计可用性 | <Src {...GEM} p="evals/test-helper.ts" l="55-91" /> <Src {...GEM} p="evals/test-helper.ts" l="228-280" /> |
-| **Pi** | A/B 文档对比中某一组报错、跳过或缺失；顺序偏差与天花板效应 | `createTaskPlan` 按奇偶轮次交替 `without_docs` 与 `with_docs` 顺序；`resolvePair` 把缺臂配对标为 `blockedPairs`，扣留主提升值并以非零码退出；自动打 `no-lift`/`negative-delta`/`control-saturated`/`flaky` 标签 | 只拿幸存配对算平均分会制造幸存者偏差；自动标签能直接暴露样本饱和或波动 | <Src {...PI} p="packages/evals/src/plan.ts" l="39-59" /> <Src {...PI} p="packages/evals/src/report.ts" l="32-56" /> <Src {...PI} p="packages/evals/src/report.ts" l="250-282" /> <Src {...PI} p="packages/evals/src/report.ts" l="337-358" /> |
+| **OpenHands Benchmarks** | `OOMKill`、`ImagePullBackOff`、未知异常 vs `503 Service Unavailable`、`ACPPromptError`、格式错调用 | `classify_failure` 沿 `__cause__`/`__context__` 异常链分出 `RESOURCE`（含镜像错与未匹配未知错）与 `NON_RESOURCE`；仅 `RESOURCE` 错按 `min(max_resource_factor, base * 2^n)` 升配 | 早期每次重试都翻倍 CPU/内存，结果遇到 503 或协议错白白浪费大规格云容器 | <Src {...OHB} p="benchmarks/utils/failure_classifier.py" l="21-132" /> <Src {...OHB} p="benchmarks/utils/evaluation.py" l="877-893" /> <Src {...OHB} p="benchmarks/utils/evaluation.py" l="991-1020" /> |
+| **Gemini CLI** | 上游接口偶发或持续返回 HTTP 500 / 503 | `withEvalRetries` 最多重试 3 次，把每次 `RETRY` 与最终 `SKIP` 同步落盘到 `evals/logs/api-reliability.jsonl`，持续接口故障时跳过失败；真实断言错误立刻抛出 | 避免上游临时抖动阻塞正常 PR 合并，同时保留日志事后统计可用性 | <Src {...GEM} p="evals/test-helper.ts" l="55-91" /> <Src {...GEM} p="evals/test-helper.ts" l="228-280" /> |
+| **Pi** | A/B 文档对比中某一组报错、跳过或缺失；顺序偏差与天花板效应 | `createTaskPlan` 按奇偶轮次交替 `without_docs`/`with_docs` 顺序；`report.ts` 对出现 `blockedPairs` 的对应 `evalSet` 扣留主通过率与提升值，由 `cli.ts` 设非零退出码；自动打 `no-lift`/`negative-delta`/`control-saturated`/`flaky` 标签 | 只拿幸存配对算平均分会制造幸存者偏差；自动标签能直接暴露样本饱和或波动 | <Src {...PI} p="packages/evals/src/plan.ts" l="39-59" /> <Src {...PI} p="packages/evals/src/report.ts" l="337-404" /> <Src {...PI} p="packages/evals/src/cli.ts" l="186-192" /> |
 
-注意 OpenHands `classify_failure` 的一个保守默认值：所有未被正则表命中的未知异常默认归为 `FailureCategory.RESOURCE`，以保留对新型资源瓶颈的升配能力。<Src {...OHB} p="benchmarks/utils/failure_classifier.py" l="112-132" /> <Infer />这也意味着如果新增一种模型侧错误文本而没补进正则表，它仍会被当作资源不足去升配容器。
+注意 OpenHands `classify_failure` 的保守默认值：所有未被正则表命中的未知异常默认归为 `FailureCategory.RESOURCE`，以保留对新型资源瓶颈的升配能力。<Src {...OHB} p="benchmarks/utils/failure_classifier.py" l="112-132" /> <Infer />这也意味着如果新增一种模型侧错误文本而没补进正则表，它仍会被当作资源不足去升配容器，直到触及 `max_resource_factor`。
 
 一句话总结：可信的评测报告不是一张裸分数表，而是「确定性验证 + 故障分类 + 异常配对扣分规则」共同构成的计量体系。
 
@@ -143,14 +143,14 @@ OpenHands Benchmarks 同样按题创建 `Docker`、`Apptainer` 或 `APIRemoteWor
 
 在**轨迹留痕与数据卫生**上，三家各补了容易踩坑的工程细节：
 
-- **每步落盘防进程被杀丢上下文。** mini-SWE-agent 在主循环的 `finally` 块里每步调用 `self.save(self.config.output_path)`，并在批跑结束的 `finally` 里写入带 `exit_status`、`submission` 与异常栈的 `<id>.traj.json`，即使中途超预算或容器崩溃，也能回溯到最后一步。<Src {...MINI} p="src/minisweagent/agents/default.py" l="124-126" /> <Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="161-177" />
-- **导出前脱敏与固定工具表结构。** Hermes 的 `batch_runner.py` 在把轨迹写入 `batch_N.jsonl` 之前调用 `redact_trajectory_value` 对工具参数与输出做逐叶脱敏，防止环境变量里的密钥随公开数据集泄漏；同时用 `_normalize_tool_stats` 以 `ALL_POSSIBLE_TOOLS` 为全集补零，注释写明这样可以保证 Arrow/Parquet 格式字段一致，并过滤掉模型编造的假工具名对汇总表的破坏。<Src {...HM} p="batch_runner.py" l="44-88" /> <Src {...HM} p="batch_runner.py" l="357-375" />
-- **把缓存命中率写进结构化事件流。** Codex 的 `exec_events.rs` 定义了强类型的 `ThreadEvent` JSONL 事件（`thread.started`、`turn.completed`、`item.completed`、`turn.failed` 等），并在每轮 `Usage` 里把 `input_tokens`、`cached_input_tokens`、`cache_write_input_tokens` 与 `output_tokens` 拆开上报，使外部评测器无需解析终端文本就能核算提示缓存命中与真实成本。<Src {...CODEX} p="codex-rs/exec/src/exec_events.rs" l="8-68" />
+- **按配置每步写盘与批跑末段兜底。** mini-SWE-agent 的 `DefaultAgent.run` 在每步 `finally` 里调用 `self.save(self.config.output_path)`，但只有 `output_path` 非空时才真正写盘；在 SWE-bench 批跑器 `swebench.py` 中，默认并未设置 `output_path`，而是等单题结束后在 `process_instance` 的 `finally` 块里统一写入带 `exit_status`、`submission` 与异常栈的 `<id>.traj.json`，保证超预算或异常退出时仍能留存完整轨迹。<Src {...MINI} p="src/minisweagent/agents/default.py" l="35-36" /> <Src {...MINI} p="src/minisweagent/agents/default.py" l="124-126" /> <Src {...MINI} p="src/minisweagent/agents/default.py" l="188-196" /> <Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="147-177" />
+- **导出前脱敏与合并期过滤非法工具行。** Hermes 的 `batch_runner.py` 在把轨迹写入 `batch_N.jsonl` 之前调用 `redact_trajectory_value` 对工具参数与输出做逐叶脱敏，防止环境变量里的密钥随公开数据集泄漏；单批写出时 `_normalize_tool_stats` 会按 `ALL_POSSIBLE_TOOLS` 补零对齐字段并暂时保留未知工具键，真正把含非法工具名的损坏整行过滤掉发生在最终合并阶段。<Src {...HM} p="batch_runner.py" l="44-80" /> <Src {...HM} p="batch_runner.py" l="357-375" /> <Src {...HM} p="batch_runner.py" l="745-756" />
+- **把缓存命中与推理 token 写进结构化事件流。** Codex 的 `exec_events.rs` 定义了强类型的 `ThreadEvent` JSONL 事件（`thread.started`、`turn.completed`、`item.completed`、`turn.failed` 等），`Usage` 拆分了 `input_tokens`、`cached_input_tokens`、`cache_write_input_tokens`、`output_tokens` 与 `reasoning_output_tokens`，由 JSONL 处理器在 `usage_from_last_total` 中从 `usage.total` 汇总上报，使外部评测器无需解析终端文本就能核算提示缓存命中与真实成本。<Src {...CODEX} p="codex-rs/exec/src/exec_events.rs" l="8-73" /> <Src {...CODEX} p="codex-rs/exec/src/event_processor_with_jsonl_output.rs" l="120-131" />
 
 在**离线确定性回放**上，Codex 与 OpenCode 给出了两种可复用的工程范式：
 
-- **Codex：按序响应的模拟 Responses 服务。** `mock_model_server.rs` 基于 `wiremock` 封装 `create_mock_responses_server_sequence`，按预设顺序向 `/v1/responses` 返回 SSE 流，并用 `.expect(num_calls as u64)` 严格断言实际请求次数必须与脚本完全一致。测试跑的是完整的真实 Rust 主循环、工具调用与压缩代码，只把模型网络端点换成本地 mock。<Src {...CODEX} p="codex-rs/app-server/tests/common/mock_model_server.rs" l="14-66" />
-- **OpenCode：CI 强制回放且严禁剩余交互的盒带录放器。** `packages/http-recorder` 定义了同时覆盖 HTTP 与 WebSocket 传输的 `CassetteSchema`（版本 1）。`resolveAutoMode` 在检测到 `CI` 环境变量时无条件返回 `"replay"`，彻底杜绝 CI 误调真实付费接口；本地开发则有盒带就回放、没盒带就录制。更严格的是 `makeReplayPoolState` 的收尾校验器：如果测试跑完后消费掉的交互条数小于盒带总条数，直接抛出 `Unused recorded interactions` 强制失败，防止主循环静默跳过一轮工具调用却被旧盒带掩盖过去。<Src {...OC} p="packages/http-recorder/src/cassette/model.ts" l="22-41" /> <Src {...OC} p="packages/http-recorder/src/replay/state.ts" l="5-63" />
+- **Codex：按序响应的模拟 Responses 服务。** `mock_model_server.rs` 基于 `wiremock` 封装 `create_mock_responses_server_sequence`，匹配 `POST .*/responses$` 并按预设顺序返回 SSE 流，同时用 `.expect(num_calls as u64)` 严格断言实际发出的 HTTP 请求次数与脚本完全一致。测试跑的是完整的真实 Rust 主循环、工具调用与压缩代码，只把模型网络端点换成本地 mock。<Src {...CODEX} p="codex-rs/app-server/tests/common/mock_model_server.rs" l="14-66" />
+- **OpenCode：按请求匹配且在正常收尾查余量的盒带录放器。** `packages/http-recorder` 定义了同时覆盖 HTTP 与 WebSocket 传输的 `CassetteSchema`（版本 1）。当 HTTP 录放层使用默认 `"auto"` 模式时，`resolveAutoMode` 在 `process.env.CI` 非空且不为 `"false"` / `"0"` 的环境下切到 `"replay"`（若调用方显式指定 `"passthrough"` 或 `"record"` 仍会被尊重），本地开发则有盒带就回放、没盒带就录制。回放时 HTTP 层通过 `selectFirstMatching` 选取第一条未消费且匹配的记录，而非死板按序号一一对应；`makeReplayPoolState` 在作用域正常结束时检查是否仍有剩余交互，只要测试本身未失败且不是「尝试回放但零命中」的情况，剩余未消费记录就会抛出 `Unused recorded interactions`，防止主循环静默跳过一次预期请求。<Src {...OC} p="packages/http-recorder/src/cassette/model.ts" l="22-41" /> <Src {...OC} p="packages/http-recorder/src/http/recorder.ts" l="87-100" /> <Src {...OC} p="packages/http-recorder/src/http/recorder.ts" l="137-152" /> <Src {...OC} p="packages/http-recorder/src/replay/state.ts" l="5-63" />
 
 一句话总结：真实模型评测负责回答「模型会不会做」，确定性回放负责在每次 PR 里零成本确认「主循环与协议代码没改坏」。
 
@@ -170,32 +170,32 @@ OpenHands Benchmarks 同样按题创建 `Docker`、`Apptainer` 或 `APIRemoteWor
 | 问题 | 可选做法 | 各自的代价 | 采用者 |
 |---|---|---|---|
 | 基准编排放在哪里 | 内嵌主仓；独立兄弟仓；留在仓库外只留无头接口 | 内嵌易维护但拉高依赖；独立仓解耦好但需同步版本元数据；纯外接最轻量但难沉淀内部回归用例 | 内嵌：mini-SWE-agent；独立仓：OpenHands；外接：Codex、OpenCode |
-| 怎么防止模型作弊 | 提示词约束加补丁剥离；双镜像加永久降权 UID | 纯提示词加补丁过滤实现简单，但挡不住容器内读取本地测试脚本；降权 UID 最严密，但依赖 POSIX 权限与容器构建链路 | 补丁过滤：mini-SWE-agent、OpenHands；降权 UID：Pi |
-| 基础设施报错怎么算 | 统一算失败；按异常链区分资源错与协议错；持续 500/503 跳过；缺臂扣留总分 | 统一算失败会污染榜单；跳过 503 保住了 PR 流畅度，但需另盯可靠性日志防掩盖长期退化；扣留总分最严谨，但单次坏臂会令整批无法出结论 | 异常分流：OpenHands；跳过记日志：Gemini CLI；扣留总分：Pi |
+| 怎么防止模型作弊 | 提示词约束；补丁剥离构建文件；双镜像加永久降权 UID | 提示词与补丁剥离实现轻量，但挡不住容器内读取本地测试脚本；降权 UID 最严密，但依赖 POSIX 权限与容器构建链路 | 提示词约束：mini-SWE-agent；补丁剥离：OpenHands；降权 UID：Pi |
+| 基础设施报错怎么算 | 统一算失败；按异常链区分资源错与协议错；持续 500/503 跳过；缺臂扣留对应集总分 | 统一算失败会污染榜单；跳过 503 保住了 PR 流畅度，但需另盯可靠性日志防掩盖长期退化；扣留总分最严谨，但单次坏臂会令该集无法出结论 | 异常分流：OpenHands；跳过记日志：Gemini CLI；扣留该集总分：Pi |
 | 怎么处理模型非确定性 | 单次跑批；分级策略（`ALWAYS`/`USUALLY`）；奇偶轮交替多跑加自动标 `flaky` | 单次跑批便宜但方差大；分级策略需长期维护用例晋级；多轮交替加翻倍费用 | 单次/Critic 重试：mini-SWE-agent、OpenHands；分级：Gemini CLI；多轮交替：Pi |
-| 轨迹怎么存才可复用 | 单题独立 JSON；分批 JSONL 加墓碑与脱敏；流式 JSONL 事件 | 单题 JSON 易排查但文件多；JSONL 便于续跑和流式消费，但须显式处理脱敏、墓碑与固定表结构 | 单题 JSON：mini-SWE-agent；分批 JSONL：Hermes、OpenHands；事件流：Codex、Pi |
+| 轨迹怎么存才可复用 | 单题独立 JSON；分批 JSONL 加墓碑与脱敏；流式 JSONL 事件 | 单题 JSON 易排查但文件多；JSONL 便于续跑和流式消费，但须显式处理脱敏、墓碑与合并校验 | 单题 JSON：mini-SWE-agent；分批 JSONL：Hermes、OpenHands；事件流：Codex、Pi |
 
 ## 回看开篇的几个问题
 
 **1. 容器已经把任务关进独立文件系统了，为什么 Pi 还要在容器内永久降权 UID、OpenHands 还要在提取补丁后剥离构建文件，Codex 还要加 `--ignore-user-config` 与 `--ignore-rules`？**
 
-**因为容器只隔开了运行机器，挡不住容器内同目录泄题、补丁夹带构建改动，以及非容器评测时本机配置渗入。** Pi 在 `packages/evals/src/harness.ts` 里先锁死 Vitest 缓存再调用 `setgroups`/`setgid`/`setuid` 永久降权，并在 `entrypoint.ts` 剥离内部依赖文档，专门堵死模型读取评分源码与旁路文档；OpenHands 在 `eval_infer.py` 用 `remove_files_from_patch` 去掉 `pyproject.toml`、`tox.ini`、`setup.py`，并加 `git commit --no-verify` 避免目标仓库钩子搅局；Codex 则靠 `--ignore-user-config`、`--ignore-rules` 与 `--ephemeral` 确保本机配置不进入无头评测。
+**因为容器只隔开了运行机器，挡不住容器内同目录泄题、补丁夹带构建改动，以及非容器评测时用户配置渗入。** Pi 先在构建脚本 `install-runtime.mjs` 中剥离内部依赖文档，由 `entrypoint.ts` 启动核验，再在 `packages/evals/src/harness.ts` 里锁死 Vitest 缓存并调用 `setgroups`/`setgid`/`setuid` 永久降权（探测受保护路径须报 `EACCES` 或 `ENOENT`）；OpenHands 在 `eval_infer.py` 用 `remove_files_from_patch` 去掉 `pyproject.toml`、`tox.ini`、`setup.py`，并加 `git commit --no-verify` 避免目标仓库钩子搅局；Codex 则靠 `--ignore-user-config`、`--ignore-rules` 与 `--ephemeral` 屏蔽用户配置与规则（认证仍走 `CODEX_HOME`，系统级配置层仍会加载）。
 
 **2. 批量跑几百道题时，单步超时、单题费用上限、墙钟时长与断点续跑各自该卡在哪一层——为什么丢弃无效样本时连墓碑行都要写进磁盘？**
 
-**预算止损要贴着单题主循环执行，并发与续跑要卡在编排器层，且所有状态变更都必须可幂等重入。** mini-SWE-agent 在 `AgentConfig` 和 `swebench.yaml` 里把单条命令超时（60 秒）、`step_limit`（250 步）、`cost_limit`（3 美元）、`wall_time_limit_seconds` 与 `max_consecutive_format_errors`（3 次）全部卡在循环前，且 `FormatError` 依然扣减费用；OpenHands 在 `evaluation.py` 用 `asyncio` 加有界线程池替代多进程并设 4 小时单题上限；Hermes 的 `batch_runner.py` 给无推理弃用样本写 `{"discarded": "no_reasoning"}` 墓碑行，正是为了防止 `--resume` 误把已淘汰样本按未完成样本重新付费重跑。
+**预算止损要贴着单题主循环执行，并发与续跑要卡在编排器层，且所有状态变更都必须可幂等重入。** mini-SWE-agent 在 `AgentConfig` 和 `swebench.yaml` 里把单条命令超时（60 秒）、`step_limit`（250 步）、`cost_limit`（3 美元）与可选的 `wall_time_limit_seconds`（默认 0 关闭）卡在查询前，捕获 `FormatError` 后仍扣减 `self.cost` 并按 `max_consecutive_format_errors`（3 次）止损；OpenHands 在 `evaluation.py` 用 `asyncio` 加有界线程池替代多进程，设 4 小时单题上限，并从 `output.critic_attempt_{attempt}.jsonl` 推导续跑状态；Hermes 的 `batch_runner.py` 给无推理弃用样本写 `{"discarded": "no_reasoning"}` 墓碑行，正是为了防止 `--resume` 误把已淘汰样本按未完成样本重新付费重跑。
 
 **3. 上游模型接口偶发 HTTP 503、容器发生 OOM 或 A/B 实验少跑了一半时，评测器该把它们算成 0 分、自动升配重试、跳过不卡 PR，还是直接扣留总分？**
 
-**不能混为一谈，必须按评测目标把基础设施故障从模型能力分里剥离出来。** OpenHands 在 `failure_classifier.py` 沿异常链分出 `RESOURCE`（如 `OOMKill`、`ImagePullBackOff`）与 `NON_RESOURCE`（如 `503 Service Unavailable`、`ACPPromptError`），只对资源类故障按 `2^n` 放大 `resource_factor`；Gemini CLI 的 `withEvalRetries` 对 500/503 重试 3 次后写入 `evals/logs/api-reliability.jsonl` 并跳过，避免外部故障阻断 PR；Pi 的 `report.ts` 在成对实验出现 `blockedPairs` 时直接扣留主提升值并以非零码退出，防止幸存者偏差。
+**不能混为一谈，必须按评测目标把基础设施故障从模型能力分里剥离出来。** OpenHands 在 `failure_classifier.py` 沿异常链分出 `RESOURCE`（含 `OOMKill`、`ImagePullBackOff` 与未匹配的未知异常，按 `min(max_resource_factor, base * 2^n)` 升配）与 `NON_RESOURCE`（如 `503 Service Unavailable`、`ACPPromptError`，原配重试）；Gemini CLI 的 `withEvalRetries` 对 500/503 重试 3 次后写入 `evals/logs/api-reliability.jsonl` 并跳过，避免外部故障阻断 PR；Pi 的 `report.ts` 对出现 `blockedPairs` 的对应 `evalSet` 扣留主通过率与提升值，并由 `cli.ts` 设非零退出码，防止幸存者偏差。
 
 **4. 什么时候该跑容器里的确定性测试套件，什么时候该用评委模型多数投票，什么时候必须退回离线录包回放？**
 
-**按「测的是代码还是模型策略」以及「是否有唯一机器验收标准」分层。** 改线协议、工具循环或流式拼包时，用 Codex 的 `mock_model_server.rs` 或 OpenCode 的 `http-recorder`（CI 强制 `"replay"` 且报错拦截 `Unused recorded interactions`）做零成本回归；改提示词与工具描述时，用 Gemini CLI 的 `ALWAYS_PASSES` 行为断言配合 `LLMJudge.judgeYesNo` 多数投票，或用 Hermes `evals/compaction/runner.py` 的 FTS5 离线召回考卷；只有在发版、换模型或大改循环时，才动用 mini-SWE-agent 与 OpenHands 的完整容器化端到端基准。
+**按「测的是代码还是模型策略」以及「是否有唯一机器验收标准」分层。** 改线协议、工具循环或流式拼包时，用 Codex 的 `mock_model_server.rs`（校验 `POST .*/responses$` 精确 HTTP 请求次数）或 OpenCode 的 `http-recorder`（默认 `auto` 模式在真值 `CI` 中切回放，正常收尾校验 `Unused recorded interactions`）做零成本回归；改提示词与工具描述时，用 Gemini CLI 的分层行为断言配合 `LLMJudge.judgeYesNo`（默认 1 票，可配置多票相对多数），或用 Hermes `evals/compaction/runner.py` 配合 FTS5 模拟召回的专项考卷；只有在发版、换模型或大改循环时，才动用 mini-SWE-agent 与 OpenHands 的完整容器化端到端基准。
 
 **5. 同样是开源编码 Agent，为什么 mini-SWE-agent 与 OpenHands 维护成套基准编排器，Gemini CLI、Pi 与 Hermes 在仓库内建专项评测，而 Codex 与 OpenCode 把大基准留在仓库外？**
 
-**这取决于仓库自身的一级产品定位。** mini-SWE-agent 本身就是面向 SWE-bench 研究的极简基准框架，OpenHands 用独立兄弟仓库 `OpenHands/benchmarks` 承接多榜单与云端集群调度；Gemini CLI、Pi 与 Hermes 需要高频验证自家系统提示词、文档、工具集或压缩策略的细粒度回归，因此把轻量行为评测和子系统记分卡留在主仓；Codex 与 OpenCode 将主仓聚焦在客户端与运行时本身，通过 `codex exec`、`opencode run` 等干净的无头接口把大基准交给外部编排器，内部则集中建设 `wiremock` 与 `http-recorder` 离线回放网。
+<Infer /> **这很大程度上取决于仓库自身的一级产品定位。** mini-SWE-agent 本身面向 SWE-bench 研究而生，OpenHands 用独立兄弟仓库 `OpenHands/benchmarks` 承接多榜单与云端集群调度；Gemini CLI、Pi 与 Hermes 需要高频验证自家系统提示词、文档、工具集或压缩策略的细粒度回归，因此把轻量行为评测和子系统记分卡留在主仓；Codex 与 OpenCode 将主仓聚焦在客户端与运行时本身，通过 `codex exec`、`opencode run` 等干净的无头接口把大基准交给外部编排器，内部则集中建设 `wiremock` 与 `http-recorder` 离线回放网。
 
 <details>
 <summary>附录：七个公开仓库固定提交索引与核验路径</summary>
@@ -203,11 +203,11 @@ OpenHands Benchmarks 同样按题创建 `Docker`、`Apptainer` 或 `APIRemoteWor
 
 - **`SWE-agent/mini-swe-agent`** @ [`eea7bc9f9c5eed05a176203c4eb8734c95d26e1e`](https://github.com/SWE-agent/mini-swe-agent/commit/eea7bc9f9c5eed05a176203c4eb8734c95d26e1e)：`src/minisweagent/agents/default.py`、`src/minisweagent/environments/docker.py`、`src/minisweagent/run/benchmarks/swebench.py`、`src/minisweagent/config/benchmarks/swebench.yaml`。
 - **`OpenHands/benchmarks`** @ [`07f0e162072b71f43379d46d603bce9786fa07c8`](https://github.com/OpenHands/benchmarks/commit/07f0e162072b71f43379d46d603bce9786fa07c8)：`benchmarks/utils/evaluation.py`、`benchmarks/utils/failure_classifier.py`、`benchmarks/utils/patch_utils.py`、`benchmarks/utils/critics.py`、`benchmarks/swebench/config.py`、`benchmarks/swebench/constants.py`、`benchmarks/swebench/run_infer.py`、`benchmarks/swebench/eval_infer.py`。
-- **`google-gemini/gemini-cli`** @ [`65067659da4db7a7f354379b7aa118b3cf2b749a`](https://github.com/google-gemini/gemini-cli/commit/65067659da4db7a7f354379b7aa118b3cf2b749a)：`evals/README.md`、`evals/test-helper.ts`、`evals/llm-judge.ts`、`evals/vitest.config.ts`。
-- **`earendil-works/pi`** @ [`653f332b6fe22e2e927dd3d553d20234a3de27f0`](https://github.com/earendil-works/pi/commit/653f332b6fe22e2e927dd3d553d20234a3de27f0)：`packages/evals/README.md`、`packages/evals/docker/entrypoint.ts`、`packages/evals/src/harness.ts`、`packages/evals/src/plan.ts`、`packages/evals/src/report.ts`、`packages/coding-agent/src/modes/print-mode.ts`。
-- **`NousResearch/hermes-agent`** @ [`0d5fdd60da58153b07f6197d95664389a28e4cb5`](https://github.com/NousResearch/hermes-agent/commit/0d5fdd60da58153b07f6197d95664389a28e4cb5)：`batch_runner.py`、`evals/compaction/README.md`、`evals/compaction/runner.py`、`evals/browser_use/README.md`。
-- **`openai/codex`** @ [`6271f35f527bf7709b9af5e4e752e9f122706a17`](https://github.com/openai/codex/commit/6271f35f527bf7709b9af5e4e752e9f122706a17)：`codex-rs/exec/src/cli.rs`、`codex-rs/exec/src/exec_events.rs`、`codex-rs/app-server/tests/common/mock_model_server.rs`。
-- **`anomalyco/opencode`** @ [`d33b5783338b8b350aafc09f7dc2701eeba52a9a`](https://github.com/anomalyco/opencode/commit/d33b5783338b8b350aafc09f7dc2701eeba52a9a)：`packages/cli/src/run/noninteractive.ts`、`packages/http-recorder/src/cassette/model.ts`、`packages/http-recorder/src/replay/state.ts`。
+- **`google-gemini/gemini-cli`** @ [`65067659da4db7a7f354379b7aa118b3cf2b749a`](https://github.com/google-gemini/gemini-cli/commit/65067659da4db7a7f354379b7aa118b3cf2b749a)：`evals/README.md`、`evals/test-helper.ts`、`evals/llm-judge.ts`、`evals/vitest.config.ts`、`.github/workflows/eval-pr.yml`、`scripts/run_regression_check.js`。
+- **`earendil-works/pi`** @ [`653f332b6fe22e2e927dd3d553d20234a3de27f0`](https://github.com/earendil-works/pi/commit/653f332b6fe22e2e927dd3d553d20234a3de27f0)：`packages/evals/README.md`、`packages/evals/docker/install-runtime.mjs`、`packages/evals/docker/entrypoint.ts`、`packages/evals/src/harness.ts`、`packages/evals/src/plan.ts`、`packages/evals/src/report.ts`、`packages/evals/src/cli.ts`、`packages/coding-agent/src/modes/print-mode.ts`。
+- **`NousResearch/hermes-agent`** @ [`0d5fdd60da58153b07f6197d95664389a28e4cb5`](https://github.com/NousResearch/hermes-agent/commit/0d5fdd60da58153b07f6197d95664389a28e4cb5)：`batch_runner.py`、`evals/compaction/README.md`、`evals/compaction/scripts/reconstruct_lineage.py`、`evals/compaction/runner.py`、`evals/browser_use/README.md`。
+- **`openai/codex`** @ [`6271f35f527bf7709b9af5e4e752e9f122706a17`](https://github.com/openai/codex/commit/6271f35f527bf7709b9af5e4e752e9f122706a17)：`codex-rs/exec/src/cli.rs`、`codex-rs/exec/src/exec_events.rs`、`codex-rs/exec/src/event_processor_with_jsonl_output.rs`、`codex-rs/config/src/loader/mod.rs`、`codex-rs/app-server/tests/common/mock_model_server.rs`。
+- **`anomalyco/opencode`** @ [`d33b5783338b8b350aafc09f7dc2701eeba52a9a`](https://github.com/anomalyco/opencode/commit/d33b5783338b8b350aafc09f7dc2701eeba52a9a)：`packages/cli/src/run/noninteractive.ts`、`packages/http-recorder/src/cassette/model.ts`、`packages/http-recorder/src/http/recorder.ts`、`packages/http-recorder/src/replay/state.ts`。
 
 </div>
 </details>
