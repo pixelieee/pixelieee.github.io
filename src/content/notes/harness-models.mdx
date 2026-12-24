@@ -1,0 +1,216 @@
+---
+title: "五个编码 Agent 的模型接入层：线协议、注册表、重试与运行中切模型"
+titleEn: "Model Layers in Five Coding Agents: Wire Protocols, Registries, Retries and Mid-Session Switching"
+dek: "Codex 已删除 chat 协议只留 Responses，OpenCode 脱离 Vercel AI SDK 自研协议层，Pure Agent 按三套线格式分组并清空切换时的表单凭据；真正拉开工程差距的是加密思考块、误判排除表与跨模型接力。"
+summary: "依据 Pi、Codex、OpenCode、Hermes Agent 与 Pure Agent 的固定提交源码，拆解模型接入层的四个工程切面：线协议与流式事件归一化、模型目录与能力元数据、提示缓存与重试边界，以及运行中切模型的跨厂商兜底。"
+summaryEn: "From the pinned source of Pi, Codex, OpenCode, Hermes Agent and Pure Agent: how the model access layer normalizes wire protocols and encrypted thinking, manages provider catalogs, separates prompt-cache and retry boundaries, and survives mid-session model switches."
+date: "2026-12-24"
+updated: "2026-12-24"
+topic: "Agent 工程"
+status: "published"
+pinned: "pi @ 653f332 · codex @ 6271f35 · opencode @ d33b578 · hermes @ 0d5fdd6 · pure-agent @ 35f96f9"
+tags:
+  - 模型接入
+  - 线协议
+  - 提示缓存
+  - 重试与切模型
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigModelsRouting from '../../components/FigModelsRouting.astro';
+
+export const PI = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
+export const CODEX = { repo: 'openai/codex', rev: '6271f35f527bf7709b9af5e4e752e9f122706a17' };
+export const OC = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
+export const HM = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
+export const PA = { repo: 'pixelieee/pure-agent', rev: '35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea' };
+
+**一句话结论：** 模型接入层把各厂商的线协议、思考签名、缓存断点与报错口径收口为统一事件流，在断流重试、超窗移交压缩与跨模型切流之间守住边界。
+
+研究对象是五个开源编码 Agent 的固定提交源码：Pi（`653f332`）、Codex（`6271f35`）、OpenCode（`d33b578`）、Hermes Agent（`0d5fdd6`）与 Pure Agent（`35f96f9`）。在正式进入源码前，先立住五个直接决定架构成败的问题：
+
+1. 为什么 Agent 主循环不能直接消费 Anthropic Messages、OpenAI Responses 和 Chat Completions 的原始流，工具参数与加密思考块怎样穿过几轮工具调用不丢失？
+2. 面对几十家厂商与企业自建中转，注册表该维护静态模型表、同步 `models.dev` 远端目录，还是直接按三套线格式分组？
+3. 同样一个 HTTP 400 或 429，为什么有的该退避重试、有的必须立刻交给上下文压缩、有的绝不能重试？提示缓存的断点又该打在哪一层？
+4. 会话跑了一半从 A 模型切到 B 模型，加密思考块、工具调用 ID 与前缀缓存分别会在哪里报错，各家源码怎样兜底？
+5. 把模型接入做成极简三协议抽象（如 Pure Agent），相比全量多厂商协议层（如 Pi、OpenCode、Hermes）省掉了什么，又必须直面哪些坑？
+
+## 概览
+
+| 维度 | Pi | Codex | OpenCode | Hermes Agent | Pure Agent |
+|---|---|---|---|---|---|
+| 线协议与传输 | 10 套 `KnownApi` 协议，统一为 `AssistantMessageEventStream` | 已删除 `chat`，只留 `WireApi::Responses`；WebSocket v2 预热加 HTTP SSE 回落 | 脱离 Vercel AI SDK，自研 Effect 驱动的 `@opencode/ai` 协议层 | 内部沿用 OpenAI 消息结构，外接 Anthropic、Responses、Gemini、Bedrock 适配器 | 以 Anthropic Messages 为唯一内部与日志格式，边缘转译 Responses 与 Chat |
+| 注册表与元数据 | 静态生成目录叠加本地 `models.json` | 强类型 `ModelInfo` 由 Codex 目录接口下发窗口与推理档位 | 内置 `models.dev` 离线快照，宽松解码跳过未知字段 | 消费 `models.dev` 窗口与价格；未知 Claude 型号默认走新协议 | 按三套线格式分组，实时探测 `/models`，切换行时清空已填凭据 |
+| 缓存与重试边界 | 断点加 `1h` TTL；60 秒退避封顶；20 余条超窗正则加静默超窗检测 | `prompt_cache_key` 路由；终止类账单错误不重试；断连可无限重连 | 编译期 `CachePolicy` 限 4 断点；断网 1 小时独立池；超时限 3 次 | 声明式前缀边界 32 条 / 4 MiB；`FailoverReason` 优先级管线与冷却 | Anthropic 顶层缓存；断流 10 次与卡顿 2 次分治；`message_stop` 后断链直接复用结果 |
+| 运行中切模型 | `transformMessages` 剥离异构思考、重写工具 ID 并补齐孤立结果 | 追加 `developer` 角色 `<model_switch>` 片段，不改旧前缀 | 按 `providerMetadataKey` 隔离签名，缺失签名时按需丢弃 | 给密文打 `_issuer_kind` 与 `_issuer_model` 印记，回放过滤但保留历史 | 异构思考加 `pure:<protocol>` 前缀；`/model` 经 `continueWith` 保留队列通知 |
+
+<FigModelsRouting />
+
+这五家刚好摊开了一张完整的光谱。一端是只押注单一协议并深挖 WebSocket 预热的 Codex；中间是维护完整多协议与多目录的 Pi、OpenCode 与 Hermes；另一端是刻意压薄到三套线格式、把内部消息和日志统合为同一格式的 Pure Agent。接下来按请求生命周期从下往上拆：先看线协议与流归一化，再看目录与元数据，再看缓存与报错边界，最后看最容易在实战中翻车的运行中切模型。
+
+## 三套线协议与流式事件归一化：思考签名和工具调用怎么活过下一轮
+
+先看一个最普通的编码回合。模型先思考 800 token，再分 8 个 SSE（服务端推送事件）分片吐出一次文件编辑工具调用的 JSON 参数；Harness 拼完整参数、改完文件，再把结果塞回下一轮请求。如果主循环直接读厂商的原始流，至少会立刻撞上两堵墙：一是不同协议对「思考、文本、工具参数增量」的切分方式完全不同；二是现代推理模型的思考过程往往带有服务端加密签名，一旦漏传或篡改，下一轮直接报 HTTP 400。
+
+先看五家对线协议（wire protocol，客户端与推理服务端之间约定的 HTTP 或 WebSocket 报文格式）的取舍。最激进的是 **Codex**：在 `6271f35` 中，`codex-rs/model-provider-info/src/lib.rs` 已经彻底删除了 `wire_api = "chat"`，配置里写 `"chat"` 会直接报错并指向迁移说明，枚举 `WireApi` 只剩唯一的 `Responses` 变体。<Src {...CODEX} p="codex-rs/model-provider-info/src/lib.rs" l="112-146" /> 在此之上，Codex 在 `client.rs` 里把 WebSocket v2 预热（`generate=false` 的空请求）作为每轮首跳，以便复用连接与 `previous_response_id`，失败再退回 HTTP SSE。<Src {...CODEX} p="codex-rs/core/src/client.rs" l="17-26" />
+
+另外四家都必须同时面对多厂商接口，但组织方式分成两派。**Pi** 与 **OpenCode** 都把线协议层做成了独立包：Pi 在 `packages/ai/src/types.ts` 中定义了 10 套 `KnownApi`（涵盖 `anthropic-messages`、`openai-responses`、`openai-completions`、`google-generative-ai`、`bedrock-converse-stream` 等），全部收口到统一的 `AssistantMessageEventStream`。<Src {...PI} p="packages/ai/src/types.ts" l="64-75" /> <Src {...PI} p="packages/ai/src/types.ts" l="395-410" /> 值得注意的是 **OpenCode**：在 `d33b578` 这个版本，它已经不再依赖 Vercel AI SDK，而是用 Effect 自研了 `@opencode/ai`（`packages/ai/package.json` 的运行依赖只有 `effect`、`aws4fetch` 与云厂商认证库），自己维护 `anthropic-messages.ts`、`openai-responses.ts`、`openai-chat.ts`、`gemini.ts` 与 `bedrock-converse.ts` 等原生协议实现。<Src {...OC} p="packages/ai/package.json" l="1-5" /> <Src {...OC} p="packages/ai/package.json" l="180-188" />
+
+**Hermes** 与 **Pure Agent** 则选择了固定一种内部消息格式，在边缘做翻译。Hermes 内部沿用 OpenAI 风格消息，再靠 `anthropic_adapter.py`、`codex_responses_adapter.py` 等适配器转成目标协议。<Src {...HM} p="agent/anthropic_adapter.py" l="1-5" /> **Pure Agent** 反过来，直接把 Anthropic Messages 定为主循环与会话日志的唯一格式：连 Anthropic 官方接口时几乎零转换，连 OpenAI Responses 或 Chat Completions 时才在 `responses.ts` 和 `chat.ts` 边界翻译。<Src {...PA} p="packages/ai/src/provider.ts" l="1-2" />
+
+真正考验功力的，是各协议里两类最难归一化的负载：**工具调用参数流**与**加密思考块**。
+
+### 工具调用参数：半截 JSON、坏参数与双段 ID
+
+流式输出时，模型不是一次性吐出完整 JSON，而是一个字符片段接一个字符片段地推（Anthropic 是 `input_json_delta`，OpenAI 是 `arguments` 增量）。OpenCode 在 `packages/ai/src/protocols/utils/tool-stream.ts` 中接入了增量解析器 `partial-json.ts`，让前端能在工具参数还没传完时实时渲染预览；如果收尾时整段参数仍不是合法 JSON，`llm.ts` 不会让主循环崩溃，而是生成一条带报错的工具结果喂回模型让它自我纠正。<Src {...OC} p="packages/ai/src/protocols/utils/tool-stream.ts" l="1-10" /> <Src {...OC} p="packages/ai/src/llm.ts" l="137-140" /> Pi 的做法同样克制：当模型发出的完整参数不是合法 JSON 对象时，`ToolCall` 把 `arguments` 置为 `{}`，同时把原始错误与原文挂在 `argumentsError` 字段上，交由工具校验层返回明确报错。<Src {...PI} p="packages/ai/src/types.ts" l="460-465" />
+
+另一个常被忽略的坑是 OpenAI Responses 的**双段工具 ID**。Responses 协议里的函数调用同时带有 `call_id` 和输出项自身的 `id`，回放时需要两者配合。Pi 与 Hermes 都不约而同地把它们拼成 `call_id|item.id` 存进统一消息，回放 Responses 时再按竖线拆开。<Src {...PI} p="packages/ai/src/api/openai-responses-shared.ts" l="562-586" /> <Src {...HM} p="agent/codex_responses_adapter.py" l="398" />
+
+### 思考块与加密签名：三套协议三种保活方式
+
+不同厂商对推理过程（thinking / reasoning）的线格式差异极大，模型接入层必须把「给人看的文字」和「给服务端验签的不透明密文」分开保存：
+
+| 线协议 | 思考块在流里的形态 | 多轮回放必须原样带回什么 | 源码中暴露的真实怪癖 |
+|---|---|---|---|
+| Anthropic Messages | `thinking_delta` 配 `signature_delta`；被安全过滤时在 `content_block_start` 整块给出 `redacted_thinking` | `thinking` 必须配原 `signature`；`redacted_thinking` 必须原样带回 `data` | `redacted_thinking` 没有增量事件，整块到达 <Src {...OC} p="packages/ai/src/protocols/anthropic-messages.ts" l="458-461" />；Pi 用 `ThinkingContent.redacted` 与 `thinkingSignature` 承载 <Src {...PI} p="packages/ai/src/types.ts" l="436-444" /> <Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="996-1056" /> |
+| OpenAI Responses（`store: false`） | 输出 `reasoning` 项，附带摘要文本与加密密文 `encrypted_content` | 请求显式带 `include: ["reasoning.encrypted_content"]`，回放原 `reasoning` 密文 | **Azure OpenAI 会在 `response.output_item.done` 里漏掉 `encrypted_content`**，只在最终 `response.completed.response.output` 给出，Pi 专门写了 `backfillReasoningSignatures` 终态回填 <Src {...PI} p="packages/ai/src/api/openai-responses-shared.ts" l="606-628" /> |
+| OpenAI Chat Completions | 社区中转各吹各的号：`reasoning_content`、`reasoning` 或 `reasoning_text` | 按端点要求原样回传 `reasoning_content` | 有的网关（如 chutes.ai）同时返回两个字段且内容重复，Pi 按优先级只取其一；部分推理端点要求每条回放助手消息都带空 `reasoning_content: ""` <Src {...PI} p="packages/ai/src/api/openai-completions.ts" l="580-584" /> <Src {...PI} p="packages/ai/src/api/openai-completions.ts" l="1384-1387" /> <Src {...PI} p="packages/ai/src/providers/compat-schema.ts" l="259-262" /> |
+
+Codex 与 Pure Agent 在 Responses 路径上也同样走无状态回放：Codex 在 `client.rs` 中默认把 `"reasoning.encrypted_content"` 放进 `include` 列表，Pure Agent 在 `responses.ts` 中写死 `store: false` 并请求同一字段，确保每轮都能脱离服务端状态独立重放。<Src {...CODEX} p="codex-rs/core/src/client.rs" l="1336-1339" /> <Src {...PA} p="packages/ai/src/providers/responses.ts" l="1-2" /> <Src {...PA} p="packages/ai/src/providers/responses.ts" l="123-127" />
+
+**这一节的底线很清楚：** 协议归一化不是把所有响应压成纯文本，而是把「工具调用增量、不透明推理密文与双段 ID」无损装进统一消息结构，否则第二轮工具回放就会立刻断链。
+
+## 注册表与能力元数据：静态表、远端目录，还是按线格式分组
+
+模型接入层的第二道坎是配置爆炸。假设一位工程师想把 Agent 接到公司内网的 vLLM、刚发布两天的新版 Claude，或者某个兼容 Anthropic 协议的第三方网关。主循环至少要知道四件事：上下文窗口有多大（决定什么时候压缩）、最大输出是多少、支持哪些推理档位（effort）与多模态输入、以及要不要发缓存头。
+
+五家围绕「谁来维护这份能力表」走出了三条截然不同的路线：
+
+| 路线 | 代表实现 | 能做什么 | 边界与代价 | 什么时候用 |
+|---|---|---|---|---|
+| 静态生成表加本地覆盖 | Pi、Codex | 启动零网络依赖；Codex 的 `ModelInfo` 能精细绑定窗口比例（默认 95%）、90% 压缩线与专属工具形态 | 新模型上线必须等发版或服务端目录更新，自定义中转仍需手工补齐字段 | 强绑定少量核心模型，或需要把工具形态和模型特性紧耦合时 |
+| 同步远端社区目录 `models.dev` | OpenCode、Hermes | 一次接入几十家厂商的窗口、价格、视觉/PDF 能力与推理字段名；断网可回退内置快照 | 远端目录结构演进快，解析器必须容忍未知字段与脏数据；私有内网模型仍不在表内 | 面向大量公有云与聚合网关，需要自动计费与精细能力开关时 |
+| 按三套线格式分组加实时 `/models` 探测 | Pure Agent | 不维护庞大厂商名录，任何中转只需选 `chat`、`responses` 或 `anthropic` 即可接入，默认模型直接从端点拉取 | 端点不返回上下文窗口或价格时，对应字段只能留空或按需回退手动输入 | 追求极简代码体积、把「兼容任意自建端点」放在首位的轻量 Agent |
+
+先看**静态表加目录接口**这一派。Pi 在 `packages/ai/src/model-catalog.ts` 里把按厂商拆分的模型清单拍平为 `chat`、`image`、`classifier` 三类注册表，再由 `coding-agent` 的 `ModelRegistry` 异步合并用户本地的 `models.json`。<Src {...PI} p="packages/ai/src/model-catalog.ts" l="53-81" /> <Src {...PI} p="packages/coding-agent/src/core/model-registry.ts" l="48-74" /> Codex 则走得更深：它的 `ModelInfo`（位于 `codex-rs/protocol/src/openai_models.rs`）不只是价格表，还直接携带 `context_window`、`effective_context_window_percent`（默认 95%）、`auto_compact_token_limit`（默认 90%）、`default_reasoning_level` 与 `shell_type` 等运行时契约；如果用户覆盖了 `model_catalog_url`，Codex 明确要求该地址必须是受信任的 HTTPS 地址且返回 Codex 专属目录格式，而非公开的 `/v1/models`。<Src {...CODEX} p="codex-rs/protocol/src/openai_models.rs" l="428-495" /> <Src {...CODEX} p="codex-rs/model-provider-info/src/lib.rs" l="157-169" />
+
+再看 **`models.dev` 远端目录**派。OpenCode 在 `packages/core/src/models-dev.ts` 中自带一份离线 `snapshot.txt`，解码远端清单时特意采用了**宽松解码策略**：只解码 OpenCode 用到的字段，未知键直接忽略，单条模型解析失败只跳过该模型，绝不拖垮整张目录。<Src {...OC} p="packages/core/src/models-dev.ts" l="19-23" /> <Src {...OC} p="packages/core/src/models-dev.ts" l="69-85" /> Hermes 同样接入了 `models.dev` 来获取窗口、每百万 token 价格、多模态支持和 `interleaved` 推理字段。<Src {...HM} p="agent/models_dev.py" l="59-98" /> 更值得学习的是 Hermes 在 `anthropic_adapter.py` 里写明的一条防过时原则：Claude 4.6 改为自适应思考（adaptive thinking），4.7 进一步禁用手动 `thinking` 预算与 `temperature`，由于未来版本名没有固定前缀，Hermes **不再维护「新模型白名单」**，而是只维护旧模型黑名单，让所有未知的新 Claude 型号默认走现代协议契约。<Src {...HM} p="agent/anthropic_adapter.py" l="74-89" />
+
+最后看 **Pure Agent 的极简解法**，这也是近期两个非常扎实的工程提交。在 [#222](https://github.com/pixelieee/pure-agent/commit/ffee88248a9bc9c7cdf2ac8f105fb1a2668f56f9) 之前，自定义端点和官方 OpenAI 混在同一份列表里，首次引导也只认官方密钥；改动后，`provider-form.ts` 的 `formatItems` 把新增自定义端点的入口彻底按**三套 API 线格式**分组：`chat`（覆盖 DeepSeek、Kimi、Qwen、vLLM、Ollama 等）、`responses` 与 `anthropic`，填完地址和密钥后立刻实时请求端点的 `/models` 列表供用户挑选，只有拉取失败时才显示失败原因并退回手工输入模型 ID。<Src {...PA} p="packages/code/src/modes/interactive/provider-form.ts" l="11-18" /> <Src {...PA} p="packages/code/src/modes/interactive/provider-form.ts" l="58-77" /> 针对第三方 Anthropic 兼容网关，Pure Agent 还提供 `compat: true` 开关，一键剥离 `thinking`、`output_config`、`cache_control`、`betas`、`fallbacks` 与 `eager_input_streaming` 等官方专属字段，只发标准 Messages 报文。<Src {...PA} p="packages/ai/src/providers/anthropic.ts" l="12-16" /> <Src {...PA} p="packages/ai/src/providers/anthropic.ts" l="134-142" />
+
+紧接着的 [#226](https://github.com/pixelieee/pure-agent/commit/35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea) 补上了一个极容易被忽视的安全细节：用户在 `/provider` 表单里给端点 A 输了一半 URL 和 API Key，按 `Esc` 退回列表改选端点 B 时，原有表单状态残留了 `this.got.baseURL` 与 `this.got.key`，直接回车就会把 A 的密钥存到 B 名下。修复非常干净——只要重新选择已有 Provider 或新线格式，就调用 `clear()` 清空 `baseURL`、`key` 与 `model`。<Src {...PA} p="packages/code/src/modes/interactive/provider-form.ts" l="114-119" />
+
+**这一节的取舍很直接：** 厂商名录永远追不上中转站和新模型发版速度，不管前面套多厚的目录，底层都必须有「按线格式兜底」和「未知版本向新默认」这两条安全绳。
+
+## 提示缓存、错误分类与重试边界：谁该重试，谁该压缩，谁该立刻停
+
+长会话里真正烧钱又最容易死循环的，是模型接入层的两套控制面：**提示缓存（prompt caching）**和**错误处理与重试**。
+
+### 提示缓存：显式断点与隐式路由键
+
+不同厂商的缓存机制分为两大阵营，模型接入层不能一刀切：
+
+- **显式断点阵营（Anthropic、Bedrock、Qwen）**：必须在请求体特定块上打 `cache_control: { type: "ephemeral" }` 标记，且通常有 4 个断点上限。Pi 在系统提示词、最后一个工具定义和最后一条用户或系统消息上打断点，并在模型支持长缓存时把 `cacheRetention: "long"` 映射为 `ttl: "1h"`。<Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="92-106" /> <Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="1795-1812" /> Pure Agent 走更简洁的路线：直接发 Anthropic 顶层 `cache_control: { type: "ephemeral" }`，并明确注释「保持请求体 JSON 字段顺序稳定，因为它本身是缓存前缀的一部分」。<Src {...PA} p="packages/ai/src/providers/anthropic.ts" l="113-140" />
+- **编译期缓存策略与网关陷阱（OpenCode）**：OpenCode 在 `packages/ai/src/cache-policy.ts` 里把断点放置抽成了编译期规则，默认 `"auto"` 最多用满 4 个断点（末条工具、首尾系统块、对话尾部），但只对 `RESPECTS_INLINE_HINTS` 集合内的协议生效，直接跳过 OpenAI 与 Gemini 原生协议。<Src {...OC} p="packages/ai/src/cache-policy.ts" l="5-12" /> <Src {...OC} p="packages/ai/src/cache-policy.ts" l="28-35" /> <Src {...OC} p="packages/ai/src/cache-policy.ts" l="60-79" /> 更关键的是它对 OpenRouter 等聚合网关踩出来的真坑：**Gemini 只认最后一个断点**，如果按通用策略在对话末尾打移动断点，每跑一步都会重写一次整段缓存，账单反而比不开缓存更贵；而 **Qwen 会忽略工具定义上的断点**，因此 OpenCode 针对网关里的模型前缀分别下发不同策略。<Src {...OC} p="packages/ai/src/cache-policy.ts" l="81-91" />
+- **混合消息拆分与空块搬迁（Hermes）**：Skill 或定时任务常把「很长的静态脚手架」和「一小段动态尾部」拼进同一条用户消息。Hermes 在 `agent/prompt_cache_boundary.py` 建了一个进程内 LRU 注册表（上限 32 条、合计 4 MiB），由构造器直接登记静态前缀，避免在请求时靠脆弱的分隔符正则硬猜，同时强制检查动态尾部非空白以防拆出空文本块触发 Anthropic 400。<Src {...HM} p="agent/prompt_cache_boundary.py" l="1-58" /> 当 `anthropic_message_convert.py` 清理空白文本块时，如果被删掉的块正好挂着 `cache_control`，还会把断点搬迁到相邻存活块上。<Src {...HM} p="agent/anthropic_message_convert.py" l="88-92" />
+- **隐式前缀缓存加路由键（OpenAI Responses / Chat）**：OpenAI 不靠块级断点，而是靠前缀自动命中，但多实例集群需要把同一会话的请求路由到同一台缓存节点。Codex 在 `common.rs` 和 `client.rs` 里为会话传递 `prompt_cache_key` 并监测键是否变化；<Src {...CODEX} p="codex-rs/codex-api/src/common.rs" l="426" /> <Src {...CODEX} p="codex-rs/core/src/client.rs" l="360" /> <Src {...CODEX} p="codex-rs/core/src/client.rs" l="551-552" /> Pi 在 `openai-prompt-cache.ts` 里把 `prompt_cache_key` 截断到 64 字符上限；<Src {...PI} p="packages/ai/src/api/openai-prompt-cache.ts" l="1-8" /> Pure Agent 在 [#206](https://github.com/pixelieee/pure-agent/commit/495da2b8301f9540acce290d6cb3e9795b06bdd4) 也加入了每会话一个 `cacheKey`，且严格限定只发往 `api.openai.com`。<Src {...PA} p="packages/ai/src/provider.ts" l="11-15" />
+
+### 错误分类：为什么「看到 400 或 429 就重试」会把 Agent 拖死
+
+想象一个常见现场：会话跑到第 25 轮，上游返回一行错误文案 `ThrottlingException: Too many tokens, please wait before trying again.`。如果只靠粗暴的 `/too many tokens/i` 正则判断上下文超限，Agent 会把一次普通限流误判为超窗，白白把珍贵的会话历史压缩掉！
+
+Pi 和 OpenCode 在源码里不约而同地堵上了这个洞，而且还挖出了更多反直觉的真实报错形态：
+
+| 报错类型 | 真实世界里的伪装信号 | 正确动作 | 绝不能做的事 | 源码出处 |
+|---|---|---|---|---|
+| 上下文超限（含静默超窗） | Anthropic 400/413、OpenAI 文本提示；z.ai 静默接收但 `usage.input > contextWindow`；小米 MiMo 截断输入后返回 `stopReason: "length"` 且 `output = 0` | 立刻停止无意义重试，移交上下文压缩层 | 原样重试（必败）或切备用模型掩盖体积问题 | Pi <Src {...PI} p="packages/ai/src/utils/overflow.ts" l="39-69" /> <Src {...PI} p="packages/ai/src/utils/overflow.ts" l="88-128" />；Hermes <Src {...HM} p="agent/error_classifier.py" l="47-48" /> |
+| 伪装成超窗的限流或参数错 | Bedrock 限流文案带 `"Too many tokens, please wait"`；Cohere 输出上限超标也报 `"too many tokens"`（`max_tokens must be less than`） | Bedrock 走限流退避；Cohere 直接报错给上层 | 命中超窗正则误触发压缩（压缩救不了 `max_tokens` 超限） | Pi <Src {...PI} p="packages/ai/src/utils/overflow.ts" l="78-86" />；OpenCode <Src {...OC} p="packages/ai/src/provider-error.ts" l="62-75" /> |
+| 额度耗尽 / 账单拦截 / 伪 400 鉴权错 | 429 携带 `api_key_spend_limit_exceeded` 或 `insufficient_quota`；Google 密钥无效返回 HTTP 400 `INVALID_ARGUMENT`（`api_key_invalid`） | 立即终止或轮换凭据，向用户显式报错 | 当作普通 429 反复退避重试，或静默降级到别的模型 | Codex <Src {...CODEX} p="codex-rs/codex-api/src/error.rs" l="95-130" /> <Src {...CODEX} p="codex-rs/core/src/responses_retry.rs" l="32-44" />；OpenCode <Src {...OC} p="packages/ai/src/provider-error.ts" l="89-120" /> |
+| 传输断流 vs 卡顿超时 vs 断网 | HTTP 200 后 SSE 中途断链、流中突发 `overloaded_error` / `api_error`；长时无响应超时；本机 VPN 断开（`ENOTFOUND` / `ENETUNREACH`） | 分池退避重试；断流多试、超时少试；`message_stop` 已完成则直接返回结果 | 对已耗时数分钟的超时也套 10 次重试，把会话卡死半小时 | Pure Agent <Src {...PA} p="packages/core/src/retry.ts" l="4-26" /> <Src {...PA} p="packages/ai/src/providers/anthropic.ts" l="79-108" />；OpenCode <Src {...OC} p="packages/core/src/model-retry.ts" l="38-66" /> |
+
+各家在重试预算的切分上，有四处特别值得抄作业的工程设计：
+
+1. **给服务端要求的等待时间设上限（Pi）**：`provider-retry.ts` 会优先读取 `x-should-retry`、`retry-after-ms` 与 `retry-after`，但如果服务端要求等超过 `DEFAULT_MAX_RETRY_DELAY_MS`（60 秒），Pi 不会在底层悄悄死等，而是立刻把错误和要求等待的时长抛给上层，让界面能给用户明确反馈。<Src {...PI} p="packages/ai/src/utils/provider-retry.ts" l="1-65" /> <Src {...PI} p="packages/ai/src/utils/provider-retry.ts" l="104-126" />
+2. **把断网、超时、普通重试和一次性计费调用拆成四条预算（OpenCode）**：`model-retry.ts` 的常规退避是 2 秒起、10 秒封顶、最多 10 次（`Retry-After` 上限 15 分钟）；但本机断网（`ENOTFOUND`、`EAI_AGAIN`、`ENETUNREACH` 等）走独立的 **1 小时窗口**（单次间隔封顶 30 秒），不消耗常规额度，这样合盖换 Wi-Fi 或 VPN 重连不会把任务直接打挂；超时类失败单独封顶为 `MAX_TIMEOUT_RETRIES = 3`；生图等按次计费的一次性调用（`retryOneShot`）只允许在确认服务端未执行（`notRun`）时最多重试 3 次，杜绝重复扣费。<Src {...OC} p="packages/core/src/model-retry.ts" l="12-66" /> <Src {...OC} p="packages/core/src/model-retry.ts" l="104-120" />
+3. **WebSocket 失败回落 HTTP SSE，但绝不绕过服务端冷却（Codex）**：`responses_retry.rs` 在开启 `UnboundedConnectionRetries` 时对断连以 5 秒到 60 秒指数退避；当 WebSocket 遇到需回落错误或耗尽重试时，调用 `try_switch_fallback_transport` 切回 HTTPS SSE 并把重试计数归零，但注释特意强调「切换传输通道绝不能绕过服务端下发的 `RetryAfter` 截止时间」，切换前仍先睡满窗口；而对 `ResponseIncomplete`、`SessionBudgetExceeded`、`APISpendLimitExceeded` 等终态结果，明确判定不可重试。<Src {...CODEX} p="codex-rs/core/src/responses_retry.rs" l="23-44" /> <Src {...CODEX} p="codex-rs/core/src/responses_retry.rs" l="108-186" />
+4. **断流 10 次与卡顿 2 次分治，加 `message_stop` 后断链止损（Pure Agent）**：Pure Agent 在 [#217](https://github.com/pixelieee/pure-agent/commit/1b6007f758fac24bae6a28b9d6a8663a4d60a3a9) 复盘评测网关连续三次断流的事故后，在 `retry.ts` 中把常规断流设为最多 `MAX_RETRIES = 10` 次抖动退避（500 ms 起、10 秒封顶，总计约 1 分钟），同时把 `ANSWER_TIMEOUT` 与 `STREAM_STALLED` 单独卡死在 `MAX_TIMEOUT_RETRIES = 2` 次；紧接着 [#219](https://github.com/pixelieee/pure-agent/commit/1d3fa3bbaa0080c8309b2629b99ee4ec7939f089) 在 `anthropic.ts` 补上了流中 SSE 报错（`overloaded_error`、`api_error`）的可重试标记，并处理了一个极其隐蔽的边界——如果连接是在 `message_stop` 之后才断开，`stream.receivedMessages.at(-1)` 里已经存好了完整消息，直接返回即可，绝不重复发送同一回合。<Src {...PA} p="packages/core/src/retry.ts" l="4-26" /> <Src {...PA} p="packages/ai/src/providers/anthropic.ts" l="34-36" /> <Src {...PA} p="packages/ai/src/providers/anthropic.ts" l="79-108" />
+
+Hermes 则把错误分类和**多路备用切换**（failover）绑在一起：`error_classifier.py` 细分了 `rate_limit`（限流，轮换密钥）与 `upstream_rate_limit`（聚合网关上游限流，当前密钥其实健康，直接切备用模型），`retry_utils.py` 除了读 `Retry-After` 头，还能用正则解析报错正文里的 `quotaResetDelay`、`Resets in 4hr 5min` 等自然语言冷却时间；在 `fallback_cooldown.py` 中，如果主模型距离解封比配置的 `fallback.min_switch_reset_seconds` 更短，就原地等待不切模型，避免中途切模型丢掉前缀缓存和上下文连贯性，否则给主模型挂上 60 秒起步、最高 4 小时的单调时钟冷却再切备用。<Src {...HM} p="agent/error_classifier.py" l="35-61" /> <Src {...HM} p="agent/retry_utils.py" l="30-90" /> <Src {...HM} p="agent/fallback_cooldown.py" l="24-70" />
+
+**这一节的核心界限只有一条：** 传输抖动归重试，体积超限归压缩，额度与策略拦截归立刻报错——三者只要互相串台，Agent 不是白烧钱就是卡死在无解循环里。
+
+## 运行中切模型与跨厂商接力：四类静默炸点与各家兜底
+
+很多 Agent 在单一模型下跑得顺风顺水，直到用户在第 12 轮敲下 `/model` 把 Claude 换成 GPT，或者触发自动容灾从 OpenAI 切去 DeepSeek，第 13 轮请求立刻炸出一串莫名其妙的 HTTP 400。原因很简单：前 12 轮的会话历史里，埋着四个强绑定原厂商或原模型的隐性状态。
+
+### 炸点一：加密思考块不能跨厂商，甚至不能跨同端点型号
+
+这是最致命的坑。Anthropic 的 `thinking.signature` 和 `redacted_thinking.data` 只能由 Anthropic 验签；OpenAI Responses 的 `reasoning.encrypted_content` 不仅绑定签发端点（`issuer_kind`），**还绑定签发它的具体模型**——哪怕都在同一个 OpenAI 端点下，把 A 模型的加密推理项回放给 B 模型，服务端也会直接拒绝并报 `invalid_encrypted_content`。
+
+四家各自给出了风格鲜明的解法：
+
+- **Pi：三元组严格判同，异构思考直接丢弃。** `packages/ai/src/api/transform-messages.ts` 在发请求前先把整段历史过一遍。只有当历史消息的 `provider`、`api`、`model` 三元组与当前目标模型完全一致（`isSameModel`）时，才原样保留带签名的 `thinking` 块；只要切了模型，异构 `thinking` 一律丢弃，且源码注释专门解释了为什么不把可读思考改成普通文本——那样会让新模型误以为这是上一轮对用户说出口的可见回复。<Src {...PI} p="packages/ai/src/api/transform-messages.ts" l="122-138" />
+- **Hermes：双印记过滤、保留原历史、加二级 400 兜底。** `agent/codex_responses_adapter.py` 在持久化每条 `codex_reasoning_items` 时打上 `_issuer_kind` 与 `_issuer_model` 两个来源印记；回放时 `_replay_reasoning_items` 会跳过异构端点或异构模型签发的密文，同时**不从会话历史里删掉它们**，这样用户稍后再切回原模型时还能继续接上；万一旧版未打印记的密文仍然撞上 400 `invalid_encrypted_content`，错误分类器触发 `strip_unverified_reasoning_items` 精准清理未验证项并重试一次，且保证不会死循环。<Src {...HM} p="agent/codex_responses_adapter.py" l="87" /> <Src {...HM} p="agent/codex_responses_adapter.py" l="125" /> <Src {...HM} p="agent/codex_responses_adapter.py" l="504-541" /> 在 Anthropic 侧，`anthropic_message_convert.py` 同样禁止把非 Claude 回合的 `reasoning_details` 包装成 `redacted_thinking` 回放。<Src {...HM} p="agent/anthropic_message_convert.py" l="243-245" />
+- **Pure Agent：`pure:<protocol>` 签名命名空间加空消息托底。** 由于内部日志统一用 Anthropic 格式，Pure Agent 把所有非 Anthropic 协议产出的思考块都存成 `signature: "pure:<protocol>:<opaque>"`（例如 `pure:responses:<密文>`）。发给 Anthropic 时，`withoutForeignThinking` 滤掉所有 `pure:` 开头的块，如果整条助手消息因此变空，就补上一条 `"(no output)"` 文本块防止 Anthropic 拒绝空消息；发给 Responses 时，`ownThinking(b, "responses")` 只挑出自己协议写下的加密内容回放。<Src {...PA} p="packages/ai/src/providers/common.ts" l="4-19" /> <Src {...PA} p="packages/ai/src/providers/anthropic.ts" l="19-31" /> <Src {...PA} p="packages/ai/src/providers/responses.ts" l="48-53" />
+- **OpenCode：按厂商元数据键隔离。** `packages/ai/src/protocols/anthropic-messages.ts` 从 `providerMetadata[providerMetadataKey]` 提取对应厂商的 `signature` 与 `redactedData`；如果遇到无签名的异构推理块且当前模型 `requireThinkingSignature` 为真，就直接跳过不发送。<Src {...OC} p="packages/ai/src/protocols/anthropic-messages.ts" l="737" /> <Src {...OC} p="packages/ai/src/protocols/anthropic-messages.ts" l="913-926" />
+
+### 炸点二：工具调用 ID 语法冲突与孤立调用
+
+OpenAI Responses 产生的工具调用 ID 可能带竖线或超长，而 Anthropic 对 `tool_use.id` 严格限制只允许字母、数字、下划线和连字符且最长 64 字符。如果历史里混着其他厂商的 ID，切到 Anthropic 就会报参数格式错。
+
+Pi 的 `transformMessages` 用两遍扫描解决这个问题：第一遍在 `!isSameModel` 时调用各协议的 `normalizeToolCallId`（Anthropic 侧把非法字符替换为 `_` 并截到 64 字符），把新旧 ID 映射记入 `toolCallIdMap`，随后同步重写后续 `toolResult` 消息里的 `toolCallId`；第二遍扫描未闭合的孤立工具调用，自动补上带 `isError: true` 的 `"No result provided"` 合成结果，既满足接口配对要求，又不破坏前置思考签名。<Src {...PI} p="packages/ai/src/api/transform-messages.ts" l="111-116" /> <Src {...PI} p="packages/ai/src/api/transform-messages.ts" l="157-200" /> <Src {...PI} p="packages/ai/src/api/anthropic-messages.ts" l="1598-1601" /> Pure Agent 走了另一条预防路：在 `common.ts` 的 `callId` 里，跨协议统一生成单调递增的 `call_<turn>_<n>` 格式 ID，天生符合所有线协议的字符集与长度约束，省去了切模型时的二次映射。<Src {...PA} p="packages/ai/src/providers/common.ts" l="21-43" />
+
+### 炸点三：新模型指令注入、前缀缓存与会话队列状态
+
+切到新模型后，如果新模型配有专属指令（例如不同的补丁工具或回复规范），直接回头修改开头的 system prompt 会让整段对话的前缀缓存彻底作废。**Codex** 在 `world_state/model.rs` 与 `model_switch_instructions.rs` 里采用了追加式切换：保留前面的历史不动，在当前位置插入一条 `role = "developer"`、包在 `<model_switch>...</model_switch>` 标签里的指令片段，明确告知新模型「用户此前在使用另一个模型，请按以下新指令继续对话」。<Src {...CODEX} p="codex-rs/core/src/context/model_switch_instructions.rs" l="7-42" /> <Src {...CODEX} p="codex-rs/core/src/context/world_state/model.rs" l="119-138" />
+
+除了报文层，运行时对象本身也会在切模型时丢状态。Pure Agent 的 [#213](https://github.com/pixelieee/pure-agent/commit/5bc963c9c2057908d46a69cd97fe3ead7a521d6f) 就修过一个很典型的 Bug：跨 Provider 执行 `/model` 时原本会直接 `new Agent`，结果把旧实例上尚未消费的排队通知（例如 `/review` 刚写入的检查结果）一并丢掉了；改成统一走 `this.agent.continueWith(...)` 后，同厂商与跨厂商切换才真正保住了排队状态。<Src {...PA} p="packages/code/src/session/agent-session.ts" l="365-372" />
+
+### 炸点四：图片模态、推理档位与专有字段残留
+
+从多模态模型切到纯文本模型时，历史里的图片块会直接触发 400。Pi 在 `transformMessages` 开头先执行 `downgradeUnsupportedImages`，把目标模型不支持的图片降级处理，同时剥离跨模型无效的 `textSignature`（OpenAI）和 `thoughtSignature`（Google）。<Src {...PI} p="packages/ai/src/api/transform-messages.ts" l="101" /> <Src {...PI} p="packages/ai/src/api/transform-messages.ts" l="140-155" /> 在推理档位（effort）上，不同模型支持的枚举值常不一致：Pure Agent 的 `AnthropicProvider` 用 `fitEffort` 把 `minimal` 等不兼容档位映射到合法集合，而 `ResponsesProvider` 甚至在遇到 400 报错时用 `nearestEffort` 从报错文本的 `supported values` 里现场解析出最近的合法档位并记住，免去手工查表。<Src {...PA} p="packages/ai/src/providers/anthropic.ts" l="139" /> <Src {...PA} p="packages/ai/src/providers/responses.ts" l="59-63" />
+
+**一句话总结：** 跨模型切换能不能一次跑通，不取决于 UI 有没有做 `/model` 菜单，而取决于发请求前的最后一道消息转换层有没有把「异构密文、工具 ID、图片模态、指令位置与排队状态」全部清洗干净。
+
+## 回看开篇的几个问题
+
+**1. 为什么 Agent 主循环不能直接消费 Anthropic Messages、OpenAI Responses 和 Chat Completions 的原始流，工具参数与加密思考块怎样穿过几轮工具调用不丢失？**
+
+**因为三套线协议在流事件切分、工具 ID 结构和思考密文回放上互不兼容。** 主循环必须只面对统一的事件流与消息结构（例如 Pi 的 `AssistantMessageEventStream`、OpenCode 自研的 `@opencode/ai` 或 Pure Agent 以 Anthropic Messages 为核心的唯一格式）。工具参数靠增量拼接与容错校验（OpenCode `tool-stream.ts`、Pi `ToolCall.argumentsError`）度过半截与坏 JSON；加密思考块靠显式保存不透明签名与终态回填（Anthropic `signature_delta` / `redacted_thinking`、Responses `include: ["reasoning.encrypted_content"]` 以及 Pi 针对 Azure 的 `backfillReasoningSignatures`）才能活过下一轮工具回放。
+
+**2. 面对几十家厂商与企业自建中转，注册表该维护静态模型表、同步 `models.dev` 远端目录，还是直接按三套线格式分组？**
+
+**三条路线没有绝对优劣，取决于产品更看重精准能力契约、公有云覆盖面，还是任意中转的零维护接入。** Codex 用服务端 `ModelInfo` 精细绑定 95% 有效窗口与工具形态；OpenCode 与 Hermes 同步 `models.dev`（配合离线快照与宽松解码），同时 Hermes 用「未知 Claude 型号默认走现代契约」避免白名单过时；Pure Agent 在 `#222` 中彻底按三套线格式（`chat`、`responses`、`anthropic`）分组并实时探测 `/models`，并在 `#226` 里通过 `clear()` 堵住了切行时的密钥串号隐患。
+
+**3. 同样一个 HTTP 400 或 429，为什么有的该退避重试、有的必须立刻交给上下文压缩、有的绝不能重试？提示缓存的断点又该打在哪一层？**
+
+**核心判据是区分「瞬时传输抖动」、「输入体积超限」和「账单/鉴权/参数硬拒绝」，不能只看 HTTP 状态码。** Pi 与 OpenCode 都专门排除了 Bedrock 限流文案对超窗正则的误判，并把 Google 的 400 `api_key_invalid` 与 429 额度耗尽划为不可重试；OpenCode 把断网拆进 1 小时独立池并把超时限在 3 次；Pure Agent 把断流（10 次）与卡顿超时（2 次）分治，并在 Anthropic `message_stop` 后断链时直接复用已完成消息。缓存方面，Anthropic/Bedrock 系靠最多 4 个 `ephemeral` 断点（且需避开 OpenCode 发现的 Gemini 网关尾断点反噬与 Hermes 的空块搬迁问题），OpenAI 系靠按会话稳定的 `prompt_cache_key`。
+
+**4. 会话跑了一半从 A 模型切到 B 模型，加密思考块、工具调用 ID 与前缀缓存分别会在哪里报错，各家源码怎样兜底？**
+
+**最容易炸的四处是：异构加密思考块触发 400、工具调用 ID 超长或含非法字符、改写开头指令打穿前缀缓存、以及重建运行时对象丢失队列通知。** Pi 在 `transformMessages` 里按 `provider + api + model` 三元组剥离异构思考、映射工具 ID、补齐孤立结果并降级不支持的图片；Hermes 给密文打 `_issuer_kind` 与 `_issuer_model` 双印记，过滤回放同时保留历史供切回；Codex 用追加式 `developer` 角色 `<model_switch>` 片段保护旧前缀；Pure Agent 用 `pure:<protocol>` 前缀隔离异构思考，并经 `continueWith` 在 `#213` 中保住了跨厂商切模型时的排队通知。
+
+**5. 把模型接入做成极简三协议抽象（如 Pure Agent），相比全量多厂商协议层（如 Pi、OpenCode、Hermes）省掉了什么，又必须直面哪些坑？**
+
+**它省掉了维护数十家厂商目录、计费表、SDK 胶水和繁杂专有选项的长期负担，但依然绕不开线协议本身的所有硬骨头。** <Infer /> 从 Pure Agent 近期连续落地的 `#206`、`#213`、`#217`、`#219`、`#222`、`#226` 可以看出，哪怕把接入面压缩到只剩 `anthropic`、`responses`、`chat` 三条通道，`prompt_cache_key` 路由、断流与超时分治、`message_stop` 后断链止损、跨厂商思考隔离、切模型保通知以及表单切换清凭据，这六件事一件也省不掉。
+
+<details>
+<summary>附录：五个仓库的固定提交与核心文件索引</summary>
+<div class="d-body">
+
+| 仓库 | 固定提交（40 位 SHA） | 本文核验的核心源码文件 |
+|---|---|---|
+| `earendil-works/pi` | `653f332b6fe22e2e927dd3d553d20234a3de27f0` | `packages/ai/src/types.ts`、`packages/ai/src/api/anthropic-messages.ts`、`packages/ai/src/api/openai-responses-shared.ts`、`packages/ai/src/api/openai-completions.ts`、`packages/ai/src/api/openai-prompt-cache.ts`、`packages/ai/src/api/transform-messages.ts`、`packages/ai/src/model-catalog.ts`、`packages/ai/src/utils/overflow.ts`、`packages/ai/src/utils/provider-retry.ts`、`packages/coding-agent/src/core/model-registry.ts` |
+| `openai/codex` | `6271f35f527bf7709b9af5e4e752e9f122706a17` | `codex-rs/model-provider-info/src/lib.rs`、`codex-rs/codex-api/src/common.rs`、`codex-rs/codex-api/src/error.rs`、`codex-rs/core/src/client.rs`、`codex-rs/core/src/responses_retry.rs`、`codex-rs/core/src/context/model_switch_instructions.rs`、`codex-rs/core/src/context/world_state/model.rs`、`codex-rs/protocol/src/openai_models.rs` |
+| `anomalyco/opencode` | `d33b5783338b8b350aafc09f7dc2701eeba52a9a` | `packages/ai/package.json`、`packages/ai/src/llm.ts`、`packages/ai/src/cache-policy.ts`、`packages/ai/src/provider-error.ts`、`packages/ai/src/protocols/anthropic-messages.ts`、`packages/ai/src/protocols/utils/tool-stream.ts`、`packages/core/src/models-dev.ts`、`packages/core/src/model-retry.ts` |
+| `NousResearch/hermes-agent` | `0d5fdd60da58153b07f6197d95664389a28e4cb5` | `agent/anthropic_adapter.py`、`agent/anthropic_message_convert.py`、`agent/codex_responses_adapter.py`、`agent/models_dev.py`、`agent/prompt_cache_boundary.py`、`agent/error_classifier.py`、`agent/retry_utils.py`、`agent/fallback_cooldown.py`、`hermes_cli/model_switch.py` |
+| `pixelieee/pure-agent` | `35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea` | `packages/ai/src/provider.ts`、`packages/ai/src/providers/common.ts`、`packages/ai/src/providers/anthropic.ts`、`packages/ai/src/providers/responses.ts`、`packages/ai/src/providers/chat.ts`、`packages/core/src/retry.ts`、`packages/code/src/modes/interactive/provider-form.ts`、`packages/code/src/session/agent-session.ts` |
+
+本地复核某条引用时，可直接使用固定提交查看精确行号：
+
+```sh
+git -C <repo> show <commit>:<path> | nl -ba | sed -n '<start>,<end>p'
+```
+
+</div>
+</details>
