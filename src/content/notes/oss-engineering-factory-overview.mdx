@@ -1,0 +1,307 @@
+---
+title: "开源工程流水线工厂：六大子系统与落地蓝图"
+titleEn: "OSS Engineering Factories: Six Subsystems and Rollout Blueprints"
+dek: "对比 Orca、Hermes Agent、Codex、OpenCode 与 Pure Agent 的公开工作流源码和真实 PR，拆解入口门禁、增量 CI、缓存治理、大特性与社区吞吐、多角色评审及受控发版，并给出按规模做减法的落地路线。"
+summary: "依据 2026-12-25 固定提交的五个公开仓库一手源码，拆解高吞吐工程流水线的六大子系统、自动评审防刷屏与分支拓扑，并对照给出私仓桌面端与轻量单仓的克制落地路线。"
+summaryEn: "A source-backed study of six engineering-factory subsystems, anti-spam bot triggers, and branch topologies across five public repositories at pinned commits, paired with scale-appropriate rollout blueprints."
+date: "2026-12-25"
+updated: "2026-12-25"
+topic: "开源工程流水线工厂"
+status: "published"
+pinned: "stablyai/orca @ 4146957 · NousResearch/hermes-agent @ 4995029 · openai/codex @ f8cc658 · anomalyco/opencode @ ae511a8 · pixelieee/pure-agent @ 35f96f9"
+tags:
+  - CI/CD
+  - Code Review
+  - Engineering Pipeline
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigOssFactoryArch from '../../components/FigOssFactoryArch.astro';
+import FigOssFactoryMatrix from '../../components/FigOssFactoryMatrix.astro';
+
+**核心结论**：高吞吐开源仓库靠凭据隔离、可复现的实测证据协议与只降不增的静态棘轮提升交付上限，而非堆叠工作流数量。
+
+研究对象是五个公开仓库在固定提交上的工作流源码与真实 PR：`stablyai/orca`（`4146957`，[67 个工作流](https://github.com/stablyai/orca/tree/4146957f2884875d9c3045ac6b73b9f2a10f5869/.github/workflows)）、`NousResearch/hermes-agent`（`4995029`，[62 个工作流](https://github.com/NousResearch/hermes-agent/tree/4995029f53e5034b8df9698351072c63625011e5/.github/workflows)）、`openai/codex`（`f8cc658`，[29 个工作流](https://github.com/openai/codex/tree/f8cc658d4616a071489aa0d2d67a04b57cb20412/.github/workflows)）、`anomalyco/opencode`（`ae511a8`，[28 个工作流](https://github.com/anomalyco/opencode/tree/ae511a838a8fda1a1b71484629ca30c5810438b5/.github/workflows)）以及轻量标杆 `pixelieee/pure-agent`（`35f96f9`，[2 个工作流](https://github.com/pixelieee/pure-agent/tree/35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea/.github/workflows)）。四家大型公开仓库各有侧重地覆盖了入口门禁、增量 CI、缓存治理、社区吞吐与大特性拆栈、多角色评审以及受控发版六大子系统，不同规模与计费模型的团队必须按痛点剪裁。
+
+围绕这套工程底座，以下五个问题贯穿全文：
+
+1. 外部 Fork PR 默认只有只读令牌，高吞吐仓库怎样在不暴露写权限的前提下完成入口提醒、防刷屏与低质清理？
+2. 增量 CI 如何兼顾反馈速度与不漏测，同时防止默认 10 GB 的 GitHub Actions 缓存配额触发最久未访问淘汰？
+3. 面对外部社区 PR 与数千行大 Feature，维护者如何通过拆栈、线性化 Salvage 与分支拓扑避免陷入多轮拉锯？
+4. AI 静态扫描、探针复现与精确 `HEAD SHA` 复核怎样分工，才能减少低噪刷屏并把阻断项与非阻断 P2 分开？
+5. 私有仓库按月度含额与分系统费率计费（Windows 单价约 Linux 的 1.67 倍）时，小中型团队与轻量项目应该如何按规模做减法？
+
+## 概览
+
+| 子系统 | Orca | Hermes Agent | Codex | OpenCode |
+|---|---|---|---|---|
+| 入口门禁 | 每 10 分钟扫仓提醒关联 Issue 并在绑定后删评；剥离注释校验 Problem/Performance <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr-linked-issue.yml" l="1-138" /> | `repo-guards.yml` 单 Job 聚合 20 余项仓库守卫，拦截误提图、CRLF 与大小写冲突 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/repo-guards.yml" l="66-120" /> | 单文件体积上限 512,000 字节（500 KiB）；每日关闭超 14 天不活跃的协作者 PR <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/workflows/blob-size-policy.yml" l="41-50" /> | `triage-pr-standards` 标合规，每 30 分钟关闭满 72 小时项；`slop` 改标题并替换正文 <Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/triage-slop.yml" l="56-64" /> |
+| 增量 CI 与选测 | `unit-plan.yml` 默认 32 分片 shadow 模式，仅 Draft 选测，留存 30 天证据 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/unit-plan.yml" l="4-64" /> | `detect` 分类后按需 `workflow_call`，6 台 16 vCPU 分片与 `scripts/check --changed` <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="74-200" /> | `rust-ci.yml` 内置路径检测；顶层 `blocking-ci.yml` 拆 `CI required`（6 项）与 `bazel-result` <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/workflows/blocking-ci.yml" l="10-91" /> | `check.yml` 跳过 Draft，并用 `bun run lint:changed HEAD^1` 严查改动 <Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/check.yml" l="37-43" /> |
+| 缓存与观测 | 每 6 小时预热 `main` 缓存，每 3 小时清理闲置分支缓存，超 7 GB 报红 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/ci-branch-cache-sweep.yml" l="167-182" /> | 同仓 `workflow_run` 实时评论汇报缓存命中字节数、排队/执行时长与超时预算 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci-review-comment.yml" l="17-80" /> | Cargo/Bazel 与 `cargo-dylint` 分层缓存，每 Job 尾部校验干净工作树 <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/workflows/rust-ci.yml" l="137-148" /> | Blacksmith 16 vCPU 缓存，构建阶段间校验产出摘要 <Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/_build-desktop.yml" l="93-120" /> |
+| 吞吐与分支 | Salvage 重做（合适时共同署名）；大特性拆栈 `< 1,000` 非测行；20 提交抽样全单亲 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/CONTRIBUTING.md" l="86-88" /> | `[Hermes Evolution R&D Factory]` 与 `salvage/*` 线性化合入（[PR #174699](https://github.com/NousResearch/hermes-agent/pull/174699)、[PR #173705](https://github.com/NousResearch/hermes-agent/pull/173705)） | 超过 14 天无更新自动关闭协作者（admin/maintain/write）PR <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/workflows/close-stale-contributor-prs.yml" l="24-106" /> | 未见单独工厂流程；靠合规门禁与 `slop` 快速过滤噪声 <Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/triage-pr-standards.yml" l="314-354" /> |
+| 评审与防刷屏 | `pullfrog.yml` 按 PR 并发取消并按号复查 `head_sha`；`.coderabbit.yaml`（11 行）warning 提示非夹具截图 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pullfrog.yml" l="21-81" /> | Greptile 静态审 + Bearptile 探针深审 + SHA 锚定复核，分阻断与非阻断 P2（[PR #174699](https://github.com/NousResearch/hermes-agent/pull/174699)） | 未见公开多角色评审协议，以 `repo-checks.yml` 架构边界脚本为主 <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/workflows/repo-checks.yml" l="21-29" /> | 未见公开多角色评审协议；自动合入机器人受 `check-bot-scope` 锁单文件 <Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/check-bot-scope.yml" l="52-63" /> |
+| 多端与发版 | `release-cut.yml`（4,012 行）限 `main` 触发，工作流脚本把源码当数据算版本 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/release-cut.yml" l="52-112" /> | `stable-release.yml`（1,401 行）统一三通道并支持 `resume-from` 断点续跑 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/stable-release.yml" l="1-46" /> | `rust-release.yml`（2,001 行）核验标签与 `Cargo.toml`，支持 Cargo/Bazel 双矩阵 <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/workflows/rust-release.yml" l="29-100" /> | `release.yml`（1,630 行）调用 `_build-desktop.yml`（271 行）强验产物摘要 <Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/release.yml" l="1-60" /> |
+
+<FigOssFactoryArch />
+
+六个子系统按成本从低到高、权限从只读到受保护签名依次排列。左侧的轻量静态检查把缺关联、空占位和风格问题拦截在秒级，右侧的真实环境探针、人类决策和受保护发版环境才不会陷入机械返工。
+
+## 入口门禁：把格式、关联 Issue 与低质 PR 拦在评审前
+
+高频协作仓库最先耗尽维护者时间的并非复杂并发缺陷，而是未关联 Issue、照抄模板占位符、误提交大文件以及未经验证的 AI 生成 PR。四家仓库在这一层使用了三类互补机制：权限隔离的异步扫仓、零依赖 Markdown 结构解析以及清晰的低质处置边界。
+
+### 关联 Issue 提醒与自动删评的权限解耦
+
+外部贡献者从 Fork 提交的 `pull_request` 事件默认只有只读 `GITHUB_TOKEN`，无法在 PR 下评论；而直接使用 `pull_request_target` 存在误执行 Fork 代码泄漏写权限的风险，部分公开仓策略会直接禁用它。Orca 将提醒逻辑放入每 10 分钟执行一次的定时扫仓工作流 `pr-linked-issue.yml` 中，绕开 `pull_request_target`。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr-linked-issue.yml" l="3-6" />
+
+该脚本处理了四个工程边界：
+
+- **时间窗防抖与防丢**：每次回看过去 3 小时内更新的开放 PR（抵消定时任务延迟或丢弃），并跳过最近 2 分钟内刚编辑过的 PR，留出 GitHub 解析 `Fixes #123` 的缓冲时间。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr-linked-issue.yml" l="38-40" />
+- **按协作者权限而非 `authorAssociation` 豁免团队成员**：私有组织成员在公开仓可能显示为 `CONTRIBUTOR`，因此脚本改调 `getCollaboratorPermissionLevel` 判断 `admin` 或 `write` 权限。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr-linked-issue.yml" l="42-52" />
+- **绑定后自动删评**：脚本通过 GraphQL 查询 `closingIssuesReferences`，计数大于 0 即按标记 `<!-- orca-linked-issue-reminder -->` 删除先前提醒评论。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr-linked-issue.yml" l="69-107" />
+- **限流保护**：每轮最多发送 30 条提醒，每条间隔 2,000 毫秒。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr-linked-issue.yml" l="33" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr-linked-issue.yml" l="110-135" />
+
+### 零依赖解析 PR 正文与防占位敷衍
+
+简单全文正则校验 PR 正文很容易被模板自带的 HTML 注释或示例代码欺骗。Orca 的 `pr-description.yml` 运行在 `ubuntu-slim` 上（超时 2 分钟），利用 `filter: blob:none` 与 `sparse-checkout` 只拉取单个脚本 `.github/scripts/check-pr-sections.mjs`，不安装任何第三方包。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr-description.yml" l="15-32" />
+
+<CodeTr>
+```js title="stablyai/orca · .github/scripts/check-pr-sections.mjs（checkPerformanceSection 与 checkProblemSection）"
+export function checkPerformanceSection(body) {
+  const res = checkSection(body, 'performance')
+  if (!res.ok) {
+    return res
+  }
+  if (/^none,?\s*because[\s.:…_-]*$/i.test(res.plain)) {
+    return { ok: false, reason: 'placeholder' } // 拦截未填原因的默认占位句
+  }
+  if (res.answers.every((answer) => /^(?:n\/?a|none|no|nothing|tbd|todo|-+)$/i.test(answer))) {
+    return { ok: false, reason: 'no-reason' } // 拒绝光秃秃的 N/A 或 TODO
+  }
+  return { ok: true, reason: 'ok' }
+}
+
+export function checkProblemSection(body) {
+  const res = checkSection(body, 'problem')
+  if (!res.ok) {
+    return res
+  }
+  if (res.answers.every((answer) => /^(?:n\/?a|none|no|nothing|tbd|todo|-+)$/i.test(answer))) {
+    return { ok: false, reason: 'no-reason' }
+  }
+  return { ok: true, reason: 'ok' }
+}
+```
+<Fragment slot="tr">
+```js title="stablyai/orca · .github/scripts/check-pr-sections.mjs（checkPerformanceSection 与 checkProblemSection）"
+export function checkPerformanceSection(body) {
+  const res = checkSection(body, 'performance')
+  if (!res.ok) {
+    return res
+  }
+  if (/^none,?\s*because[\s.:…_-]*$/i.test(res.plain)) {
+    return { ok: false, reason: 'placeholder' } // 拦截只保留默认“None, because”而没写理由的占位文本
+  }
+  if (res.answers.every((answer) => /^(?:n\/?a|none|no|nothing|tbd|todo|-+)$/i.test(answer))) {
+    return { ok: false, reason: 'no-reason' } // 拦截只写 N/A、None、TODO 等无实质说明的敷衍回答
+  }
+  return { ok: true, reason: 'ok' }
+}
+
+export function checkProblemSection(body) {
+  const res = checkSection(body, 'problem')
+  if (!res.ok) {
+    return res
+  }
+  if (res.answers.every((answer) => /^(?:n\/?a|none|no|nothing|tbd|todo|-+)$/i.test(answer))) {
+    return { ok: false, reason: 'no-reason' }
+  }
+  return { ok: true, reason: 'ok' }
+}
+```
+</Fragment>
+</CodeTr>
+<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/scripts/check-pr-sections.mjs" l="187-210" />
+
+这段代码配合 `visibleDescriptionLines` 生成器运行：解析器先跳过围栏代码块、缩进代码块、HTML 注释和 `<!-- orca-pr-loc -->` 统计块，再对正文施加 65,536 个 UTF-16 码元上限。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/scripts/check-pr-sections.mjs" l="4-158" /> 对应的 `.github/pull_request_template.md` 要求 UI 改动提供 Before/After 视觉证明且严禁把图片提交入仓，并为外部贡献者单列 `## AI Disclosure` 与 `## Review` 自审摘要。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/pull_request_template.md" l="24-67" />
+
+### 低质 PR 处置、大文件体积墙与机器人单文件锁
+
+OpenCode 与 Codex 在入口外围补齐了三类防御：
+
+- **分阶段合规关闭与 `slop` 处置**：OpenCode 的 `triage-pr-standards.yml` 检查常规标题、关联 Issue（豁免 `docs`、`refactor`、`feat`）与 5 个模板段落，不达标时打上 `needs:compliance` 标签并提示 72 小时整改窗口，修正后自动删评去标签；另一份定时工作流 `triage-compliance-close.yml` 每 30 分钟扫描该标签并关闭提醒已满 72 小时的条目。<Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/triage-pr-standards.yml" l="100-174" /> <Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/triage-compliance-close.yml" l="1-38" /> 若维护者贴上 `slop` 标签，`triage-slop.yml` 在豁免机器人与团队成员后，关闭 PR、将标题改为 `ai slop`，并把正文替换为关闭原因与申诉说明。<Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/triage-slop.yml" l="31-64" />
+- **大文件提交阻断**：Codex 的 `blob-size-policy.yml` 对变更范围运行 `check_blob_size.py`，单文件上限 512,000 字节（500 KiB / 512 kB），超出须进白名单；Hermes 的 `repo-guards.yml` 专门拦截误提交进 Git 历史的 PR 信息图（注释记录历史上泄漏过两次：`#48261`、`#54564`）。<Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/workflows/blob-size-policy.yml" l="41-49" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/repo-guards.yml" l="80-87" />
+- **自动合入机器人的改动范围锁**：OpenCode 的 `bot/nix-hashes` 分支允许自动合入，必选检查 `check-bot-scope.yml` 强制校验 `git diff --name-only` 恰好只包含 `nix/hashes.json`，防止自动合入分支篡改 `.github/` 工作流。<Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/check-bot-scope.yml" l="3-63" />
+
+## 增量 CI 与缓存：按变更选测、监控预算并防驱逐
+
+入口门禁过滤噪声后，吞吐上限取决于 CI 反馈延迟与缓存命中稳定性。
+
+### 路径路由、汇总门禁与按需 E2E
+
+Hermes 的 `ci.yaml` 在顶层运行 `detect` 分类器一次，再按输出布尔值并行调用可复用子工作流，末尾由带 `if: always()` 的 `All required checks pass (v2)` 汇总结果，使被跳过的子车道不会卡死分支保护。<Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="3-16" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="74-200" /> Codex 的 `blocking-ci.yml` 做法略有不同：它在顶层直接调用多个可复用工作流（路径识别放在 `rust-ci.yml` 内部），末尾将 `bazel` 单独汇总到 `bazel-result`，其余 6 项（`blob-size-policy`、`cargo-deny`、`codespell`、`repo-checks`、`rust-ci`、`sdk`）再汇总到 `CI required`。<Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/workflows/blocking-ci.yml" l="10-91" /> <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/workflows/rust-ci.yml" l="11-26" /> 需要区分工作流定义与线上规则：仅凭 YAML 不能推定仓库线上分支保护只绑定了一个状态名，但汇总 Job 的设计本身就是为了收窄受检状态清单。
+
+Hermes 对耗时 E2E 做了反向隔离：普通 PR 和推送 `main` 时强制关闭 E2E，仅在 `inputs.release == true` 或手动 `workflow_dispatch` 时开启；反之，只要 PR 修改了 `apps/desktop/e2e/core/*.spec.ts`，就专门激活 `desktop_core_deflake`，以 `--repeat-each=5` 提前打红不稳定用例。<Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="123-180" /> 单测层 `tests.yml` 拆成 6 台 16 核 Blacksmith 机器（注释实测 6 台 16 核与 3 台 32 核最慢分片分别为 338–378 秒和 365–397 秒，前者 vCPU 分钟账单约省 6%），每个测试文件运行在独立 `pytest` 子进程中，并从 `main` 恢复 `test_durations.json` 将单文件超时动态设为历史健康耗时的 3 倍。<Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/tests.yml" l="39-53" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/tests.yml" l="97-118" />
+
+### 影子模式精准选测与本地同口径预检
+
+直接按静态导入图跳过必选单测容易因动态导入或夹具漏测。Orca 用影子模式建立信任：`unit-plan.yml` 默认以 `shadow` 模式规划完整 32 个分片（`ORCA_UNIT_FULL_SHARD_COUNT` 默认 `32`），仅对 Draft PR 开启 `selected`；旁路 `unit-selection-evidence.yml` 在 `continue-on-error: true` 下把选测清单与全量分片失败结果逐项比对，将 `selection-review.json` 保留 30 天作为召回证据。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/unit-plan.yml" l="3-64" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/unit-selection-evidence.yml" l="1-83" />
+
+三家仓库同步把增量检查前置到了开发者本地：
+
+- **Hermes `scripts/check`**：聚合 21 项仓库守卫、`blob-size`、增量 `ty`、`ruff` 与 `health` 代码健康棘轮，默认只评当前分支相对 `origin/main` 合并基线的变更，并支持 `--install-hook` 安装 Git 钩子。<Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/check" l="1-24" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/check" l="117-149" />
+- **Orca `pnpm check:changed` 与跨 Worktree 缓存**：推送前只跑改动所需检查，并在 `.git/orca-cache/bun-typecheck-v1/` 跨工作树共享 7 天内的类型检查快照。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/CONTRIBUTING.md" l="44-62" />
+- **OpenCode `bun run lint:changed HEAD^1`**：CI 以 PR 合并提交的第一父提交 `HEAD^1` 为基线，只对本 PR 改动的 UI 包文件执行零告警 `oxlint`。<Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/check.yml" l="37-43" />
+
+### 缓存配额治理、耗时预算与质量棘轮
+
+依据 [GitHub Actions 缓存访问与淘汰规则](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)，PR 可以恢复当前分支、目标基准分支与默认分支的缓存，不能跨兄弟 PR 共享；全仓默认上限 10 GB（可调整），超限后按 **最久未访问**（LRU）顺序淘汰旧条目。高并发 PR 写入大量分支缓存时，仍会把 `main` 的核心缓存提前挤出配额。Orca 用一热一清治理配额：
+
+- **定时预热并实测淘汰负收益缓存**：`ci-cache-warmup.yml` 在 `main` 改动锁文件或原生构建脚本时立即运行，并每 6 小时定时修复（`41 */6 * * *`）；源码明确关闭根 `pnpm-store` 缓存（`cache-pnpm-store: 'false'`），因为在托管 Runner 上直接安装快于下载解压大缓存。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/ci-cache-warmup.yml" l="3-99" />
+- **7 GB 主动报红防触达配额线**：`ci-branch-cache-sweep.yml` 每 3 小时在 `ubuntu-slim` 上无检出清理三类条目——超过 6 小时未访问的非 `main` 分支缓存、`main` 上被新版本取代且过宽限期的旧键家族，以及已关闭 PR 的合并引用缓存；清理后仍超 7 GB 即主动失败告警。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/ci-branch-cache-sweep.yml" l="8-182" />
+
+Hermes 把 CI 自身性能做成实时可观测数据：`ci.yaml` 尾部顺带采集每个 Job 的排队与执行时长，与 `main` 基线对比并核对 `scripts/ci/ci_budgets.json`；独立的 `ci-review-comment.yml` 通过 `workflow_run` 从受信任默认分支启动（第 44–48 行明确排除 Fork PR，仅服务同仓 PR），每 15 秒更新一条原地评论。<Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="458-592" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci-review-comment.yml" l="44-80" /> 在 [PR #174699](https://github.com/NousResearch/hermes-agent/pull/174699#issuecomment-7958102632) 上，它报出 `Python lints: 2m20s > 1m45s budget (+35.0s)`；在 [PR #175445](https://github.com/NousResearch/hermes-agent/pull/175445#issuecomment-8010179614) 上，它逐项列出 `30 / 30 cache hits` 与 `3,364.92 MiB restored`。为防高频合入引入新债，Orca 在 `main-blocking-work.yml` 中对每次合入运行同步进程启动与主线程阻塞棘轮，Hermes 则在 `repo-guards.yml` 单 Job 中用 `if: !cancelled()` 一次跑完 20 余项低成本守卫。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/main-blocking-work.yml" l="1-31" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/repo-guards.yml" l="3-14" />
+
+## 社区吞吐、大特性拆栈与分支拓扑
+
+外部贡献与 AI 辅助开发共同推高 PR 体积时，高吞吐仓库会在三个层面同时控制摩擦：外部 PR 吸收模式、数千行大 Feature 的拆栈与磨合流程，以及主干分支拓扑。
+
+### 外部 PR 吸收：Salvage 重做与 R&D Factory
+
+- **Orca Community PR Salvage**：`.github/CONTRIBUTING.md` 提前说明，维护者常会把社区 PR 的思路或修复在新 PR 中按仓内标准重做或适配，在合适时保留共同署名（co-authorship）并附原 PR 链接，避免在原分支上来回拉锯。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/CONTRIBUTING.md" l="86-88" />
+- **Hermes `[Hermes Evolution R&D Factory]`**：将高价值社区问题与 PR 纳入统一流水线批量产出标准格式 PR（如 [PR #174699](https://github.com/NousResearch/hermes-agent/pull/174699)、[PR #175940](https://github.com/NousResearch/hermes-agent/pull/175940)、[PR #175908](https://github.com/NousResearch/hermes-agent/pull/175908)）。已合入的 `#174699` 注明 `Adapted from @pixelieee's #160295 with co-author credit` 并附 `Main vs this` 实测表；`#175445` 保留 `@AndrewMason7` 的提交署名并承接后续分页单。[PR #175445 评论](https://github.com/NousResearch/hermes-agent/pull/175445#issuecomment-8030441479)
+
+### 大 Feature 开发与检视流程（五例公开 PR 实证）
+
+跨端大型功能无法塞进单个 200 行小修补。对照 Orca 与 Hermes 近期合入的五个大特性 PR，可以看到三条成熟路径：
+
+| 仓库与 PR | 规模与提交形态 | 可观察的开发与检视流程 | 适用场景 |
+|---|---|---|---|
+| [stablyai/orca#62826](https://github.com/stablyai/orca/pull/62826) | 11 文件，`+441/-37`，2 提交 | 叠在 `#60529` 之上拆栈，正文明确写明拆单目的是将每个 PR 控制在 **1,000 非测试行以内**，后续弹窗由 `#62735` / `#60546` 接力 | 模块边界清晰的增量功能（首选） |
+| [stablyai/orca#75555](https://github.com/stablyai/orca/pull/75555) | 42 文件，`+4,159/-148`，8 提交 | 先于 `12 月 21 日 UTC 07:53:07` 从 `#75552` 换基到 `main`，随后于 `08:08:49` 至 `09:02:48` 合入前经历 `coderabbitai[bot]` 与作者共 29 条评审（合入后 `09:04:30` 另有 1 条，合计 30 条） | 跨 CLI 与桌面端的中大型新能力 |
+| [stablyai/orca#57460](https://github.com/stablyai/orca/pull/57460) | 215 文件，`+6,056/-2,706`，38 提交 | 在特性分支 `tab-redesign-eprime` 上完整演进后一次合入，正文声明不留特性开关、直接删除旧界面代码路径 | 难以半途切分的全局 UI 重构 |
+| [NousResearch/hermes-agent#166770](https://github.com/NousResearch/hermes-agent/pull/166770) | 56 文件，`+1,012/-76`，合入时为 1 提交 | 叠在 `#166735` 上，经 `greptile-apps[bot]` 与人类评审共 12 条评审记录后合入（仅凭单提交形态无法断定其本地压合方式） | 跨 Desktop、TUI、CLI 同步对齐的多端改动 |
+| [NousResearch/hermes-agent#173705](https://github.com/NousResearch/hermes-agent/pull/173705) | 43 文件，`+931/-30`，3 提交 | 分支 `salvage/172548-preapproved-only-chat` 将原含网状合并提交的难变基分支重写为基于新 `main` 的线性历史，保留原作者 `@teknium1` 与 `Co-authored-by` | 拯救长周期漂移或含合并提交的大分支 |
+
+### 分支管理拓扑：20 提交抽样对照与发布分支
+
+按固定提交回溯最近 20 次 `main` 提交（`2026-12-25` 抽样）：[`stablyai/orca @ 4146957`](https://github.com/stablyai/orca/commits/4146957f2884875d9c3045ac6b73b9f2a10f5869) 区间内 **20/20 为单亲提交**，且仓库存在版本化发布分支（如 [`1.4.165-release-prep`](https://github.com/stablyai/orca/tree/1.4.165-release-prep)、[`1.4.175-release`](https://github.com/stablyai/orca/tree/1.4.175-release)）；[`NousResearch/hermes-agent @ 4995029`](https://github.com/NousResearch/hermes-agent/commits/4995029f53e5034b8df9698351072c63625011e5) 区间内 **16/20 为单亲提交、4/20 为双亲合并提交**（`4995029f`、`da508a92`、`de7ec46a`、`3f1c4985`），并可见用于线性化拯救的 `salvage/*` 分支（如 `#173705`）。该 20 提交样本可反映主干的近期形态与发布分支存在，但不代表全历史分支寿命分布或仓库设置层面强制禁止合并提交。
+
+## 多角色评审与实时防刷屏：SHA 锚定、探针复现与并发取消
+
+高吞吐流水线引入 AI 评审后，立刻会遇到两个实际问题：一是连续推送触发机器人反复刷屏并在过时提交上浪费额度；二是静态扫描与真实运行验证混在一起，导致维护者难以分辨哪些缺陷必须阻断合入。
+
+### 自动化 Bot 触发架构与防刷屏机制对比
+
+| 机制 / 角色 | 触发方式与防刷屏设计 | 实查一手出处 | 轻量替代方案（含成本边界） |
+|---|---|---|---|
+| **Orca Pullfrog** | `workflow_dispatch` 接收 `pull_request_number` 与 `head_sha`；传入 PR 号时按 `pullfrog-pr-<n>` 并发取消旧轮次（未传时按 `run_id`）；配 `vars.PULLFROG_PAUSED` 开关；解析出 PR 号时启动 `pullfrog/pullfrog@v0` 前二次核对 `pr.state === 'open' && pr.head.sha === REVIEW_HEAD` | <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pullfrog.yml" l="1-81" /> | 在自有 Actions 中复用 `concurrency` + `head_sha` 预检，无需第三方评审 SaaS（仍消耗 Actions 额度） |
+| **Orca CodeRabbit** | 仓内 `.coderabbit.yaml`（11 行）开启 `inheritance: true`，声明 1 条自定义 `mode: warning` 提示：检查 PR 媒体是否含真实用户数据或密钥并提示改用夹具 | <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".coderabbit.yaml" l="1-11" /> | 用 `actions/github-script` 在 UI 改动 PR 上输出脱敏提醒 |
+| **Hermes `ci-review-comment`** | `workflow_run` 监听 `CI: in_progress`（限同仓 PR，排除 Fork），从受信任默认分支运行 `scripts/ci/live_comment.py` 按 `<!-- hermes-ci-review-bot -->` 原地 PATCH 刷新单条评论，显示精确 SHA、缓存字节数与超时预算 | <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci-review-comment.yml" l="17-80" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/ci/live_comment.py" l="323-346" /> | 同仓复用 `workflow_run` + 单标记 `updateComment` 无需额外 SaaS，但私有仓仍消耗 Linux Actions 额度 |
+| **Hermes Greptile / Bearptile** | 两者分别通过 `<!-- greptile_summary -->` 与 `<!-- hermes-review-summary -->` 原地编辑单条摘要并锚定最近评审提交 | [PR #174699](https://github.com/NousResearch/hermes-agent/pull/174699#issuecomment-7958262110) | 本地跑完 `check --changed` 后按模板将 SHA、实测表与 `Not Run` 写入 PR 正文 |
+
+### 三层多角色评审分工（以 Hermes `#174699` / `#175445` 为例）
+
+在 [PR #174699](https://github.com/NousResearch/hermes-agent/pull/174699) 与 [PR #175445](https://github.com/NousResearch/hermes-agent/pull/175445) 上可以观察到三层职责清晰的评审链：
+
+1. **静态源码初审（`greptile-apps[bot]`）**：通读 Diff、绘制控制流 Mermaid 图并给出 5 分制置信度，同时在底部明确写出 `Review was based on source inspection; tests were not run.`，避免读者把静态扫描当成运行验证。[PR #174699 Greptile 评论](https://github.com/NousResearch/hermes-agent/pull/174699#issuecomment-7958169149)
+2. **带实测探针的深度评审（`Bearptile` / `BearHuddleston`）**：标注 `Confidence Score` 与 `Tier: Deep / Plus`，对缺陷运行探针并标注 `verified live`，显式声明 `Nothing below blocks merging` 将**阻断项**与**非阻断 P2**分开，并在 `Verification & limits` 并列写出 `Checked` 与 `Not checked`。[PR #174699 Bearptile 评论](https://github.com/NousResearch/hermes-agent/pull/174699#issuecomment-7958262110) [PR #175445 Bearptile 评论](https://github.com/NousResearch/hermes-agent/pull/175445#issuecomment-8010300274)
+3. **SHA 锚定复核（`whyyagswhy`）**：每轮开篇写死精确 `HEAD SHA`、`origin/main` SHA、合并基线与增删行数；第一轮在 `ad40cc5f` 抓出 2 条既有 SDK 测试 `TypeError`，第二轮在 `322fa947` 明确参考并独立复现了前序 `BearHuddleston` 报告的 3 条非阻断 P2，同时实测 6 个测试文件 `86 passed, 2 skipped`、`test_memory_review_nudge.py` 单文件在 `main` 上 `18 failed, 2 skipped`、`scripts/check --changed --base 8868ca71` 21 项通过，以及 46 个 CI Check 均为 `success` 或 `skipped`，最后补充竞争 PR 排查。[PR #174699 首轮复核](https://github.com/NousResearch/hermes-agent/pull/174699#pullrequestreview-6463953908) [PR #174699 终审复核](https://github.com/NousResearch/hermes-agent/pull/174699#pullrequestreview-6465842083)
+
+<Infer />需要说明的是，`#174699` 中的公开复核者显式参考并复现了前序评审的发现，并非零上下文完全隔离。但在团队实际落地时，将「写代码上下文」与「独立跨模型复核上下文」物理隔开，再配合精确 `HEAD SHA`、`Main vs This PR` 实测表、`Not Run` 声明与非阻断 P2 拆单，是减少自证偏见与无效拉锯的高性价比工程实践。
+
+## 多端构建与发版：受信任隔离、校验和锁链与防回退
+
+跨平台桌面与 CLI 发版集中了原生工具链、代码签名证书与包仓库凭据。四家公开标杆的发版工作流规模均在千行以上（Orca `release-cut.yml` 4,012 行、Codex `rust-release.yml` 2,001 行、OpenCode `release.yml` 1,630 行、Hermes `stable-release.yml` 1,401 行），共同守住四条安全与稳定性红线：
+
+- **PR 执行环境与签名凭据物理隔离**：Hermes 在 `ci.yaml` 顶部禁止添加 `secrets: inherit` 或 GitHub App 凭据；所有签名与发布凭据只存在于 `stable-release.yml` 绑定的受保护 `environment` 中。<Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="13-15" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/stable-release.yml" l="51-57" />
+- **只信任默认分支的发版脚本，把目标源码当作数据**：Orca 的 `release-cut.yml` 要求真实切版必须从 `main` 触发，检出目标 `ref` 后强制用 `github.workflow_sha` 覆盖恢复版本号计算与草稿发布脚本，并拒绝稳定版本号回退；`release-policy.yml` 在发布或编辑事件时复核策略。<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/release-cut.yml" l="52-112" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/release-policy.yml" l="1-39" />
+- **跨阶段摘要锁链与签名配额保护**：OpenCode 的 `release.yml`（1,630 行）调用 `_build-desktop.yml`（271 行），下载上游 CLI 与引擎产物时强制开启 `require-digests: "true"`；Orca 将 `release_windows_arm64` 默认关闭，沿用上一版已签名 ARM64 安装包与 blockmap 节省 SignPath 配额。<Src repo="anomalyco/opencode" rev="ae511a838a8fda1a1b71484629ca30c5810438b5" p=".github/workflows/_build-desktop.yml" l="112-120" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/release-cut.yml" l="38-42" />
+- **多通道断点续跑与锁文件审计**：Hermes 用 `stable-release.yml` 承载 `stable`、`canary`、`commit` 三通道，提供 `resume-from`、`reuse-run` 与 `test-commit` 覆盖重试；Codex 在 `rust-release.yml` 强校验 `rust-v*` 标签与 `Cargo.toml` 一致并支持 Cargo/Bazel 双矩阵；Orca `dependency-security.yml` 同步审计 JS 依赖与原生 Rust crate（固定 `cargo-deny 0.20.2`）。<Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/stable-release.yml" l="1-46" /> <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/workflows/rust-release.yml" l="29-65" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/dependency-security.yml" l="76-137" />
+
+## 落地蓝图：按规模做减法、私仓计费与轻量底座
+
+照搬 60 个工作流给 3–10 人团队只会制造新的运维债。落地的第一条原则是**按仓库性质与团队规模做减法**，尤其要算清公开仓与私有仓的 Runner 成本账。
+
+<FigOssFactoryMatrix />
+
+### 私仓计费经济学、AI 检视成本与多模块桌面端老仓路线
+
+公开开源仓库使用标准 GitHub 托管 Runner 免费（如标准 4 vCPU / 16 GB 内存规格与默认 10 GB 缓存配额，以当期文档为准），因此重型打包或大规模测试矩阵成为瓶颈时，才需要像 Hermes 或 OpenCode 那样引入 Blacksmith 等第三方 Runner。私有仓库按 [GitHub Actions 现行额度说明](https://docs.github.com/en/billing/concepts/product-billing/github-actions) 分配月度含额（2026 年公开口径：Free 每月 `$12`、Pro / Team 每月 `$18`，仅约折合 `2,000` / `3,000` 分钟标准 Linux x64 算力）；按 [标准 Runner 费率表](https://docs.github.com/en/billing/reference/actions-runner-pricing)，2 核 x64 单价为 **Linux `$0.006`/分钟**、**Windows `$0.010`/分钟（约 `1.67×`）**，标准 3 核 / 4 核 **macOS 为 `$0.062`/分钟（约 `10.33×`）**。因此，多模块私仓日常 PR 门禁应把绝大多数静态检查与纯 Node 测试放在 `ubuntu-latest`（`$0.006`/分钟），仅在改动原生或平台代码时按需启动 Windows Runner。
+
+同样需要算清边界的是 AI 代码评审的计费模型（下表按 2026 年公开文档口径归纳，具体价格以各家当期计费页为准）：
+
+| 方案 | 计费结构与适用门槛 | 触发与使用边界 | 推荐落点 |
+|---|---|---|---|
+| **GitHub Copilot Code Review** | Free 不含，需 Pro / Pro+ / Business / Enterprise / Student 等付费或教育计划（含 Max 档及组织代付情形）；代理式评审消耗 **AI Credits（Lite / Balanced / Max 估计均值约 `$0.25` / `$1.50` / `$10`）** 与 **托管 Runner 上的 Actions 分钟用量**（[官方文档](https://docs.github.com/en/copilot/concepts/agents/code-review)） | 月度含额内不产生额外支出，自托管 Runner 不消耗托管 Actions 分钟；但在私仓 Ruleset 同时开启 `Review draft pull requests` 与 `Review new pushes` 会高频消耗两类配额 | 仅在 Ready-for-Review 关键节点按需触发，避免草稿高频重跑 |
+| **CodeRabbit** | [Open Source 计划](https://www.coderabbit.ai/pricing)对公开仓免费（受活跃度速率限制）；私有仓除按席位订阅外，也支持[按次评审计价](https://docs.coderabbit.ai/faq) | 偏源码静态与规范提示，不替代真实构建与运行探针 | 公开仓第一层自动初审；私仓按实际 PR 量在席位制与按次计价间比选 |
+| **Greptile** | [开源免费计划](https://www.greptile.com/pricing)须满足非商业与 OSI 许可并经申请，Pro 方案按 credits 计费 | 静态扫描边界明确（需配合测试与探针），并非所有公开仓免审即用 | 符合开源条件且需要跨文件上下文扫描的仓库 |
+| **自有模型订阅跨模型复核** | 在团队已有开发订阅的月度与速率配额内无新增按次采购成本；超出配额或接入 API 仍会计费 | 依赖团队自行维护触发脚本、精确 `HEAD SHA` 与实测探针模板 | <Infer />适合私仓高频迭代、需注入项目专属架构红线的核心复核层 |
+
+基于上述成本边界，包含渲染端、Electron 主进程与原生依赖的私有桌面端老仓，改造应控制在 **5–6 个高内聚工作流**以内，并严格用增量棘轮防止历史包袱炸毁 CI：
+
+- **P0（起步：全迁 Linux `$0.006`/分，拦截机械错）**：把 PR 元数据校验（对齐仓库既有的按变更类型正文规范，不强制纯文档 PR 贴图，且包含 `edited` 与 `synchronize` 触发）独立为无代码断言的轻量工作流，避免编辑标题覆盖代码检查结果；同时在单一代码门禁工作流的 `ubuntu-latest` 快检车道串联格式化/代码风格/编码/架构边界与变更 `*.test.ts` 类型检查；所有新增静态守卫先冻结存量基线并以告警试跑，确认误报率为 0 再逐条转阻断；配套提供本地 `check:changed` 增量预检命令（覆盖已提交、已 `git add` 暂存、未暂存与未跟踪文件）。
+- **P1（提速：4 车道并行 + 实测基线与评审协议）**：在同一代码门禁工作流下（不监听 `edited`）拆成 `fast-static`、`node-and-typecheck`、`windows-electron-native`（仅命中原生/Electron 路径或显式标签时才消耗 Windows `$0.010`/分 额度）与 `visual-layout` 四条代码车道，统一收口到独立代码汇总 Job（与元数据校验共同作为必需检查）；在现有缓存工作流内补齐双平台预热与 7 GB 清理告警；用同仓 `workflow_run` 单评论原地汇报真实耗时分布与失败测试（无需额外 SaaS，仅消耗 Linux 额度）；在评审规范中固化 `HEAD SHA` 锚定、`Main vs This PR` 实测表、`Not Run` 与非阻断 P2 拆单。
+- **P2（规模化：按需演进，拒绝重型机群）**：可参考 Orca 影子对照思路（提案先跑约 30 天观察漏检率后再评估是否对 Draft PR 开启选测）；在快检车道按明确路径补齐 512,000 字节大文件拦截、40 位 Action SHA 锁定与锁文件审计；将本机发版脚本升级为 `main` 受控派发、受保护环境签名隔离的发布工作流。
+
+### Pure Agent 轻量纯净底座
+
+实查 `pixelieee/pure-agent @ 35f96f9`，这套 7 子包 TypeScript 极简运行时仅用 2 个工作流（`ci.yml` 136 行、`release.yml` 109 行）就建立了高信噪比防线：
+
+- **强供应链与离线可安装验证**：全部第三方 Action 锁定 40 位 commit SHA 并由 `scripts/check-pins.mjs` 核验，`actionlint` 先过固定 SHA256 校验；安装阶段禁用生命周期脚本（`npm ci --ignore-scripts`）；测试矩阵运行 3 组环境（`ubuntu-latest` Node 20/22 与 `windows-latest` Node 22），独立安装验证在 Linux 与 Windows 上将带版本号的 `pure-$version.tgz` 离线安装到空前缀目录并实测 `--version` 与 `--help`。<Src repo="pixelieee/pure-agent" rev="35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea" p=".github/workflows/ci.yml" l="26-101" />
+- **极简 PR 门禁与单一收口**：`pr-size` 同步执行体积检查（`large-ok` 标签豁免）与标题检查，所有任务收口到 `ci-ok`。<Src repo="pixelieee/pure-agent" rev="35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea" p=".github/workflows/ci.yml" l="102-136" />
+- **受控发版与渐进可信发布**：`release.yml` 在 `v*.*.*` 标签推送时校验提交属于 `origin/main` 祖先且包版本与 Changelog 一致，将独立包复制为固定名称 `pure.tgz` 上传 GitHub Release；npm 发布由仓库变量 `NPM_PUBLISH == 'true'` 开关控制，若存在 `secrets.NPM_TOKEN` 则直接使用，缺省时通过 npm 11.5.1+ 走 OIDC 可信发布（`id-token: write`）。<Src repo="pixelieee/pure-agent" rev="35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea" p=".github/workflows/release.yml" l="20-109" />
+
+对于此类轻量单仓，最合理的演进是把总工作流数控制在 4 个以内：只补 `npm run check:changed`、带 `Main vs This PR` 与 `Not Run` 的精简 PR 模板，以及 512,000 字节大文件拦截守卫，绝不引入影子选测、定时切版窗口或重型清扫机群。
+
+## 设计取舍
+
+| 问题 | 可选做法 | 各自的代价 | 采用者 |
+|---|---|---|---|
+| Fork PR 评论权限 | `pull_request_target` vs 定时扫仓 vs 同仓 `workflow_run` | `pull_request_target` 须严防执行不可信代码；定时扫仓延迟 2–10 分钟；`workflow_run` 在公开仓通常需排除 Fork PR | OpenCode 用 `pull_request_target`；Orca 用 10 分钟扫仓；Hermes 用同仓 `workflow_run` |
+| 选测信任建立 | 直接按导入图跳测 vs 影子模式跑满再对比 | 直接跳测易因动态导入漏测；影子模式前期不省 CI 算力 | Orca 用 30 天影子证据；Hermes 用路径车道级路由 |
+| 缓存配额防淘汰 | 依赖默认 10 GB LRU vs 主动定时清理并设 7 GB 红线 | 默认 LRU 会按最久未访问顺序淘汰主干缓存；主动清理需维护键家族规则 | Orca 采用 3 小时清理 + 7 GB 报红 |
+| 外部与大 PR 消化 | 原分支多轮返工 vs 拆栈 / Salvage 署名重做 | 原分支拉锯拖慢主干；重做若未提前说明易引起贡献者误解 | Orca 用拆栈 `< 1,000` 非测行与 Salvage；Hermes 用 R&D Factory 与 `salvage/*` |
+| 私有仓 Runner 选型 | 全量跑 Windows（`$0.010`/分） vs Linux 快检（`$0.006`/分）+ 按需 Windows | 全量 Windows 按约 1.67 倍单价消耗月度含额；分层需要维护路径分类器 | 多模块桌面端私仓建议按路径分层 |
+
+## 文档与实现不一致之处
+
+在本次核查的五个公开仓库（`stablyai/orca`、`NousResearch/hermes-agent`、`openai/codex`、`anomalyco/opencode`、`pixelieee/pure-agent`）上述固定提交工作流与配套文档范围内，未发现实质不一致。
+
+## 未解决的问题
+
+- **Bearptile 评审机器人的内部调度实现**：在 `NousResearch/hermes-agent @ 4995029` 的 `.github/workflows/` 与 `scripts/` 中未见触发 `Bearptile` 探针评审的源码或提示词，仅能从公开 PR 评论（如 `#174699`、`#175445`）观察其输出协议与 `Tier: Deep / Plus` 分级。
+- **Orca 影子选测的跨月漏检率**：`unit-selection-evidence.yml` 将 `selection-review.json` 作为 30 天保留期的 CI Artifact 上传，公开仓内未沉淀跨月统计，仅从源码无法判断 Draft 以外场景何时适合全面切为 `selected`。
+
+## 回看开篇的几个问题
+
+**1. 外部 Fork PR 默认只有只读令牌，高吞吐仓库怎样在不暴露写权限的前提下完成入口提醒、防刷屏与低质清理？**
+**核心是把写权限从不可信代码路径上拆离。** Orca 用每 10 分钟定时扫仓的 `pr-linked-issue.yml` 绕开 `pull_request_target` 并在绑定后自动删评；`pullfrog.yml` 用按 PR 并发取消与二次 `head_sha` 校验防止过时评论刷屏；Hermes `ci-review-comment.yml` 用受信任默认分支的 `workflow_run` 仅服务同仓 PR 并原地刷新单条评论；OpenCode 则以 `triage-pr-standards.yml`、`triage-compliance-close.yml`（30 分钟扫 72 小时超期）和 `triage-slop.yml` 组合过滤低质流量。
+
+**2. 增量 CI 如何兼顾反馈速度与不漏测，同时防止默认 10 GB 的 GitHub Actions 缓存配额触发最久未访问淘汰？**
+**用路径分类加影子对照控制测试面，用定时预热加 7 GB 红线控制缓存面。** Hermes 用 `detect` 按需派发车道并把 E2E 限定在发版或手派（新改 E2E spec 例外做 5 次去抖）；Orca 用 32 分片 `shadow` 影子模式对 Draft 放开选测并将 `selection-review.json` 保留 30 天（落地到私仓时可作为先观察再放开的提案），同时用每 6 小时预热与每 3 小时清理（超 7 GB 主动失败）把淘汰挡在默认 10 GB LRU 阈值之前。
+
+**3. 面对外部社区 PR 与数千行大 Feature，维护者如何通过拆栈、线性化 Salvage 与分支拓扑避免陷入多轮拉锯？**
+**核心是把大改动压成可独立审阅的小栈，并用清晰提交历史保住可回滚性。** Orca 公开实践包括拆栈控制单 PR 低于 1,000 非测行（`#62826`）、换基 `main` 后高密评审合入（`#75555`）、无开关一次性全局重构（`#57460`）以及合适时保留共同署名的 Salvage，20 提交抽样均为单亲提交并配 `*-release-prep` 分支；Hermes 则结合 `[Hermes Evolution R&D Factory]`、单提交合入（`#166770`）与 `salvage/*` 线性化分支（`#173705`）。
+
+**4. AI 静态扫描、探针复现与精确 `HEAD SHA` 复核怎样分工，才能减少低噪刷屏并把阻断项与非阻断 P2 分开？**
+**先亮明每层验证边界，再把阻断项与非阻断建议硬切开。** 如 Hermes `#174699` 所示，Greptile 声明仅做源码扫描未跑测试，Bearptile 跑实测探针并明示 `Checked / Not checked` 与非阻断 P2，`whyyagswhy` 锚定精确 `HEAD SHA` 与 `origin/main` SHA 参考并复现前序发现及竞争 PR；团队落地时建议进一步把编写与复核放进独立上下文，减少自证偏见。
+
+**5. 私有仓库按月度含额与分系统费率计费（Windows 单价约 Linux 的 1.67 倍）时，小中型团队与轻量项目应该如何按规模做减法？**
+**先按 Runner 费率分层，再用棘轮控债、严控工作流总数。** 私有桌面端仓库应把静态快检、架构边界、变更测试类型与纯 Node 单测全迁到 Linux（`$0.006`/分），把 Windows（`$0.010`/分）留给原生与打包车道，所有新增规则先冻结存量基线告警试跑，全仓收口在 5–6 个工作流；像 Pure Agent 这样的轻量单仓保持 2–4 个工作流即可，重点守住 Action 40 位 SHA 锁定、离线安装验证与受控发版。
+
+<details>
+<summary>附录：核查仓库的固定提交、工作流数量与关键公开 PR 索引</summary>
+<div class="d-body">
+
+| 仓库 | 默认分支与固定提交 | `.github/workflows/` 文件数 | 关键公开 PR / 参考链接 |
+|---|---|---|---|
+| `stablyai/orca` | `main @ 4146957f2884` | 67 | `#62826`（拆栈 `<1,000` 非测行）、`#75555`（30 条评审）、`#57460`（38 提交全局重构）、`pullfrog.yml`（108 行）、`release-cut.yml`（4,012 行） |
+| `NousResearch/hermes-agent` | `main @ 4995029f53e5` | 62 | `#174699`（R&D Factory + 三层评审）、`#175445`（缓存命中报告 + 实测表）、`#166770`（1 提交跨三端）、`#173705`（线性 Salvage） |
+| `openai/codex` | `main @ f8cc658d4616` | 29 | `blocking-ci.yml`（`CI required` 6 项 + `bazel-result`）、`blob-size-policy.yml`（512,000 B）、`rust-release.yml`（2,001 行） |
+| `anomalyco/opencode` | `dev @ ae511a838a8f` | 28 | `check.yml`（`lint:changed HEAD^1`）、`triage-compliance-close.yml`（30 分钟扫 72 h）、`triage-slop.yml`、`release.yml`（1,630 行） |
+| `pixelieee/pure-agent` | `main @ 35f96f9b2aab` | 2 | `ci.yml`（136 行，3 组合矩阵 + 离线 `pure-$version.tgz`）、`release.yml`（109 行，`NPM_PUBLISH` 开关 + OIDC 兜底） |
+
+</div>
+</details>
