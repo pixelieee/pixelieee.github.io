@@ -1,0 +1,303 @@
+---
+title: "ZCode：记忆分层、后台提取与 Skill 实时清单"
+titleEn: "ZCode: Memory Tiers, Background Extraction and the Live Skill Catalog"
+dek: "ZCode 把 AGENTS.md 与 MEMORY.md 收进只追加的 SHA-256 增量公告，主回合后由 5 轮后台提取补写事实；语义召回与 Dream 整理已在源码就位但默认关闭，Skill 靠进程级监听器按指纹增量推送且用户根压过项目根。"
+summary: "依据 zai-org/ZCode 固定提交 82a618d（v4.2.0）源码，拆解 ZCode 的规则文件、项目记忆、后台提取、沉睡的语义召回与 Dream 整理、自定义子 Agent 记忆，以及进程级 Skill 实时清单的发现、安全边界与压缩去留。"
+summaryEn: "From the zai-org/ZCode source at commit 82a618d (v4.2.0): how ZCode handles AGENTS.md rules, project memory, background extraction, dormant semantic recall and Dream consolidation, custom subagent memory, and the process-wide live skill catalog."
+date: "2026-12-25"
+updated: "2026-12-25"
+topic: "Agent 工程"
+status: "published"
+pinned: "zai-org/ZCode @ 82a618d"
+tags:
+  - 记忆
+  - Skill
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigZcodeMemorySkills from '../../components/FigZcodeMemorySkills.astro';
+
+export const Z = { repo: 'zai-org/ZCode', rev: '82a618d43999f50b22115cfba5d602ec2c6b9e8b' };
+
+**一句话结论：** ZCode 用只追加的 SHA-256 增量公告和后台单槽提取串联规则、项目记忆与 Skill 实时清单，守住前缀缓存，也把语义召回与 Dream 整理留在开关之后。
+
+研究对象是开源编程 Agent ZCode（`zai-org/ZCode`，v4.2.0）固定提交 `82a618d` 的源码，范围覆盖规则文件、跨会话项目记忆、后台提取与整理、子 Agent 持久记忆以及 Skill 生命周期。在深入代码之前，先抛出 5 个直接影响排查与工程选型的问题：
+
+1. 在 ZCode 里修改 `AGENTS.md` 或 `MEMORY.md` 后，为什么当前会话里的普通续聊看不到变化，非要等到会话压缩或重新打开会话才生效？
+2. 后台自动记忆提取明明默认开启，为什么某些纯中文对话结束时根本不会发起提取请求，而桌面端新安装时又默认完全不建记忆目录？
+3. 仓库里同时存在语义召回（Semantic Recall）和 Dream 周期整理两套完整代码，它们在 v4.2.0 生产主线上到底有没有运行？
+4. 当用户目录 `~/.zcode/skills/` 与项目目录 `<repo>/.zcode/skills/` 出现同名 Skill 时，谁会覆盖谁？为什么设计文档和源码说的恰好相反？
+5. 主会话、自定义子 Agent 和会话压缩（compaction）之间，记忆文件与已加载 Skill 正文分别会被保留、丢弃还是彻底隔离？
+
+## 全景心智地图：四条通道与一条前缀缓存铁律
+
+在看具体函数之前，先把 ZCode 跨会话知识的骨架立起来。ZCode 没有把所有长期信息塞进 system prompt，也没有引入向量数据库或 SQLite 记忆索引，而是拆成**四条纯文件通道**，共同服从一条核心约束：**已经发给模型的历史前缀绝不原地改写**，所有变化都以追加增量的方式送达，以免击穿服务端前缀缓存（prompt cache）。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/context-refresh.ts" l="471-478" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/skills/listing.ts" l="16-20" />
+
+先看一个日常开发场景的直观对照：假设你在仓库 `shop-api/packages/web/` 下启动 ZCode，希望它记住三件事——「全仓用 pnpm」「昨天线上支付接口因为重试幂等键缺失故障过」「发布前跑一套 80 行灰度检查步骤」。在 ZCode 中，这三件事会落进完全不同的文件和加载节奏：
+
+```text
+~/.zcode/AGENTS.md                       ──▶ 规则文件（全局规范，最多 100 KiB）
+shop-api/packages/web/AGENTS.md          ──▶ 规则文件（只取最近 1 份，会遮蔽仓库根 AGENTS.md）
+~/.zcode/cli/memories/projects/<key>/memory/
+  ├── MEMORY.md                          ──▶ 项目记忆短索引（最多 200 行或 25,000 字符）
+  └── payment-idempotency-incident.md    ──▶ 事实文件（单文件单事实，正文按需 Read）
+~/.zcode/skills/release-check/SKILL.md   ──▶ Skill（实时监听，指纹增量发清单，调用再读正文）
+```
+
+下表汇总四条通道在固定提交 `82a618d` 上的默认行为与关键阈值。
+
+| 通道 | 落盘位置与格式 | 进入请求的方式与时机 | 关键上限或默认值 | 出处 |
+|---|---|---|---|---|
+| 规则文件 | `~/.zcode/AGENTS.md` 与离 `cwd` 最近的 1 份 `AGENTS.md` | 拼入元用户公告 `context_prefix`，启动与压缩后重读，按 SHA-256 追加增量 | 每份 100 KiB；不读取 `CLAUDE.md` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="26-27" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="236-275" /> |
+| 项目记忆 | `<cliStorageRoot>/memories/projects/<slug>-<hash16>/memory/` 下的 `MEMORY.md` 与事实 `.md` | 协议指引常驻动态 system；当前激活的 `default-index` 分支把 `MEMORY.md` 附在 `context_prefix` 末尾 | `MEMORY.md` 限 200 行或 25,000 字符；CLI 默认开，桌面端外层默认关 | <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/project-root.ts" l="10-24" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/index-content.ts" l="5-7" /> |
+| 后台提取与整理 | 读写同一项目记忆目录；Dream 额外维护 `.consolidate-lock` | 主回合成功后异步调度 5 轮 Extraction；Semantic Recall 与 Dream 均未启用 | Extraction 5 轮 / 至少 3 词；Dream 24 小时 / 5 会话 / 50 轮（未接线） | <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory-extraction.ts" l="20-45" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory-dream.ts" l="29-65" /> |
+| Skill 实时清单 | `.zcode/skills` 与 `.agents/skills`（含额外根、插件与内置包） | 进程级 `chokidar` 0 层监听，按每行 16 位 SHA-256 指纹只追加新增或变更行 | 清单单批预算 20,000 字符；单条描述 250 字符；正文默认 100,000 字节 | <Src {...Z} p="apps/zcode-cli/packages/core/src/context/sections/skills.ts" l="7-26" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/skill.ts" l="29-39" /> |
+
+<FigZcodeMemorySkills />
+
+这张图把 ZCode 的三条轨道摊在同一个平面上：上轨是正在生产环境运转的规则、项目记忆与后台提取；中轨是代码已经写完但被硬编码或未接线隔离在主线之外的两个能力；下轨是独立于记忆系统运转的 Skill 实时监听与按需加载流。下面按层逐节展开，先讲前台每次都会碰到的规则与记忆索引，再讲后台提取与沉睡分支，最后拆 Skill 与子 Agent 边界。
+
+## 规则与索引：`AGENTS.md` 与 `MEMORY.md` 共走 `context_prefix`
+
+### 规则文件：只认 `AGENTS.md`，最多拼两份
+
+ZCode 的上下文适配层把优先级文件名数组定死为 `["AGENTS.md"]`，默认不读取 `CLAUDE.md` 或 `GEMINI.md`。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="26-27" /> 启动时至多读取两份文件，按「用户级在前、项目级在后」拼接：<Src {...Z} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="132-158" />
+
+- **用户级**：固定检查 `~/.zcode/AGENTS.md`。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="261-275" />
+- **项目级**：从当前工作目录向上逐级查找，直到包含 `.git` 的项目根为止，**命中第一份 `AGENTS.md` 就立即返回**。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="236-259" />
+
+这意味着在 monorepo 子目录启动时，只要子目录里放了一份 `AGENTS.md`，仓库根目录的 `AGENTS.md` 就会被彻底遮蔽，不会自动合并。每份规则文件最多读取 **100 KiB**（`100 * 1024` 字节），超出时从头部截断并在末尾附 `[File truncated: AGENTS.md]`；读取遇到权限等非 `ENOENT` 错误时不会误报为文件删除，而是记诊断并让模型保留之前已宣告的副本。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="188-217" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/context/sections/request-user-context.ts" l="99-106" />
+
+### 项目记忆目录与四类事实协议
+
+项目记忆默认存放在 `<cliStorageRoot>/memories/projects/<slug>-<sha256前16位>/memory/`。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/project-root.ts" l="10-24" /> 隔离键优先取显式传入的 `workspaceIdentity`，否则取规范化后的工作区路径（Windows 先转小写再散列）；受管 git worktree 会话统一使用 `config.projectDirectory ?? workspacePath`，因此同一仓库的多个受管 worktree 共享同一份项目记忆。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory.ts" l="12-17" /> 会话中途在 `Bash` 里执行 `cd` 只改变执行目录，不会切换记忆根目录。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/context.ts" l="81-83" />
+
+一个项目记忆目录在磁盘上长这样：一份不含 frontmatter 的短索引 `MEMORY.md`，加上若干「单文件单事实」的小写 `.md` 事实文件：
+
+```markdown title="<memoryRoot>/payment-idempotency-incident.md（事实文件格式示例）"
+---
+name: payment-idempotency-incident
+description: 支付重试接口必须携带幂等键，避免重复扣款
+metadata:
+  node_type: memory
+  type: project
+  originSessionId: sess_0123456789abcdef
+---
+
+支付回调和客户端重试接口必须校验 X-Idempotency-Key。
+**Why:** 2026-09 线上曾因重试缺少幂等键触发重复扣款。
+**How to apply:** 修改 payment 路由或 SDK 重试逻辑前先确认幂等表写入。关联 [[release-checklist]]。
+```
+
+这套协议由动态 system prompt 里的 `# Memory` 段落注入给模型，定义了 `user`（用户背景与偏好）、`feedback`（协作纠正与被确认的做法）、`project`（代码推不出的项目约束与决策）和 `reference`（外部系统指针）四种类型，允许用 `[[other-name]]` 自由建立双向链接。<Src {...Z} p="apps/zcode-cli/packages/core/src/context/sections/memory.ts" l="9-61" />
+
+其中 `metadata.node_type` 和 `metadata.originSessionId` **不需要模型自己写**。无论是前台还是后台调用 `Write` 或 `Edit`，只要目标路径落在 `memoryRoot` 内的 `.md` 文件且带有合法 YAML frontmatter，工具层都会在落盘前调用 `stampMemoryOriginSessionId`：若 `originSessionId` 缺失，则自动补入 `node_type: memory` 和当前会话 ID；若已存在非空 `originSessionId`，则保留原文不做重新序列化。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/origin-session.ts" l="8-51" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/write.ts" l="131-136" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/edit.ts" l="534-539" />
+
+安全边界上，**前台写入记忆目录不享有免审批特权**。在默认 `build` 模式下，模型前台调用 `Write`/`Edit` 改写 `MEMORY.md` 或事实文件必须走正常权限确认；在 `plan` 模式下直接按只读规则拒绝，防止外部提示词注入借自动记忆篡改下一轮的 `context_prefix` 指令区。<Src {...Z} p="apps/zcode-cli/docs/design/v2/memory/README.md" l="350-360" />
+
+### `MEMORY.md` 清洗、截断与 SHA-256 增量刷新
+
+在当前生效的 `default-index` 分支下，会话初始化时会读取 `<memoryRoot>/MEMORY.md` 并经过三道预处理：<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/index-content.ts" l="5-55" />
+
+1. **剥离 frontmatter 与顶层 HTML 注释**：先去掉文件开头的 YAML frontmatter，再用 `marked` 的 `Lexer` 只删除顶层 `html` token 中的 `<!-- ... -->` 注释，保留代码块、列表和段落里的内联注释。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/index-content.ts" l="14-17" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/index-content.ts" l="77-95" />
+2. **双上限截断**：同时检查 **200 行**与 **25,000 个 JavaScript 字符**，先到为准；按字符截断时优先退到最后一个换行符，避免切碎整行，并在末尾附带超限警告与被裁掉首行最多 **80 字符**的预览。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/index-content.ts" l="6-9" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/index-content.ts" l="26-66" />
+3. **预填 `readFileState`**：读取成功后自动写入 `readFileState`。若清洗或截断后的内容与磁盘原文完全一致，`isPartialView` 为 `false`，模型无需先 `Read` 即可直接 `Edit`；一旦被去注释、去空白或截断，`isPartialView` 标为 `true`，后续修改仍须先调 `Read`。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/context.ts" l="237-266" />
+
+随后，`MEMORY.md` 作为第三份指令来源，排在用户级与项目级 `AGENTS.md` 之后，一起打包成一条 `meta_user` 类型的 `context_prefix` 公告发出。<Src {...Z} p="apps/zcode-cli/packages/core/src/context/sections/request-user-context.ts" l="47-77" /> **它只在两个时机读盘：会话初始化与会话压缩收尾。** <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/context.ts" l="89-98" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/context.ts" l="307-364" /> 每份文件计算一次 SHA-256 哈希；压缩后重读或冷恢复时，运行时绝不回头改写历史里的第一条 `context_prefix`，而是对比哈希后只把新增、修改或删除的文件拼成一条增量公告追加到消息末尾。<Src {...Z} p="apps/zcode-cli/packages/core/src/context/sections/instruction-files.ts" l="40-64" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/context-refresh.ts" l="479-503" />
+
+一句话总结：规则文件和记忆索引共用 `context_prefix` 通道，靠「只在启动和压缩时读盘 + 末尾追加 SHA-256 增量」换取全会话稳定的前缀缓存。
+
+## 后台提取、沉睡双分支与能力边界
+
+### 开关层级：CLI 默认开，桌面端默认关，无头模式关提取
+
+排查「ZCode 为什么没有记住刚才说的话」，必须先查三道串行开关：
+
+- **CLI 配置文件**：`features.memory` 与 `memory.use` 默认均为 `true`。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/config/index.ts" l="283-293" />
+- **桌面端 / Host 外层总开关**：Settings 里的设备级 `memoryEnabled` 默认是 **`false`**（只有显式等于 `true` 才开启），且仅在根会话创建或真正冷恢复时读取一次并冻结；分叉会话、划词侧边聊与子 Agent 全部继承父运行时冻结的值，打开开关不会热更新已运行的会话。<Src {...Z} p="packages/services/src/node.ts" l="2678" /> <Src {...Z} p="apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts" l="3739-3792" /> <Src {...Z} p="apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts" l="3926" />
+- **无头模式（`-p` / `--prompt` 与 `--target`）**：启动单次提示词命令时，CLI 固定把 `memory.extractionEnabled` 设为 `false`，除非显式传入 `--memory-bench` 才会开启自动提取并在退出前等待提取彻底排空。<Src {...Z} p="apps/zcode-cli/packages/cli/src/prompt-command.ts" l="67" /> <Src {...Z} p="apps/zcode-cli/packages/cli/src/prompt-command.ts" l="273" /> <Src {...Z} p="apps/zcode-cli/packages/cli/src/run.ts" l="72" />
+
+### 后台 Extraction：单槽合并、白名单执行与纯中文 3 词门槛
+
+在交互式主会话（`interactive`、`fork`、`selection_side_chat`、`workflow_parent`）中，每一轮主回合成功结束后，运行时都会异步触发 `scheduleProjectMemoryExtraction`，前台回复不等待它完成。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory.ts" l="20-28" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/turn.ts" l="1014-1019" />
+
+调度器只维护 **1 个 `running` 槽和 1 个 `latestPending` 槽**，不建 FIFO 队列：正在提取时如果又完成了多轮主回合，只覆盖保留最新一份快照，待当前任务完成后再跑最新一份；调度器内部用一个内存游标 `cursor`（持久消息 UUID）记录已处理到哪条消息。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/extraction.ts" l="87-183" /> 真正发起模型请求前，有两道跳过判断：
+
+```ts title="apps/zcode-cli/packages/core/src/memory/extraction.ts · 8, 70–85, 268–312（节选）"
+const MINIMUM_USER_WORDS = 3;
+
+export function evaluateMemoryExtraction(
+  snapshot: MemoryExtractionSnapshot,
+  cursor: MessageId | undefined,
+): MemoryExtractionDecision {
+  const messageCount = countMessagesAfterCursor(snapshot.durableMessages, cursor);
+  if (containsDirectMemoryWrite(snapshot, cursor)) {
+    return { decision: "skip", messageCount, reason: "direct-memory-write" };
+  }
+  if (!containsEligibleUserProse(snapshot.durableMessages, cursor)) {
+    return { decision: "skip", messageCount, reason: "no-user-prose" };
+  }
+  return { decision: "run", messageCount };
+}
+
+function countWords(text: string): number {
+  return text.split(/\s+/u).filter(Boolean).length;
+}
+```
+<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/extraction.ts" l="8" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/extraction.ts" l="70-85" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/extraction.ts" l="268-312" />
+
+这里藏着一个非常容易踩坑的源码细节：第一道跳过是合理的——只要本段历史里助手已经自己调过 `Write`/`Edit` 写 `memoryRoot`（不看成功与否），就跳过后台提取避免重复写入。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/extraction.ts" l="239-266" /> 但第二道跳过要求至少有一段非元用户文本块满足 `countWords(text) >= 3`，而 **`countWords` 仅按空白字符 `/\s+/u` 切分**。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/extraction.ts" l="310-312" /> <Infer />这意味着一段没有空格的纯中文纠正（例如「以后这个仓库统一使用中文注释并且不要改动公共接口签名」），即使长达二十多字，也会被 `countWords` 算作 **1 个词**，从而命中 `no-user-prose` 被静默跳过并推进游标。
+
+通过门槛后，后台提取器最多跑 **5 轮**（`EXTRACTION_MAX_TURNS = 5`），直接复用主会话的完整历史、同一模型和真实工具列表（只剔除 `ToolSearch`），让首轮请求尽量命中主循环的前缀缓存，同时打上 `skipTranscript: true` 避免后台请求写回 rollout 形成自反馈。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory-extraction.ts" l="20" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory-agent.ts" l="58-91" />
+
+因为后台提取不弹窗审批，它的执行器运行在 `yolo` 模式并配了一个一律拒绝的 `createDenyPermissionBroker()`，安全完全由 `evaluateMemoryAgentToolPolicy` 这道单点白名单守住：<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory-agent.ts" l="156-165" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/memory-agent-loop.ts" l="168-273" />
+
+- **放行**：已注册的 `Read`、`Grep`、`Glob`；按会话真实 shell 判定通过的只读 `Bash`；落在 `memoryRoot` 内部、以 `.md` 结尾且不含 20 个敏感路径段（如 `.git`、`hooks`、`.zcode`、`.claude`、`skills`、`node_modules`）的 `Write`/`Edit`。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/memory-file-path.ts" l="5-26" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/memory-agent-loop.ts" l="183-222" />
+- **受限删除**：仅在非 `cmd.exe` 环境下放行单条无通配符、无重定向、非递归、全为 `memoryRoot` 内绝对 `.md` 路径的 `rm` 命令。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/memory-agent-loop.ts" l="241-273" />
+- **Windows CMD 防绕过**：注释记录了历史漏洞——早先统一用 Bash AST 判只读，但在 Windows `cmd.exe` 下 `type # & python x.py` 会被 Bash 解析器当成注释后的纯 `type` 放行，实际却执行了 `&` 后的任意命令；现在 `captureProjectMemoryAgentContext` 捕获会话实际 shell，命中 `cmd.exe` 时改走 CMD 只读规则并完全禁止 `rm`。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/memory-agent-loop.ts" l="224-247" />
+- **拒绝**：`Agent`、`mcp__*`、任何 `sideEffectScope === "network"` 的网络工具以及一切记忆目录外的写操作。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/memory-agent-loop.ts" l="176-204" />
+
+### 两个已实现但未启用的沉睡分支
+
+源码里另外完整写好了两套重量级记忆机制，但在固定提交 `82a618d` 上都处于关闭状态，很容易看目录结构误以为它们已在跑：
+
+1. **语义召回（`semantic-recall` 分支）**：由 `project-memory-retrieval-branch.ts` 中唯一的内部常量 `PROJECT_MEMORY_SEMANTIC_RECALL_ENABLED = false` 硬编码关闭，不暴露用户配置、环境变量或协议开关。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/project-memory-retrieval-branch.ts" l="1-14" /> 它与 `default-index` 严格互斥：一旦打开，系统会跳过 `MEMORY.md`，改为在每轮合格用户输入（须含空白字符）时递归扫描最多 **200** 个 `.md` 文件（各读前 **30 行** frontmatter，按修改时间倒序），异步并发调用带严格 JSON Schema 输出的模型选择器挑选最多 **5** 篇，在下一批真实工具结果完成后以 `relevant_memory` 附件注入，单篇限 **200 行或 4,096 字节**、满 **48 小时**（`daysOld > 1`）追加过时提醒、单会话累计召回上限 **61,440 字符**。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/recall/manifest.ts" l="12-38" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/recall/selector.ts" l="15-68" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/recall/content.ts" l="5-7" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/recall/content.ts" l="95-99" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/recall/index.ts" l="20-31" />
+2. **Dream 周期整理（`runProjectMemoryDream`）**：全仓源码检索显示，该函数在生产路径上**没有任何调用方**，只保留在处理器文件与测试中。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory-dream.ts" l="55-72" /> 设计文档说明了暂不接线的原因：当前 `modelIoDir` 仍是产品全局目录，项目级 transcript 隔离形态尚未定案。<Src {...Z} p="apps/zcode-cli/docs/design/v2/memory/README.md" l="673-690" /> 处理器内部已实现三道门槛（10 分钟扫描节流、距上次成功至少 24 小时、同工作区至少 5 个新修改的 `model-io-<sessionId>.jsonl`）、1 小时有效期的 PID 写回校对锁 `.consolidate-lock`、50 轮整理预算，以及改写文件后投递一次性 `memory_update` 提醒并失效旧缓存的闭环。<Src {...Z} p="apps/zcode-cli/packages/core/src/memory/dream.ts" l="9-93" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory-dream.ts" l="29-30" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory-dream.ts" l="170-254" />
+
+此外，全量检索 `apps/zcode-cli/packages/core/src/memory/` 与 `packages/services/src/memory/` 可以确认：ZCode **没有向量索引或 embedding 检索，没有 SQLite FTS5 记忆全文库，没有按时间自动遗忘或过期淘汰任务，也没有写入期的密钥/PII/提示词注入自动扫描器**（设计文档明确声明除 `originSessionId` 外不做写后校验或安全分类器）。<Src {...Z} p="apps/zcode-cli/docs/design/v2/memory/README.md" l="334-336" />
+
+一句话总结：v4.2.0 生产主线上实际运转的是「`MEMORY.md` 索引 + 5 轮后台 Extraction」，语义召回和 Dream 处于冻结待命状态，且不存在向量库或自动遗忘机制。
+
+## Skill 实时清单：用户优先、插件防逃逸与指纹增量
+
+### 发现顺序与同名规则：用户级压过项目级
+
+与常见直觉（项目覆盖全局）相反，ZCode 在扩展发现上有意定下「**用户级优先于项目级**」的规则。<Src {...Z} p="apps/zcode-cli/docs/design/v2/extension-discovery-priority.md" l="5-29" /> `resolveDefaultSkillRoots` 按升序分配 `priority`（数字越小越靠前）：<Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/roots.ts" l="21-72" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/roots.ts" l="108-119" />
+
+1. 配置项 `skills.roots`（按配置顺序，从 `10` 起步每次加 `10`）；
+2. **用户级**：`~/.zcode/skills` → `~/.agents/skills`；
+3. **项目级**：从 `cwd` 向上逐级走到最近的 `.git` worktree 根（无 `.git` 时只查 `cwd`），每层先 `<dir>/.zcode/skills` 再 `<dir>/.agents/skills`；
+4. `additionalDirectories`：以目录基名加命名空间 `<basename>/<name>` 登记；
+5. 已启用插件的 skill 根（`priority` 从 **1,000** 起步，步进 10，使用 `<pluginName>:<skillName>` 限定名）；<Src {...Z} p="apps/zcode-cli/packages/adapters/src/plugins/index.ts" l="121-125" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/index.ts" l="268-281" />
+6. 随 CLI 内置的 `bundled-skills` 包（当前包含 `dynamic-workflows`，`priority = 1,000,000`，单文件可执行版首次启动按内容哈希解压到 `<cliStorageRoot>/bundled-skills/<hash>/`）。<Src {...Z} p="apps/zcode-cli/packages/bootstrap/src/app/bundled-skills.ts" l="37-59" />
+
+需要特别注意两点源码事实：第一，默认根只扫 `.zcode/skills` 和 `.agents/skills`，**不扫描 `.claude/skills`**。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/roots.ts" l="9-11" /> 第二，`NodeSkillAdapter` 按 **绝对路径 `parsed.path`** 去重而不是按 `name` 去重，因此用户级与项目级同名 Skill 会同时留在清单里；按短名加载时，`outcome.skills.find(...)` 命中稳定排序后靠前的那一条，结果是**用户级 Skill 压过项目级同名 Skill**。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/index.ts" l="69-112" />
+
+### Frontmatter 解析容错与插件符号链接防线
+
+解析 `SKILL.md` 时，ZCode 使用自研扁平 YAML 解析器（支持 `>` 折叠块与 `|` 保留换行块），并做了两项工程兜底：完全没有 frontmatter 的手写文件会退回以父目录名作为 `name`；`description` 超过 **1,024 字符** 时不再整条丢弃，而是安全截断（不切开 UTF-16 代理对）并降级为 warning 诊断。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/index.ts" l="20" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/index.ts" l="175-215" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/index.ts" l="365-406" />
+
+面对不可信的第三方插件，扫描层划了一条硬边界：**插件根（`source === "plugin"`）在根目录、子目录、`SKILL.md` 文件三个粒度一律拒绝符号链接与 Windows Junction**（`followSymbolicLinks: false`，命中根技能即 `stopAtSkill: true` 停止下探），防止插件把 `SKILL.md` 链接到 `~/.aws/credentials` 这类外部敏感文件。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/scan.ts" l="20-27" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/scan.ts" l="58-113" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/index.ts" l="312-321" /> 由于插件目录不在文件监听范围内，`readListedSkill` 在每次读取插件 Skill 正文前还会重新跑一遍插件扫描规则，堵住快照建立后被调包成符号链接的漏洞；而用户级与项目级根则保持跟随符号链接。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/catalog.ts" l="146-166" />
+
+### 进程级实时监听、指纹增量清单与按需加载
+
+ZCode 不把 Skill 清单放进 system prompt，也不在每次模型步骤扫盘，而是拆成「进程级内存快照 + 指纹增量公告 + 按需读盘」三段：<Src {...Z} p="apps/zcode-cli/packages/core/src/context/builder.ts" l="190-192" /> <Src {...Z} p="docs/skills-live-catalog.md" l="5-10" />
+
+1. **进程级监听与断路器**：同配置输入的多条会话共享一个引用计数目录条目，底层用 `chokidar` 仅监听根目录 0 层条目与配置文件，**300 ms** 尾部去抖后全量重读快照，句柄数与 Skill 总数无关；为防止慢速网络盘拖死新会话创建，一次绑定共用 **1,000 ms** 总截止时间（`WATCH_BIND_TIMEOUT_MS`），超时或连续报错 2 次即熔断停止监听，后续靠 `flush` 兜底。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/watch/watched-source.ts" l="15-23" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/catalog.ts" l="93-110" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/catalog.ts" l="238-242" />
+2. **16 位 SHA-256 指纹增量**：每条普通输入准备时，`collectSkillsListingAttachment` 检查工具表含 `Skill` 后，对每条完整格式行（描述截断到 **250 字符**）计算 16 位十六进制 SHA-256 指纹，回放历史中已发过的指纹集合，**只把新增或内容变化的 Skill 行打包成新的 `skills_listing` 附件追加到历史**。删除 Skill 不发通知；若本次待发批次总字符超过 **20,000 字符**（`DEFAULT_SKILL_METADATA_BUDGET`），本次整批降级为仅列名称与文件路径。<Src {...Z} p="apps/zcode-cli/packages/core/src/context/sections/skills.ts" l="7-46" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/skills/listing.ts" l="13-58" />
+3. **调用 `Skill` 工具才读正文**：`Skill` 工具声明为只读、并发安全、**无需审批**（`needsApproval: false`）、超时 **30 秒**。<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/skill.ts" l="237-275" /> 命中快照后读取磁盘正文（普通 Skill 上限 **100,000 字节**，内置 `dynamic-workflows` 放宽到 **200,000 字节**），展开 `${CLAUDE_SKILL_DIR}` 与 `${ZCODE_SKILL_DIR}` 变量，并用 `<skill_content>` 包裹返回。<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/skill.ts" l="29-39" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/skill.ts" l="141-155" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/skill.ts" l="218-221" /> 若模型刚创建新 Skill 还卡在 300 ms 去抖窗口里，首次未命中或文件已删除时端口会自动调用 `flush()` 立即重读磁盘再查一次；仍找不到则返回 `Unknown skill` 并给出编辑距离 **≤ 2** 的最相近名称建议。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/catalog.ts" l="127-140" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/skill.ts" l="46" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/skill.ts" l="167-204" />
+
+一句话总结：Skill 靠进程级 0 层监听和每行 SHA-256 指纹实现「不停会话热更新 + 前缀缓存零失效」，并把插件的符号链接逃逸封死在扫描和读正文两道入口。
+
+## 压缩、子 Agent 与作用域决策边界
+
+### 会话压缩后的去留：规则重读增量、Skill 丢正文重发清单
+
+一次会话压缩（compaction）完成时，四类内容走的是截然不同的恢复路径：
+
+- **`AGENTS.md` 与 `MEMORY.md`**：压缩收尾并行调用 `rereadInstructionSources` 重读磁盘最新内容，但不会混入普通「最近读写 5 文件补回」列表（显式排除 `MEMORY.md` 和所有指令文件）；压缩落库后按新内容更新 `readFileState` 并以 SHA-256 增量宣告变化。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/compact-post-reminders.ts" l="102-129" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="523-536" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="773-782" />
+- **语义召回状态**：压缩后调用 `resetProjectMemoryRecall` 清空本次会话的内存召回状态（为未来开启该分支预留）。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="783" />
+- **Skill 清单与已加载正文**：**已加载的 Skill 正文不会在压缩后自动重附**；相反，工作流创作门禁 `sessionHasLoadedSkill` 刻意只检查当前模型可见历史，正文被压缩挤出后门禁会重新关闭，迫使模型重新调用 `Skill` 加载。与此同时，压缩收尾会以保留段为基线重跑 `collectSkillsListing`，补齐丢失的 `skills_listing` 清单行。<Src {...Z} p="apps/zcode-cli/packages/core/src/agent/loaded-skills.ts" l="4-46" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="568-572" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-active.ts" l="636" />
+
+### 子 Agent 边界：与主项目记忆彻底隔离，可自带三档持久记忆
+
+`subagent_child`、`workflow_child` 和 `nested_workflow_child` 不属于主记忆任务类型，因此**拿不到主会话的项目记忆目录、不注入 `# Memory`、不触发 Extraction 也不共享主会话的 `MEMORY.md`**。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory.ts" l="10" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory.ts" l="20-28" />
+
+如果某个自定义子 Agent 确实需要跨会话记忆，可以在其 profile 中声明 `memory: "user" | "project" | "local"` 三档作用域之一：<Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/persistent-memory.ts" l="13-32" />
+
+- `user`：`<storageRoot>/agent-memory/<agentKey>/`（跨项目通用）
+- `project`：`<workspace>/.zcode/agent-memory/<agentKey>/`（随仓库提交，团队共享）
+- `local`：`<workspace>/.zcode/agent-memory-local/<agentKey>/`（当前机器与仓库私有）
+
+只要外层 `features.memory`、`memory.use` 和桌面 `memoryEnabled` 均开启，子 Agent 启动时就会读取对应目录的 `MEMORY.md`（复用相同的 200 行 / 25,000 字符截断器），直接拼进子 Agent 的 system prompt 中；若该 profile 显式声明了 `tools` 白名单，ZCode 会自动补入 `Write` 和 `Edit` 以便它维护自己的记忆。<Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/persistent-memory.ts" l="11" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/persistent-memory.ts" l="40-110" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/persistent-memory-prompt.ts" l="150-169" />
+
+在 Skill 侧，子 Agent 会话的端口会被包装成 `FilteredSkillPort`：固定剥离官方 Computer Use Skill，并在 profile 声明了 `skills` 白名单时只放行名单内的 Skill；若子 Agent 工具表不含 `Skill` 工具，也不会收到 `skills_listing` 清单。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/subagent.ts" l="1003-1095" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/context-builder.ts" l="132" />
+
+### 工程选型：四类能力决策边界表
+
+下面这张表归纳前面各节源码约束，直接对应日常落地时「什么时候该用哪一条通道」与「不能指望它做什么」。
+
+| 机制 | 什么时候用 | 能做什么 | 不能做什么（边界） |
+|---|---|---|---|
+| `AGENTS.md` | 团队级硬规范、构建命令、代码评审共识 | 随仓库版本控制，压缩后自动重读并增量更新 | 不读 `CLAUDE.md`；子目录文件会直接遮蔽根目录文件；会话中途普通轮次不自动重读 |
+| 项目记忆（`MEMORY.md` + 事实 `.md`） | 跨会话个人偏好、代码推不出的项目背景与教训 | 受管 worktree 共享；前台可控写入；主回合后 5 轮后台自动提炼 | 桌面端默认关闭；无向量检索与自动遗忘；纯中文无空格消息易被 `>= 3` 词门槛跳过；不共享给子 Agent |
+| 自定义子 Agent 持久记忆 | 专职巡检、架构评审等需要长期积累经验的子 Agent | 支持 `user` / `project` / `local` 三档独立目录，自动补入 `Write`/`Edit` | 无后台 Extraction 与 Dream；受外层全局 Memory 开关约束 |
+| Skill 实时清单（`SKILL.md`） | 几十到数百行的 SOP、发布检查单、带脚本的专项流程 | 进程级 300 ms 监听热发现，指纹增量保缓存，插件防符号链接逃逸 | 不扫 `.claude/skills`；用户级覆盖项目级同名项；压缩后正文丢失需重新调用；`Skill` 工具无逐项审批 |
+
+## 文档与实现不一致之处
+
+交叉核对 ZCode 随仓库设计文档与固定提交 `82a618d` 的真实执行代码，发现三处明确偏差：
+
+| 主题 | 文档或提示词写法 | 源码实际行为 |
+|---|---|---|
+| Skill 默认发现目录与优先级 | `skill.md` 将 `.claude/skills` 列入 P0 默认根，写明项目根高于用户根、同名按高优先级去重 <Src {...Z} p="apps/zcode-cli/docs/design/v2/skill.md" l="150-197" /> | `roots.ts` 仅扫 `.zcode/skills` 与 `.agents/skills`（不扫 `.claude/skills`），且用户根优先级高于项目根；`adapters/src/skills/index.ts` 按路径去重，同名调用时用户级胜出（与 `extension-discovery-priority.md` 一致） <Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/roots.ts" l="46-55" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/index.ts" l="69-112" /> |
+| `Skill` 工具的动态审批策略 | `skill.md` 称出现 `allowed-tools`、`model` 或插件来源时默认走 `ask`，并支持 `Skill(name)` 通配规则 <Src {...Z} p="apps/zcode-cli/docs/design/v2/skill.md" l="272-276" /> | `skillToolEntry` 将 `needsApproval` 写死为 `false`，权限匹配源仅 `["toolName"]`，未实现按 frontmatter 风险或插件来源动态升级审批 <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/skill.ts" l="244" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/skill.ts" l="252-261" /> |
+| 记忆提示词里的 `CLAUDE.md` 引用 | 主会话 `# Memory` 提示词要求别重复记录 `CLAUDE.md` 内容，Dream 提示词专设一节要求按 `CLAUDE.md` 核对过时记忆 <Src {...Z} p="apps/zcode-cli/packages/core/src/context/sections/memory.ts" l="59" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/dream.ts" l="148-156" /> | 上下文适配层只读 `AGENTS.md`，不会加载任何 `CLAUDE.md`；只有子 Agent 持久记忆提示词把该处改成了 `AGENTS.md` <Src {...Z} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="26-27" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/persistent-memory-prompt.ts" l="84" /> |
+
+## 回看开篇的几个问题
+
+**1. 在 ZCode 里修改 `AGENTS.md` 或 `MEMORY.md` 后，为什么当前会话里的普通续聊看不到变化，非要等到会话压缩或重新打开会话才生效？**
+
+**为了保住前缀缓存，ZCode 只在会话初始化和压缩收尾两个时机重读指令与索引文件。** 普通对话轮次不会重扫磁盘上的 `AGENTS.md` 或 `MEMORY.md`；等到压缩收尾调用 `rereadInstructionSources` 时，运行时才会对比 SHA-256 哈希，把变更或删除以新的增量公告追加到上下文末尾，而绝不改写历史前缀。
+
+**2. 后台自动记忆提取明明默认开启，为什么某些纯中文对话结束时根本不会发起提取请求，而桌面端新安装时又默认完全不建记忆目录？**
+
+**一是桌面端外层总开关 `memoryEnabled` 默认为 `false`，二是后台提取的 `countWords >= 3` 门槛仅按空白字符分词。** 即使 CLI 配置里 `features.memory` 与 `memory.use` 都是 `true`，桌面端未在 Settings 手动打开前仍会强制禁用整个记忆子系统；无头 `-p` 模式则默认关闭 `extractionEnabled`。即便全部开启，纯中文无空格的用户消息也会被 `text.split(/\s+/u)` 算成 1 个词而直接跳过。
+
+**3. 仓库里同时存在语义召回（Semantic Recall）和 Dream 周期整理两套完整代码，它们在 v4.2.0 生产主线上到底有没有运行？**
+
+**都没有运行。** `PROJECT_MEMORY_SEMANTIC_RECALL_ENABLED` 在核心代码里硬编码为 `false`，当前只走 `default-index` 分支读取 `MEMORY.md`；`runProjectMemoryDream` 虽然完整实现了 24 小时冷却、5 个新会话门槛、PID 锁和 50 轮整理循环，但在全仓生产代码中没有任何调用点，正等待项目级 transcript 隔离方案落地。
+
+**4. 当用户目录 `~/.zcode/skills/` 与项目目录 `<repo>/.zcode/skills/` 出现同名 Skill 时，谁会覆盖谁？为什么设计文档和源码说的恰好相反？**
+
+**用户级 Skill 会覆盖项目级同名 Skill。** 早期规划文档 `skill.md` 写了项目高于用户且包含 `.claude/skills`，但后续落地以 `extension-discovery-priority.md` 和 `roots.ts` 为准：只扫 `.zcode/skills` 与 `.agents/skills`，把用户级根排在项目级根前面，按路径去重后让调用命中靠前的用户级条目。
+
+**5. 主会话、自定义子 Agent 和会话压缩（compaction）之间，记忆文件与已加载 Skill 正文分别会被保留、丢弃还是彻底隔离？**
+
+**主项目记忆与子 Agent 彻底隔离，压缩后指令重读增量而 Skill 正文有意丢弃。** 子 Agent 拿不到主会话的 `MEMORY.md` 和项目记忆目录，只能通过 profile 声明独立的 `user` / `project` / `local` 记忆目录并经 `FilteredSkillPort` 按白名单过滤 Skill；压缩发生时，`AGENTS.md` 与 `MEMORY.md` 重新读盘发增量，`skills_listing` 清单按保留段补发，而已加载的 Skill 正文不会自动重附，须由模型按需再次调用 `Skill` 工具。
+
+<details>
+<summary>附录：完整路径清单、关键常量与未实现能力检索基线</summary>
+<div class="d-body">
+
+### 1. 关键常量与预算总表（`zai-org/ZCode @ 82a618d`）
+
+| 常量 / 配置 | 数值 | 作用范围 | 出处 |
+|---|---|---|---|
+| `DEFAULT_PRIORITY_FILES` | `["AGENTS.md"]` | 规则文件仅识别该文件名 | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="26" /> |
+| `DEFAULT_MAX_BYTES`（规则） | `102,400` 字节（100 KiB） | 单份 `AGENTS.md` 读取上限 | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/context/index.ts" l="27" /> |
+| `MEMORY_INDEX_LINE_LIMIT` / `CHARACTER_LIMIT` | `200` 行 / `25,000` 字符 | `MEMORY.md` 索引注入上限（主与子 Agent 共用） | <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/index-content.ts" l="6-7" /> |
+| `OMITTED_LINE_PREVIEW_MAX_CHARS` | `80` 字符 | `MEMORY.md` 截断警告里的首行预览上限 | <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/index-content.ts" l="9" /> |
+| `PROJECT_MEMORY_SEMANTIC_RECALL_ENABLED` | `false` | 控制 `default-index` / `semantic-recall` 互斥分支 | <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/project-memory-retrieval-branch.ts" l="4" /> |
+| `MINIMUM_USER_WORDS` | `3` | 后台 Extraction 用户文本最小空白分词数 | <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/extraction.ts" l="8" /> |
+| `EXTRACTION_MAX_TURNS` / `DRAIN_TIMEOUT_MS` | `5` 轮 / `60,000` ms | 后台提取轮次与关闭排空超时上限 | <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory-extraction.ts" l="20-21" /> |
+| `MANIFEST_FILE_LIMIT` / `PREVIEW_LINE_LIMIT` | `200` 篇 / `30` 行 | Semantic Recall 扫描文件与 frontmatter 预读上限 | <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/recall/manifest.ts" l="12-13" /> |
+| `MEMORY_CONTENT_LINE_LIMIT` / `BYTE_LIMIT` | `200` 行 / `4,096` 字节 | Semantic Recall 单篇召回正文截断上限 | <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/recall/content.ts" l="5-6" /> |
+| `MEMORY_RECALL_SESSION_CHARACTER_LIMIT` | `61,440` 字符 | Semantic Recall 单会话累计字符上限 | <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/recall/index.ts" l="20" /> |
+| `AUTO_DREAM_MINIMUM_INTERVAL_MS` / `SCAN_THROTTLE_MS` | `24` 小时 / `10` 分钟 | Dream 周期冷却与扫描节流 | <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/dream.ts" l="11-12" /> |
+| `DREAM_LOCK_FRESH_MS` / `MIN_SESSIONS` / `MAX_TURNS` | `1` 小时 / `5` 会话 / `50` 轮 | Dream 锁有效期、新会话门槛与轮次上限 | <Src {...Z} p="apps/zcode-cli/packages/core/src/memory/dream.ts" l="10" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/project-memory-dream.ts" l="29-30" /> |
+| `WATCHED_SOURCE_DEBOUNCE_MS` / `WATCH_BIND_TIMEOUT_MS` | `300` ms / `1,000` ms | Skill 实时监听去抖与绑定超时断路 | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/watch/watched-source.ts" l="15-23" /> |
+| `MAX_DESCRIPTION_LENGTH` / `MAX_DESCRIPTION_CHARS` | `1,024` 字符 / `250` 字符 | Skill frontmatter 解析截断与清单展示截断 | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/index.ts" l="20" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/context/sections/skills.ts" l="8" /> |
+| `DEFAULT_SKILL_METADATA_BUDGET` | `20,000` 字符 | `skills_listing` 单次公告预算（超限降级为名+路径） | <Src {...Z} p="apps/zcode-cli/packages/core/src/context/sections/skills.ts" l="7" /> |
+| `MAX_SKILL_BYTES` / `WORKFLOW_SKILL_MAX_BYTES` | `100,000` 字节 / `200,000` 字节 | `Skill` 工具正文读取上限（常规 vs `dynamic-workflows`） | <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/handlers/skill.ts" l="29-36" /> |
+
+### 2. 未实现能力的源码检索核验
+
+对 `apps/zcode-cli/packages/core/src/memory/`、`apps/zcode-cli/packages/core/src/skills/` 与 `apps/zcode-cli/packages/adapters/src/skills/` 执行全量符号检索（关键词 `vector`、`embedding`、`sqlite`、`fts5`、`decay`、`ttl`、`claude`），确认固定提交 `82a618d` 不包含以下机制：
+
+- **无向量检索或本地全文索引**：记忆召回设计完全基于纯 Markdown 文件 + 结构化输出 LLM 选择器（且当前处于关闭态），无任何 embedding 或 SQLite FTS5 索引。
+- **无自动遗忘 / TTL 衰减**：记忆文件不会按时间自动清理；过期修正依赖前台人工编辑、后台提取更新，或尚未接线的 Dream 整理。
+- **无 `.claude/skills` 发现与 `CLAUDE.md` 加载**：仅插件 manifest 兼容 `.claude-plugin/plugin.json`（<Src {...Z} p="apps/zcode-cli/packages/adapters/src/skills/index.ts" l="34" />），普通 Skill 根与指令文件均不扫描 `.claude` 路径。
+
+</div>
+</details>
