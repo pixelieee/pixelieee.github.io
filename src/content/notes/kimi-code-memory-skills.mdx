@@ -1,0 +1,308 @@
+---
+title: "Kimi Code：四层规则、状态提醒与 Skill 体系"
+titleEn: "Kimi Code: Four Rule Layers, Stateful Reminders and Skills"
+dek: "Kimi Code 不内置跨会话记忆库，将云端组织指令与管理员策略留在 system prompt，把 AGENTS.md、非托管插件指令与六档 Skill 清单移入按历史折叠的状态提醒，支持增量更新与压缩后重注。"
+summary: "依据 MoonshotAI/kimi-code 固定提交 be117e0 的源码，说明 Kimi Code 为什么没有内置持久记忆库、四层规则与状态提醒如何流转，以及六档 Skill 体系的发现、子 Skill 嵌套、热重载与调用分流。"
+summaryEn: "From the MoonshotAI/kimi-code source at commit be117e0: why Kimi Code ships no built-in persistent memory store, how its four instruction layers and ReminderFold state reminders flow across edits and compaction, and how its six-tier skill system handles discovery, sub-skills, live reloads and activation."
+date: "2026-12-26"
+updated: "2026-12-26"
+topic: "Agent 工程"
+status: "published"
+pinned: "MoonshotAI/kimi-code @ be117e0"
+tags:
+  - 记忆
+  - Skill
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigKimiCodeMemorySkills from '../../components/FigKimiCodeMemorySkills.astro';
+
+export const K = { repo: 'MoonshotAI/kimi-code', rev: 'be117e0749991bbda08cd27f0ea8cb9b3916b32b' };
+
+**一句话结论：** Kimi Code 不内置跨会话记忆库，把云端组织指令与管理员策略留在 system prompt，将 AGENTS.md、非托管插件指令与 Skill 清单移入按历史折叠的状态提醒。
+
+本文依据 `MoonshotAI/kimi-code` 固定提交 `be117e0`（2026-12-25）的 `packages/agent-core-v2` 源码展开。相较前序笔记 [Kimi Code：工具](/notes/kimi-code-tools/) 与 [Kimi Code：上下文](/notes/kimi-code-context/) 固定的 `b6e86fb`，这一版本落地了一项核心变更：云端组织指令继续留在静态 system prompt，管理员策略在请求时追加到 system prompt，而 `AGENTS.md`、非托管插件指令与 Skill 清单已全部迁出 system prompt，改为通过 `ReminderFold`（按会话历史折叠状态的提醒框架）以 `<system-reminder>` 消息动态注入。<Src {...K} p=".changeset/sp-dynamic-context-reminders.md" l="5" /> <Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/profile-shared.ts" l="125-133" /> <Src {...K} p="packages/agent-core-v2/src/agent/loop/managedInstructionsPolicy.ts" l="4-22" />
+
+读完源码前，先带着五个问题进入：
+
+1. Kimi Code 有没有类似 Claude Code `MEMORY.md` 或 Codex 后台提炼的跨会话记忆系统？没有的话，信息跨轮次与跨会话实际靠什么留存？
+2. 把 `AGENTS.md`、非托管插件指令和 Skill 清单从 system prompt 搬进 `<system-reminder>` 后，本地改文件、远程环境执行、上下文压缩三件事分别怎样触发更新？
+3. 云端组织指令、OS 管理员策略（managed policy）、项目 `AGENTS.md` 与插件指令四层规则，各自的上限、优先级和子 Agent 可见范围有什么差别？
+4. Skill 扫描怎样处理六档合并权重、`has-sub-skill: true` 嵌套包、同名覆盖与实时热重载？
+5. 用户输入 `/skill:<name>` 和模型调用 `Skill` 工具，在长度截断和上下文压缩（compaction）后为什么会走向不同的结果？
+
+## 全景：无内置记忆库，动静分离的四层规则与六档 Skill
+
+先建立最小心智模型。在 Kimi Code 里，影响模型跨轮次或跨会话行为的核心机制分布在三类通道：**只追加会话日志与压缩保留**、**四层规则通道**和**六档 Skill 通道**。
+
+| 机制 | 实际做法 | 关键数字与默认值 | 出处 |
+|---|---|---|---|
+| 持久记忆库 | **无内置自动提炼或语义记忆库**；SQLite 仅作会话索引，桌面端内存模块仅管 UI 状态 | 迁移 Skill 显式排除 `auto-memory` | <Src {...K} p="packages/agent-core-v2/src/app/composition/defaultFeatures.ts" l="38-74" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/builtin/import-from-cc-codex.md" l="16-25" /> |
+| 会话历史与压缩 | 每 Agent 独立 `wire.jsonl`；常规路径保留首条用户消息并为其后用户消息分配 20,000 token 预算，另附摘要及按条件追加的 TODO 与日志指针 | 常规路径其余用户消息预算 20,000 token（头部整条至多 2,000、尾部用余量）；紧预算路径另行分配 | <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="20-25" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="128-171" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="203-229" /> |
+| 云端组织指令 | 远程 `business_system_prompt` 新建会话时冻结一次，拼入静态 system prompt | 长度上限 3,000 字符；旧会话恢复补 `null` | <Src {...K} p="packages/agent-core-v2/src/app/businessSystemPrompt/businessSystemPrompt.ts" l="5-17" /> |
+| 管理员策略层 | OS 固定目录 `AGENTS.md` + `rules/*.md` + 托管插件指令，请求时热追加到 system prompt | 合并硬上限 64 KB（65,536 字节），超限拒绝启动；监听防抖 150 ms | <Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/managedPolicyService.ts" l="412-437" /> |
+| 项目规则与插件 | `AGENTS.md` 正文与非托管插件指令走 `ReminderFold`（`registerState`）；子目录路径探查走普通 `reminder.register` 队列 | `AGENTS.md` 软告警 32 KB；插件指令硬上限 64 KB（仅主 Agent 新注入）；本地监听防抖 200 ms | <Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="8" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="104-119" /> <Src {...K} p="packages/agent-core-v2/src/features/plugin/agent/pluginInstructionsReminder.ts" l="23-24" /> |
+| Skill 体系 | 六档合并权重，支持目录与单文件形态及 `has-sub-skill: true` 嵌套；正文按需注入 `<skill-loaded>` 或由插件 `sessionStart` 自动注入 | 扫描深度上限 8 层；单条简介截断 250 字符；模型调用正文过 50,000 字符两步限流器 | <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillSource.ts" l="12-19" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="19" /> <Src {...K} p="packages/core/src/tool/result-limit.ts" l="4-12" /> |
+
+<FigKimiCodeMemorySkills />
+
+这张图的分界在于**静态前缀与动态提醒分离**：基础模板（或模型专属指令）与云端组织快照留在静态 system prompt，管理员策略在每次请求出站前动态追加到 system prompt；而频繁随工作区变化的 `AGENTS.md`、非托管插件指令与 Skill 清单，全部退居到消息流末尾的 `<system-reminder>` 中。<Infer />这种划分让普通工作区改动不再改写 system prompt，有助于保持上游模型提供方的前缀缓存复用。下面逐层拆解这三条通道。
+
+## 持久记忆的缺席：跨会话靠规则与入口，会话内靠日志与压缩保留
+
+### 全仓核查：未内置跨会话自动记忆库
+
+检查 `packages/agent-core-v2/src/app/composition/defaultFeatures.ts` 默认注册的全部 35 个功能模块（涵盖 `compaction`、`reminder`、`skill`、`sessionInit`、`todo`、`goal` 等），未见任何跨会话自动事实提炼、后台合并（dreaming）或向量/语义记忆库模块。<Src {...K} p="packages/agent-core-v2/src/app/composition/defaultFeatures.ts" l="38-74" /> 排查 `packages/` 与 `apps/` 其余代码：SQLite 后端（`sqliteQueryStore.ts`）只建了 `session_summary` 和文档查询索引表，用于会话列表与检索，不存跨会话事实记忆；桌面端的 `createBlockMemory.ts` 也只是内存中最多记 64 条 worktree 创建记录的 UI 状态缓存。<Src {...K} p="packages/agent-core-v2/src/persistence/backends/sqlite/sqliteQueryStore.ts" l="62-107" /> <Src {...K} p="apps/desktop/src/renderer/features/worktree/createBlockMemory.ts" l="3-22" />
+
+内置迁移技能 `import-from-cc-codex.md` 同样给出旁证：它明确声明只迁移指令文件、Skill 与 MCP 声明，并把 Claude Code 的 `auto-memory` 与自定义命令、hooks、凭据一并列为不迁移项。<Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/builtin/import-from-cc-codex.md" l="9-12" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/builtin/import-from-cc-codex.md" l="20-25" /> 因此在 `be117e0` 上，想让信息跨会话持续生效，常见做法是把长期约定写进 `AGENTS.md`（可用 `/init` 生成或更新项目根 `AGENTS.md` <Src {...K} p="packages/agent-core-v2/src/features/sessionInit/profile/init.md" l="9-21" />）或沉淀成 Skill；此外还存在覆盖默认系统提示词的 `SYSTEM.md`、外部钩子的 `SessionStart.additionalContext`，以及复制完整会话历史的 `/fork`。<Src {...K} p="packages/agent-core-v2/src/project/projectAgentProfileLoader/internal/systemFile.ts" l="14-48" /> <Src {...K} p="packages/agent-core-v2/src/features/externalHooks/session/sessionExternalHooksService.ts" l="194-208" /> <Src {...K} p="docs/en/reference/slash-commands.md" l="36" />
+
+### 会话内留存：`wire.jsonl`、用户消息预算与压缩后的提醒复位
+
+单个会话内部的连续性由事件日志与压缩保留策略共同维持。每个 Agent 各自维护一份只追加的 `agents/<agentId>/wire.jsonl`，主 Agent 位于 `agents/main/`，子 Agent 各自落盘，父日志只记录工具调用与最终返回。<Src {...K} p="packages/agent-core-v2/src/wire/record.ts" l="25" /> <Src {...K} p="packages/agent-core-v2/src/features/compaction/context-recovery-footer.md" l="6-10" />
+
+上下文触发压缩（`head-tail-v1`）时，系统提示词说明压缩后会保留用户原话与一份第一人称摘要；代码会在 TODO 非空时追加当前 TODO 列表，并在存在有效行号区间与日志路径时附带 `wire.jsonl` 回查指针。<Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/system.md" l="45" /> <Src {...K} p="packages/agent-core-v2/src/features/compaction/fullCompactionService.ts" l="1244-1249" /> <Src {...K} p="packages/agent-core-v2/src/features/compaction/fullCompactionService.ts" l="1372-1400" /> 用户消息的保留算法分两条路径：<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="119-189" />
+
+- **常规路径（无预裁剪且窗口宽裕）**：`selectCompactionUserMessages` 先把**首条用户消息保留在 20,000 token 预算之外**，其余用户消息共享 **20,000 token** 预算——先从前往后整条取最多 **2,000 token** 作为头部，再把剩余预算（`maxTokens - restHead.usedTokens`）分配给尾部，超预算的中间消息整条省略。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="20-25" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="203-251" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="290-311" /> <Src {...K} p="packages/agent-core-v2/test/features/compaction/fullCompaction.test.ts" l="670-702" />
+- **紧预算或前置丢弃路径**：当摘要请求溢出触发按比例缩减旧历史（`droppedCount > 0`），或剩余窗口放不下 20,000 token 加未压缩后缀时，代码改按可用余额依次切分未摘要前段、固定头部、保留后缀与尾部用户消息（尾部上限 `COMPACT_USER_MESSAGE_TAIL_TOKENS = 18,000`）；在此路径下，如果 `droppedCount > 0` 且剩余预算不足以容纳首条用户消息，连首条也可能被整条省略，其余用户消息也不再享有固定 20,000 token 额度。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="26" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="128-171" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="231-265" /> <Src {...K} p="packages/agent-core-v2/src/features/compaction/fullCompactionService.ts" l="1107-1123" /> <Src {...K} p="packages/agent-core-v2/src/features/compaction/fullCompactionService.ts" l="1691-1704" />
+
+哪些 `role: 'user'` 消息有资格进入**被压缩前缀的候选池**，由下面的函数决定：
+
+```ts title="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts · 609–628"
+export function compactionUserMessageDisposition(
+  origin: PromptOrigin | undefined,
+): 'keep' | 'drop' {
+  if (origin === undefined) return 'keep';
+  switch (origin.kind) {
+    case 'user':
+      return 'keep';
+    case 'skill_activation':
+    case 'plugin_command':
+      return origin.trigger === 'user-slash' ? 'keep' : 'drop';
+    case 'injection':
+    case 'shell_command':
+    case 'compaction_summary':
+    case 'system_trigger':
+    case 'task':
+    case 'cron_job':
+    case 'cron_missed':
+    case 'hook_result':
+    case 'retry':
+      return 'drop';
+```
+<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="595-634" />
+
+这里有三个容易看错的边界：
+
+- **`keep` 只代表「进入保留候选池」，不保证永不省略。** 处于中间位置的用户斜杠 Skill（`trigger: 'user-slash'`），在预算紧张时仍可能和其他中间用户消息一起被整条省去。<Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="128-141" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="203-229" />
+- **`promptWithSkills` 与服务端直接 `activate` 的 `fixedParts` 保护不同。** 在 TUI 中，即便用户输入单独一条 `/skill:review` 也会走 `session.promptWithSkills`，生成带 `skillActivationPart` 的消息；只有直接调用服务端 `activate()` 接口（如 KAP 路由 `POST /api/v1/sessions/{session_id}/skills/{name}:activate`）才写入纯文本段而不带 `skillActivationPart`。当紧预算裁剪待处理后缀消息（`truncatePendingUserMessage`）时，`skillActivationPart` 会放进 `fixedParts` 优先保留，但若可用预算不足 **192 token**（`MIN_TRUNCATED_INPUT_BUDGET_TOKENS`）或连 `fixedParts` 自身都超预算，整条消息仍可能被省去。<Src {...K} p="apps/kimi-code/src/tui/kimi-tui.ts" l="2016-2022" /> <Src {...K} p="apps/kimi-code/src/tui/kimi-tui.ts" l="2051-2058" /> <Src {...K} p="apps/kimi-code/test/tui/kimi-tui-message-flow.test.ts" l="889-895" /> <Src {...K} p="packages/kap-server/src/routes/skills.ts" l="356-395" /> <Src {...K} p="packages/kap-server/src/routes/skills.ts" l="522-535" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/skillService.ts" l="102-128" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/skillService.ts" l="180-195" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/skillService.ts" l="276-287" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="27" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="339-366" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="471-494" />
+- **`drop` 只作用于被压缩前缀，不自动抹除未压缩后缀与受保护尾部。** `planCompactionCut` 在没有有效用量锚点时会整段压缩；存在锚点时把切点定在锚点之后（若锚点带工具调用，`compactedCount` 还会把紧邻的工具回复一并吸收，而 `summaryPrefix` 止于锚点本身），压缩期间新到达的消息则归入 `exemptTail`。落在普通未压缩后缀里的 `model-tool` 与 `injection` 在宽裕预算下可暂留、紧预算时仍可能被裁，只有 `exemptTail` 会直接追加保留在摘要之后。<Src {...K} p="packages/agent-core-v2/src/features/compaction/fullCompactionService.ts" l="1261-1273" /> <Src {...K} p="packages/agent-core-v2/src/features/compaction/fullCompactionService.ts" l="1430-1464" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="313-366" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="100-121" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="148" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionHandoff.ts" l="156-166" />
+
+至于被前缀压缩清理掉的动态规则与 Skill 清单，`AgentReminderService` 在 `step.starting` 维护 `ReminderFold` 折叠状态（订阅 `message.appended`、`context.settled`、`context.undone`）：`agentsMdContextFold` 与 `entryDiffFold` 遇到 `compaction_summary` 会把状态归零回 `{}`，再继续顺序折叠摘要之后的新消息；若之后尚未恢复 `fullHash` 且当前存在可注入内容，下一步 `step.starting` 会重新计算并注入最新基线（单条状态提醒计算报错时记日志并跳过，不阻塞主循环）。<Src {...K} p="packages/agent-core-v2/src/features/reminder/reminderService.ts" l="227-231" /> <Src {...K} p="packages/agent-core-v2/src/features/reminder/reminderService.ts" l="276-342" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdContextReminder.ts" l="42-55" /> <Src {...K} p="packages/agent-core-v2/src/features/reminder/entryDiffReminder.ts" l="30-44" />
+
+一句话总结：Kimi Code 用「常规首条加 20,000 token 候选池 + 摘要后提醒状态复位」替代了独立记忆库，把会话内连续性落在只追加日志与按历史折叠的重注链路上。
+
+## 四层规则通道：云端快照、管理员注入、AGENTS.md 与插件指令
+
+在讨论细节前，先看清四层规则各自的落点、预算、刷新条件和子 Agent 可见范围。
+
+| 规则层 | 来源与路径 | 注入通道 | 长度限制 | 何时刷新 | 子 Agent 可见 |
+|---|---|---|---|---|---|
+| 云端组织指令 | 远程配置 `business_system_prompt` | 静态 system prompt 末尾 `<organizationInstructions>` | 硬上限 **3,000 字符** | 新建会话冻结一次，中途不刷新 | 是（随 profile 渲染） |
+| 管理员策略层 | OS 固定目录 `AGENTS.md` + `rules/*.md` + 托管插件 | 请求时 `LlmResolver` 追加到 system prompt | 合并硬上限 **64 KB**，超限拒启 | 本地递归监听（防抖 150 ms），下一请求生效 | 是（含压缩请求） |
+| 个人与项目 `AGENTS.md` | `~/.kimi-code/AGENTS.md`、`~/.agents/AGENTS.md`、Git 根至 `cwd` | 正文走 `ReminderFold`（`agents_md_context`）；子目录发现走普通队列（`agents_md`） | **32 KB** 软告警，不截断 | 本地监听（防抖 200 ms）标脏后发路径增量；远端不监听，靠显式重载/重算，且个人正文仅在非空且哈希变化时内联 | 是（每 Agent 独立注册） |
+| 非托管插件指令 | 已启用非托管插件的 `systemPrompt` 贡献 | `step.starting` 状态提醒 `plugin_instructions` | 合并硬上限 **64 KB**，超限整块跳过 | 插件重载或变更时发条目增量 | 仅主 Agent 新注入（托管插件走管理员层；`/btw` 继承历史） |
+
+### 第一层与第二层：留在 system prompt 的云端快照与管理员热注入
+
+在 `be117e0` 中，`renderSystemPromptResult` 根据模型决定使用基础模板 `system.md`（加编码与交付段）还是模型专属的 `builtinInstructions`，不再混入 `AGENTS.md` 或 Skill 清单。<Src {...K} p="packages/agent-core-v2/src/agent/profile/profileService.ts" l="424-435" /> <Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/profile-shared.ts" l="168-195" /> 在此之上叠加两层进入 `system prompt` 的高优先级指令：
+
+1. **云端组织指令（`organizationInstructions`）**：`BusinessSystemPromptService` 拉取远程业务配置 `business_system_prompt`，Zod 模式限制在 **3,000 字符**以内。<Src {...K} p="packages/agent-core-v2/src/app/businessSystemPrompt/businessSystemPrompt.ts" l="5-17" /> 创建新会话时通过 `sessionSnapshots.initializeOnce` 冻结一次；恢复未记录该字段的旧会话时写入 `null`。<Src {...K} p="packages/agent-core-v2/src/project/sessionLifecycle/sessionLifecycleService.ts" l="302-305" /> <Src {...K} p="packages/agent-core-v2/src/project/sessionLifecycle/sessionLifecycleService.ts" l="1179-1182" /> 渲染时正文经过 `&`、`<`、`>` XML 转义后包进 `<organizationInstructions>`，并声明「始终优先于个人偏好」。<Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/organizationInstructions.ts" l="1-17" /> <Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/profile-shared.ts" l="125-133" />
+2. **管理员策略指令（`managed-instructions`）**：`ManagedPolicyService` 从 OS 固定目录加载规则——macOS 为 `/Library/Application Support/Kimi/Code`，Linux 为 `/etc/kimi/code`，Windows 为 `C:\Program Files\Kimi\Code`。<Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/managedPolicyService.ts" l="73-77" /> 构造函数同步执行 `loadSnapshot()`，依次拼接根目录 `AGENTS.md`、按文件名排序的 `rules/*.md` 以及托管插件的 `systemPrompt`；UTF-8 总长超过 **64 KB**（`65,536` 字节）时抛出 `MANAGED_POLICY_INVALID` 阻止启动，运行期递归监听（深度 8 层、防抖 **150 ms**）重载报错则保留上一份合法快照。<Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/managedPolicy.ts" l="9-10" /> <Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/managedPolicyService.ts" l="46" /> <Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/managedPolicyService.ts" l="83-89" /> <Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/managedPolicyService.ts" l="105-110" /> <Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/managedPolicyService.ts" l="167-178" /> <Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/managedPolicyService.ts" l="241-251" /> <Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/managedPolicyService.ts" l="412-437" />
+
+交付方式上，管理员指令**不写入会话快照**，而是由 `createManagedInstructionsResolver` 挂在 `loop.policy` 上，在每次出站请求前动态拼到 `systemPrompt` 末尾。<Src {...K} p="packages/agent-core-v2/src/agent/loop/managedInstructionsPolicy.ts" l="4-22" /> <Src {...K} p="packages/agent-core-v2/src/agent/loop/loopService.ts" l="351-353" /> 信任校验上，POSIX 拒绝符号链接、非 root（`uid !== 0`）以及组/其他用户可写（`mode & 0o022`）的文件与目录；Windows 在源码中仅用 `lstatSync` 检查符号链接及文件/目录类型（见下文不一致之处）。<Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/trust.ts" l="22-58" /> <Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/trust.ts" l="72-83" />
+
+### 第三层：个人与项目 `AGENTS.md` 的发现、本远端分轨与子目录探查
+
+假设开发者在 Git 仓库的 `packages/web/` 子目录启动 Kimi Code，扫描器会依次检查个人目录及从 `<git-root>` 经过 `packages/` 直到 `packages/web/` 的每一级目录；下面仅列出磁盘上实际存在文件时的拼接顺序：
+
+```text title="AGENTS.md 拼接示例（仅展示磁盘上实际存在的文件，中间 packages/ 无文件则跳过）"
+1. ~/.kimi-code/AGENTS.md              # 个人品牌规则（随 $KIMI_CODE_HOME 移动；不查小写 agents.md）
+2. ~/.agents/AGENTS.md (或 agents.md)  # 跨工具通用个人规则（首个非空命中）
+3. <git-root>/.kimi-code/AGENTS.md     # 仓库根品牌规则
+4. <git-root>/AGENTS.md (或 agents.md) # 仓库根通用规则（与第 3 项可同时生效）
+5. <git-root>/packages/web/.kimi-code/AGENTS.md
+6. <git-root>/packages/web/AGENTS.md (或 agents.md)
+```
+
+源码 `loadAgentsMdForRoots` 仅识别 `.kimi-code/AGENTS.md`、`AGENTS.md` 与 `agents.md`，**不读取 `CLAUDE.md` 或 `GEMINI.md`**。<Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="108-116" /> <Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="166-233" /> 同一目录下 `.kimi-code/AGENTS.md` 与普通 `AGENTS.md` 可同时加载，而 `AGENTS.md` 与小写 `agents.md` 只取第一个非空文件。拼接总字节超过 **32 KB**（`32,768` 字节）时，由 `AgentProfileService.publishAgentsMdWarning` 发出 `agents-md-oversized` 告警，内容**不截断**。<Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="8" /> <Src {...K} p="packages/agent-core-v2/src/agent/profile/context.ts" l="220-229" /> <Src {...K} p="packages/agent-core-v2/src/agent/profile/profileService.ts" l="870-880" />
+
+首轮以及压缩清空折叠态后的第一轮，`agentsMdContextReminder.ts` 通过 `registerState` 把 `project-information.md` 渲染结果作为 `<system-reminder>` 注入，模板显式将其定性为「非特权项目参考数据」，不能覆盖系统指令或用户对话指令。<Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/project-information.md" l="1-11" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdContextReminder.ts" l="108-122" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdContextReminder.ts" l="161-172" />
+
+已有基线（`state.fullHash !== undefined`）之后，提醒计算只在 `instructionsOnDidChange` 触发并标脏（`dirty = true`）时才重新执行，未标脏直接返回 `undefined`。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdContextReminder.ts" l="103-115" /> 而监听器的启停严格区分本远端环境：`programWorkdirs.ts` 仅在 `environmentId === LOCAL_ENVIRONMENT_ID` 时向 `ProjectInstructionsService` 传入 `watch = true`（防抖 **200 ms**）；远程工作区（SSH / Docker 等）关闭文件监听，依赖显式重载或重新获取工作区视图来触发 `reload()`。<Src {...K} p="packages/agent-core-v2/src/program/programWorkdirs.ts" l="161-170" /> <Src {...K} p="packages/agent-core-v2/src/program/programWorkdirs.ts" l="260-273" /> <Src {...K} p="packages/agent-core-v2/src/program/programWorkdirs.ts" l="303-308" /> <Src {...K} p="packages/agent-core-v2/src/program/programWorkdirs.ts" l="338-346" /> <Src {...K} p="packages/agent-core-v2/src/project/projectInstructions/projectInstructionsService.ts" l="21" /> <Src {...K} p="packages/agent-core-v2/src/project/projectInstructions/projectInstructionsService.ts" l="153-185" /> 一旦进入重算且总哈希变化，本远端交付内容也分两条路：
+
+- **本地环境**：只发路径变动清单（新增 / 可能已改 / 已移除），让模型自行用 `Read` 读取。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdContextReminder.ts" l="57-87" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdContextReminder.ts" l="178-179" />
+- **远程环境**：通过 `localFs` 读取用户本机的个人 `AGENTS.md`，仅当个人正文**非空且 `personalHash` 变化**时将其全文内联进提醒（因为远程工具读不到用户本机路径），同时对远程项目内的 `AGENTS.md` 仍发路径增量。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdContextReminder.ts" l="89-91" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdContextReminder.ts" l="146-155" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdContextReminder.ts" l="180-188" />
+
+更深层的子目录 `AGENTS.md` 则不走 `ReminderFold`，而是由 `AgentAgentsMdReminderService` 用普通 `reminder.register` 加内存队列 `remindQueue` 实现按需探查。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="104-108" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="198-214" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="234-267" /> 它拦截 `Read`、`Edit`、`Write`、`Glob`、`Grep` 与 `Bash` 六个工具的执行事件，其中 `Bash` 探查有两条并行条件：<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="293-300" />
+
+- **显式 `cwd` 参数始终探查**：只要 `Bash` 传入了 `cwd`，无论命令是 `pytest` 还是别的脚本，甚至 tree-sitter 语法解析失败时，都会把解析出的 `effectiveCwd` 加入探查列表。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="56" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="316-330" />
+- **未传 `cwd` 时仅解析列目录命令**：`extractBashTargetDirs` 用 tree-sitter（超时 **500 ms**、上限 **10,000** 节点）跟踪命令里的 `cd`（`cd` 只更新相对路径基准，自身不直接入队），并仅从 **`ls`、`tree`、`find`、`dir`、`exa`、`eza`、`lsd`** 七个列目录命令中提取目标路径，跳过含 `$`、`*`、`?`、`[`、`~` 的操作数。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/bashTargets.ts" l="5-13" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/bashTargets.ts" l="67-126" /> <Infer />因此若 `Bash` 不传 `cwd` 参数，仅执行 `cat packages/sub/foo.ts` 或 `pytest packages/sub/` 不会触发子目录 `AGENTS.md` 提醒。
+- **去重与纯路径提醒**：如果模型刚自己成功 `Read`/`Edit`/`Write` 了这份 `AGENTS.md`（`selfKnown`），会静默跳过；否则只在下一轮发一条**纯路径提醒**（`variant: 'agents_md'`），不自动内联正文。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="349-358" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="410-416" />
+
+工作目录经 worktree 迁移时，`workdirMoveReminder.ts` 会按相对路径和 SHA-256 哈希对比新旧两套项目 `AGENTS.md`，标明失效路径，并把新增或哈希变化的项目规则正文直接内联进迁移提醒。<Src {...K} p="packages/agent-core-v2/src/features/worktree/agent/workdirMoveReminder.ts" l="124-198" />
+
+### 第四层：非托管插件指令（`plugin_instructions`）的边界
+
+`PluginInstructionsReminderService` 处理的是**非托管插件**贡献的 `systemPrompt`（`manager.ts` 的 `enabledSystemPrompts()` 显式跳过 `record.managed === true`，托管插件已并入第二层管理员策略），并在提醒前缀中显式声明它们服从系统指令与用户对话指令。<Src {...K} p="packages/agent-core-v2/src/features/plugin/app/manager.ts" l="859-870" /> <Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/managedPolicyService.ts" l="421-427" /> <Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/profile-shared.ts" l="144-145" /> 这一层通过订阅 `plugins.onDidReload` 与 `onDidMutate` 标脏刷新，并有两条硬边界：<Src {...K} p="packages/agent-core-v2/src/features/plugin/agent/pluginInstructionsReminder.ts" l="88-125" />
+
+- **新注入仅限主 Agent**：构造函数遇到 `scopeContext.agentId !== MAIN_AGENT_ID` 直接返回，因此常规子 Agent（如 `coder`、`explore`、`plan`）不会新注入非托管插件指令；不过 `/btw` 侧边问答通过 `agentLifecycle.fork` 拷贝主 Agent 当前历史，会继承历史里已有的插件提醒消息。<Src {...K} p="packages/agent-core-v2/src/features/plugin/agent/pluginInstructionsReminder.ts" l="88" /> <Src {...K} p="packages/agent-core-v2/src/features/btw/btwService.ts" l="52-68" /> <Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/agentLifecycleService.ts" l="470-476" />
+- **64 KB 聚合硬上限与一次性告警**：所有非托管插件块累加 UTF-8 字节数不超过 **64 KB**（`PLUGIN_SECTIONS_MAX_BYTES = 64 * 1024`）；越界插件整块跳过，并由 `warnSkipped` 按插件 ID 发出一次性 `plugin-sections-oversized` 告警。<Src {...K} p="packages/agent-core-v2/src/features/plugin/agent/pluginInstructionsReminder.ts" l="23-24" /> <Src {...K} p="packages/agent-core-v2/src/features/plugin/agent/pluginInstructionsReminder.ts" l="46-69" /> <Src {...K} p="packages/agent-core-v2/src/features/plugin/agent/pluginInstructionsReminder.ts" l="128-143" />
+
+## Skill 体系：六档权重、双格式扫描与按需加载
+
+如果说 `AGENTS.md` 承担的是每次会话都生效的常驻规范，Skill 承担的就是按需展开的工作流手册。先看一个项目根目录下的具体磁盘结构：
+
+```text title=".kimi-code/skills/ 目录与单文件混合示例"
+.kimi-code/skills/
+├── deploy-check/              # 目录形态：必须含 --- YAML frontmatter、name 与 description
+│   ├── SKILL.md
+│   └── checklist.md           # 配套文件，正文中用 ${KIMI_SKILL_DIR}/checklist.md 引用
+├── web-research/              # 父包：frontmatter 声明 has-sub-skill: true 才继续向下扫描
+│   ├── SKILL.md               # 注册为 web-research
+│   └── search/
+│       └── SKILL.md           # 注册为 web-research.search（metadata.isSubSkill = true，顶层清单隐藏）
+└── quick-lint.md              # 顶层单文件形态：可省略 frontmatter，默认取文件名与正文首行
+```
+
+### 六档合并权重与多目录工作区变体
+
+`ProjectSkillCatalogService` 收集所有来源后按 `SKILL_SOURCE_PRIORITY` 从低到高依次调用 `applyContribution(contribution)`，由其内部以 `replace: true` 调用 `register`，因此**数值越大优先级越高**，同名覆盖前者：<Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillSource.ts" l="12-19" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/projectSkillCatalogService.ts" l="221-226" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="117-135" />
+
+| 合并权重 | 来源键 | 扫描路径与说明 |
+|---:|---|---|
+| `0` | `builtin` | 10 个内置 Skill（含 `mcp-config`、`import-from-cc-codex`、`sub-skill` 套件等），产品专属项可由 `builtin_product_skills` 关闭 <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/builtin/builtin.ts" l="18-43" /> |
+| `5` | `plugin` | 用户已安装插件的 Skill，自动加 `<pluginId>:` 命名空间前缀，不与裸名直接冲突 <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="218-236" /> |
+| `10` | `extra` | `config.toml` 中 `extra_skill_dirs` 声明的额外目录，相对路径按项目根解析 <Src {...K} p="packages/agent-core-v2/src/features/skill/project/extraFileSkillSource.ts" l="36" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillRoots.ts" l="101-116" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillRoots.ts" l="169-174" /> |
+| `20` | `user` / `explicit` | `$KIMI_CODE_HOME/skills/` + `~/.agents/skills/`；若启动传入可重复的 `--skills-dir`，默认 `user` 与 `project` 均返回空，改由 `explicit` 接管 <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillRoots.ts" l="10-13" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillRoots.ts" l="29-39" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/userFileSkillSource.ts" l="56-67" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/explicitFileSkillSource.ts" l="28-29" /> <Src {...K} p="apps/kimi-code/src/cli/commands.ts" l="88-95" /> <Src {...K} p="apps/kimi-code/src/cli/launch-paths.ts" l="10-19" /> |
+| `30` | `workspace` | 从工作目录向上找最近的 `.git` 作为项目根，扫描 `<root>/.kimi-code/skills/` 与 `<root>/.agents/skills/` <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillRoots.ts" l="10-13" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillRoots.ts" l="41-53" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillRoots.ts" l="118-123" /> |
+| `40` | `managedPlugin` | OS 管理员托管插件的 Skill，权重高于 `workspace`；管理界面（`SkillManager` 将非 `custom` 项标为 `toggleable: false`，`setEnabled` 拒绝切换）禁止单独开关插件项，但运行时目录合并仍经过 `SkillDisablePolicy`，可通过 `[[skills.config]]` 按限定名或路径禁用 <Src {...K} p="packages/agent-core-v2/src/features/skill/project/pluginSkillSource.ts" l="39-48" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/manager/skillManager.ts" l="191-207" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/manager/skillManager.ts" l="344-353" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/manager/skillManager.ts" l="562-563" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/projectSkillCatalogService.ts" l="69-77" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/projectSkillCatalogService.ts" l="153-164" /> |
+
+多目录工作区里，`projectSkillWorkDirs` 按主目录、当前 `cwd`、附加目录的顺序收集根目录；多个项目根下若存在同名 Skill，首个扫描到的主目录变体占据默认键 `byDiscoveryKey`，其余变体继续登记在 `variantsByName` 中并携带各自的 `workspaceDir`。<Src {...K} p="packages/agent-core-v2/src/features/skill/project/rootFileSkillSource.ts" l="39-41" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/environmentSkillDiscovery.ts" l="69-77" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="66-86" />
+
+### 扫描规则、解析门槛与 `has-sub-skill` 嵌套包
+
+文件扫描器 `FileSkillDiscovery`（本地）与 `EnvironmentSkillDiscovery`（抽象/远程文件系统，并发度 **8**，跟随目录符号链接）共有四条关键规则：<Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/fileSkillDiscovery.ts" l="11-15" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/environmentSkillDiscovery.ts" l="11-12" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/environmentSkillDiscovery.ts" l="152-164" />
+
+- **深度上限与下钻过滤**：递归深度上限 **8 层**（`MAX_SKILL_SCAN_DEPTH = 8`）。需要注意，`isSkillScanExcludedEntry` 对 `node_modules` 和点号开头目录的排除**只限制继续向下递归**：扫描器会先识别当前层的直接子目录是否包含 `SKILL.md`，且顶层点号开头的 `.hidden.md`（排除 `SKILL.md`）同样会被单文件扫描注册。<Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/fileSkillDiscovery.ts" l="71-96" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/fileSkillDiscovery.ts" l="113-128" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/environmentSkillDiscovery.ts" l="152-173" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/environmentSkillDiscovery.ts" l="188-196" />
+- **双形态解析门槛不同**：目录形态（`<dir>/SKILL.md`）首行必须是 `---` 且必须提供非空 `name` 和 `description`，缺任一项直接报 `SkillParseError` 跳过；顶层单文件（`<name>.md`，同名目录存在时被目录优先覆盖）可以没有 frontmatter，`name` 回退为文件名，`description` 回退为正文首个非空行并截断到 **240 字符**。<Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/parser.ts" l="52-105" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/parser.ts" l="143-150" />
+- **`has-sub-skill: true` 才展开子包**：普通目录一旦包含 `SKILL.md` 就停止向下递归，防止把配套参考文档误扫成 Skill。只有父 `SKILL.md` 显式声明 `has-sub-skill: true`（或 `hasSubSkill: true`）时，扫描器才会继续进入子目录，把子 Skill 命名为 `<parent>.<child>` 并标上 `isSubSkill: true`。<Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/fileSkillDiscovery.ts" l="82-141" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/fileSkillDiscovery.ts" l="179-196" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/fileSkillDiscovery.ts" l="228-245" /> 顶层模型清单会自动隐藏所有 `isSubSkill: true` 项，由父 Skill 正文引导按需调用；内置的 `sub-skill`（含 `sub-skill.review` 与 `sub-skill.consolidate`，均设 `disableModelInvocation: true`）就是官方示例。<Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="203-216" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/builtin/sub-skill.ts" l="32-51" />
+- **禁用策略与变体回退**：`SkillDisablePolicy` 根据 `[[skills.config]]` 的名称（含插件裸名与 `<pluginId>:<name>` 限定名）或符号链接解析后的 `realpath` 判定启用状态，靠后规则覆盖靠前规则。若某条高优先级 Skill 按路径被禁用，`applyContribution` 会在**同一贡献的候选变体**中查找未禁用的同名项顶替；若该贡献内无其他可用变体，此前由低优先级来源已注册的同名 Skill 也会保持不被覆盖。<Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillDisablePolicy.ts" l="20-99" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="117-135" />
+
+### 清单注入、热重载边界与子 Agent 可见性
+
+文件监听按来源与环境分别控制：本地项目目录（`ProjectRootSkillSource`）在 `LOCAL_ENVIRONMENT_ID` 下开启 **200 ms** 防抖监听，远程项目关闭监听（`watch = false`）并依赖显式重载；用户目录（`UserFileSkillSource`）在未传 `--skills-dir` 时开启 200 ms 监听；额外与显式目录由 `ConfiguredSkillRootWatcher`（200 ms）监听；此外 `KIMI_CODE_WATCH` 与 `setWatchEnabled` 还可全局关闭所有监听。<Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/userFileSkillSource.ts" l="27" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/userFileSkillSource.ts" l="51-59" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/userFileSkillSource.ts" l="69-90" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/rootFileSkillSource.ts" l="30" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/rootFileSkillSource.ts" l="106-110" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/configuredSkillRootWatcher.ts" l="13" /> <Src {...K} p="packages/agent-core-v2/src/program/programWorkdirs.ts" l="260-273" /> <Src {...K} p="packages/agent-core-v2/src/program/programWorkdirs.ts" l="303-321" /> <Src {...K} p="packages/agent-core-v2/src/program/programWorkdirs.ts" l="338-346" /> <Src {...K} p="packages/agent-core-v2/src/human/utils/watch.ts" l="598-616" />
+
+清单本身由 `SkillsCatalogReminderService` 在 `step.starting` 以 `<system-reminder>`（`variant: 'skills_catalog'`）注入，具备三项关键约束：
+
+1. **按工具权限裁剪**：先检查 `toolPolicy.isToolActive('Skill')`，未启用 `Skill` 工具的 Agent 连清单都收不到。<Src {...K} p="packages/agent-core-v2/src/features/skill/skillsCatalogReminder.ts" l="84-116" /> 对照内置角色工具表，只有主 Agent（`agent`）与 `coder` 子 Agent 拥有 `Skill` 工具，`explore` 与 `plan` 子 Agent 既无工具也无清单。<Src {...K} p="packages/agent-core-v2/src/session/agentLifecycle/profile/profiles.ts" l="14-76" /> <Src {...K} p="packages/agent-core-v2/src/features/plan/profile/plan.ts" l="7-15" />
+2. **过滤与 250 字符单条简介截断**：`listInvocableSkills` 与 `getModelSkillListing` 先过滤掉 `disableModelInvocation: true`、非 inline 类型以及 `isSubSkill: true` 项，再交由 `formatModelSkill` 按 UTF-16 长度上限 **250 字符**在 `Intl.Segmenter` 字素簇边界截断每条 `description`（避免劈开 Emoji 或多码位字符）。<Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="19" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="183-188" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="203-208" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="348-369" />
+3. **条目级增量与两处解析边界**：清单复用 `registerEntryDiffReminder`，在标脏且清单文本变化、差异非空时发增量，遇到 `compaction_summary` 清空折叠态后若后续未恢复 `fullHash` 且清单非空则重发全量。但需注意两处实现细节：若只改了 Skill 正文而清单摘要行未变（或条目 diff 为空），不会发增量提醒；此外 `parseSkillEntries` 用正则 `/^- ([^:]+):/` 切分条目键，取首个冒号前的文本，带 `<pluginId>:` 前缀的同插件多条 Skill 或多工作区同名变体在增量映射中会落到同一个键上互相覆盖。<Src {...K} p="packages/agent-core-v2/src/features/reminder/entryDiffReminder.ts" l="30-42" /> <Src {...K} p="packages/agent-core-v2/src/features/reminder/entryDiffReminder.ts" l="104-117" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/skillsCatalogReminder.ts" l="21-27" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/skillsCatalogReminder.ts" l="36-67" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/skillsCatalogReminder.ts" l="89-112" />
+
+### 调用分流：参数单遍展开、两步限流器与压缩边界
+
+调用前，Skill 正文经 `expandSkillParameters` 做**单遍正则展开**，依次支持命名参数 `$<name>`、索引 `$ARGUMENTS[n]` / `$n`、全文 `$ARGUMENTS`、`${KIMI_SKILL_DIR}` 与 `${KIMI_SESSION_ID}`。参数值会先经过 `escapeXmlTags` 把 `<` 和 `>` 转为 `&lt;` / `&gt;`，且因为是单遍替换、不再二次重扫，用户输入中的 `$5` 或 `$ARGUMENTS` 不会被二次展开；正文不含任何参数占位符时，非空参数自动追加为末尾的 `ARGUMENTS: <text>`。属于插件的 Skill 若带插件指令，正文前还会包上一层 `<plugin-instructions plugin="...">`。<Src {...K} p="packages/agent-core-v2/src/_base/utils/xml-escape.ts" l="13-15" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="153-173" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="264-306" />
+
+除了下表对比的**手动触发**与**模型工具触发**两条主流链路外，还有第三条自动入口：插件在清单中声明 `sessionStart.skill` 时，`AgentPluginService` 会在主 Agent 会话启动阶段自动渲染对应 Skill 正文，包进 `<plugin_session_start plugin="..." skill="...">` 并以提醒注入。<Src {...K} p="packages/agent-core-v2/src/features/plugin/agent/agentPluginService.ts" l="81-87" /> <Src {...K} p="packages/agent-core-v2/src/features/plugin/agent/agentPluginService.ts" l="219-255" />
+
+手动触发与模型工具触发的差异集中在类型门槛、限流策略与压缩处理：
+
+| 维度 | 用户手动（`/skill:<name>` 或输入框内联 Skill） | 模型主动调用 `Skill` 工具 |
+|---|---|---|
+| 允许类型 | `prompt`、`inline`、`flow`；不受 `disableModelInvocation` 限制 <Src {...K} p="packages/agent-core-v2/src/features/skill/skillService.ts" l="299-316" /> | 仅 `prompt`、`inline`；`flow` 与 `disableModelInvocation: true` 均报错拒绝 <Src {...K} p="packages/agent-core-v2/src/features/skill/tools/skillTool.ts" l="100-111" /> |
+| 注入与限流 | TUI 输入（含单独 `/skill:<name>`）走 `promptWithSkills` 生成 `skillActivationPart`；服务端直接调用 `activate()` 写纯文本段，均包 `<skill-loaded trigger="user-slash">` <Src {...K} p="apps/kimi-code/src/tui/kimi-tui.ts" l="2051-2058" /> <Src {...K} p="packages/kap-server/src/routes/skills.ts" l="522-535" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/skillService.ts" l="102-153" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/prompt.ts" l="47-84" /> | 先过 `defaultToolResultLimiter`（**50,000 字符**阈值，详见下文），再经 `loop.remind` 追加 `<skill-loaded trigger="model-tool">` 的 `user` 消息；工具返回值本身仅一句确认语 <Src {...K} p="packages/agent-core-v2/src/features/skill/tools/skillTool.ts" l="124-149" /> |
+| 多目录亲和 | 可显式指定变体 `path` | 同回合内由父 Skill 链式调用同名子 Skill 时，自动优先匹配父 Skill 的 `workspaceDir`（同回合跨两目录则放弃猜测） <Src {...K} p="packages/agent-core-v2/src/features/skill/skillService.ts" l="217-254" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/tools/skillTool.ts" l="87-92" /> |
+| 压缩处理 | 被压缩前缀中归为 `keep`（进入保留候选池，预算紧时中间条甚至前置丢弃后的首条仍可省略；带 `skillActivationPart` 的消息在后缀裁剪时优先保 `fixedParts`） | 被压缩前缀中归为 `drop`（依赖摘要保留结论）；落在普通后缀时在宽裕预算下可暂留、紧预算时可被裁，落在 `exemptTail` 中则直接追加保留 |
+
+关于 `Skill` 工具经过的 `defaultToolResultLimiter`，核心限流逻辑位于 `packages/core/src/tool/result-limit.ts`：超过 **50,000 字符**（`DEFAULT_TOOL_RESULT_MAX_CHARS`）时，先对原文做逐行 **2,000 字符**裁剪得到 `shaped`，再尝试把截取至最多 **10,000,000 字符**（`DEFAULT_TOOL_RESULT_MAX_RETAINED_CHARS`）的 `retainedText` 写入任务输出文件；如果写盘成功且 `shaped` 总长已压回 50,000 字符以内，则直接内联裁剪结果并在末尾附落盘路径；仍然超出时才折叠为取自 `retainedText` 的开头 **4,096 字符**与结尾 **1,024 字符**预览；若写盘失败则退回无落盘路径的截断预览。<Src {...K} p="packages/agent-core-v2/src/agent/toolExecutor/toolResultLimit.ts" l="5-20" /> <Src {...K} p="packages/core/src/tool/result-limit.ts" l="4-12" /> <Src {...K} p="packages/core/src/tool/result-limit.ts" l="49-101" /> <Src {...K} p="packages/core/src/tool/result-limit.ts" l="144-158" /> <Src {...K} p="packages/core/src/tool/result-limit.ts" l="252-283" />
+
+## 设计评价：工程取舍与使用边界
+
+### 做得好的地方
+
+- **动静分层降低前缀扰动。** 将 `AGENTS.md`、非托管插件指令与 Skill 清单移入 `ReminderFold` 后，本地项目规则和 Skill 增删不再改写静态 system prompt，本地编辑只发路径或条目增量。<Src {...K} p="packages/agent-core-v2/src/features/reminder/entryDiffReminder.ts" l="60-87" /> <Infer />在依赖稳定前缀的提供方缓存机制下，这种设计比每次改动重拼 system prompt 更容易保持较高缓存命中率。
+- **压缩后状态提醒自动归零重注。** 状态提醒直接从会话历史折叠当前状态，见到 `compaction_summary` 即重置，后续未恢复 `fullHash` 且内容非空时在下一轮 `step.starting` 重新拉取最新规则与可用 Skill 清单。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdContextReminder.ts" l="42-55" /> <Infer />这降低了长会话压缩后遗失规范的概率。
+- **远程环境与参数展开细节务实。** 远程模式下单独读取本机个人 `AGENTS.md` 并在非空且变更时内联，解决了远程容器读不到用户本机路径的问题；参数展开单遍完成并转义 `<` / `>`，避免了用户输入里的占位符被二次展开。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdContextReminder.ts" l="146-188" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="271-306" />
+
+### 代价与风险
+
+- **跨会话沉淀高度依赖人工维护文件。** 全仓未内置自动事实提炼或语义记忆库，用户在对话中口头纠正的偏好若未写进 `AGENTS.md`、Skill、`SYSTEM.md` 或外部 `SessionStart` 钩子，新开会话不会自动继承。<Infer />对于跨多个仓库复用的个人偏好，目前主要靠手工维护 `~/.kimi-code/AGENTS.md` 或 `~/.agents/AGENTS.md`。
+- **模型调用的长 Skill 面临限流与压缩丢弃双重风险。** `Skill` 工具先过 **50,000 字符**两步限流器，逐行裁切后仍超限会被折叠成首尾预览；在被压缩的前缀历史中，`trigger: 'model-tool'` 的 `<skill-loaded>` 消息又会被归为 `drop`。<Src {...K} p="packages/agent-core-v2/src/features/skill/tools/skillTool.ts" l="124-129" /> <Src {...K} p="packages/core/src/tool/result-limit.ts" l="49-101" /> <Src {...K} p="packages/agent-core-v2/src/agent/contextMemory/compactionRetention.ts" l="616-618" />
+- **除显式 `cwd` 与 `ls` 等七类列目录命令外，`Bash` 不触发子目录规则探查。** 仅当 `Bash` 传了显式 `cwd`，或命令使用了 7 个列目录命令之一时才会探查子目录 `AGENTS.md`；不带 `cwd` 直接跑 `pytest packages/sub/` 不会自动提醒。<Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/agentsMdReminderService.ts" l="316-330" /> <Src {...K} p="packages/agent-core-v2/src/agent/agentsMdReminder/bashTargets.ts" l="117-125" />
+
+### 工程选型：不同知识该放哪一层
+
+| 想留存什么 | 推荐放哪里 | 什么时候用 / 注意边界 |
+|---|---|---|
+| 企业合规红线、强制规范 | OS 管理员目录 `AGENTS.md` + `rules/*.md` | 需强制覆盖主/子 Agent 且禁止用户修改时；合计不得超 **64 KB** |
+| 跨项目的个人编码习惯 | `~/.kimi-code/AGENTS.md` 或 `~/.agents/AGENTS.md` | 每次会话都成立的短约束；在远程容器环境下也可自动带入 |
+| 仓库约定、构建与测试命令 | 仓库根与子目录的 `AGENTS.md` | 随 Git 评审共享；超过 **32 KB** 虽不截断但会触发告警，建议拆分到子目录 |
+| 多步骤工作流、审查清单、脚本 | `.kimi-code/skills/` 或 `.agents/skills/` | 仅做特定任务时加载；大套件用 `has-sub-skill: true` 拆分，避免触发 50,000 字符限流 |
+| 仅当前会话的临时上下文 | 对话消息与 `wire.jsonl` | 无需写文件；关键要求尽量放在首条或近期用户消息中以进入压缩保留池 |
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或 Schema 原文 | `be117e0` 源码实际 |
+|---|---|---|
+| `Skill` 工具的 `path` 参数 | 工具 Schema 说明 `path` 取自「current skill listing」中的精确 `Path` 字段 <Src {...K} p="packages/agent-core-v2/src/features/skill/tools/skill.ts" l="19-22" /> | 发给模型的 `getModelSkillListing` 调用 `formatModelSkill`，只输出名称、简介、`When to use` 与 `Workspace`，**从不输出 `Path`**（只有 `formatFullSkill` 输出 `Path`） <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="203-216" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="344-355" /> |
+| Windows 管理员目录信任校验 | `config-files.md` 称 Windows 校验 `SYSTEM`/`Administrators` 所有权且禁止非管理员写/改/删权限 <Src {...K} p="docs/en/configuration/config-files.md" l="986" /> | `windowsTrustViolation` 经 `createStatTrustChecker` 仅基于 `lstatSync` 检查符号链接及文件/目录类型，源码中**未见**所有者或 ACL 校验 <Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/trust.ts" l="37-58" /> <Src {...K} p="packages/agent-core-v2/src/app/managedPolicy/trust.ts" l="72-83" /> |
+| 压缩请求是否带管理员指令 | `config-files.md` 称上下文压缩跳过管理员指令 <Src {...K} p="docs/en/configuration/config-files.md" l="936" />；`managed-policy.md` 则称压缩包含它 <Src {...K} p="docs/en/configuration/managed-policy.md" l="230" /> | `createManagedInstructionsResolver` 挂在 `loop.policy` 上，压缩经 `loopService.requester` 复用同一 `policy`，单元测试亦断言压缩请求包含 `MANAGED_INSTRUCTIONS_HEADER`（与 `managed-policy.md` 一致） <Src {...K} p="packages/agent-core-v2/src/agent/loop/loopService.ts" l="351-353" /> <Src {...K} p="packages/agent-core-v2/src/features/compaction/fullCompactionService.ts" l="1207-1217" /> <Src {...K} p="packages/core/src/loop/requester.ts" l="56-61" /> <Src {...K} p="packages/agent-core-v2/test/app/managedPolicy/managedDelivery.test.ts" l="130-136" /> |
+| `type: reference`、`${KIMI_SESSION_ID}` 与四组展示 vs 六档权重 | `skills.md` 与 `UnsupportedSkillTypeError` 称仅支持 `prompt`/`inline`/`flow`，文档只列 4 个占位符，并按 4 个展示作用域说明优先级 <Src {...K} p="docs/en/customization/skills.md" l="65" /> <Src {...K} p="docs/en/customization/skills.md" l="74-87" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/parser.ts" l="20-32" /> <Src {...K} p="packages/agent-core-v2/src/app/agentProfileCatalog/profile-shared.ts" l="138-142" /> | 解析器 `isSupportedSkillType` 实际还放行 `reference`（静默变为双方都不可调用的条目）；展开器还支持 `${KIMI_SESSION_ID}`；而展示虽按 4 组（`Project`/`User`/`Extra`/`Built-in`）渲染，底层合并权重实际分为 **6 档**（额外区分 `plugin` 5 与最高权重的 `managedPlugin` 40） <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/types.ts" l="87-97" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="283" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="321-342" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillSource.ts" l="12-19" /> |
+
+## 回看开篇的几个问题
+
+**1. Kimi Code 有没有类似 Claude Code `MEMORY.md` 或 Codex 后台提炼的跨会话记忆系统？没有的话，信息跨轮次与跨会话实际靠什么留存？**
+
+**没有内置跨会话自动记忆库、后台提炼或向量召回。** `defaultFeatures`（35 项）中不存在记忆模块，SQLite 仅作会话索引，迁移技能 `import-from-cc-codex.md` 也显式跳过 `auto-memory`。跨会话知识靠 `AGENTS.md`（可用 `/init` 维护）、Skill、`SYSTEM.md`、`SessionStart.additionalContext` 或 `/fork` 承接；单会话内靠每 Agent 独立的 `wire.jsonl`、压缩时的用户消息保留机制（常规路径保留首条并为其余消息分配 20,000 token 预算，紧预算路径按可用余额动态切分）以及摘要后的提醒状态复位来维持连续性。
+
+**2. 把 `AGENTS.md`、非托管插件指令和 Skill 清单从 system prompt 搬进 `<system-reminder>` 后，本地改文件、远程环境执行、上下文压缩三件事分别怎样触发更新？**
+
+**三类场景分别走本地项目监听与插件事件增量、远端显式重载以及摘要后折叠态复位。** 本地项目默认启用 **200 ms** 文件监听（可经 `KIMI_CODE_WATCH` 全局关闭），修改 `AGENTS.md` 标脏后发路径提醒，插件通过 `onDidReload`/`onDidMutate`、Skill 在清单摘要变化且差异非空时发条目增量；远程项目根目录不开启文件监听，需经显式重载触发重算，且个人 `AGENTS.md` 仅在非空且哈希变化时全文内联；上下文压缩写入 `compaction_summary` 后，`agentsMdContextFold` 与 `entryDiffFold` 清空状态并顺序折叠后续消息，若之后尚未恢复 `fullHash` 且内容非空，则在下一轮 `step.starting` 重注最新基线。
+
+**3. 云端组织指令、OS 管理员策略（managed policy）、项目 `AGENTS.md` 与插件指令四层规则，各自的上限、优先级和子 Agent 可见范围有什么差别？**
+
+**四层未在源码中定义严格的全序，可见范围则按是否托管与是否分叉区分。** 优先级声明上，云端组织指令声明高于个人偏好，项目 `AGENTS.md` 与非托管插件指令都声明服从系统指令与用户对话指令；上限分别为云端快照 **3,000 字符**、管理员策略硬上限 **64 KB**（超限拒启）、`AGENTS.md` 超过 **32 KB** 仅软告警不截断、非托管插件硬上限 **64 KB**（越界整块跳过）。可见性上，云端快照、管理员策略（含托管插件）与 `AGENTS.md` 均对子 Agent 生效，非托管插件的 `plugin_instructions` 新注入仅限主 Agent（`/btw` 会继承主 Agent 历史）。
+
+**4. Skill 扫描怎样处理六档合并权重、`has-sub-skill: true` 嵌套包、同名覆盖与实时热重载？**
+
+**按 `builtin (0) < plugin (5) < extra (10) < user/explicit (20) < workspace (30) < managedPlugin (40)` 合并，高权重覆盖同名低权重。** 普通目录一旦含 `SKILL.md` 即停止递归，仅当父包声明 `has-sub-skill: true` 时继续向下扫描（最多 8 层），子包注册为 `<parent>.<child>` 且在顶层清单中隐藏；`node_modules` 与点号目录仅禁止继续下钻，直接子目录 `SKILL.md` 与顶层 `.hidden.md` 仍可识别。本地项目、未传 `--skills-dir` 时的用户目录及配置根目录默认挂 **200 ms** 防抖监听器（可全局关闭），远程项目根目录则靠显式重载刷新。
+
+**5. 用户输入 `/skill:<name>` 和模型调用 `Skill` 工具，在长度截断和上下文压缩（compaction）后为什么会走向不同的结果？**
+
+**两者在限流管线与压缩前缀候选池里的归类完全不同。** 用户手动触发支持 `prompt`、`inline`、`flow` 且不受 `disableModelInvocation` 限制，在被压缩前缀的 `compactionUserMessageDisposition` 中归为 `'keep'`（可进入保留候选池，但预算紧时中间条甚至前置丢弃后的首条仍可能省略；TUI 输入即便单独 `/skill:<name>` 也经 `promptWithSkills` 带 `skillActivationPart`，只有服务端直接 `activate()` 写纯文本段）；模型调用 `Skill` 工具仅限 `prompt`/`inline`，注入前须经 **50,000 字符**两步限流器，且 `model-tool` 激活消息在被压缩前缀中归为 `'drop'`（落在普通未压缩后缀时宽裕预算下可暂留、紧预算可裁，落在 `exemptTail` 则直接追加保留）。
+
+<details>
+<summary>附录：核心配置项、Skill Frontmatter 与占位符速查</summary>
+<div class="d-body">
+
+### 关键配置键（`config.toml` / CLI）
+
+| 配置项 | 作用域 | 默认值与作用 | 出处 |
+|---|---|---|---|
+| `extra_skill_dirs` | `config.toml` 顶层 | `[]`；附加 Skill 目录列表，权重 `extra (10)`，相对路径按项目根解析 | <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/configSection.ts" l="12-18" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillRoots.ts" l="101-116" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillRoots.ts" l="169-174" /> |
+| `[[skills.config]]` | `config.toml` | 按 `name` 或 `path`（支持 `realpath` 归一化）设置 `enabled = true/false`，靠后规则优先 | <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/configSection.ts" l="28-51" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/skillDisablePolicy.ts" l="69-85" /> |
+| `builtin_product_skills` | `config.toml` / 环境变量 | 默认 `true`；环境变量 `KIMI_CODE_BUILTIN_PRODUCT_SKILLS`，关闭产品专属内置 Skill | <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/configSection.ts" l="53-83" /> |
+| `--skills-dir` | CLI 启动参数（可重复） | 传入后屏蔽默认 `user` 与 `project` 扫描，改由 `explicit`（权重 `20`）接管 | <Src {...K} p="apps/kimi-code/src/cli/commands.ts" l="88-95" /> <Src {...K} p="apps/kimi-code/src/cli/launch-paths.ts" l="10-19" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/project/rootFileSkillSource.ts" l="87-91" /> |
+
+### Skill Frontmatter 与正文占位符
+
+| 字段 / 占位符 | 说明 | 出处 |
+|---|---|---|
+| `name` / `description` | 目录形态必填；单文件形态缺省分别取文件名与正文首行（截断至 240 字符） | <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/parser.ts" l="83-96" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/parser.ts" l="143-150" /> |
+| `type` | 省略时解析为 `undefined`（运行时行为等同 `prompt` / `inline`，双端可调；文档称 `prompt` 为默认）；`flow` 仅用户可调；`reference` 解析放行但双端不可调 | <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/parser.ts" l="124-141" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/types.ts" l="87-97" /> |
+| `whenToUse` / `disableModelInvocation` | 同时接受 kebab-case 与 snake_case 别名（如 `when-to-use`、`disable-model-invocation`） | <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/parser.ts" l="45-50" /> |
+| `has-sub-skill` / `hasSubSkill` | 设为 `true` 允许递归扫描子目录并生成 `<parent>.<child>` 嵌套 Skill | <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/fileSkillDiscovery.ts" l="179-189" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/fileSkillDiscovery.ts" l="228-245" /> |
+| `$<name>` / `$ARGUMENTS[n]` / `$n` / `$ARGUMENTS` | 单遍展开并将参数中的 `<` / `>` 转义；无占位符时非空参数追加为末尾 `ARGUMENTS: ...` | <Src {...K} p="packages/agent-core-v2/src/_base/utils/xml-escape.ts" l="13-15" /> <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="264-306" /> |
+| `${KIMI_SKILL_DIR}` / `${KIMI_SESSION_ID}` | 当前 Skill 所在目录路径 / 当前会话 ID（不参与参数转义） | <Src {...K} p="packages/agent-core-v2/src/features/skill/catalog/registry.ts" l="282-292" /> |
+
+</div>
+</details>
