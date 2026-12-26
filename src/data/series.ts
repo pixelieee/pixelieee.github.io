@@ -102,6 +102,7 @@ export const SERIES: SeriesDef[] = [
     en: 'Memory & skills',
     compare: 'harness-memory-skills',
     agents: {
+      'zcode': 'zcode-memory-skills',
       'hermes': 'hermes-memory-skills',
       'claude-code': 'claude-code-memory-skills',
       'codex': 'codex-memory-skills',
