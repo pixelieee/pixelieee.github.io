@@ -108,6 +108,7 @@ export const SERIES: SeriesDef[] = [
       'deepseek-harness': 'dsh-memory-skills',
       'opencode': 'opencode-memory-skills',
       'pi': 'pi-memory-skills',
+      'grok-build': 'grok-build-memory-skills',
     },
   },
   {

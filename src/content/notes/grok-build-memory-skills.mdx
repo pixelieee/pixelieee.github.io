@@ -1,0 +1,341 @@
+---
+title: "Grok Build：双代记忆流水线、项目规则与 Skill"
+titleEn: "Grok Build: Dual-Generation Memory, Project Rules and Skills"
+dek: "Grok Build 同时内置 Legacy 与 V2 两套运行时隔离的跨会话记忆流水线，两者均默认关闭；项目规则全文注入且不设上限，Skill 不设专用工具，靠 read_file 整份豁免与 /name 内联展开双通道加载。"
+summary: "依据 xai-org/grok-build 固定提交 2bdd1d6 的 Rust 源码，拆解 Grok Build 的项目规则、Skill 与命令、Legacy/V2 双代跨会话记忆和子 Agent 作用域。"
+summaryEn: "From the xai-org/grok-build Rust source at commit 2bdd1d6: project rules, dual-path skills and commands, the runtime-isolated Legacy and v2 cross-session memory pipelines, and subagent scoping."
+date: "2026-12-26"
+updated: "2026-12-26"
+topic: "Agent 工程"
+status: "published"
+pinned: "xai-org/grok-build @ 2bdd1d6"
+tags:
+  - 记忆
+  - Skill
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigGrokBuildMemorySkills from '../../components/FigGrokBuildMemorySkills.astro';
+
+export const GB = { repo: 'xai-org/grok-build', rev: '2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8' };
+
+Grok Build 把项目规则全文冻结在用户提醒里，让 Skill 绕开专用工具改走读文件与斜杠展开，并在同一套代码中并行维护 Legacy 与 V2 两代运行时隔离的跨会话记忆流水线。
+
+研究对象是 xAI Grok Build（`grok` 命令行）在 `xai-org/grok-build` 固定提交 `2bdd1d6`（提交日期 2026-09-29）上的 Rust 源码。该仓库是内部单体仓库的定期镜像，多项记忆开关与预算可由启动时拉取的远端设置覆盖，下文数值均为客户端源码默认值。<Src {...GB} p="README.md" l="28-32" /> <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="655-706" />
+
+阅读后，你可以回答以下五个问题：
+
+1. Grok Build 的项目规则文件怎么发现、为什么不截断，子目录里的 `AGENTS.md` 真的会自动加载吗？
+2. 默认工具集里没有 `Skill` 工具，模型和用户分别通过什么路径加载 Skill 正文？
+3. Legacy 记忆（`~/.grok/memory/`）和 V2 记忆（`~/.grok/memory-v2/`）各自如何存储、检索、写入和整理？
+4. 为什么编辑工作区代码时不检查先读后改，编辑 V2 记忆文件却会被严格拦截？
+5. 在未信任目录、上下文压缩和子 Agent 场景下，规则、Skill 和记忆各自有哪些边界与失效点？
+
+## 全景
+
+判断一条知识能否进入 Grok Build 的某次模型请求，先看它属于哪一条通道。源码把持久化知识拆成五块：项目规则文件、Skill 与旧式命令、Legacy 跨会话记忆、V2 跨会话记忆，以及仅面向用户界面的会话历史检索。
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 项目规则 | 扫 6 种裸名、`rules/*.md` 与 `extra_rule_dirs`，按根到 `cwd` 拼成单条用户侧 `<system-reminder>` | 不设字符上限；无 `GROK.md`；子目录跟踪器无生产调用 | <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="225-413" /> |
+| Skill 与命令 | 递归扫 `skills/**/SKILL.md` 与平铺 `commands/*.md`，忽略 `.gitignore`；无专用 `Skill` 工具 | 列表预算占窗口 50%（缺省 400,000 字节），描述与触发条件合计 ≤ 400 字节；正文上限 25,000 token | <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/listing.rs" l="11-22" /> |
+| Legacy 记忆 | `~/.grok/memory/` 下的 `MEMORY.md` 与会话日志，经 SQLite FTS5 与可选向量检索，暴露 `memory_search` / `memory_get` | 默认关闭；首轮检索阈值 0.9；自动 Dream 需满 24 小时且满 5 份会话日志 | <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="285-468" /> |
+| V2 记忆 | `~/.grok/memory-v2/` 下的 `topics/`、`observations/_inbox/` 与只读 `MEMORY.md` 清单；复用普通文件工具并加策略守卫 | 默认关闭；每作用域清单 8 KiB / 64 条；自动 Dream 需满 20 条或满 24 小时 | <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2.rs" l="91-140" /> |
+| 会话检索与子 Agent | `xai-grok-session-search` 仅服务于 `/resume`、CLI 检索与持久化索引维护；子 Agent 继承规则、可选继承 Skill | 自定义 Agent 记忆目录上限 200 行 / 25 KiB，且在 V2 模式下关闭 | <Src {...GB} p="crates/codegen/xai-grok-shell/src/agent/subagent/handle_request.rs" l="38-43" /> |
+
+<FigGrokBuildMemorySkills />
+
+四条模型可见通道在提示词里的落点完全不同：项目规则和 Skill 清单落在用户侧 `<system-reminder>`，不改写系统提示词；Legacy 和 V2 记忆在首轮把 `<memory-context>` 写入系统消息末尾，续接同一会话时原样复用以保住提示缓存，而压缩后 V2 刷新的清单改由合成用户提醒送入。下面按从静态到动态的顺序，一层一层拆开看。
+
+## 项目规则：六种文件名全文注入，子目录跟踪器未接入
+
+假设一个开发者从 monorepo 的 `packages/web` 子目录启动 Grok Build，同时本机配了全局规则和仓库规则，发现顺序会像下面这棵树一样从宽泛到具体展开：
+
+```text title="项目规则的三层收集顺序（后者冲突时优先）"
+1. 主目录（Home）      ~/.grok/ · ~/.claude/ · ~/.cursor/ 及各自 rules/*.md
+2. 额外配置（Configured） [paths] extra_rule_dirs 下的直接 *.md（不受信任和 .gitignore 限制）
+3. 项目链（Project）    git 根 → … → packages/web 及各层 .grok/.claude/.cursor/rules/*.md
+```
+
+### 文件名、规则目录与信任门控
+
+Grok Build 默认识别 6 种裸文件名：`Agents.md`、`Claude.md`、`CLAUDE.md`、`CLAUDE.local.md`、`AGENT.md` 和 `AGENTS.md`；开启 Claude 兼容（默认开）时，还会额外查找 `.claude/CLAUDE.md` 与 `.claude/CLAUDE.local.md`。<Src {...GB} p="crates/codegen/xai-grok-config/src/compat.rs" l="311-318" /> <Src {...GB} p="crates/codegen/xai-grok-config/src/compat.rs" l="429-438" /> 整个代码库里没有 `GROK.md` 这个文件名（全仓检索所有 `.rs` 文件均为零命中）。同一目录下如果同时存在多个匹配文件，Grok Build 全部加载并按路径规范化后去重，而不是像 pi 或 opencode 那样只取首个。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="46-54" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="127-166" />
+
+三类来源对应不同的门控策略：
+
+- **项目链（`InstructionSource::Project`）同时受目录信任和 `.gitignore` 限制。** 未信任目录跳过整个项目链；仓库内被 `.gitignore` 忽略的文件也会被跳过。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="314-337" />
+- **额外规则目录（`[paths] extra_rule_dirs`，即 `InstructionSource::Configured`）既不受目录信任限制，也不受 `.gitignore` 过滤。** 源码注释说明这是用户显式列出的目录。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="37-38" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="318-336" />
+- **规则目录只扫直接子文件，且会剥离 YAML frontmatter。** `find_rules_files` 按文件名排序读取各 `rules/` 目录下直接的 `*.md` 文件，加载时调用 `extract_skill_body` 去掉 frontmatter；而 `AGENTS.md` / `CLAUDE.md` 保留原文。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="57-79" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="342-347" />
+
+### 全文注入、无上限与标签转义
+
+收集完成后，`render_agents_md` 把所有文件拼进一条 `<system-reminder>`，头部声明按「从仓库根到当前目录」排序、深层文件在冲突时优先，并作为独立的 `SyntheticReason::ProjectInstructions` 用户消息插入会话开头。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="389-413" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs" l="1422-1434" /> 为防止恶意规则文件闭合或伪造外层标签，`neutralize_reminder_tags` 会把正文中不区分大小写的 `<system-reminder` 和 `<system_reminder` 开闭标签的 `<` 转义为 `&lt;`。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="374-387" />
+
+这条拼接路径**完全没有大小上限**，也不做任何截断；单元测试专门断言 5,000 字符的规则文件原样保留、不含截断标记。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="389-413" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="561-579" /> 会话运行期间，项目规则快照冻结在已构建的 `Agent` 内，外部编辑器修改 `AGENTS.md` 不会自动重读；上下文压缩重建历史时，会根据 `cwd_generation` 选择重注启动时的规则快照或切换工作目录后的目标项目规则。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="1845-1847" /> <Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="934-944" />
+
+### 子目录规则：跟踪器已写好但没有生产调用方
+
+如果你从仓库根启动会话，之后让模型去修改 `services/billing/main.rs`，`services/billing/AGENTS.md` 会自动注入吗？答案是**不会**。源码里确实存在完整的 `AgentsMdTracker`，实现了向上最多走 10 层的 `check_path` 和压缩重置 `on_compaction`，但模块顶部的注释直接写明：没有生产代码调用 `check_path`，当前目录之下的嵌套说明文件只能靠模型自己调用 `read_file` 读到。<Src {...GB} p="crates/codegen/xai-grok-tools/src/types/agents_md_tracker.rs" l="1-7" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/agents_md_tracker.rs" l="40" />
+
+作为补偿，Grok Build 在 `read_file` 上加了一条针对说明文件的整份读取豁免：只要文件名命中 `INSTRUCTION_FILENAMES` 且格式化后的全文估算不超过 25,000 token（按每 token 4 字节折算约 100,000 字节），`read_file` 会忽略 `offset` 和 `limit` 直接返回整份文件，防止分段读取静默隐藏后半段规范；若超过 25,000 token，则自动退回到普通的按行窗口读取。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="66-73" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="271-278" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="610-628" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="892-902" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/context.rs" l="22-36" /> 此外，代码库还为 `.cursor/rules/*.{mdc,md}` 实现了按读文件触发的 glob 与嵌套 `alwaysApply` 规则注入（每条规则单会话只附加一次），但控制开关 `ReadFileParams::cursor_rules_on_read` 默认为 `false`。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/cursor_rules_on_read.rs" l="82-171" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="34-36" />
+
+**小结**：项目规则全部加载且不设截断上限，启动后冻结、压缩后按当前 `cwd` 重注；子目录里的 `AGENTS.md` 依赖模型主动 `read_file`，跟踪器代码虽在仓库里却未接入生产路径。
+
+## Skill 与命令：无专用工具，双通道加载与 50% 窗口预算
+
+一个标准 Skill 是包含 `SKILL.md` 的目录，可选用 `paths:` 限定触发路径，例如只在模型触及 Rust 文件时才出现在清单中：
+
+```markdown title=".grok/skills/rust-release/SKILL.md"
+---
+name: rust-release
+description: 构建并检查 Rust 发布产物。
+when-to-use: 用户要求打 tag、发版或检查 Cargo.toml 版本号时触发。
+paths: ["Cargo.toml", "crates/**/*.rs"]
+---
+1. 运行 cargo test --workspace
+2. 检查版本号与 CHANGELOG
+```
+
+### 发现顺序、刻意忽略 `.gitignore` 与厂商过滤
+
+Grok Build 从 7 类来源收集 Skill：本地 `cwd`、中间目录与仓库根（`.grok/`、`.agents/` 以及默认开启的 `.claude/`、`.cursor/`）、用户主目录、`[skills] paths`、服务端同步目录 `server_skill_dirs`、平台随包目录 `bundled_skill_dirs`（`~/.grok/bundled/skills/`），以及插件 Skill。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/skills.rs" l="66-132" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/skills.rs" l="183-217" /> 原生 Skill 列表按 `SkillScope` 排序，`[skills] paths` 并不无条件排在用户目录之后：`collect_config_skills` 会把落在 `git_root` 内的配置路径归为 `SkillScope::Repo`（与仓库级同档、排在用户级之前），把仓库外的路径归为 `SkillScope::User`；而插件 Skill 随后由 `merge_skills_with_plugins` 追加在原生列表末尾，不会再与原生 Skill 重新按 `SkillScope` 混排。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/skills.rs" l="104-131" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/skills.rs" l="322-344" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/skills.rs" l="498-506" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/skills.rs" l="564-586" /> 每个配置目录下先递归扫描 `skills/**/SKILL.md`（递归函数 `walk_for_skill_md` 遍历深度 `0..=5`，在第 5 层仍会检查子目录的 `SKILL.md`，因此 `skills/` 下最深 6 层子目录都能命中；按字典序遍历保证确定性），再扫描平铺的 `commands/*.md`，同名时 Skill 覆盖旧式命令；插件 Skill 重名时不覆盖本地 Skill，而是保留 `plugin:name` 限定名。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/skills/discovery.rs" l="21" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/skills/discovery.rs" l="65-71" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/skills/discovery.rs" l="116-133" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/skills.rs" l="79-82" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/skills.rs" l="293-305" />
+
+这里有三条容易踩坑的过滤规则：
+
+- **与 `AGENTS.md` 相反，Skill 发现刻意不检查 `.gitignore`。** 源码注释给出的理由很务实：不少团队把 `.claude/**` 写进 `.gitignore` 当作本地配置，但仍希望里面的项目命令能生效；要隐藏某个 Skill 必须配置 `[skills] ignore`（完全隐藏）或 `[skills] disabled`（列表中保留但停用）。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/skills.rs" l="29-40" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/skills.rs" l="245-248" />
+- **未信任目录跳过项目 Skill，但厂商默认内置 Skill 始终过滤。** `project_trusted` 为 `false` 时跳过项目链；即使开启 Cursor / Claude 兼容，只要路径落在 `/.cursor/` 或 `/.claude/` 下，14 个 Cursor 内置 Skill（如 `shell`、`canvas`、`statusline`）与 5 个 Claude 内置 Skill（`pdf`、`docx`、`xlsx`、`pptx`、`skill-creator`）也会被硬编码过滤掉，而不影响用户放在 `~/.grok/skills/` 下的同名文件。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/skills.rs" l="93-97" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/skills/discovery.rs" l="29-62" />
+- **`[paths] extra_skill_dirs` 不参与发现。** 源码注释明确写着 `/import-claude` 会把路径写入 `[paths] extra_skill_dirs` 供界面展示，但 `list_skills_with_plugins` 并不读取它，真正生效的配置键是 `[skills] paths`。<Src {...GB} p="crates/codegen/xai-grok-shell/src/extensions/skills.rs" l="268-271" />
+
+### 列表预算：50% 窗口、描述 400 字节与三级降级
+
+Skill 清单不进系统提示词，而是以用户侧 `<system-reminder>` 发送。<Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/mod.rs" l="58-62" /> 总字符预算取上下文窗口的 **50%**（按每 token 4 字节折算，窗口未知时为 400,000 字节）。每条 Skill 的 `description` 与 `when-to-use` 文本合计上限为 **400 字节**（不含名称、路径和标签本身开销），两者按各自长度比例分配；当另一字段预算高于 20 字节时，较短字段会保底分到 20 字节。<Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/listing.rs" l="11-22" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/listing.rs" l="79-92" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/listing.rs" l="95-113" />
+
+当 Skill 数量太多超出总预算时，默认 Markdown 清单渲染器分三级降级：第一级保留完整描述（每条描述与触发条件合计 ≤ 400 字节）；第二级按条目均分剩余空间并比例截断描述，直到单条预算低于 20 字节；第三级退化为仅列名称，并在末尾附带溢出条目数量与所在目录提示（`names_only`；另有一套 XML 渲染路径 `names_only_xml` 用 XML 注释输出同等溢出提示）。<Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/listing.rs" l="212-261" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/listing.rs" l="317-340" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/listing.rs" l="363-386" />
+
+### 双通道加载：模型用 `read_file`，用户用 `/name` 零往返展开
+
+翻看工具集定义会发现一个关键事实：**默认工具集 `grok_build` 里根本没有 `SkillTool`**（`default_grok_build_toolset` / `grok_build_core_toolset_with` 未包含它，`plan_toolset` 中 `(&grok_build::SkillTool).into()` 也被注释掉了），只有 `opencode` 预设注册了 `OpenCodeSkillTool`。<Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="242-289" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="373-385" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="522-538" /> 因此 Grok Build 把 Skill 加载拆成了两条通道：
+
+| 调用方 | 触发方式 | 正文如何送达 | 大小与替换规则 | 出处 |
+|---|---|---|---|---|
+| 模型自主触发 | 看到 `<system-reminder>` 里的 `Absolute path:` | 调用普通 `read_file` 读取 `SKILL.md` | 格式化全文估算 ≤ 25,000 token 时忽略 `offset`/`limit` 整份返回，超限时退回窗口读取；同规则适用于路径含 `skills` 段的任意 `.md` 引用文档 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="244-270" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="610-628" /> |
+| 用户手动触发 | 输入 `/skill-name args`（支持中段插话） | 在提示词组装阶段直接读盘并包进 `<skill_information>`，零额外工具往返 | 正文超过 25,000 token（按 4 字节/token 整除估算，100,003 字节仍整份保留，从 100,004 字节起触发截断）时，从 100,000 字节中扣除截断提示长度后按最后一个换行符截断（无换行的超长单行退回 UTF-8 字符边界），再替换 `$ARGUMENTS`、`$ARGUMENTS[N]`、`$N`、`${SKILL_DIR}`、`${SESSION_ID}` 等占位符 | <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/slash_commands.rs" l="1444-1517" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/skills/skill.rs" l="61-84" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="66-73" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/grok_build/read_file/mod.rs" l="892-902" /> <Src {...GB} p="crates/codegen/xai-token-estimation/src/lib.rs" l="10-21" /> |
+
+`apply_substitutions` 只在正文出现 `$ARGUMENTS`、`$ARGUMENTS[N]` 或 `$N` 时才认定参数已被消费；如果正文只写了 `${SKILL_DIR}` 或 `${SESSION_ID}` 等路径元变量，用户输入的参数仍会作为 `\n\n**ARGUMENTS:** ...` 追加在正文末尾，不会静默丢失。<Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/skills/skill.rs" l="228-323" />
+
+### 动态发现、`paths:` 条件激活与压缩后行为
+
+会话运行期间，`SkillDiscoveryReminder` 按工具类型分成两步执行：第一，对 `read_file`、`list_dir`、`search_replace` 以及 `apply_patch` 触及的所有文件，检查启动时被 `paths:` 暂扣的条件 Skill 是否命中（基于 gitignore glob 匹配）并立即激活；第二，仅对 `read_file`、`list_dir`、`search_replace` 顺着目标路径向上扫描祖先目录的 `.grok/`、`.agents/` 与 `.claude/`（**不扫描 `.cursor/`**），或在直接读写 `SKILL.md` 时立刻登记——`apply_patch` 在 `extract_target_path` 中返回 `None`，不会触发祖先目录扫描或直接 `SKILL.md` 登记。<Src {...GB} p="crates/codegen/xai-grok-tools/src/reminders/skill_discovery.rs" l="35-62" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/reminders/skill_discovery.rs" l="97-117" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/skills/discovery.rs" l="825-840" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/conditional.rs" l="54-140" /> 新发现或新启用的 Skill 只以 `<system-reminder>` 追加（移除或停用只更新斜杠命令，不发提醒），从不回头改写系统提示词。<Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/mod.rs" l="58-62" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/mod.rs" l="436-489" /> 一个容易忽略的限制写在注释里：在 concise 模式下关闭系统提醒（`SystemRemindersEnabled(false)`）时，动态 Skill 发现完全不触发。<Src {...GB} p="crates/codegen/xai-grok-tools/src/reminders/skill_discovery.rs" l="27-30" />
+
+上下文压缩发生时，`for_compaction` 会丢弃 `recent_messages`（仅保留 `last_user_query` 和最新 `agent_message_anchor`），因此之前读入的 Skill 正文会随之离开上下文；但 `SkillManager::on_compaction()` 只清空已通告集合与已查目录缓存，保留 `discovered_skills`，随后由压缩状态提醒调用 `format_compaction_skill_listing`（沿用默认字符预算限制）把 Skill 清单重新发给模型。<Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="688-700" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/mod.rs" l="698-704" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/listing.rs" l="585-614" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/compaction_context.rs" l="144-151" />
+
+**小结**：Skill 靠「50% 窗口清单 + `read_file` 整份豁免 + `/name` 零往返展开」免去了专用工具，动态与 `paths:` 激活都以追加提醒保护缓存，但压缩后正文不自动重附。
+
+## 跨会话记忆：两套运行时隔离的流水线（Legacy 与 V2）
+
+翻开 `crates/codegen/xai-grok-memory/src/lib.rs`，开篇第一段注释就直接划清了界线：Grok Build 内部并存 **Legacy** 和 **V2** 两套运行时隔离的跨会话记忆流水线，彼此不共享检索、flush、Dream 或可写存储目录——唯一的跨代衔接发生在未配置 `root_dir_override` 且允许维护时，V2 启动或会话中开启记忆时按内容哈希只读迁移旧版 `MEMORY.md`（Carryover）。<Src {...GB} p="crates/codegen/xai-grok-memory/src/lib.rs" l="1-8" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs" l="922-929" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_control.rs" l="99-105" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_control.rs" l="277-284" />
+
+### 开关优先级与工作区身份
+
+`[memory] enabled` 与 `[memory_v2] enabled` 的客户端默认值都是 `false`，但在用户没有本地关闭时，xAI 服务端下发的远端设置可以开启其中任意一套。<Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="674-706" /> 具体裁决顺序是：
+
+1. 进程级强制关闭：CLI 标志优先于环境变量（例如 `--experimental-memory` 可以覆盖 `GROK_MEMORY=0`）；只有当 CLI/环境变量裁决后的最终胜出值为 `false`（如 `--no-memory`，或未传 CLI 覆盖时的 `GROK_MEMORY=0`）时，才会触发 `force_disabled` 同时封死两代流水线，且会话内 `/memory` 开关无法覆盖。<Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="675-691" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/config/tests.rs" l="338-351" />
+2. 本地 TOML 显式写 `[memory] enabled = false` 且没有在同一份配置里写 `[memory_v2] enabled = true` 时，屏蔽远端下发的开启开关（但仍允许会话内用 `/memory` 临时开启）；同样地，本地显式写 `[memory_v2] enabled = false` 会压过远端 `memory_v2.enabled = true`，使其无法进入 V2，转而落入 Legacy 开关链。<Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="681-705" />
+3. 其余情况下，只要本地或远端开启了 `[memory_v2] enabled = true` 就走 `MemoryMode::V2`；否则回落到 Legacy 开关链，布尔项按 `resolve_bool_flag` 优先级（CLI 标志 → `GROK_MEMORY` 环境变量 → 本地 `[memory] enabled` → 远端 `memory_enabled` → `false`）裁决。<Src {...GB} p="crates/codegen/xai-grok-config/src/resolved.rs" l="117-134" /> <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="675-705" />
+
+两套流水线共用同一个工作区哈希函数 `compute_workspace_hash`：在 Git 仓库内，它读取 `origin` 远端 URL 并规范化为 `org/repo` 后计算 `{slug}-{blake3[..8]}`（8 位十六进制），因此同一仓库的不同 clone 和 git worktree 会共享同一份工作区记忆；非 Git 目录或没有 `origin` 时回退为规范化后的 `cwd`。<Src {...GB} p="crates/codegen/xai-grok-memory/src/storage.rs" l="714-759" /> 如果 `cwd` 落在系统临时目录（如 `/tmp/`、`/var/tmp/` 或 `std::env::temp_dir()`），Legacy 存储层会标记 `ephemeral = true` 并静默跳过所有工作区写入；而在 V2 模式下，`select_memory_storage` 会在临时工作区、灰度档位为 `Off` 或 `file_writes_enabled = false` 时直接禁用整个 V2 记忆存储，防止子 Agent 临时目录制造孤儿记忆。<Src {...GB} p="crates/codegen/xai-grok-memory/src/storage.rs" l="695-710" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/storage.rs" l="206-209" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs" l="895-907" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs" l="2984-3001" />
+
+### Legacy 记忆（`~/.grok/memory/`）：混合检索、三级写入与 `memory_search`
+
+Legacy 管道把文件放在 `~/.grok/memory/`：全局 `MEMORY.md`、工作区 `{slug}-{hash8}/MEMORY.md`、每日会话日志 `sessions/YYYY-MM-DD-{slug}-{sid8}.md`，外加一份 `index.sqlite`。<Src {...GB} p="crates/codegen/xai-grok-memory/src/storage.rs" l="28-48" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/storage.rs" l="187-205" /> 启用 Legacy 后，构建器会向工具集注入两个只读工具 `memory_search` 与 `memory_get`。<Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="784-792" />
+
+检索流水线分为 8 步：默认不配置 embedding 模型（`model = None`），因此开箱即纯 SQLite FTS5 BM25 检索；配置了 embedding 模型后才切换为 `sqlite-vec` 向量（权重 `0.7`）加 BM25（权重 `0.3`）的混合打分，且两者同时命中时取 `max(0.3 * fts + 0.7 * vec, fts)` 作为下界，防止 `text_weight < 1.0` 拉低强关键词匹配（仅命中 FTS 时保留完整 `fts` 分数）。<Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="251-297" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/search.rs" l="1-15" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/search.rs" l="269-280" /> 为防会话日志淹没长期笔记，检索会额外补查 `global` 与 `workspace` 两个常青来源；时间衰减（默认半衰期 30 天）只作用于 `session` 分块，常青来源免疫；最后经 `min_score`（默认 `0.7`）过滤和 Jaccard MMR 多样性重排（`lambda = 0.7`），返回最多 6 条结果。<Src {...GB} p="crates/codegen/xai-grok-memory/src/search.rs" l="84-87" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/search.rs" l="145-198" /> <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="292-347" />
+
+进入提示词的时机有两处：
+
+- **首轮自动注入（进系统消息）。** 首轮取用户最后一条真实提问（不足 20 字节或命中问候语时改查 `"project conventions preferences architecture"`），用更高的默认阈值 `min_score = 0.9` 检索最多 6 条（且额外过滤格式化为 `0.00` 分的条目），封装成 `<memory-context>` 原地更新进系统消息末尾。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs" l="2127-2129" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs" l="2285-2368" /> <Src {...GB} p="crates/codegen/xai-chat-state/src/actor/request_builder.rs" l="188-235" /> 续接旧会话时，如果系统消息里已存在 `<memory-context>`，代码会原样复用、跳过重新检索，以避免破坏提示缓存。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/memory_context.rs" l="13-21" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs" l="2266-2277" />
+- **压缩后补检（进状态提醒）。** 每次压缩重建历史时，状态提醒会拿最后一条用户问题检索最多 3 条（`min_score = 0.0`）附在摘要之后。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/compaction_context.rs" l="78-89" />
+
+写入与整理走三条路径：
+
+1. **会话结束零 LLM 摘要（`on_session_end`）。** 至少有 3 条真实用户提问且合计 ≥ 50 字节时，记录消息计数和前 5 条提问（每条最多 100 字符），不调用模型。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/memory/hooks.rs" l="28-90" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/memory/hooks.rs" l="149-162" />
+2. **记忆冲刷（`memory_flush` / `/flush`）。** 触发源有三类：进入压缩流程后检查 4,000 token 缓冲门槛（`soft_threshold_tokens`）、运行循环默认每 300 秒轮询一次会话长度是否相对上次定期触发或 `ConversationReset` 后的基线有所增长（该定时器仅在到期回调中重置，不随用户交互重置，手动 `/flush` 也不会更新这条基线，因此它不是严格意义上的空闲计时器），以及用户手动 `/flush`。<Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="528-539" /> <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="942-958" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="545-560" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="608" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="2334-2339" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/run_loop.rs" l="507-511" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/run_loop.rs" l="525-554" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/run_loop.rs" l="582-586" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_control.rs" l="545-555" /> 提炼输出上限 8,000 字符，正文必须包含子串 `# ` 或 `## `（`contains` 子串检查，不要求位于行首），否则直接拒收；配置了向量索引时，用 `sqlite-vec` 返回的 L2 距离换算相似度 `clamp(1 - L2 / 2, 0, 1)`（并非直接计算原始余弦相似度），默认严格大于 `0.92`（`>`）才判定为语义重复并跳过写入。<Src {...GB} p="crates/codegen/xai-grok-memory/src/text_utils.rs" l="5-8" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/flush.rs" l="128-193" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/flush.rs" l="225-243" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/index.rs" l="613-639" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_dream.rs" l="693-705" />
+3. **自动整合（`autoDream` / `/dream`）。** 自动触发需同时满足距上次整理满 **24 小时**且 `sessions/` 目录下修改时间晚于上次整理的会话日志文件数达到 **5 份**（排除当前会话）；手动 `/dream` 则直接跳过这两道门槛。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_dream.rs" l="250-274" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_dream.rs" l="290-299" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/dream_lock.rs" l="215-253" /> 整理时，已有 `MEMORY.md` 最多保留前 16,000 字节，随后逐个整份追加会话日志，且在每份日志追加**之后**才检查总长是否达到 32,000 字节（`MAX_DREAM_INPUT_CHARS`）——因此实际送给模型的总负载可能超过 32,000 字节。<Src {...GB} p="crates/codegen/xai-grok-memory/src/dream.rs" l="31-69" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/dream.rs" l="127" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/dream.rs" l="166-176" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/dream.rs" l="189-228" />
+
+### V2 记忆（`~/.grok/memory-v2/`）：有界清单、文件工具守卫与回合后提取
+
+V2 采用了与 Legacy 完全不同的架构路线。它在 `~/.grok/memory-v2/` 下为 `global/` 和 `workspaces/{slug}-{hash8}/` 分别建立独立目录，每个作用域内包含：`topics/`（策划后的主题笔记）、`observations/_inbox/`（不可变原始观察收件箱）、`archive/`、自动生成的只读索引 `MEMORY.md`，以及 `memory_state.sqlite` 与词法索引 `index.sqlite`。<Src {...GB} p="crates/codegen/xai-grok-memory/src/storage.rs" l="55-71" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2.rs" l="181-223" /> 初始化阶段直接拒绝符号链接和网络文件系统（`UnsupportedNetworkFilesystem`），理由是跨进程协调依赖本地 SQLite 共享内存。<Src {...GB} p="crates/codegen/xai-grok-memory/src/v2.rs" l="64-67" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2.rs" l="205-209" />
+
+**V2 不向模型注册 `memory_search` 或 `memory_get`。** 取而代之的是：首轮把全局和工作区两份有界 `MEMORY.md` 清单拼入**系统消息**的 `<memory-context>`，默认每作用域上限 **8 KiB / 64 条**（包含主题与待整理观察）；开启 `compact_index_enabled` 后改为仅列标题加尾部文件名清单，上限放宽至 **512 条**（`MAX_MANIFEST_ENTRIES`）且省略待整理观察。<Src {...GB} p="crates/codegen/xai-grok-memory/src/v2.rs" l="21" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2.rs" l="91-140" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/memory_context.rs" l="76-114" /> 发生上下文压缩时，重新生成的 V2 清单并不会改写系统消息，而是追加进 `system_reminder`，再由 `build_compacted_history` 封装为一条合成用户消息（`SyntheticReason::SystemReminder`）送给模型。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="1694-1701" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="1766-1774" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/compaction.rs" l="1864-1871" /> <Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="930-932" /> <Src {...GB} p="crates/codegen/xai-chat-state/src/compaction_utils.rs" l="987-989" /> <Src {...GB} p="crates/codegen/xai-grok-sampling-types/src/conversation.rs" l="1015-1024" /> 系统提示词 `templates/prompt.md` 里的 `<memory>` 段落随后指示模型：**直接用普通文件系统工具**（`read_file`、`grep`、`list_dir`、`search_replace`/`write`）读写主题和观察文件，绝不直接编辑生成的 `MEMORY.md`。<Src {...GB} p="crates/codegen/xai-grok-agent/templates/prompt.md" l="21-44" />
+
+这引出了全仓最耐人寻味的反差：在[工具篇](/notes/grok-build-tools/)里可以看到，Grok Build 编辑普通代码时**故意不在运行时检查先读后改**，理由是靠强化学习培养；但只要普通文件工具的目标路径落在**全局或当前工作区的** V2 记忆根目录下（这两个作用域之外的路径直接判定为 `V2PathClass::Outside` 放行），`MemoryV2AccessResource` 就会接管读写并强制执行一整套铁律：<Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_access.rs" l="168-206" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_access.rs" l="445-448" />
+
+<CodeTr>
+
+```rust title="crates/codegen/xai-grok-memory/src/v2_access.rs · V2AccessError（摘录）· 76–119"
+    #[error("writes are not allowed to protected memory v2 path: {0}")]
+    Protected(PathBuf),
+    #[error("memory files must live directly under topics/ or observations/_inbox/: {0}")]
+    NestedPath(PathBuf),
+    #[error("memory v2 writes require a .md file: {0}")]
+    NonMarkdown(PathBuf),
+    #[error("read {0} before editing it")]
+    ReadRequired(PathBuf),
+    #[error("memory v2 file changed since it was read; read it again before editing: {0}")]
+    Stale(PathBuf),
+    // ...
+    #[error("memory v2 path is durably excluded and cannot be recreated: {0}")]
+    Excluded(PathBuf),
+    #[error(
+        "memory v2 observations are append-only; create a new observation file or record the correction in a topic instead of editing {0}"
+    )]
+    ImmutableObservation(PathBuf),
+    // ...
+    #[error(
+        "memory file write was rolled back because its generated MEMORY.md manifest could not be refreshed: {source}"
+    )]
+    ManifestRefresh {
+        #[source]
+        source: V2StorageError,
+    },
+    #[error(
+        "memory file was written and its generated MEMORY.md manifest could not be refreshed; rollback also failed: {rollback}"
+    )]
+    ManifestRefreshRollback {
+        source: V2StorageError,
+        rollback: Box<V2AccessError>,
+    },
+```
+
+<div slot="tr">
+
+```rust title="crates/codegen/xai-grok-memory/src/v2_access.rs · V2AccessError（摘录）· 76–119"
+    #[error("禁止写入受保护的 memory v2 路径：{0}")]
+    Protected(PathBuf),
+    #[error("记忆文件必须直接位于 topics/ 或 observations/_inbox/ 下：{0}")]
+    NestedPath(PathBuf),
+    #[error("memory v2 仅允许写入 .md 文件：{0}")]
+    NonMarkdown(PathBuf),
+    #[error("编辑 {0} 前必须先读取它")]
+    ReadRequired(PathBuf),
+    #[error("memory v2 文件自上次读取后已变更，请重新读取后再编辑：{0}")]
+    Stale(PathBuf),
+    // ...
+    #[error("memory v2 路径已被永久排除，不能重新创建：{0}")]
+    Excluded(PathBuf),
+    #[error("memory v2 观察文件只允许追加新建；请新建观察文件或在 topic 中更正，不要编辑 {0}")]
+    ImmutableObservation(PathBuf),
+    // ...
+    #[error("由于无法刷新生成的 MEMORY.md 清单，本次记忆文件写入已回滚：{source}")]
+    ManifestRefresh {
+        #[source]
+        source: V2StorageError,
+    },
+    #[error("记忆文件已写入但无法刷新生成的 MEMORY.md 清单，且回滚也失败：{rollback}")]
+    ManifestRefreshRollback {
+        source: V2StorageError,
+        rollback: Box<V2AccessError>,
+    },
+```
+
+</div>
+</CodeTr>
+
+<Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_access.rs" l="1-27" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_access.rs" l="76-119" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/memory_v2.rs" l="19-129" />
+
+这段错误枚举把 V2 的写入防护交代得一清二楚：只允许直接写在 `topics/`（单文件上限 256 KiB）或 `observations/_inbox/`（工具写入上限 16 KiB，而手动 `/remember` 观察上限为 64 KiB）下的 `.md`；编辑已有主题必须先读过且 `blake3` 哈希未变（乐观并发控制）；收件箱观察只增不改；在 `/memory` 面板中通过 `x.ai/memory/forget` 删除并永久排除的路径不可重建；原子替换后若 `MEMORY.md` 索引刷新失败，会尝试回滚文件写入，且如果回滚本身也失败，会返回 `ManifestRefreshRollback` 错误。<Src {...GB} p="crates/codegen/xai-grok-memory/src/v2.rs" l="26-31" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_access.rs" l="583-601" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_forget.rs" l="1-3" />
+
+后台写入与整理也与 Legacy 截然不同：
+
+- **每回合后自动提取（含用户中途取消的回合，跳过非人工回合）。** 仅对主会话中已提交的真实人工回合（显式排除子 Agent、合成消息、斜杠命令和 Bash 回合），只要正常结束或被用户取消，`memory_capture` 就会向 `memory_state.sqlite` 投递持久化捕获任务，由后台 worker 以 5 分钟租约、最多 3 次尝试调用无工具的结构化输出模型，提取 `user` / `feedback` / `project` / `reference` 四类观察写入 `observations/_inbox/`（单条陈述 ≤ 1,024 字节、正文 ≤ 8 KiB、文件 ≤ 16 KiB）。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_capture.rs" l="17-22" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_capture.rs" l="260-273" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_capture.rs" l="493-518" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/run_loop.rs" l="2342-2366" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_capture.rs" l="27-35" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_capture.rs" l="114-120" />
+- **结构化 Dream（或门槛：20 条或满 24 小时）。** 自动整理在待整理观察达到 **20 条**，或最旧一条待整理观察达到 **≥ 24 小时** 时触发（二者满足其一即可，不像 Legacy 需要同时满足时间和日志数），手动 `/dream` 则通过 `V2DreamInvocation::Manual` 直接触发；V2 Dream 通过租约原子锁定当前快照，要求模型输出严格的 JSON 计划，只允许 6 种带证据路径的操作：`create`、`update`、`delete`、`rename`、`merge`、`split`。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/v2_memory_dream.rs" l="7-8" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/v2_memory_dream.rs" l="65-99" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/v2_memory_dream.rs" l="662-669" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_consolidation.rs" l="674-676" /> 面对大量积压时，还提供了默认关闭的 `batch_dream_enabled` 分批整理器（每批最多 20 条、单批 96 KiB 笔记、总运行上限 1,800 秒，连续推迟 3 次的观察自动归档为不可归类；但标为容量不足的释放推迟 `capacity_deferrals_uncounted` 不计入这 3 次上限）。<Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="76-79" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/batch_dream.rs" l="24-32" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/batch_dream_commit.rs" l="187-195" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/batch_dream_commit.rs" l="308-318" />
+- **按内容哈希迁移旧记忆（Carryover）。** 当未设置 `root_dir_override` 且允许维护时，V2 启动或会话中通过 `/memory` 开启记忆都会只读检查对应作用域的旧 `~/.grok/memory/` 下 `MEMORY.md`：`carry_over_legacy_memory` 先读取内容并按 `##` 标题拆分主题（若全为空或占位符则提前返回），随后计算全文 `blake3` 哈希并与 `memory_state.sqlite` 中记录的值比对；若哈希不同（或上次存在瞬态写盘失败未记哈希），则把拆分结果写入 V2 `topics/`，最多保留 24 个独立主题加 1 个折叠主题 `More notes`（共 24 + 1 个文件，同名主题追加在 `## From earlier sessions` 下），原 Legacy 文件只读不改。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs" l="922-929" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_control.rs" l="99-105" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_control.rs" l="277-284" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_carryover.rs" l="1-32" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_carryover.rs" l="113-136" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_carryover.rs" l="167-183" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_carryover.rs" l="371-382" />
+- **四级灰度与分级远端控制。** `[memory_v2]` 支持 `off`、`record_only`（只提取不暴露）、`shadow`（试算 Dream 计划不提交主题改动）和 `active` 四档。其中 `rollout` 调用 `.restrict()`，捕获/Dream/文件写等布尔开关走 `restrict_flag`，保留天数走 `restrict_days`，远端只能往更保守方向收紧；但 `compact_index_enabled`、`batch_dream_enabled` 与 `capture_status_enabled` 走的是本地缺省回退远端的逻辑，远端可以主动开启它们。<Src {...GB} p="crates/codegen/xai-grok-config/src/memory_v2.rs" l="9-59" /> <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="849-883" /> <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="905-923" />
+
+**一个藏得很深的 V2 边界**：在 V2 模式下，用户输入 `/remember` 时，`save_remember_note` 会把这条手动观察写进**全局作用域**的 `global/observations/_inbox/`；然而 `V2ConsolidationStore` 的注释与调用路径写明，Dream **只打开工作区作用域**，因此全局收件箱里的 `/remember` 笔记永远不会被 Dream 合并进 `global/topics/`。<Src {...GB} p="crates/codegen/xai-grok-memory/src/storage.rs" l="295-336" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_consolidation.rs" l="710-712" /> 更隐蔽的是，如果同时开启了 `compact_index_enabled = true`（`include_observations: false`），这些停留在全局收件箱里的 `/remember` 笔记甚至不会出现在注入模型的全局 `MEMORY.md` 清单中。<Src {...GB} p="crates/codegen/xai-grok-memory/src/v2.rs" l="131-139" />
+
+**小结**：Legacy 走「工具检索 + 轮询/压缩期冲刷 + 定时 Dream」路线，V2 走「首轮系统清单 + 压缩后用户提醒 + 受守卫的普通文件工具 + 每回合结构化提取与 Dream」路线；两者运行时隔离（仅保留只读 Carryover 迁移桥），但 V2 Dream 目前不整理全局 `/remember` 收件箱。
+
+## 会话检索、作用域与子 Agent 边界
+
+除了上述四条通道，仓库里还有一个独立 crate `xai-grok-session-search`（SQLite FTS5）。查阅所有生产调用点可以确认，它只接在 ACP 扩展 `xai-grok-shell/src/extensions/session_search.rs`、CLI 命令 `xai-grok-pager/src/sessions_cmd.rs`，以及会话存储封装与持久化清理路径 `xai-grok-shell/src/session/storage/search.rs`、`xai-grok-shell/src/session/persistence.rs` 上供界面搜索和维护索引，**并没有作为工具暴露给模型**。<Src {...GB} p="crates/codegen/xai-grok-shell/src/extensions/session_search.rs" l="10-20" /> <Src {...GB} p="crates/codegen/xai-grok-pager/src/sessions_cmd.rs" l="80-89" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/storage/search.rs" l="188-202" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/persistence.rs" l="3316" />
+
+把四条模型可见通道放到同一张决策边界表里，它们在刷新、压缩、未信任目录和子 Agent 上的差异一目了然：
+
+| 通道 | 会话中途修改磁盘 | 压缩后去留 | 未信任目录 | 子 Agent 能看到什么 / 不能看到什么 |
+|---|---|---|---|---|
+| 项目规则 | 冻结不重读 | 按 `cwd_generation` 重注初始或当前 `cwd` 规则 | 跳过项目链；`extra_rule_dirs` 仍加载 | **能**：与主 Agent 一样拿到完整 `AGENTS.md` 用户提醒；**不能**：浏览器校验模式下被抑制 <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/context.rs" l="208-216" /> |
+| Skill 与命令 | 文件监听 / 工具触及后仅对新增或新启用项追加提醒 | 正文丢弃，状态提醒按默认预算重发清单 | 跳过项目 Skill；用户/配置/插件保留 | **能**：按 `definition.inherit_skills` 继承父级 Skill，或通过 `definition.skills` 预加载正文；**不能**：预加载项不再重复进清单，concise 模式下无动态发现 <Src {...GB} p="crates/codegen/xai-grok-shell/src/agent/subagent/handle_request.rs" l="1401-1430" /> <Src {...GB} p="crates/codegen/xai-grok-agent/src/builder.rs" l="1264-1271" /> |
+| Legacy 记忆 | 文件监听在下一次检索前重索引 | 状态提醒额外补检 3 条 | 按 `cwd` 正常初始化；临时目录静默跳过写盘 | **能**：自定义 Agent 可声明 `memory: user \| project \| local`，把专属 `MEMORY.md` 前 200 行 / 25 KiB 注入 `<agent-memory>` 并自动补齐读写工具 <Src {...GB} p="crates/codegen/xai-grok-agent/src/config.rs" l="1060-1099" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/agent/subagent/handle_request.rs" l="1298-1333" /> |
+| V2 记忆 | 写工具同步刷新 `MEMORY.md`；首轮系统块在续接时复用 | 刷新双作用域清单，写入合成用户提醒 | 临时目录、`rollout = Off` 或 `file_writes_enabled = false` 时禁用；拒绝网络文件系统与符号链接 | **不能**：`agent_memory_scope_for_mode` 在 V2 模式下显式关闭自定义 Agent 的 `memory:` 作用域，且 `subagent_prompt.md` 不含 `memory_v2_enabled` 段落 <Src {...GB} p="crates/codegen/xai-grok-shell/src/agent/subagent/handle_request.rs" l="38-43" /> <Src {...GB} p="crates/codegen/xai-grok-agent/templates/subagent_prompt.md" l="74-79" /> |
+
+## 设计评价
+
+### 做得好的地方
+
+- **V2 记忆用策略层补齐了文件工具的安全边界。** 不增加专用记忆工具、复用模型最熟悉的 `read_file`/`search_replace`，同时通过 `V2MemoryAccessPolicy` 对当前工作区与全局 V2 目录强制先读后改、`blake3` 防覆写、观察只追加与索引失败回滚，把并发损坏风险拦在底层。<Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_access.rs" l="76-120" />
+- **工作区记忆绑定 `origin` 远端而非裸路径。** 同一仓库的多个 clone 和 git worktree 自动共享工作区记忆，而 `/tmp/` 下的临时目录在 Legacy 下静默跳过写盘、在 V2 下直接禁用存储，避免了孤儿目录堆积。<Src {...GB} p="crates/codegen/xai-grok-memory/src/storage.rs" l="695-759" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs" l="895-907" />
+- **跨会话与续接路径处处照顾提示缓存。** 规则和 Skill 清单冻结或只追加不改写系统提示词；记忆块在 `--resume` 时原样复用不重跑检索；压缩后刷新的 V2 清单走用户侧提醒不改写系统提示词；V2 灰度支持 `record_only` 与 `shadow` 在不改变提示词的前提下验证提取与整理质量。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/memory_context.rs" l="13-21" /> <Src {...GB} p="crates/codegen/xai-grok-config/src/memory_v2.rs" l="9-19" />
+- **取消回合也能触发 V2 提取。** 用户中途按停的长回合不会白白丢掉前半程发现的事实，提取提示词还明确要求模型把未完成工作视为半成品而非结论。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_capture.rs" l="260-273" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/memory_capture.rs" l="316-325" />
+
+### 代价与风险
+
+- **两代记忆默认关闭且受远端开关影响，线上实际行为不可仅凭源码判断。** 远端设置可以开启 Legacy 或 V2 并覆盖检索、刷新、紧凑索引与分批 Dream 参数，客户端源码只能看到默认值。<Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="674-706" /> <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="848-925" />
+- **项目规则不设上限，且子目录规则依赖模型自觉。** 仓库里若有多份大型 `AGENTS.md` / `CLAUDE.md` 并存，会全部进入用户提醒且永不截断；而 `cwd` 以下的子目录规则没有运行时自动发现。<Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/agents_md.rs" l="389-413" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/agents_md_tracker.rs" l="1-7" />
+- **V2 下 `/remember` 与 `compact_index_enabled` 存在脱节风险。** `/remember` 写入全局收件箱，但 Dream 只整理工作区作用域；<Infer />若线上同时打开紧凑索引（忽略收件箱），用户显式记住的全局偏好将长期无法进入模型视野。<Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_consolidation.rs" l="710-712" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2.rs" l="131-139" />
+- **压缩后 Skill 正文不保留。** 与 Claude Code 重新附上最近调用的 Skill 正文不同，Grok Build 压缩后只重发清单，正文中尚未执行完的收尾检查需要模型自行重读。<Src {...GB} p="crates/codegen/xai-grok-shell/src/session/helpers/compaction_context.rs" l="144-151" />
+
+## 文档与实现不一致之处
+
+| 主题 | 文档或注释原文 | 代码实际 |
+|---|---|---|
+| Legacy 工作区目录哈希格式 | `xai-grok-memory/src/lib.rs` 注释写为 `{workspace_hash}` 由 `blake3(cwd)[..16]` 生成 <Src {...GB} p="crates/codegen/xai-grok-memory/src/lib.rs" l="15" /> | `compute_workspace_hash` 优先取 git `origin` 规范化后的 `org/repo`，再拼接 `{slug}-{blake3[..8]}`（8 位十六进制） <Src {...GB} p="crates/codegen/xai-grok-memory/src/storage.rs" l="714-759" /> |
+| V2 下 `/remember` 落盘位置与全局作用域整理边界 | 用户指南仍按旧版写 `/remember` 写入 `~/.grok/memory/MEMORY.md`，并在介绍 V2 时把全局与工作区对称描述为各自含 `topics/` 与 `observations/_inbox/`，未说明全局收件箱不参与 `/dream` <Src {...GB} p="crates/codegen/xai-grok-pager/docs/user-guide/13-memory.md" l="20-30" /> <Src {...GB} p="crates/codegen/xai-grok-pager/docs/user-guide/13-memory.md" l="95" /> <Src {...GB} p="crates/codegen/xai-grok-pager/docs/user-guide/13-memory.md" l="142-148" /> | V2 模式下 `/remember` 实际写入 `global/observations/_inbox/`，而 V2 Dream 只打开工作区作用域，从不整理全局收件箱 <Src {...GB} p="crates/codegen/xai-grok-memory/src/storage.rs" l="295-336" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_consolidation.rs" l="710-712" /> |
+| `SKILL.md` 的 `allowed-tools`、`model` 与 `effort` | 用户指南把三者列为 Skill 可选运行控制字段 <Src {...GB} p="crates/codegen/xai-grok-pager/docs/user-guide/08-skills.md" l="108-113" /> | 解析器把字段读入 `SkillInfo`，但 `xai-grok-shell` 的默认斜杠展开与回合执行路径不消费这三个字段 <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/skills/discovery.rs" l="802-807" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/slash_commands.rs" l="1444-1517" /> <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs" l="821-835" /> |
+| 主提示词中的 Legacy `<memory>` 段落 | `PromptContext::memory_enabled` 注释称开启后系统提示词会包含提示调用 `memory_search` / `memory_get` 的 `<memory>` 段落 <Src {...GB} p="crates/codegen/xai-grok-agent/src/prompt/context.rs" l="105-108" /> | 主模板 `templates/prompt.md` 只判断 `memory_v2_enabled`；只有子 Agent 模板 `templates/subagent_prompt.md` 判断 `memory_enabled` <Src {...GB} p="crates/codegen/xai-grok-agent/templates/prompt.md" l="21-44" /> <Src {...GB} p="crates/codegen/xai-grok-agent/templates/subagent_prompt.md" l="74-79" /> |
+
+## 回看开篇的几个问题
+
+**1. Grok Build 的项目规则文件怎么发现、为什么不截断，子目录里的 `AGENTS.md` 真的会自动加载吗？**
+
+**不会自动加载。** 项目规则按主目录、`[paths] extra_rule_dirs` 和 git 根到 `cwd` 三层收集 6 种裸名及 `rules/*.md`（没有 `GROK.md`），全部加载并拼入单条用户侧 `<system-reminder>`，代码路径不设长度上限。子目录跟踪器 `AgentsMdTracker::check_path` 没有任何生产调用方，深层子目录规则只能靠模型主动 `read_file`（格式化全文 ≤ 25,000 token 时整份返回，超限退回窗口读）。
+
+**2. 默认工具集里没有 `Skill` 工具，模型和用户分别通过什么路径加载 Skill 正文？**
+
+**分走 `read_file` 与 `/name` 内联展开两条路。** 模型先在用户侧 `<system-reminder>`（预算占窗口 50%，描述与触发条件合计 ≤ 400 字节）里看到路径，再用 `read_file` 触发 `is_skill_markdown` 整份读取（≤ 25,000 token）；用户输入 `/skill-name args` 时，则由 `build_skill_information_for_refs` 在发给模型前直接读盘、按 25,000 token 截断并完成占位符替换，零额外工具往返。
+
+**3. Legacy 记忆（`~/.grok/memory/`）和 V2 记忆（`~/.grok/memory-v2/`）各自如何存储、检索、写入和整理？**
+
+**两套流水线运行时隔离且默认均关闭（V2 启动时仅只读迁移旧 `MEMORY.md`）。** Legacy 存 `MEMORY.md` 加每日会话日志，靠 SQLite FTS5（可选 `sqlite-vec`、FTS 下界保底与 MMR `0.7`）驱动 `memory_search`/`memory_get` 与首轮 `0.9` 阈值注入，通过会话结束元数据、压缩期/每 300 秒增长轮询 flush 和「满 24 小时且满 5 份日志」自动 Dream 维护；V2 存 `topics/` 与 `observations/_inbox/`，首轮把双作用域 8 KiB 只读 `MEMORY.md` 清单注入系统消息（压缩后改走合成用户提醒），靠主会话人工回合后后台提取和「满 20 条或满 24 小时」结构化 JSON 计划 Dream 整理。
+
+**4. 为什么编辑工作区代码时不检查先读后改，编辑 V2 记忆文件却会被严格拦截？**
+
+**普通代码编辑依赖模型训练，V2 记忆由 `V2MemoryAccessPolicy` 在工具层强制拦截。** 落入全局或当前工作区 V2 根目录的普通文件读写都会路由到 `MemoryV2AccessResource`，强制限制写入位置（仅 `topics/` 与 `observations/_inbox/` 下直接 `.md`）、强制先读后改与 `blake3` 哈希校验、禁止改写收件箱观察，并在 `MEMORY.md` 索引刷新失败时尝试回滚写入（回滚失败则报 `ManifestRefreshRollback`）。
+
+**5. 在未信任目录、上下文压缩和子 Agent 场景下，规则、Skill 和记忆各自有哪些边界与失效点？**
+
+**未信任目录跳过项目规则和项目 Skill（但 `extra_rule_dirs` 与用户级来源不受影响）；压缩会丢弃历史里的 Skill 正文，按当前 `cwd` 重注规则、按默认预算重发 Skill 清单并在合成用户提醒中刷新 V2 清单或补检 Legacy 记忆；子 Agent 默认继承完整 `AGENTS.md`，按 `inherit_skills` 继承 Skill，而自定义 Agent 的 `memory:` 独立目录在 V2 模式下会被显式关闭。**
+
+<details>
+<summary>附录：记忆与 Skill 关键默认参数与配置键</summary>
+<div class="d-body">
+
+| 配置段 / 常量 | 键名 | 默认值 | 含义 | 出处 |
+|---|---|---|---|---|
+| `[memory]` | `enabled` | `false` | Legacy 记忆总开关（可被远端覆盖） | <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="675-680" /> |
+| `[memory.index]` | `max_chunk_chars` / `chunk_overlap_chars` | `1,600` / `320` 字符 | Legacy 分块大小与重叠 | <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="230-237" /> |
+| `[memory.embedding]` | `model` / `dimensions` | `None` / `1,024` | 缺省无向量，退回纯 FTS5 | <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="251-259" /> |
+| `[memory.search]` | `max_results` / `min_score` / `vector_weight` / `text_weight` | `6` / `0.7` / `0.7` / `0.3` | 混合检索默认参数（双命中以 FTS 为下界） | <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="292-302" /> |
+| `[memory.search.temporal_decay]` | `enabled` / `half_life_days` | `true` / `30.0` 天 | 仅作用于 `session` 来源 | <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="316-323" /> |
+| `[memory.search.mmr]` | `enabled` / `lambda` | `true` / `0.7` | Jaccard 多样性重排 | <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="340-347" /> |
+| `[memory.initial_injection]` | `enabled` / `min_score` | `true` / `0.9` | Legacy 首轮系统消息注入 | <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="417-424" /> |
+| `[memory.dream]` | `min_hours` / `min_sessions` / `check_interval_secs` | `24` 小时 / `5` 份日志 / `3,600` 秒 | Legacy 自动 Dream 门槛（手动 `/dream` 跳过） | <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="458-468" /> |
+| `[compaction.memory_flush]` | `soft_threshold_tokens` / `max_flush_write_chars` / `idle_timeout_secs` | `4,000` token / `8,000` 字符 / `300` 秒 | Legacy 压缩期与每 300 秒轮询 flush | <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="528-539" /> |
+| `[memory_v2]` | `enabled` / `rollout` / `compact_index_enabled` / `batch_dream_enabled` | `false` / `active` / `false` / `false` | V2 总开关、灰度与扩展选项 | <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="68-86" /> <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="681-683" /> <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="699-700" /> |
+| V2 清单与文件上限 | `V2ManifestBudget::default()` / `MAX_TOPIC_FILE_BYTES` / `MAX_WRITE_OBSERVATION_BYTES` / `MAX_MANUAL_OBSERVATION_BYTES` | `8 KiB`（64 条） / `256 KiB` / `16 KiB` / `64 KiB` | 清单、主题、工具观察与 `/remember` 上限 | <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2.rs" l="26-31" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2.rs" l="103-113" /> <Src {...GB} p="crates/codegen/xai-grok-memory/src/v2_access.rs" l="22-26" /> |
+| V2 整理与保留 | `V2_DREAM_MIN_PENDING_COUNT` / `V2_DREAM_MAX_PENDING_AGE` / `archived_retention_days` | `20` 条 / `24` 小时 / `30` 天 | V2 Dream 触发与归档清理 | <Src {...GB} p="crates/codegen/xai-grok-shell/src/session/acp_session_impl/v2_memory_dream.rs" l="7-8" /> <Src {...GB} p="crates/codegen/xai-grok-config-types/src/memory.rs" l="82-83" /> |
+| Skill 发现与清单 | `MAX_SKILL_WALK_DEPTH` / `SKILL_BUDGET_CONTEXT_PERCENT` / `MAX_LISTING_COMBINED_BYTES` | 递归 `0..=5`（最深 6 层） / `50%` / `400` 字节 | 递归深度与清单描述预算 | <Src {...GB} p="crates/codegen/xai-grok-tools/src/implementations/skills/discovery.rs" l="21" /> <Src {...GB} p="crates/codegen/xai-grok-tools/src/types/skill_discovery_tracker/listing.rs" l="12-20" /> |
+
+</div>
+</details>
