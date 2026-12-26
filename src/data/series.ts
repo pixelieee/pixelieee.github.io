@@ -141,6 +141,34 @@ export const SERIES: SeriesDef[] = [
   },
 ];
 
+export interface ResearchTrackDef {
+  key: string;
+  zh: string;
+  en: string;
+  summaryZh: string;
+  summaryEn: string;
+  /** Published or draft notes in reading order (01, 02, 03...). */
+  notes: string[];
+  /** Upcoming episodes shown in the track index to keep the 01/02/03 roadmap clear. */
+  planned?: Array<{ num: string; zh: string; en: string }>;
+}
+
+/** Independent research tracks outside the 21-agent harness matrix. */
+export const RESEARCH_TRACKS: ResearchTrackDef[] = [
+  {
+    key: 'oss-factory',
+    zh: '开源工程流水线工厂',
+    en: 'OSS Engineering Factory',
+    summaryZh: '拆解高吞吐开源仓库的入口门禁、增量 CI、缓存治理、多角色盲审与受控发版流水线，服务真实团队的工程底座落地。',
+    summaryEn: 'Source-backed studies of high-throughput open-source PR gates, incremental CI, cache governance, multi-role review protocols, and controlled release pipelines.',
+    notes: ['oss-engineering-factory-overview'],
+    planned: [
+      { num: '02', zh: '增量 CI、影子选测与缓存配额治理深拆', en: 'Incremental CI, Shadow Selection, and Cache Quota Governance' },
+      { num: '03', zh: 'AI 与人类多角色盲审协议与受控发版', en: 'Multi-Role AI/Human Review Protocols and Controlled Releases' },
+    ],
+  },
+];
+
 /** The column's notes in reading order: the comparison first, then each agent in AGENTS order. */
 export function orderOf(s: SeriesDef): string[] {
   const perAgent = AGENTS.map((a) => s.agents[a.key]).filter((id): id is string => Boolean(id));
@@ -151,6 +179,10 @@ export function seriesOf(id: string): SeriesDef | undefined {
   return SERIES.find((s) => orderOf(s).includes(id));
 }
 
+export function trackOf(id: string): ResearchTrackDef | undefined {
+  return RESEARCH_TRACKS.find((t) => t.notes.includes(id));
+}
+
 export function canonicalOrder(): string[] {
-  return SERIES.flatMap(orderOf);
+  return [...SERIES.flatMap(orderOf), ...RESEARCH_TRACKS.flatMap((t) => t.notes)];
 }
