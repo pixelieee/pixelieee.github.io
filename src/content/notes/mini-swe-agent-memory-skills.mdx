@@ -21,7 +21,7 @@ export const MSA = { repo: 'SWE-agent/mini-swe-agent', rev: '04d809ceab9df28f9ad
 
 **一句话结论**：mini-SWE-agent 不含记忆库、规则发现和 Skill 层，靠显式合并的 YAML 模板注入指令，靠无状态子进程执行命令，并把只写轨迹留给人工复盘。
 
-研究对象是 mini-SWE-agent 2.4.6 在固定提交 `04d809c` 上的全部 `src/` 源码，与同系列的[工具篇](/notes/mini-swe-agent-tools/)和[上下文篇](/notes/mini-swe-agent-context/)保持同一版本。<Src {...MSA} p="src/minisweagent/__init__.py" l="11" /> 与本专栏前几家自带记忆库、规则扫描和 Skill 注册表的 Agent 相比，mini-SWE-agent 代表光谱的另一端：整个 `DefaultAgent` 只有 190 行 Python 代码，几乎把所有“跨会话自动留存”的机制都砍掉了。<Src {...MSA} p="src/minisweagent/agents/default.py" l="1-190" />
+研究对象是 mini-SWE-agent 2.4.6 在固定提交 `04d809c` 上的全部 `src/` 源码，与同系列的[工具篇](/notes/mini-swe-agent-tools/)和[上下文篇](/notes/mini-swe-agent-context/)保持同一版本。<Src {...MSA} p="src/minisweagent/__init__.py" l="11" /> 与本专栏前几家自带记忆库、规则扫描和 Skill 注册表的 Agent 相比，mini-SWE-agent 代表光谱的另一端：整个 `DefaultAgent` 只有 190 行 Python 代码，没有内置跨会话记忆、项目规则扫描和 Skill 注册等机制。<Src {...MSA} p="src/minisweagent/agents/default.py" l="1-190" />
 
 读源码前，先立住五个具体问题：
 
@@ -58,7 +58,7 @@ export const MSA = { repo: 'SWE-agent/mini-swe-agent', rev: '04d809ceab9df28f9ad
 - **没有 Skill 系统与动态斜杠命令。** `src/` 下搜索 `SKILL.md`、`skill` 均为 0 命中。交互式 Agent 里确实有一个 `_prompt_and_handle_slash_commands` 方法，但它只硬编码处理 5 个终端控制指令：`/y`（自动执行模式）、`/c`（逐条确认模式）、`/u`（人工输入命令模式）、`/m`（多行输入）和 `/h`（显示帮助），没有命令注册表，也不会把磁盘上的 Markdown 展开进对话。<Src {...MSA} p="src/minisweagent/agents/interactive.py" l="34" /> <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="184-209" />
 - **没有插件钩子总线与 MCP 客户端。** `src/` 下搜索 `mcp`、`plugin` 均为 0 命中；搜索 `hook` 唯一命中的是 `DefaultAgent.query` 的一句文档字符串：“`Override to add hooks.`”，即想加钩子就自己在 Python 里继承并覆写方法。<Src {...MSA} p="src/minisweagent/agents/default.py" l="130-131" />
 
-至于上下文压缩（compaction），在 `04d809c` 上同样未实现，详细证据见[上下文篇](/notes/mini-swe-agent-context/)。<Src {...MSA} p="src/minisweagent/agents/default.py" l="69-72" /> **一句话总结：框架本身从不自动发现仓库里的 `AGENTS.md` 或本地手册，也不把旧会话回灌进提示词；模型在运行中看到它们，只能来自模型自己经 `bash` 读取，或用户在任务描述与交互输入中主动提供。**<Src {...MSA} p="src/minisweagent/agents/interactive.py" l="60-71" /> <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="173-182" />
+至于上下文压缩（compaction），在 `04d809c` 上同样未实现，详细证据见[上下文篇](/notes/mini-swe-agent-context/)。<Src {...MSA} p="src/minisweagent/agents/default.py" l="69-72" /> **一句话总结：框架本身从不自动发现仓库里的 `AGENTS.md` 或本地手册，也不把旧会话回灌进提示词；这类文本进入模型上下文，只能来自自定义 YAML 模板渲染、模型自己经 `bash` 读取，或用户在任务描述与交互输入中主动提供。**<Src {...MSA} p="src/minisweagent/agents/default.py" l="88-95" /> <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="60-71" /> <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="173-182" />
 
 ## 真正的指令注入链：全局 `.env`、`-c` YAML 叠加与 Jinja2 模板
 
@@ -161,15 +161,15 @@ FAQ 直接写明了放弃常驻 Shell 会话的三条工程原因：很难可靠
 
 因此 `mini.yaml` 在首条消息里明告模型 `Directory or environment variable changes are not persistent`，建议需要时写成 `MY_ENV_VAR=1 cd /path && ...` 或把变量写进文件再加载。<Src {...MSA} p="src/minisweagent/config/mini.yaml" l="39-40" /> SWE-bench 配置也专门处理了这个副作用：它把容器解释器设为非登录 shell `["bash", "-c"]`，为了不丢失镜像里的 conda 环境，额外设置了 `BASH_ENV: /root/.bashrc`，让每个新子进程自动加载环境。<Src {...MSA} p="src/minisweagent/config/benchmarks/swebench.yaml" l="118-127" />
 
-### 3. 文件系统：单次运行里唯一能跨步留存的外部状态
+### 3. 文件系统：单次运行里跨步留存的持久化层
 
-虽然 Shell 变量每步清零，但文件写入都落在底层磁盘或容器读写层上，下一步命令可以直接读到。运行结束后的命运则取决于环境类：
+虽然 Shell 的目录与环境变量每步清零，但落在持久文件系统层上的改动（`BubblewrapEnvironment` 每次重挂的 `/tmp` 除外）在下一步命令中可以直接读到。运行结束后的命运则取决于环境类：
 
 - **`LocalEnvironment`**：没有 `cleanup()`，修改直接留在用户本机工作区里。<Src {...MSA} p="src/minisweagent/environments/local.py" l="19-70" />
 - **`DockerEnvironment`**：默认带 `--rm`，对象销毁或调用 `cleanup()` 时后台执行 `docker stop || docker rm -f`，容器内改动随之清空。<Src {...MSA} p="src/minisweagent/environments/docker.py" l="30" /> <Src {...MSA} p="src/minisweagent/environments/docker.py" l="153-161" />
 - **`SingularityEnvironment` 与 `BubblewrapEnvironment`**：`SingularityEnvironment` 启动时创建临时沙箱目录，`cleanup()` 与 `__del__()` 中用 `shutil.rmtree` 整目录删除。<Src {...MSA} p="src/minisweagent/environments/singularity.py" l="134-139" /> `BubblewrapEnvironment` 每次执行都会用 `--tmpfs /tmp` 重建空白 `/tmp`，而 `cleanup()` 只删除其自动创建的临时 `self.working_dir`——若通过配置显式绑定了外部 `cwd`（`--bind cwd cwd`），该外部目录中的改动在结束后**不会被删除**。<Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="55-56" /> <Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="78-86" /> <Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="132-138" />
 
-**一句话总结：单次运行中，模型能依赖的持久化状态只有两处——内存里的 `self.messages` 和工作区磁盘上的文件；进程级的目录与环境变量每步归零。**
+**一句话总结：单次运行中，跨步留存的常规状态只有内存里的 `self.messages` 和持久工作区/容器磁盘上的文件（不含 `BubblewrapEnvironment` 的 `/tmp`）；目录与环境变量每步归零，本地环境也仅在超时时回收子进程组。**
 
 ## 跨运行落盘物：只写轨迹、终端输入历史与批处理跳过表
 
@@ -187,13 +187,13 @@ FAQ 直接写明了放弃常驻 Shell 会话的三条工程原因：很难可靠
 
 1. **轨迹文件是否“每步覆写”取决于是否设置了 `output_path`。** `DefaultAgent.run()` 在循环的 `finally` 分支每步调用 `self.save(self.config.output_path)`，而 `save()` 只有在 `path` 非空时才落盘（`AgentConfig.output_path` 默认为 `None`）。<Src {...MSA} p="src/minisweagent/agents/default.py" l="34" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="120-121" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="182-190" /> `mini` 命令默认把 `output_path` 设为 `last_mini_run.traj.json`（每步覆写，不传 `-o` 时下次运行直接覆盖前一次），`programbench.py` 也给每个实例设置了 `output_path`；但 `swebench.py` 默认配置不传 `agent.output_path`，而是在单实例结束后由外层 `finally` 统一调用一次 `agent.save(traj_path, ...)`。<Src {...MSA} p="src/minisweagent/run/mini.py" l="23" /> <Src {...MSA} p="src/minisweagent/run/mini.py" l="64" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="92" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="147-176" />
 2. **ProgramBench 为控体积主动剥离轨迹里的原始输出。** 普通轨迹会把未截断的完整输出留在消息的 `extra.raw_output` 里，但 `ProgramBenchAgent.serialize()` 覆写了序列化方法，专门把 `raw_output` 删掉，避免长任务轨迹文件过大。<Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="33-43" />
-3. **批处理脚本的“断点跳过”只看记录或文件是否存在，不核对上次是否成功。** `swebench.py` 只要单条实例进入 `finally` 就会往 `preds.json` 写入该 `instance_id`（异常失败时 `model_patch` 为空串）；下次重启若未开 `--redo-existing`，凡是键已在 `preds.json` 中的实例一律跳过，重跑某题时才会先删除 `preds.json` 中的旧项和旧 `.traj.json`。<Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="132-133" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="157-176" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="229-232" /> `programbench.py` 则以 `submission.tar.gz` 文件存在与否作为跳过依据；重跑时代码只删除旧 `.traj.json`，不会预先删除已有的 `submission.tar.gz`，只在实例结束的 `finally` 里重新打包覆盖。<Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="72" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="107-115" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="146-150" />
+3. **批处理脚本的“断点跳过”只看记录或文件是否存在，不核对上次是否成功。** `swebench.py` 只要单条实例进入 `finally` 就会往 `preds.json` 写入该 `instance_id`（异常失败时 `model_patch` 为空串）；下次重启若未开 `--redo-existing`，凡是键已在 `preds.json` 中的实例一律跳过，重跑某题时才会先删除 `preds.json` 中的旧项和旧 `.traj.json`。<Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="132-133" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="157-176" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="229-232" /> `programbench.py` 则以 `submission.tar.gz` 文件存在与否作为跳过依据；重跑时代码只删除旧 `.traj.json`，不会预先删除已有的 `submission.tar.gz`，且 `finally` 里只在 `agent` 已成功初始化（非空）时才调用 `copy_submission` 覆盖写出——若重跑在创建 `agent` 之前或打包复制时失败，旧的 `submission.tar.gz` 会留在原地，导致下一次批处理继续跳过该实例。<Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="72" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="80-115" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="146-150" />
 
 **一句话总结：磁盘上确实留了配置文件、终端历史、审计轨迹和评测汇总，但对模型而言，每一次新启动都是一张白纸。**
 
 ## 没有 Skill 层时，专长和扩展落在哪里？
 
-其他编码 Agent 用 `SKILL.md` 做渐进披露（平时只给清单，用到再读正文），用钩子或 MCP 接入外部能力。mini-SWE-agent 砍掉了这些层之后，把“针对某类任务做定制”拆回三种更贴近传统 Python 工程的办法：
+其他编码 Agent 用 `SKILL.md` 做渐进披露（平时只给清单，用到再读正文），用钩子或 MCP 接入外部能力。mini-SWE-agent 没有内置这些层，针对具体任务的定制落在三种更贴近传统 Python 工程的办法上：
 
 | 定制手段 | 怎么做 | 能做什么 | 不能做什么（边界） | 出处 |
 |---|---|---|---|---|
@@ -201,7 +201,7 @@ FAQ 直接写明了放弃常驻 Shell 会话的三条工程原因：很难可靠
 | Python 子类 + 动态导入路径 | 继承 `DefaultAgent` / `LocalEnvironment` 等，在 YAML 或 CLI 里把 `agent_class` / `environment_class` / `model_class` 写成完整模块路径 | 覆写 `step()`、`query()`、`execute_actions()`、`serialize()` 插入审批、进度条、自定义钩子或新环境（如内置的 `InteractiveAgent`、`ProgressTrackingAgent`、`ProgramBenchAgent`） | 没有统一生命周期事件总线或沙箱权限隔离；改行为意味着写并分发 Python 代码，而非放一份 Markdown | <Src {...MSA} p="src/minisweagent/agents/__init__.py" l="14-28" /> <Src {...MSA} p="src/minisweagent/environments/__init__.py" l="19-33" /> <Src {...MSA} p="src/minisweagent/models/__init__.py" l="92-113" /> |
 | 环境内已有工具 + 启动命令 | 在镜像或本机预装脚本/CLI，经唯一 `bash` 工具调用；SWE-bench 另支持 `run.env_startup_command` 做容器初始化 | 零协议适配，模型直接用镜像里的 `pytest`、`rg`、`git` 或自定义脚本完成复杂步骤 | 没有清单提示模型“有哪些专属脚本可用”，除非你手工把脚本用法写进 YAML 模板 | <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="89-93" /> <Src {...MSA} p="README.md" l="42-44" /> |
 
-拿仓库里内置的 **8 份** YAML 配置就能看出这套分工的实际用法：`mini.yaml` 面向本地交互式开发，`swebench.yaml` 和 `programbench.yaml` 面向两类评测任务；`mini_textbased.yaml`、`default.yaml`、`swebench_xml.yaml` 和 `swebench_backticks.yaml` 给出文本块动作模板（注意在 `04d809c` 上，模型解析默认仍选择原生工具调用的 `LitellmModel`，这几份文本模板未写入 `model_class`，需额外指定 `--model-class litellm_textbased` 等文本解析类，后续提交 [`d72a4da`](https://github.com/SWE-agent/mini-swe-agent/commit/d72a4da9fc04b568c93f30676e9bc6cc387d7843) 才补齐）；`swebench_modal.yaml` 则是一份叠加配置，通过 `-c swebench -c swebench_modal` 同时把底层环境替换成 Modal 云沙箱，并把模型覆盖为经 Portkey 调用的 `gpt-5-mini`。<Src {...MSA} p="src/minisweagent/models/__init__.py" l="100-113" /> <Src {...MSA} p="src/minisweagent/config/mini_textbased.yaml" l="114-145" /> <Src {...MSA} p="src/minisweagent/config/benchmarks/swebench_modal.yaml" l="1-46" />
+拿仓库里内置的 **8 份** YAML 配置就能看出这套分工的实际用法：`mini.yaml` 面向本地交互式开发，`swebench.yaml` 和 `programbench.yaml` 面向两类评测任务；`mini_textbased.yaml`、`default.yaml`、`swebench_backticks.yaml` 和 `swebench_xml.yaml` 给出文本块动作模板——其中前 3 份在 `04d809c` 上未写 `model_class`，会落回默认的原生工具调用类 `LitellmModel`，而 `swebench_xml.yaml` 已写明了 `model_class: openrouter`（同样是工具调用类），因此都需要额外指定文本解析类（后续提交 [`d72a4da`](https://github.com/SWE-agent/mini-swe-agent/commit/d72a4da9fc04b568c93f30676e9bc6cc387d7843) 将 `swebench_xml.yaml` 改为 `openrouter_textbased`，并为 `mini_textbased.yaml` 与 `swebench_backticks.yaml` 补上了 `litellm_textbased`，但未改动 `default.yaml`）；`swebench_modal.yaml` 则是一份叠加配置，通过 `-c swebench -c swebench_modal` 同时把底层环境替换成 Modal 云沙箱，并把模型覆盖为经 Portkey 调用的 `gpt-5-mini`。<Src {...MSA} p="src/minisweagent/models/__init__.py" l="100-113" /> <Src {...MSA} p="src/minisweagent/config/mini_textbased.yaml" l="114-145" /> <Src {...MSA} p="src/minisweagent/config/benchmarks/swebench_xml.yaml" l="228-229" /> <Src {...MSA} p="src/minisweagent/config/benchmarks/swebench_modal.yaml" l="1-46" />
 
 换句话说，在 mini-SWE-agent 里，**“可复用的任务专长”不是运行时动态发现的 Skill，而是启动前由人显式拼装好的配置组合与镜像环境。**
 
@@ -220,7 +220,7 @@ FAQ 直接写明了放弃常驻 Shell 会话的三条工程原因：很难可靠
 
 ### 做得好的地方
 
-- **零跨会话隐式状态污染，更便于评测对照与训练数据采集。** README 与 FAQ 强调线性历史和无状态设计适合评测与 SFT/RL；每条实例都从显式模板和空消息列表起步，<Infer />因此不会受前次会话记忆或家目录 `AGENTS.md` 干扰。不过轨迹与实际 API 请求并非绝对只差 `extra` 和缓存标记：Chat Completions 路径确实只剥离 `extra` 并可选加缓存标记，而 Responses API 路径（如 `LitellmResponseModel._prepare_messages_for_api`）还会把 `object == "response"` 消息里的 `output` 项展平后再发送。<Src {...MSA} p="README.md" l="45-51" /> <Src {...MSA} p="docs/faq.md" l="11-17" /> <Src {...MSA} p="src/minisweagent/models/litellm_response_model.py" l="29-38" />
+- **零跨会话隐式状态污染，更便于评测对照与训练数据采集。** README 与 FAQ 强调线性历史和无状态设计适合评测与 SFT/RL；每条实例都从显式模板和空消息列表起步，<Infer />因此不会受前次会话记忆或家目录 `AGENTS.md` 干扰。不过轨迹与实际 API 请求之间不止差 `extra` 和缓存标记：在 Chat Completions 路径上，`LitellmModel._prepare_messages_for_api` 除剥离 `extra` 与加缓存标记外，还会调用 `_reorder_anthropic_thinking_blocks` 重排 Anthropic 思考块，并在消息只含思考块时补一段空文本块；而在 Responses API 路径上，`LitellmResponseModel._prepare_messages_for_api` 还会把 `object == "response"` 消息里的 `output` 项展平后再发送。<Src {...MSA} p="README.md" l="45-51" /> <Src {...MSA} p="docs/faq.md" l="11-17" /> <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="76-79" /> <Src {...MSA} p="src/minisweagent/models/utils/anthropic_utils.py" l="11-28" /> <Src {...MSA} p="src/minisweagent/models/litellm_response_model.py" l="29-38" />
 - <Infer /> **架构表面积极小，排查提示词来源成本低。** 不需要追踪“规则改了为什么没刷新”、“Skill 列表为什么超预算被裁掉”、“旧摘要为什么丢了某条约束”；排查“模型为什么看到这段指令”时，只需要查 `-c` 合并后的最终 YAML 和 `get_template_vars()`。<Src {...MSA} p="src/minisweagent/agents/default.py" l="52-67" />
 - **子进程与容器边界清晰。** FAQ 指出每步独立子进程消除了常驻交互 Shell 里命令结束检测脆弱、异常命令杀死 Shell 与打断串扰等问题，使本地与容器环境切换更直接。<Src {...MSA} p="docs/faq.md" l="102-120" />
 
@@ -258,7 +258,7 @@ FAQ 直接写明了放弃常驻 Shell 会话的三条工程原因：很难可靠
 
 **4. 磁盘上落盘的 `.env`、`interactive_history.txt`、`.traj.json` 和 `preds.json` 各自谁来读，会不会流回下一次运行的提示词？**
 
-**除 `.env` 经 `os.environ` 影响本地子进程环境、并在本地模板显式引用时进入变量池外，没有任何旧对话记录或业务落盘物会回灌进下一次模型上下文。** `interactive_history.txt` 只给终端输入历史上下键；`.traj.json` 仅在配置 `output_path` 时每步写盘（SWE-bench 批处理默认实例结束后写入一次），只供 `mini-extra inspect` 人工查阅；`preds.json` 与 `submission.tar.gz` 只供批处理脚本按记录或文件是否存在跳过对应实例，不能把旧对话接回模型。
+**除 `.env` 经 `os.environ` 传给本地子进程、并无条件并入 `LocalEnvironment.get_template_vars()`（仅当模板显式引用对应变量名时才进入渲染后的提示词）外，没有任何旧对话记录或业务落盘物会回灌进下一次模型上下文。** `interactive_history.txt` 只给终端输入历史上下键；`.traj.json` 仅在配置 `output_path` 时每步写盘（SWE-bench 批处理默认实例结束后写入一次），只供 `mini-extra inspect` 人工查阅；`preds.json` 与 `submission.tar.gz` 只供批处理脚本按记录或文件是否存在跳过对应实例，不能把旧对话接回模型。
 
 **5. 没有 Skill 和插件层时，任务专长落在了哪里；这套极简设计什么时候好用，什么时候会碰壁？**
 
