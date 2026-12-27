@@ -112,6 +112,7 @@ export const SERIES: SeriesDef[] = [
       'opencode': 'opencode-memory-skills',
       'pi': 'pi-memory-skills',
       'kimi-code': 'kimi-code-memory-skills',
+      'grok-build': 'grok-build-memory-skills',
     },
   },
   {
