@@ -106,6 +106,7 @@ export const SERIES: SeriesDef[] = [
     agents: {
       'zcode': 'zcode-memory-skills',
       'hermes': 'hermes-memory-skills',
+      'alma': 'alma-memory-skills',
       'claude-code': 'claude-code-memory-skills',
       'codex': 'codex-memory-skills',
       'deepseek-harness': 'dsh-memory-skills',

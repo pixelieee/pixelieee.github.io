@@ -1,0 +1,292 @@
+---
+title: "Alma：双轨记忆、凌晨合并与 Skill 预选"
+titleEn: "Alma: Dual-Track Memory, Nightly Consolidation and Skill Routing"
+dek: "Alma 不读仓库里的 AGENTS.md，把文件记忆和向量记忆按轮固化在用户消息中，每日凌晨 03:00 执行三层睡眠合并；Skill 经工具模型预选进清单，个人目录无法覆盖内置 Skill，却会在非内置同名时覆盖项目目录。"
+summary: "依据 Alma v0.4.2167 服务端包 lib/server.mjs 与 yetone/alma-plugins 固定提交 ccff74c 的静态审计，拆解 Alma 的全局文件记忆、SQLite 向量库与凌晨睡眠合并、7 类 Skill 路由、子 Agent 权限与源码里的多处文档反差。"
+summaryEn: "A static audit of Alma v0.4.2167's lib/server.mjs and yetone/alma-plugins at ccff74c: how global file memory, SQLite vector recall and 03:00 sleep consolidation work, how 7-source skill routing behaves, where subagents and plugins stop, and where prompts contradict the code."
+date: "2026-12-27"
+updated: "2026-12-27"
+topic: "Agent 工程"
+status: "published"
+pinned: "alma-releases v0.4.2167 · lib/server.mjs & alma-plugins @ ccff74c"
+tags:
+  - 记忆
+  - Skill
+  - 闭源
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigAlmaMemorySkills from '../../components/FigAlmaMemorySkills.astro';
+
+export const PLUG = { repo: 'yetone/alma-plugins', rev: 'ccff74cea85a54cc0968757d86143f32a5d607e4' };
+
+**一句话结论：** Alma 不读仓库规则文件，把文件记忆与向量检索固化进用户消息并每日 03:00 做三层合并，Skill 则靠工具模型预选并按需读正文。
+
+研究对象是闭源产品 Alma 公开发布的 [v0.4.2167 服务端包](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)（仅解压静态阅读，未运行任何二进制或脚本），核心依据为压缩后的 14,806 行 `lib/server.mjs`、包内 `resources/bundled-skills/` 下的 48 个内置 Skill，以及公开插件仓库 `yetone/alma-plugins` 的固定提交 `ccff74c`。下文以 `[server.mjs LX–Y]` 标出精确行号并附上关键标识符，便于复核。
+
+读完源码后，下面五个问题最值得先记住，文末会逐条对照收口：
+
+1. **Alma 不加载 `AGENTS.md` 或 `CLAUDE.md`，长期规则与日常笔记分别放在哪里、写进请求的哪一段，为什么 `MEMORY.md` 不进 system prompt？**
+2. **向量记忆怎样走完「检索—提取—合并—清理」闭环？每日 03:00 的睡眠合并如何防止误删带时间锚点的条目？**
+3. **源码里明明实现了 `Recall` 语义检索工具，为什么系统提示词和内置 Skill 却要求模型经 `Bash` 跑 `alma` 命令查记忆？**
+4. **7 类 Skill 来源之间谁覆盖谁？为什么系统提示词写着「个人目录覆盖内置 Skill」，代码却执行了相反的规则？**
+5. **上下文压缩之后、派发子 Agent 时，以及接入 `nowledge-mem` 这类外部插件时，记忆和 Skill 分别停在什么边界？**
+
+## 全景
+
+先把整套系统的存储落点、注入位置与关键默认值压成一张地图。与 [Pi](/notes/pi-memory-skills/) 和 [OpenCode](/notes/opencode-memory-skills/) 有意不建记忆库不同，Alma 把持久化拆成**全局文件层**、**SQLite 向量层**、**工作区会话归档层**与**多来源 Skill 层**四条通道。
+
+| 机制 | 做法 | 关键数字或默认值 | 出处 |
+|---|---|---|---|
+| 项目规则与全局文件 | 不读 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`；改读 `~/.config/alma/` 下的 `SECURITY.md`、`SOUL.md`、`USER.md`（仅此一份工作区优先）、`MEMORY.md` 与今昨两日笔记 | 今日笔记留末尾 12,000 字符、昨日 6,000 字符；`MEMORY.md` 无长度上限 | [server.mjs L4949–5028 `hYo`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 向量记忆与检索 | SQLite 5 张表（含 `memories`、`sqlite-vec` 虚拟表 `memory_embeddings`、`memory_metadata`）；远端接口或本地 ONNX worker 向量化，每轮先改写英文查询再检索 | 默认 `FLOAT[1536]`；本地 4 个 384 维 `q8` 模型；Top-5、阈值 `0.1`、30 秒超时 | [server.mjs L241–311、L14087–14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 记忆写入与凌晨合并 | 回合后取最近 4 条消息提取 `permanent` / `temporary` 记忆（新增前 Top-5 LLM 去重）；每日 03:00 运行 3 层睡眠合并，归档至 `memory_archive` | 临时记忆创建超 30 天且累计访问为 0 归档；相似度 `≥ 0.95` 直并、`[0.75, 0.95)` 分批 20 条 LLM 合并；归档留 30 天 | [server.mjs L325–344、L577–615、L14123–14147](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 会话归档与时间事实 | `ThreadArchiver` 在工作区 `threads/` 下导出非定时线程为 Markdown 供 `alma memory grep` 检索；`temporal_fact_rows` 抽取绝对日期锚点 | 轮询间隔 30 分钟（`uHl=1800*1e3`），单线程防抖 20 秒 | [server.mjs L91–122、L12866–12880、L14363](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Skill 路由与自动提取 | 扫描 7 类来源（30 秒缓存），工具模型预选相关项进 `<available_skills>`，其余仅列名称在 `<other_skills>`；回合后可分析提取新 Skill | 内置 48 个；预选 25 秒超时；提取默认开启、`minToolCalls: 5`、`autoSave: false` | [server.mjs L5889–5907、L11248–11286、L14123](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| 子 Agent 与插件边界 | `Task` 子 Agent 不加载全局文件、不做向量检索或提取，仅含 `Skill` 的 5 类角色注入已启用且通过 `offered()` 门控的清单；插件经工具与消息钩子外接 | `PluginContext` 无专用记忆/Skill 注册接口；`nowledge-mem` 注册 13 个工具 | [server.mjs L8601–8620、L14010](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) · <Src {...PLUG} p="packages/plugin-api/src/index.ts" l="162-173" /> |
+
+<FigAlmaMemorySkills />
+
+理解这张图只需抓住一条主线：**Alma 把变化频率不同的信息故意拆进两个位置**。跨会话很少变动的人设、安全规则和 Skill 清单留在 system prompt 里；而每天滚动的 `MEMORY.md`、每日笔记和每轮检索出的向量记忆，则全部前插到用户消息里，并把每一轮拼出的快照原样写进数据库，这样后续轮次重放历史消息时不改动既有前缀。<Infer />在支持前缀复用的推理后端上，这种拆分有助于维持提示缓存命中率。
+
+## 全局人设与文件记忆：没有项目规则文件，分流到 system 与 user 两处
+
+先看仓库级规则文件的边界。翻遍 14,806 行 `lib/server.mjs`，`CLAUDE.md`、`GEMINI.md` 与 `.cursorrules` 的命中次数全为 0；`AGENTS.md` 只在导入 Codex 会话日志的代码里出现两次，用来跳过 `# AGENTS.md instructions` 段落（[server.mjs L7104、L7456](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。在工作区里放一份 `AGENTS.md`，Alma 根本不会扫描，也没有沿父目录向上查找的逻辑。
+
+Alma 实际依赖的是 `~/.config/alma/` 下的全局人格与记忆文件、工作区下的会话归档目录 `threads/`，以及非临时工作区对应的 `<project_card>`（[server.mjs L8754](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）和多目录清单 `<project_folders>`（[server.mjs L8502](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。磁盘布局大致如下：
+
+```text title="Alma 文件记忆、全局人设与工作区归档布局（hYo L4949–5028 · Gct L12866, L14363）"
+~/.config/alma/
+├── SECURITY.md            # 最高优先级安全规则 → 进 system prompt
+├── SOUL.md                # 长期人格与 "## Evolved Traits"（少于 15 条）→ 进 system prompt
+├── USER.md                # 主人画像（工作区有同名 USER.md 时被工作区覆盖）→ 进 system prompt
+├── MEMORY.md              # 长期手工/反思记忆（超过 4 行即全文加载）→ 进 user 消息 [Context: ...]
+├── memory/
+│   ├── 2026-12-27.md      # 今日笔记（保留末尾 12,000 字符）→ 进 user 消息 [Context: ...]
+│   └── 2026-12-26.md      # 昨日笔记（保留末尾 6,000 字符）→ 进 user 消息 [Context: ...]
+└── people/<name>.md       # 群聊人物档案（含 telegram_id / discord_id 等 YAML 头）
+
+<workspace>/
+├── USER.md                # 可选；存在时覆盖 ~/.config/alma/USER.md
+└── threads/               # ThreadArchiver 导出的会话 Markdown（供 alma memory grep 检索）
+```
+
+负责读取全局文件的函数 `hYo`（[server.mjs L4951–5028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）有四个容易被忽略的细节：
+
+- **只有 `USER.md` 支持工作区覆盖。** `hYo` 先检查 `<workspace>/USER.md` 是否存在，存在则完全替代 `~/.config/alma/USER.md`；`SECURITY.md`、`SOUL.md`（提示词要求 `## Evolved Traits` 保持少于 15 条，[server.mjs L4974](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）、`MEMORY.md` 和 `memory/<日期>.md` 则只读全局配置目录（[server.mjs L4951–4986](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **`MEMORY.md` 有模板过滤，但没有字符上限。** 源码判断条件为 `(x && !x.startsWith("# MEMORY.md") || x.split("\n").length > 4)`（[server.mjs L4977–4978](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）：如果文件还停留在不超过 4 行的默认标题骨架，就直接跳过；一旦写满超过 4 行，整份文件不经截断全部送入上下文。
+- **每日笔记保留末尾而非开头。** 裁剪函数 `Ojr` 按常量 `Pjr = { Today: 12e3, Yesterday: 6e3 }` 截取**最后** 12,000 字符和 6,000 字符，对齐到下一处换行，并在头部加提示要求模型按路径读取早先记录或把重要内容迁入 `MEMORY.md`（[server.mjs L4949–4951](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **两批文件进的是不同的消息角色。** 在提示词组装函数 `Gjr` 中，`SECURITY.md`（标注 `HIGHEST PRIORITY — overrides all other instructions`）、`SOUL.md` 与 `USER.md` 拼进 `systemPrompt`（`te`，[server.mjs L5180](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）；而 `fileMemoryContext`（`S`，即 `MEMORY.md` 加今昨两日笔记）被拼进 `dynamicContext`（`Q`，[server.mjs L5221、L5384](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)），最终由 `Ajr()` 包装成 `[Context: ...]` 前缀贴到**用户消息**上（[server.mjs L4888–4890、L13992、L14179](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+为什么故意把 `MEMORY.md` 和每日笔记挪出 system prompt？看 `Ajr()` 的去重与回放逻辑就能明白（[server.mjs L4890、L13992](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）：
+
+```js title="lib/server.mjs · Ajr（已重排格式）· L4890"
+function Ajr(t, e, n, r) {
+  let i = t.filter(d => d.role === "user"), s = i.at(-1), o = e.at(-1);
+  if (!s || !o) return null;
+  let a = [];
+  if (i.length === e.length)
+    for (let d = 0; d < i.length - 1; d++) {
+      let p = n.get(e[d]);
+      p && (xjr(i[d], p), a.push(p));
+    }
+  let c = n.get(o), u;
+  if (c) u = c;
+  else {
+    let { memory: d, dynamic: p } = r;
+    r.fileMemory && a.some(h => h.dynamic.includes(r.fileMemory)) && (p = p.replace(r.fileMemory, ""));
+    d && a.some(h => h.memory === d) && (d = "");
+    u = { memory: d, dynamic: p };
+  }
+  return xjr(s, u), { context: u, isNew: !c };
+}
+```
+
+每条用户消息对应的 `{ memory, dynamic }` 在首次发送时由 `M.saveTurnContext` 持久化到数据库（[server.mjs L13992](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。后续轮次重放历史用户消息时，原样贴回当时存下的版本，不触碰前面的提示词前缀。同时，如果当前活跃历史里已经有哪一轮带过完全相同的 `fileMemory` 或向量记忆 `memory`，新的一轮就把它剔除，避免跨轮重复计费。<Infer />这种「历史按快照回放、新轮次跨轮去重」的机制正是为了避免每次文件或时间微调都破坏前缀缓存。
+
+**一句话总结：** 全局文件按稳定性一分为二——人设与安全规则常驻 system prompt，文件记忆则随用户消息按轮固化、跨轮去重，不读仓库的 `AGENTS.md`。
+
+## 向量记忆闭环：改写查询、回合提取与凌晨 03:00 三层合并
+
+文件记忆主要靠用户手写或夜间反思脚本维护，而面向普通对话的跨会话记忆主力是内置的 SQLite 向量库 `MemoryService`（`uBe`，[server.mjs L253–356](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。下面按「存储—检索—回合提取—凌晨睡眠合并」四步拆开看。
+
+### 存储与本地/远端向量化
+
+`MemoryService.createTables()` 在 SQLite 中创建 **5 张核心表**（[server.mjs L254–306](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）：
+
+- `memories`：存放记忆正文、`metadata` JSON（含 `durability`、`tags`、`importance`、`accessCount`、`lastAccessedAt`、`originAnchors`）、`thread_id`、`message_id` 与多渠道命名空间 `user_id`；
+- `memory_embeddings`：基于 `sqlite-vec` 扩展的 `vec0` 虚拟表，默认 `FLOAT[1536]`；表为空时若收到其他维度向量，自动重建为匹配维度（`ensureVectorTableDimensions`，[server.mjs L306–311](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）；
+- `memory_metadata`：键值元数据表，用来记录当前生效的 `embedding_model`，检测切换向量模型后是否需要全量重建索引（[server.mjs L269–272、L311](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）；
+- `memory_archive`：所有经睡眠合并归档或合并掉的旧记忆都先迁入此表，保留 `archived_reason`、`archived_by` 与 `merged_into`，支持 `restoreFromArchive` 恢复（[server.mjs L274–288、L356](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）；
+- `memory_sleep_runs`：记录每次睡眠合并的状态、归档分类计数与 token 消耗（[server.mjs L290–306](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+向量生成支持远端接口和纯本地两条路。远端默认使用 `text-embedding-3-small`，依次从用户指定模型或已启用的 OpenAI、AiHubMix、OpenRouter、Google 等提供方解析凭据（`getEmbeddingProvider`，[server.mjs L14185](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。选择 `__local__` 时，Alma 启动独立的 `lib/embedding.worker.js` 工作线程，通过 `@huggingface/transformers` 加载 4 个预置的 384 维 `q8` 量化模型（`all-MiniLM-L6-v2`、`bge-small-en-v1.5`、`multilingual-e5-small`、`paraphrase-multilingual-MiniLM-L12-v2`），内存最多常驻 2 个模型，空闲 3 分钟自动卸载（`MAX_LOADED_MODELS = 2`、`IDLE_UNLOAD_MS = 3 * 6e4`，[server.mjs L241](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+### 每轮检索：先改写为英文查询，再取 Top-5 注入用户消息
+
+用户发出一条消息后，主循环会并发跑三项预分析——工具筛选、记忆检索、Skill 筛选，每项各自设 **30 秒超时**，超时直接放行不阻塞对话（[server.mjs L14169](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+记忆检索 `retrieveMemoriesForContext`（[server.mjs L14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）的默认参数写在 `getMemorySettings()` 中（[server.mjs L14087](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）：`enabled: true`、`autoRetrieve: true`、`queryRewriting: true`、`maxRetrievedMemories: 5`、`similarityThreshold: 0.1`。具体流程分三步：
+
+1. **优先尝试 Go 检索，Node 侧跳过无痕会话。** 函数先检查 Go 检索开关 `mAn()` 并调用 `YLi`（失败才回退到 Node）；进入 Node 路径后，若线程开启 `isIncognito` 则立即返回空结果不查库（注意 Go 路径判断排在 Node 的 `isIncognito` 检查之前，[server.mjs L14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+2. **工具模型改写为英文查询，关闭或失败直接用原文。** `rewriteQueryForMemorySearch`（[server.mjs L14087–14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）调用工具模型把用户消息改写成英文检索词（例如把「我叫什么」改写成 `User's name is`）；当关闭 `queryRewriting`、未配置工具模型、改写异常或返回空串时，均直接沿用原始用户文本 `e`。
+3. **先全库 `LIMIT` 检索，再按命名空间后过滤。** `searchMemories` 通用接口默认 `limit` 为 `10`（[server.mjs L344–352](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)），而每轮检索 `retrieveMemoriesForContext` 实际传入 `limit = maxRetrievedMemories`（默认 `5`）与可选 `userIds`（不传 `threadId` 和 `tags`，[server.mjs L14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。查询先在 `memory_embeddings` 上执行全库 `1 - vec_distance_cosine(embedding, ?) >= threshold` 并按 `LIMIT ?` 截断，然后才在 JS 层按传入条件做后过滤（本轮检索为经 `resolveLinkedUserIds` 关联 `~/.config/alma/people/*.md` 中 `telegram_id` / `discord_id` 后的 `userIds`，[server.mjs L14087](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)；通用接口另支持 `threadId` 与 `tags`）——因此在多用户混存库里，最终返回条数可能少于 `limit`。命中后在事务内累加 `accessCount` 并刷新 `lastAccessedAt`，由 `Due()` 格式化为 `## Relevant Memories`（附带提醒：这只是当前消息的语义子集，不要当成全部记忆，[server.mjs L241–251](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)），再由 `Ajr()` 贴在用户消息开头（[server.mjs L4888–4890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+### 回合后提取：只看最近 4 条消息，新增前再过一道 LLM 去重
+
+回合结束并完成回复后，若未开启无痕模式且 `autoSummarize` 为真，后台异步执行 `runTurnMemory` / `summarizeAndStoreMemories`（[server.mjs L14123–14147、L14182](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。它只截取线程最后 **4 条消息**（`n.slice(-4)`，不足 2 条则跳过），送给工具模型按 `MEMORY_SUMMARIZATION_PROMPT`（`Jbt`，[server.mjs L356–449](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）输出操作数组；提示词要求默认返回 `["NO_MEMORY"]` 并建议单次产出 0–2 条（[server.mjs L421](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)，代码层并未对返回数组设硬上限）。
+
+提取出来的操作分四条支路落盘：
+
+- **写入语言跟随用户。** 提示词与检测函数 `IV()` 明确要求记忆正文使用用户自己的语言书写（中文对话写中文记忆），只有 JSON 键名和 `durability` 保持英文（[server.mjs L251–253、L428、L14128](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。<Infer />而前面检索阶段却要求把查询改写成英文（L14090），对纯中文记忆而言，查询语言与存储语言存在错位，实际召回高度依赖跨语言 embedding 模型的表现。
+- **群聊人物事实自动分流。** 在群聊线程中，提示词要求把其他成员的事实写成 `PERSON:<name>: <fact>`；代码识别该前缀后，直接调用子进程 `alma people append <name> <fact>` 写入 `~/.config/alma/people/<name>.md`，不混进主人的向量库（[server.mjs L14127、L14140](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **新增前强制做 Top-5 LLM 语义去重。** 普通 `add` 先算向量，调用 `addMemoryWithLLMDedup` 查出最相近的 5 条候选（阈值 `0.3`）；只要有候选，就再调一次模型判断是否重复或已被包含，判定重复即跳过（[server.mjs L325–344、L14140](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **显式遗忘与临时记忆硬删除。** `delete` 操作先取 Top-10 候选（阈值 `0`），再由模型返回要删的 1-indexed 编号执行硬删除（[server.mjs L14130–14140](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。所有增删完成后，再跑一次 `cleanupTemporaryMemories`：用最近 4 条对话检索最多 20 条相关临时记忆（阈值 `0.3`），交模型按 `TEMPORARY_MEMORY_CLEANUP_PROMPT`（`Kbt`，[server.mjs L449–470](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）挑选过期项后直接调用 `Ot.deleteMemory` **物理删除**，不进 `memory_archive`（[server.mjs L14140–14147](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+### 凌晨 03:00 三层睡眠合并：可恢复归档 + 有效时间锚点保护
+
+随着对话积累，单靠写入时去重仍会留下碎片。Alma 内置了夜间整理服务 `MemorySleepService`（`f6e`，[server.mjs L577–615](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。它每 60 秒检查一次时钟，在本地时间 `03:00` 后且当天尚未成功运行过时自动启动；当天连续失败满 3 次即退避（`CONSECUTIVE_FAIL_BACKOFF = 3`，[server.mjs L577](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。整个过程分三层推进，且支持 `previewSleepCycle()` 演练预览：
+
+1. **Layer 1（确定性清理，不调模型）。** `runLayer1Exact` 按规范化正文与 `MLn()` 时间锚点指纹组合做精确去重键（含有效 `originAnchors` 或无锚点临时记忆的 `unknown-source:<id>`，避免把不同日期锚点的同文记忆误判为重复，[server.mjs L241、L356](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)），每组保留得分最高的一条（`YLn` 权重：永久记忆 `+1,000,000`、带 `userId` `+100,000`、`importance × 1,000`、`accessCount` 封顶 10,000、更新时间），其余归档为 `exact_dup`。`runLayer1Expired` 扫描 `durability === "temporary"` 的条目，凡 `expiresAt` 已过，或**创建时间超过 30 天且累计 `accessCount === 0`** 者，归档为 `expired`（[server.mjs L356、L577](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+2. **Layer 2（高相似度直接合并，但注意空 `user_id` 命名空间与有效锚点保护）。** 主循环遍历 `Ot.listUserIdNamespaces()` 逐个调用 `runSimilarityLayers`：当 `user_id` 非空时只取该命名空间的向量，但当 `user_id` 为 `null`（传 `void 0`）时，`getAllEmbeddings()` 会**无过滤地拉取全库向量**参与聚类（[server.mjs L356、L577](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。聚类用柯西-施瓦茨分段点积上界剪枝加速两两余弦计算，并用并查集把相似度 `≥ 0.75`（`llmMergeLow`）的记忆聚成连通簇，跳过超过 **50 条**的超大簇（`MAX_CLUSTER_SIZE = 50`，[server.mjs L577](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。当簇内最高相似度 `≥ 0.95`（`similarityMergeThreshold`）且 **`!BLn(R)` 成立**时，不调模型直接保留最高分一条、其余归档为 `similarity_merge`。保护函数 `BLn(R)` 会检查簇内是否存在 `temporary` 记忆或经 `pL()` 校验通过的**有效 `originAnchors`**（要求含字符串 `messageId` 和可解析的 `sentAt`，[server.mjs L241](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）：只要命中，就禁止盲目直接合并，转交 Layer 3 细判。
+3. **Layer 3（中等相似度 LLM 压缩合成）。** 相似度落在 `[0.75, 0.95)` 或触发 `BLn(R)` 保护的簇，只要 `llmEnabled` 为真就会先进入 `runLayer3Batches`：簇内不超过 **20 条**（`llmBatchSize`）直接单批处理，**超过 20 条**才按更新时间倒序以每批 20 条切分，若尾批仅剩 **1 条**（`a.length < 2`）则直接跳过；随后每批在 `runLayer3Merge` 内部才调用 `QR()`（并解析提供方与模型实例）检查可用工具模型，若无可用模型则该批直接返回 `0`，可用时配合 `LAYER3_MERGE_SYSTEM_PROMPT`（`m6e`，[server.mjs L577–615](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）执行 `delete` 与 `synthesize`。提示词把 `ZERO information loss` 设为硬规则，但这属于提示词约束而非程序硬保证；代码层的硬护栏是**按批**（每次 `runLayer3Merge` 调用）防全删——若模型要求删除当前批次全部条目却没有产出任何合成条目，直接中止该批（[server.mjs L579](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。最后，所有迁入 `memory_archive` 超过 **30 天**（`archiveRetentionDays`）的历史归档由 `purgeArchiveBefore` 物理清理（[server.mjs L356、L577](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+此外，Alma 还有两套辅助检索索引：一是 `ThreadArchiver`（`Gct`，[server.mjs L12866–12880、L14363](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)），以配置工作区或默认工作区下的 `threads/` 为根目录，每 **30 分钟**（启动延迟 2 分钟、单线程更新防抖 20 秒）把非 `⏰ Cron:` 线程导出为 `<YYYY-MM-DD>_<title>.md`，供 `alma memory grep` 做关键词兜底；二是 `temporal_fact_rows` 表（[server.mjs L91–122](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)），抽取用户原话中的相对时间词并按发送时区锚定为绝对日期。
+
+**一句话总结：** Alma 的向量记忆串联起实时检索、回合去重提取与 03:00 三层睡眠归档，并靠 `BLn` 拦住带有效时间锚点的盲合；但若启动时同时设置了非空 `ALMA_GO_BRIDGE_SECRET`（`pt`）与 `ALMA_GO_MEMORY_SLEEP`，Node 侧自动睡眠定时器会被 `t4.disableForGo()` 停用交由 Go 接管（仅停自动调度，手动触发接口仍在，[server.mjs L577、L13994、L14185](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+## Skill 系统：7 类来源、LLM 预选与反直觉的优先级
+
+在系统提示词里，Alma 把 `SKILLS FIRST` 写成第一架构原则（[server.mjs L5114–5121](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）：核心工具只负责文件、命令和子任务，其余扩展能力全部封装成带 `SKILL.md` 的 Skill。包内自带 48 个内置 Skill（如 `memory-management`、`self-reflection`、`skill-hub`、`skill-search`、`presentations` 等）。
+
+### 发现、解析与 7 类来源的真实覆盖顺序
+
+Skill 管理器 `fVt`（实例 `nr`，[server.mjs L5889–5896](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）按 **30 秒缓存周期**（`CACHE_TTL_MS = 3e4`，按工作区路径和禁用目录组合做键）扫描 7 类路径：
+
+1. 内置目录 `resources/bundled-skills/`（48 个 Skill）；
+2. 个人目录 `~/.config/alma/skills/`；
+3. Claude Code 目录 `~/.claude/skills/`（可在设置中按 `"claudeCode"` 关闭）；
+4. Codex CLI 目录 `~/.codex/skills/`（可按 `"codex"` 关闭）；
+5. Agent Skills 生态目录 `~/.agents/skills/`（`skills.sh`，可按 `"agents"` 关闭）；
+6. Claude 插件市场 `~/.claude/plugins/installed_plugins.json` 中各插件的 `skills/` 目录（可按 `"claudePlugins"` 关闭）；
+7. 项目目录：只看当前工作区根下的 `.claude/skills`、`.agents/skills`、`.alma/skills`（依次写入 Map，`.alma/skills` 在项目内部胜出），**不沿父目录向上遍历到 Git 根**；远程 SSH 工作区则经远程守护进程调用 `scanRemoteProjectSkills` 扫描同名三处路径（[server.mjs L5889–5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+扫描细节上，`scanSkillsDirectory` 会跟随符号链接目录（`o.isSymbolicLink()` 后再 `stat` 确认是目录），跳过遗留目录 `alma-send-file` 和 `alma-swarm`；当子目录内没有 `SKILL.md` 时，只要不是隐藏目录（`!o.name.startsWith(".")`）和 `node_modules`，就会递归分组扫描至多 **3 层**（`SKILL_GROUP_DEPTH = 3`——注意隐藏目录限制只作用于递归分组分支，直接含 `SKILL.md` 的顶层目录仍会读取，[server.mjs L5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。解析器 `parseSkillMd` 严格校验 YAML frontmatter 中的必填字符串字段 `name` 与 `description`（缺任一即跳过），另读取 `license`、`allowed-tools`、`always-inject` 与 `metadata`；**源码中未见 `disable-model-invocation` 或 `user-invocable` 字段**（[server.mjs L5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+真正让人意外的是 `loadSkills()` 合并 7 类来源时的精确代码（[server.mjs L5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）：
+
+```js title="lib/server.mjs · fVt.loadSkills 合并去重（已重排格式）· L5890"
+let p = new Set(i.map(x => x.name.toLowerCase())),
+    h = x => Hna.has(x) && p.has(x), // Hna = new Set(["herdr"])
+    m = new Map;
+for (let x of d) { let v = x.name.toLowerCase(); h(v) || m.set(v, x); } // 1. project
+for (let x of u) { let v = x.name.toLowerCase(); p.has(v) || m.set(v, x); } // 2. marketplace
+for (let x of c) { let v = x.name.toLowerCase(); p.has(v) || m.set(v, x); } // 3. ~/.agents/skills
+for (let x of a) { let v = x.name.toLowerCase(); h(v) || m.set(v, x); } // 4. ~/.codex/skills
+for (let x of o) { let v = x.name.toLowerCase(); p.has(v) || m.set(v, x); } // 5. ~/.claude/skills
+for (let x of s) { let v = x.name.toLowerCase(); p.has(v) || m.set(v, x); } // 6. personal (~/.config/alma/skills)
+for (let x of i) { let v = x.name.toLowerCase(); m.has(v) || m.set(v, x); } // 7. bundled
+```
+
+因为 `Map.set` 是**后写入覆盖先写入**，且不同来源守卫条件不同，真实胜出规则不能压成一条线性排序，必须按「是否撞内置名」拆成三种情形：
+
+1. **撞普通内置名（非 `herdr`）。** 个人目录 `s`、`~/.claude/skills`（`o`）、`~/.agents/skills`（`c`）与插件市场（`u`）都被 `p.has(v)` 直接跳过；唯有**项目目录 `d`** 和 **`~/.codex/skills`（`a`）** 放行（`a` 在后可覆盖 `d`），最后第 7 步 `m.has(v)` 仅在前面都没写入时才补回内置版。因此，个人目录永远无法覆盖内置 Skill（与系统提示词 [server.mjs L5165](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) 声称的 `override bundled ones` 相反），而当普通内置、个人与项目三方撞名时，胜出的是**项目目录**（若 `~/.codex/skills` 无同名项）。
+2. **撞 `herdr` 内置名。** `h(v)` 连同项目目录 `d` 和 `~/.codex/skills`（`a`）一并跳过，内置 `herdr` 无法被任何外部来源覆盖。
+3. **非内置名相撞。** 所有来源都不受 `p.has(v)` 拦截，按循环顺序后写入覆盖先写入：`项目 (d) < 插件市场 (u) < ~/.agents/skills (c) < ~/.codex/skills (a) < ~/.claude/skills (o) < 个人 ~/.config/alma/skills (s)`——此时个人目录反而覆盖项目目录。
+
+### 预选、按需加载与 `allowed-tools` 的真实含义
+
+面对几十上百个已安装 Skill，Alma 没有给清单设字符总预算，而是默认采用**工具模型预选模式**（`chat.defaultSkillSelection` 默认 `"auto"`，可选 `"all"` / `"none"`，[server.mjs L13694、L14168](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）：
+
+- **先按项目白名单过滤，再每轮预选并跨轮累积。** 在把清单送给预选模型前，主循环先通过 `Hmi(r)` 按项目限制白名单过滤 `nr.getEnabledSkills()`（[server.mjs L14168](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。随后 `n$i()` 把候选 Skill 的名称、ID 与简介发给工具模型（超时 **25 秒**，[server.mjs L11248–11257](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）；`XWr()` 再通过 `XHe()` 把本线程历史消息元数据 `autoSelectedSkills` 里曾经选过的 Skill 合并累积进来（[server.mjs L5456、L5901](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。此外，群聊会自动追加 6 个固定 Skill（`telegram`、`send-file`、`web-search`、`web-fetch`、`selfie`、`image-gen`）中**已存在于当前候选列表 `e` 里**的项，命中演示文稿正则时自动追加 `presentations`；标有 `always-inject: true` 的 Skill 也会并入，但仍受自身禁用状态与 `offered()` 门控（[server.mjs L5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）、非自动模式下线程禁用 Skill（`gTe`）以及 `forceNoTools` 清空所有 Skill 的限制（[server.mjs L5901–5905、L11257](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **两段式清单进 system prompt（空选时整段省略）。** 若最终选中的 `skillIds` 非空，入选 Skill 连同名称和完整简介写入 `<available_skills>`，其余已启用但本轮未选中的 Skill 经 `Yna()` 以**纯名称列表**放入 `<other_skills>`（除非关闭 `chat.listUnpickedSkills`）；**一旦 `n.length === 0`，`XWr()` 提前返回 `prompt` 字段为空串的结果对象，两段标签都不会生成，调用方也不会追加任何 Skill 段落**（[server.mjs L5896–5907、L14169](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。ACP 外部 Agent 模式下没有 `Skill` 工具，两段清单会附带 `SKILL.md` 绝对路径并指示模型直接读文件（[server.mjs L5890–5891、L5907](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+- **按需调用与路径校验。** 模型调用 `Skill` 工具（`Qon`，[server.mjs L9034–9065](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）只传 `skill` 名称，先检查项目级白名单 `zmi`（[server.mjs L8754](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）和线程级开关 `skillAllow`（[server.mjs L9054](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)），放行后返回缓存在内存中的 `n.content`、绝对路径说明以及远程工作区提示 `mMa`（告知模型本机安装的 Skill 不在远程主机上，[server.mjs L9032](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。内置的 `SlashCommand` 工具（`Von`，[server.mjs L9065–9067](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）只实现了 `/pwd`、`/ls`、`/cat`、`/todo` 四个轻量命令，并不触发 Skill。
+- **`allowed-tools` 不是安全沙箱，而是工具白名单扩容。** 在 Claude Code 中 `allowed-tools` 意味着对某类工具做临时预授权，而在 Alma 的 `XWr()` 中，所有选中 Skill 声明的 `allowed-tools` 会和 `Bash`、`Skill` 一起汇入 `requiredTools`（[server.mjs L5905](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)），再作为 `skillRequiredTools` 传给自动选工具模块（[server.mjs L14169](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。它的作用是防止动态工具筛选把 Skill 需要的工具裁掉，源码中没有任何基于 `allowed-tools` 拒绝其他工具执行的拦截逻辑。
+
+### 后台自动提取 Skill：默认开启分析，但默认只提议不写盘
+
+除前台提示词鼓励模型自行往 `~/.config/alma/skills/` 写 `SKILL.md`（[server.mjs L5143](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）外，每轮结束后还会异步运行 `analyzeAndExtractSkill`（[server.mjs L14123、L14182](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+它的默认设置藏着一个重要折中：`{ enabled: true, minToolCalls: 5, autoSave: false }`（[server.mjs L14123](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。无痕会话直接跳过；普通会话里，首次触发要求累计工具调用数 `a >= minToolCalls`（默认 5 次），此后每次再次触发要求**自上次分析以来的新增工具调用数 `u = a - c` 不低于 `Math.max(minToolCalls, c)`**（即下次累计门槛至少翻倍到 `2c`——例如首次恰在 5 次触发时后续门槛为 10、20、40，若首次在单轮结束时已累计 7 次，则下次门槛为 14 次）。
+
+触发后分两步调用工具模型：先由 `l$i` 判断是否包含可复用流程及应新建还是更新已有 Skill，再由 `c$i` 生成完整 `SKILL.md`（[server.mjs L11257–11285](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。在默认 `autoSave: false` 下，生成的 Skill 不会落盘，只作为 `suggested: true` 的建议卡片写进消息元数据等待用户确认；只有显式开启 `autoSave: true`，`u$i` 才写入磁盘（新建落 `~/.config/alma/skills/<name>/SKILL.md`，更新则直接写回已有路径 `existingPath`），并在 `nr.refresh()` 解析失败时自动回滚删目录或恢复原文件（[server.mjs L11285、L14123](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。
+
+**一句话总结：** Alma 用「LLM 预选 + 其余仅列名称」绕开 Skill 清单的硬字符预算，用「默认只提议不落盘」给自动造 Skill 加上人工确认门，但 7 类来源的覆盖顺序按是否撞内置名出现了显著分叉。
+
+## 压缩、子 Agent 与插件边界
+
+把主线程、压缩后、无痕模式、`Task` 子 Agent 和外部插件放到同一张决策边界表里，很多排查困惑立刻有答案：
+
+| 运行场景 | 能做什么 | 不能做什么（源码边界） | 出处 |
+|---|---|---|---|
+| **主线程常规轮次** | 读全局文件、自动检索 Top-5 向量记忆、预选 Skill、回合后提取记忆与 Skill 建议 | 不读 `AGENTS.md`/`CLAUDE.md`；无法直接调用未注册的 `Recall` 工具 | [server.mjs L4951–5028、L10145、L14169](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **上下文压缩后** | system prompt 里的 `<available_skills>` 保留；旧用户消息移出后，`Ajr()` 在下一轮自动重新附带 `fileMemory`；旧工具输出原文存于 `compaction-archive` | **`Skill` 输出不豁免工具清理**：保留最近 3 项及预算内输出后，若预计省下 `≥ 8,000` token，更早且 `≥ 600` 字符的非图片 `Skill` 输出会被 `nJt`/`rJt` 换成占位 | [server.mjs L4890、L6894](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **无痕线程**（`isIncognito`） | 正常对话与使用已加载 Skill | Node 路径跳过向量记忆检索、跳过回合后记忆提取、跳过后台 Skill 提取 | [server.mjs L14109、L14123](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **`Task` 子 Agent** | 拥有独立窗口与自动压缩；含 `Skill` 工具的 5 类角色可加载项目允许范围内的 Skill | **零记忆**：不调用 `hYo`、不做向量检索、无回合后提取；**绕过预选**：这 5 类角色直接调 `nr.buildSkillsContext()` 注入所有已启用且通过 `offered()` 门控的 Skill，调用 `Skill` 时仍查 `zmi` 项目限制 | [server.mjs L5890、L8601–8620、L9054、L14010](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **外部插件**（如 `nowledge-mem`） | 注册自定义工具（13 个 `nowledge_mem_*`）、在 `chat.message.willSend` 按条件注入召回并采集记录、在 `didReceive` 恢复同步并采集回复 | `PluginContext` 没有原生记忆引擎或 Skill 注册接口，自带 `SKILL.md` 需按常规 Skill 目录安装 | <Src {...PLUG} p="packages/plugin-api/src/index.ts" l="107-110" /> · <Src {...PLUG} p="packages/plugin-api/src/index.ts" l="162-173" /> · <Src {...PLUG} p="plugins/nowledge-mem/manifest.json" l="20-95" /> |
+
+表里有两处工程后果值得单独点出来：
+
+第一是**子 Agent 的不对称设计**（[server.mjs L8611–8620](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。子 Agent 类型表 `eH` 只给 `general-purpose`、`Explore`、`Plan`、`alma-guide`、`coder` 这 **5 种角色**开放了 `Skill` 工具（`statusline-setup` 与 `alma-operator` 不含 `Skill`）。这 5 种角色绕过主线程的预选逻辑，直接调用 `nr.buildSkillsContext()`，把全部已启用且通过 `offered()` 门控（如 `herdr`、`board` 门控，[server.mjs L5890、L14010](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）的 Skill 名称与完整简介放进子 Agent 的 system prompt，实际调用 `Skill` 时仍走 `zmi` 项目白名单检查（[server.mjs L9054](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。如果本机连着 `~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills` 装了几十上百个 Skill，主线程靠工具模型预选保持精简，派发这 5 类子 Agent 时却会把整套符合门控的清单原样灌入开头。
+
+第二是**插件系统的外接方式**。核对 `yetone/alma-plugins` 固定提交 `ccff74c` 的 `PluginContext`（<Src {...PLUG} p="packages/plugin-api/src/index.ts" l="533-576" />），Alma 给插件暴露的是通用能力——`tools`、`events`、`storage`、`chat`、`workspace`——而没有像 Hermes 的 `memory.provider` 那样设立专用记忆后端槽位。官方仓库里的外接记忆插件 `nowledge-mem` 因此走组合路线：在 `manifest.json` 里声明 13 个 `nowledge_mem_*` 工具和 `chat:read`/`chat:write` 权限（<Src {...PLUG} p="plugins/nowledge-mem/manifest.json" l="13-95" />），附带一份 `skills/nowledge-mem/SKILL.md`（<Src {...PLUG} p="plugins/nowledge-mem/skills/nowledge-mem/SKILL.md" l="1-20" />）；而在 `main.js` 中，`chat.message.willSend` 先在 `autoCapture` 开启时记录会话并执行 `captureRecords`，随后仅当 `recallInjectionEnabled` 为真、消息长度 `≥ 8` 且未受 `thread_once` 去重限制时才拉取 `Context Bundle`（失败回退 `Working Memory`）加语义搜索结果并改写用户消息，`chat.message.didReceive` 则负责恢复同步并采集回复（<Src {...PLUG} p="plugins/nowledge-mem/main.js" l="1941-1999" />）。
+
+## 源码里的几处反差与真实陷阱
+
+静态核对压缩后的 Node 包与随包 Skill 文档后，共发现五处明确的实现反差或容易踩坑的边界：
+
+| 主题 | 提示词或随包文档的说法 | `lib/server.mjs` 实际执行 | 出处 |
+|---|---|---|---|
+| **`Recall` 语义检索工具** | 自动选工具提示词示例教模型选 `Recall`（L11159、L11176–11178）；`_1a` 集合与 `O2a` 结果跟踪（L8583、L8585）也保留了它 | `jwc` 仅在 L571–577 定义，**未注册进内置工具表 `QLa`/`Qu`**（L10145），全文件无其他引用；系统提示词与内置 Skill 改指引模型经 `Bash` 调 `alma memory search` | [server.mjs L571–577、L8398、L8583、L8585、L10145、L11176](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **个人 Skill 能否覆盖内置 Skill** | 系统提示词 L5165 明确写着 `- skills/ — personal skills (override bundled ones)` | `loadSkills()` 对个人目录 `s` 执行 `p.has(v) \|\| m.set(v, x)`，**跳过所有内置同名 Skill**；反而是非内置同名时个人目录覆盖项目目录，撞普通内置名时项目目录或 `~/.codex/skills` 胜出 | [server.mjs L5165、L5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **会话归档刷新周期** | `resources/bundled-skills/memory-management/SKILL.md` 第 63 行写「Archives are auto-updated every 5 minutes.」 | `ThreadArchiver`（`Gct`）定时周期常量 `uHl = 1800 * 1e3`，实际是 **30 分钟**（启动后 2 分钟首跑，单线程更新防抖 20 秒），输出在工作区 `threads/` 下 | [server.mjs L12866、L14363](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **`allowed-tools` 的作用** | 按 Claude Code 惯例常被误认为限制 Skill 可用工具范围 | `XWr()` 把 `allowed-tools` 全部并入 `requiredTools`，传给自动选工具模块防止裁掉依赖工具，不做权限拦截 | [server.mjs L5905、L14169](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **检索与存储的语言错位** | 写入提示词要求中文对话存中文记忆（L251–253、L428） | 检索改写提示词要求「ALWAYS output in English」（L14090），开启 `queryRewriting` 时中文检索词会被翻译成英文再做向量匹配（关闭改写或改写失败时直接用原文） | [server.mjs L428、L14090、L14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+
+除此之外，还有一项闭源产品特有的观察边界：Alma 随包带有一个 Go 服务端（`go/alma-server`），Node 侧的桥接分两类——每轮在线请求桥接（`/__alma_go/turn/persona`、`/__alma_go/turn/skills`、`YLi` 检索，[server.mjs L4951、L5896、L14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）在失败时会回退到 Node 实现；而**后台定时任务接管没有失败回退**，且以下三个开关都要求 `ALMA_GO_BRIDGE_SECRET`（`pt`）非空才生效：`ALMA_GO_MEMORY_SLEEP` 调用 `t4.disableForGo()` 停用 Node 侧自动睡眠定时调度（手动触发接口 `runMemorySleepCycle` 仍在，[server.mjs L577、L13994、L14185](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)），`ALMA_GO_ARCHIVE_URL`（`y2n`）跳过 Node 的工作区 Markdown 导出 `ThreadArchiver`（[server.mjs L13994、L14363](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)），而 `ALMA_GO_THREAD_AUTO_ARCHIVE`（`wVl`）停用的是另一套按天数归档旧线程元数据的 `sot` 服务（[server.mjs L13994、L14190](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）。<Infer />Go 侧二进制未作反编译，启用 Go 接管时的边界行为可能与 Node 实现存在细微差异。
+
+## 回看开篇的几个问题
+
+**1. Alma 不加载 `AGENTS.md` 或 `CLAUDE.md`，长期规则与日常笔记分别放在哪里、写进请求的哪一段，为什么 `MEMORY.md` 不进 system prompt？**
+
+**核心结论是按变动频率分流：`SECURITY.md`、`SOUL.md`、`USER.md` 进 system prompt，`MEMORY.md` 和近两日笔记进用户消息的 `[Context: ...]` 前缀。** 在 `~/.config/alma/` 下，只有 `USER.md` 支持工作区同名文件覆盖；今日与昨日笔记由 `Ojr`/`Pjr` 各保留末尾 12,000 / 6,000 字符。把文件记忆放进 `dynamicContext` 再经 `Ajr()` 按轮落库回放，既能在多轮对话中跨轮去重、不改写既有历史前缀，又能在压缩清掉旧轮次后自动重新带入。<Infer />在支持前缀复用的推理后端上，这种安排意在保住提示缓存。
+
+**2. 向量记忆怎样走完「检索—提取—合并—清理」闭环？每日 03:00 的睡眠合并如何防止误删带时间锚点的条目？**
+
+**闭环由每轮实时检索、回合后提取去重与每日 03:00 的三层 `MemorySleepService` 共同组成，而时间敏感记忆由 `BLn(R)` 拦在盲合门外。** 检索阶段在开启改写时先改写英文查询（关闭或失败均直接用原文），再由 `searchMemories` 全库 `LIMIT` 截断（通用默认 10 条，本轮检索传 Top-5 与可选 `userIds`，阈值 `0.1`）后做命名空间过滤；回合后取最近 4 条消息提取，新增前对 Top-5（`≥ 0.3`）做 LLM 去重，随后对过期临时记忆执行物理硬删除。每日 03:00 的睡眠合并依次执行精确去重（含 `MLn()` 时间锚点指纹）与创建超 30 天且累计零访问临时记忆归档（Layer 1）、余弦 `≥ 0.95` 无模型归档（Layer 2，注意 `user_id` 为空时会扫描全库向量）和 `[0.75, 0.95)` 超过 20 条才分批的 LLM 压缩合成（Layer 3，需 `llmEnabled` 且模型可用，跳过单条尾批并按批防全删）；凡含临时记忆或经 `pL()` 校验的有效 `originAnchors` 的簇会被 `BLn(R)` 强制送入 Layer 3 细判，且睡眠归档条目先迁入 `memory_archive` 保留 30 天可恢复。
+
+**3. 源码里明明实现了 `Recall` 语义检索工具，为什么系统提示词和内置 Skill 却要求模型经 `Bash` 跑 `alma` 命令查记忆？**
+
+**因为 `Recall`（`jwc`）在 v0.4.2167 中是一段未注册进内置工具表 `QLa`/`Qu` 的死代码。** 尽管 [server.mjs L571–577](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) 完整实现了它的 schema 和检索逻辑，自动选工具提示词（[server.mjs L11159、L11176–11178](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）与结果追踪 `O2a`（[server.mjs L8583、L8585](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）也还留着它的名字，但 `QLa`（[server.mjs L10145](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）里根本没有 `Recall`。因此 `Your Retrievable Context`（[server.mjs L5364–5382](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)）和内置 `memory-management` Skill 均指引模型经 `Bash` 执行 `alma memory search` 与 `alma memory grep`。<Infer />在默认 Node 工具表下，模型也只能走这条 CLI 路径主动查库。
+
+**4. 7 类 Skill 来源之间谁覆盖谁？为什么系统提示词写着「个人目录覆盖内置 Skill」，代码却执行了相反的规则？**
+
+**`loadSkills()` 用后写入覆盖的 `Map` 叠加不对称的内置守卫，胜出方取决于是否撞内置名。** 系统提示词 [server.mjs L5165](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) 声称 `~/.config/alma/skills/` 覆盖内置 Skill，但 [server.mjs L5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) 对个人目录 `s`、`~/.claude/skills`（`o`）、`~/.agents/skills`（`c`）和插件市场（`u`）统一加了 `p.has(v)` 跳过内置同名项；撞普通内置名（非 `herdr`）时，唯有项目目录 `d` 和 `~/.codex/skills`（`a`）放行并胜出；撞 `herdr` 时内置版不可覆盖；而非内置同名时后写入的个人目录反而会覆盖先写入的项目目录。
+
+**5. 上下文压缩之后、派发子 Agent 时，以及接入 `nowledge-mem` 这类外部插件时，记忆和 Skill 分别停在什么边界？**
+
+**压缩不豁免旧 Skill 正文清理，子 Agent 零记忆且 5 类角色绕过预选拿全量 `offered()` 清单，外部插件只能通过工具和消息钩子桥接。** 压缩清理工具输出时（[server.mjs L6894](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)），在保留最近 3 项与预算内输出且预计省下 `≥ 8,000` token 的前提下，更早且 `≥ 600` 字符的 `Skill` 输出会被换成占位（原文进 `compaction-archive`），而 `<available_skills>` 留在 system prompt、文件记忆下轮自动补回；`Task` 子 Agent 不加载全局文件、不做向量检索也不做提取，仅含 `Skill` 工具的 5 种角色调用 `nr.buildSkillsContext()` 拿到全部已启用且通过 `offered()` 门控的清单，调用时仍校验 `zmi` 项目限制；`PluginContext` 没有原生记忆或 Skill 槽位，`nowledge-mem` 靠注册 13 个工具、挂载 `chat.message.willSend` / `didReceive` 与附带 `SKILL.md` 工作。
+
+<details>
+<summary>附录：核心配置默认值、常量与源码定位索引</summary>
+<div class="d-body">
+
+| 配置项 / 常量 | 默认值 | 说明 | 源码位置 |
+|---|---|---|---|
+| `Pjr.Today` / `Pjr.Yesterday` | `12,000` / `6,000` 字符 | `memory/<日期>.md` 末尾保留上限 | `lib/server.mjs` L4951 |
+| `memory.enabled` / `autoRetrieve` / `autoSummarize` | `true` / `true` / `true` | 向量记忆总开关、自动检索、回合后提取 | `lib/server.mjs` L14087 |
+| `memory.maxRetrievedMemories` / `similarityThreshold` | `5` / `0.1` | 每轮自动检索条数上限与余弦阈值 | `lib/server.mjs` L14087 |
+| `memory.queryRewriting` | `true` | 检索前由工具模型改写为英文查询（关闭或失败直接用原文） | `lib/server.mjs` L14087、L14109 |
+| `memory.embeddingModel` | `text-embedding-3-small` | 远端默认向量模型；`__local__` 走本地 384 维 worker | `lib/server.mjs` L241、L14185 |
+| `MAX_LOADED_MODELS` / `IDLE_UNLOAD_MS` | `2` / `180,000` ms | 本地 embedding worker 常驻上限与空闲卸载时间 | `lib/server.mjs` L241 |
+| `DEFAULT_SLEEP_SETTINGS`（`FL`） | `enabled: true`、`dailyTime: "03:00"`、`temporaryTtlDays: 30`、`archiveRetentionDays: 30`、`similarityMergeThreshold: 0.95`、`llmMergeLow: 0.75`、`llmBatchSize: 20`、`dedupAcrossUserIds: true` | 三层睡眠合并全部默认阈值 | `lib/server.mjs` L577 |
+| `CONSECUTIVE_FAIL_BACKOFF` / `MAX_CLUSTER_SIZE` | `3` / `50` | 睡眠合并单日连败退避次数与超大簇跳过上限 | `lib/server.mjs` L577 |
+| `ThreadArchiver`（`uHl` / `dHl` / `pHl`） | `1,800,000` ms / `120,000` ms / `20,000` ms | 工作区 `threads/` 导出周期（30 分钟）、启动延迟、单线程防抖 | `lib/server.mjs` L12866、L14363 |
+| `fVt.CACHE_TTL_MS` / `SKILL_GROUP_DEPTH` | `30,000` ms / `3` 层 | Skill 磁盘扫描缓存有效期与最大递归分组深度 | `lib/server.mjs` L5889–5890 |
+| `chat.defaultSkillSelection` | `"auto"` | 默认由工具模型预选 Skill（可选 `"all"` / `"none"`） | `lib/server.mjs` L13694、L14168 |
+| `skillExtraction` | `enabled: true`、`minToolCalls: 5`、`autoSave: false` | 后台 Skill 提取默认阈值与提议模式 | `lib/server.mjs` L14123 |
+| Go 在线桥接（带 Node 回退） | `/__alma_go/turn/persona`、`/__alma_go/turn/skills`、`YLi` | 每轮人设、Skill 筛选与记忆检索优先调 Go，失败回退 Node | `lib/server.mjs` L4951、L5896、L14109 |
+| Go 后台接管（无 Node 回退） | `ALMA_GO_BRIDGE_SECRET`（`pt`）+ `ALMA_GO_MEMORY_SLEEP` / `ALMA_GO_ARCHIVE_URL` / `ALMA_GO_THREAD_AUTO_ARCHIVE` | 均需 `pt` 非空；分别停用 Node 自动睡眠定时器（手动接口仍在）、`ThreadArchiver` Markdown 导出与 `sot` 线程自动归档 | `lib/server.mjs` L577、L13994、L14185、L14190、L14363 |
+
+</div>
+</details>
