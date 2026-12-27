@@ -103,6 +103,7 @@ export const SERIES: SeriesDef[] = [
     compare: 'harness-memory-skills',
     agents: {
       'hermes': 'hermes-memory-skills',
+      'alma': 'alma-memory-skills',
       'claude-code': 'claude-code-memory-skills',
       'codex': 'codex-memory-skills',
       'deepseek-harness': 'dsh-memory-skills',

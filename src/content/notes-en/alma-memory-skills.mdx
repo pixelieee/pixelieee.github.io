@@ -1,0 +1,280 @@
+---
+title: "Alma: Dual-Track Memory, Nightly Consolidation and Skill Routing"
+dek: "Alma ignores repository AGENTS.md files, pins file and vector memory to user messages to protect the prompt cache, runs a 3-layer sleep pass at 03:00, and routes skills via a tool model with a precedence twist where personal skills overwrite project skills but cannot override bundled ones."
+summary: "A static audit of Alma v0.4.2167's lib/server.mjs and yetone/alma-plugins at ccff74c: how global file memory, SQLite vector recall and 03:00 sleep consolidation work, how 7-source skill routing behaves, where subagents and plugins stop, and where prompts contradict the code."
+date: "2026-12-27"
+updated: "2026-12-27"
+topic: "Agent engineering"
+status: "published"
+pinned: "alma-releases v0.4.2167 · lib/server.mjs & alma-plugins @ ccff74c"
+tags:
+  - Memory
+  - Skill
+  - Closed source
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigAlmaMemorySkills from '../../components/FigAlmaMemorySkills.astro';
+
+export const PLUG = { repo: 'yetone/alma-plugins', rev: 'ccff74cea85a54cc0968757d86143f32a5d607e4' };
+
+**One-sentence takeaway:** Alma skips repository rule files, pins file and vector memory to per-turn user prefixes with a nightly 03:00 three-layer sleep pass, and routes skills through a tool model before loading bodies on demand.
+
+This note audits the closed-source Alma desktop/server agent using its public [v0.4.2167 server release](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) (extracted and read statically without executing any bundled binary or script): the 14,806-line minified `lib/server.mjs`, the 48 bundled skills under `resources/bundled-skills/`, and the public plugin repository `yetone/alma-plugins` pinned at `ccff74c`. Citations below give exact line numbers and searchable identifiers in `lib/server.mjs`.
+
+Five questions frame the audit and are answered 1-to-1 at the end:
+
+1. **Since Alma ignores `AGENTS.md` and `CLAUDE.md`, where do long-term rules and daily notes live, which part of the request carries them, and why does `MEMORY.md` stay out of the system prompt?**
+2. **How does the vector memory loop handle retrieval, extraction, consolidation and cleanup, and how does the 03:00 sleep pass avoid blind-merging time-anchored facts?**
+3. **The bundle implements a `Recall` semantic search tool, so why does the agent actually rely on `Bash` running `alma` CLI commands for explicit recall?**
+4. **Across 7 skill roots, which directory wins on a name clash—and why does the system prompt claim personal skills override bundled ones when the code does the opposite?**
+5. **What survives compaction, what do `Task` subagents inherit, and where do external plugins such as `nowledge-mem` attach?**
+
+## Overview
+
+Unlike [Pi](/notes/pi-memory-skills/) and [OpenCode](/notes/opencode-memory-skills/), which intentionally ship without a built-in memory database, Alma splits persistence across four channels: **global files**, an **SQLite vector store**, **Markdown thread archives**, and **7-source skills**.
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Rules & global files | No `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md`; loads `~/.config/alma/` `SECURITY.md`, `SOUL.md`, `USER.md` (workspace wins for `USER.md` only), `MEMORY.md`, and today/yesterday notes | Tail-keeps 12,000 chars for today, 6,000 for yesterday; no cap on `MEMORY.md` | [server.mjs L4949–5028 `hYo`](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Vector memory & recall | SQLite `memories` + `sqlite-vec` `memory_embeddings`; remote API or local ONNX worker; rewrites each query into English before search | Default `FLOAT[1536]`; 4 local 384-dim `q8` models; Top-5, threshold `0.1`, 30s timeout | [server.mjs L241–311, L14087–14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Extraction & sleep pass | Post-turn extraction over last 4 messages (`permanent`/`temporary`, Top-5 LLM dedup); nightly 03:00 3-layer sleep pass moving pruned rows to `memory_archive` | Temp TTL 30 days (if unaccessed); cosine `≥ 0.95` direct merge, `[0.75, 0.95)` LLM batches of 20; archive kept 30 days | [server.mjs L325–344, L577–615, L14123–14147](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Thread archive & temporal index | `ThreadArchiver` writes non-cron threads as Markdown for `alma memory grep`; `temporal_fact_rows` anchors relative dates to message timezones | 30-minute interval (`uHl=1800*1e3`), 20s per-thread debounce | [server.mjs L91–122, L12866–12880](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Skill routing & extraction | Scans 7 roots (30s TTL cache); tool model picks relevant skills into `<available_skills>`, rest as names in `<other_skills>`; post-turn skill draft extraction | 48 bundled skills; 25s analysis timeout; extraction `enabled: true`, `minToolCalls: 5`, `autoSave: false` | [server.mjs L5889–5907, L11248–11286, L14123](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| Subagents & plugins | `Task` subagents get zero memory and no global files, yet receive all enabled skills unfiltered; plugins bridge via tools and hooks | `PluginContext` has no memory/skill registration API; `nowledge-mem` registers 13 tools | [server.mjs L8601–8620](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) · <Src {...PLUG} p="packages/plugin-api/src/index.ts" l="162-173" /> |
+
+<FigAlmaMemorySkills lang="en" />
+
+One design principle ties this diagram together: **Alma separates entries by how often they change**. Stable persona, security rules and the skill catalog stay in the system prompt, while rolling daily notes, `MEMORY.md` and per-turn vector recall are prepended to user messages and persisted per message ID so replaying history preserves the KV prefix cache.
+
+## Global persona and file memory: no repository rule files, split across system and user messages
+
+First, the repository-rule boundary: across all 14,806 lines of `lib/server.mjs`, `CLAUDE.md`, `GEMINI.md` and `.cursorrules` have zero hits. `AGENTS.md` appears only twice, both inside the Codex session-log importer to skip `# AGENTS.md instructions` blocks ([server.mjs L7104, L7456](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Placing an `AGENTS.md` in a repository does nothing in Alma, and there is no upward directory walk.
+
+Instead, Alma loads global files under `~/.config/alma/`, alongside `<project_card>` ([server.mjs L8754](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) and multi-root `<project_folders>` ([server.mjs L8502](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) for non-temporary workspaces:
+
+```text title="Alma file-based memory and global persona layout (hYo · server.mjs L4949–5028)"
+~/.config/alma/
+├── SECURITY.md            # Highest-priority security rules → system prompt
+├── SOUL.md                # Persona + "## Evolved Traits" (max 15 entries) → system prompt
+├── USER.md                # Owner profile (workspace USER.md wins if present) → system prompt
+├── MEMORY.md              # Curated long-term file (>4 lines loads in full) → user [Context: ...]
+├── memory/
+│   ├── 2026-12-27.md      # Today's notes (last 12,000 chars) → user [Context: ...]
+│   └── 2026-12-26.md      # Yesterday's notes (last 6,000 chars) → user [Context: ...]
+├── people/<name>.md       # Per-person group chat profiles (YAML platform IDs)
+└── threads/               # ThreadArchiver Markdown exports (searched via alma memory grep)
+```
+
+Four implementation details in `hYo` ([server.mjs L4951–5028](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) matter in practice:
+
+- **Only `USER.md` accepts a workspace override.** `hYo` checks `<workspace>/USER.md` first and falls back to `~/.config/alma/USER.md`; `SECURITY.md`, `SOUL.md`, `MEMORY.md` and `memory/<date>.md` are strictly global ([server.mjs L4951–4986](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **`MEMORY.md` skips untouched templates but has no character cap.** The condition `(x && !x.startsWith("# MEMORY.md") || x.split("\n").length > 4)` ([server.mjs L4977–4978](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) ignores a 4-line default scaffold, then injects the entire file without truncation once populated.
+- **Daily notes keep the tail, not the head.** `Ojr` slices the **last** 12,000 characters of today's file and **last** 6,000 characters of yesterday's (`Pjr = { Today: 12e3, Yesterday: 6e3 }`), snaps to the next newline, and prepends a notice telling the model where to read earlier entries or move durable items into `MEMORY.md` ([server.mjs L4949–4951](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **Persona and file memory enter different message roles.** Inside `Gjr`, `SECURITY.md` (marked `HIGHEST PRIORITY — overrides all other instructions`), `SOUL.md` and `USER.md` go into `systemPrompt` (`te`, [server.mjs L5180](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Meanwhile `fileMemoryContext` (`S`, combining `MEMORY.md` and the two daily notes) is appended to `dynamicContext` (`Q`, [server.mjs L5221, L5384](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) and injected by `Ajr()` into the **user message** as `[Context: ...]` ([server.mjs L4888–4890, L13992, L14179](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+Why keep `MEMORY.md` and daily notes out of the system prompt? `Ajr()` shows the exact mechanism ([server.mjs L4890, L13992](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)):
+
+```js title="lib/server.mjs · Ajr (reformatted) · L4890"
+function Ajr(t, e, n, r) {
+  let i = t.filter(d => d.role === "user"), s = i.at(-1), o = e.at(-1);
+  if (!s || !o) return null;
+  let a = [];
+  if (i.length === e.length)
+    for (let d = 0; d < i.length - 1; d++) {
+      let p = n.get(e[d]);
+      p && (xjr(i[d], p), a.push(p));
+    }
+  let c = n.get(o), u;
+  if (c) u = c;
+  else {
+    let { memory: d, dynamic: p } = r;
+    r.fileMemory && a.some(h => h.dynamic.includes(r.fileMemory)) && (p = p.replace(r.fileMemory, ""));
+    d && a.some(h => h.memory === d) && (d = "");
+    u = { memory: d, dynamic: p };
+  }
+  return xjr(s, u), { context: u, isNew: !c };
+}
+```
+
+When a user message is sent for the first time, `M.saveTurnContext` stores its `{ memory, dynamic }` snapshot in SQLite ([server.mjs L13992](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Later turns replay earlier user messages with their exact saved snapshots so the cached prefix never shifts, while stripping `fileMemory` or identical retrieved `memory` blocks from the new turn if an active earlier turn already carried them.
+
+**Takeaway:** Global files split cleanly by volatility—persona and security rules sit in the system prompt, whereas `MEMORY.md` and daily notes ride on per-turn user messages with replay-time caching and cross-turn deduplication, and repository `AGENTS.md` files are ignored.
+
+## Vector memory loop: query rewriting, post-turn extraction and 03:00 three-layer sleep consolidation
+
+While file memory is maintained manually or via daily reflection, Alma's primary cross-session memory engine is `MemoryService` (`uBe`, [server.mjs L253–356](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+### Storage and remote/local embeddings
+
+`MemoryService.createTables()` defines four SQLite tables ([server.mjs L254–306](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)):
+
+- `memories`: stores content, JSON metadata (`durability`, `tags`, `importance`, `accessCount`, `lastAccessedAt`, `originAnchors`), `thread_id`, `message_id` and per-channel `user_id`;
+- `memory_embeddings`: a `sqlite-vec` `vec0` virtual table defaulting to `FLOAT[1536]`, automatically recreated to match actual vector dimensions when empty (`ensureVectorTableDimensions`, [server.mjs L306–311](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167));
+- `memory_archive`: holds every memory archived by sleep consolidation along with `archived_reason`, `archived_by` and `merged_into`, recoverable via `restoreFromArchive` ([server.mjs L274–288, L356](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167));
+- `memory_sleep_runs`: audits each consolidation run's status, archived counts and token usage ([server.mjs L290–306](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+Embeddings can run remotely or locally. Remote defaults to `text-embedding-3-small`, resolving credentials from the user's configured model or enabled OpenAI, AiHubMix, OpenRouter or Google providers (`getEmbeddingProvider`, [server.mjs L14185](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Selecting `__local__` spawns `lib/embedding.worker.js` using `@huggingface/transformers` with 4 built-in 384-dim `q8` models (`all-MiniLM-L6-v2`, `bge-small-en-v1.5`, `multilingual-e5-small`, `paraphrase-multilingual-MiniLM-L12-v2`), keeping at most 2 models resident and unloading after 3 minutes idle (`MAX_LOADED_MODELS = 2`, `IDLE_UNLOAD_MS = 3 * 6e4`, [server.mjs L241](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+### Per-turn retrieval: English query rewrite, then Top-5 into the user message
+
+Before each reply, Alma runs three parallel pre-analyses—tool selection, memory retrieval and skill selection—each bounded by a **30-second timeout** so slow calls degrade cleanly without blocking the turn ([server.mjs L14169](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+`retrieveMemoriesForContext` ([server.mjs L14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) reads defaults from `getMemorySettings()` ([server.mjs L14087](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)): `enabled: true`, `autoRetrieve: true`, `queryRewriting: true`, `maxRetrievedMemories: 5`, and `similarityThreshold: 0.1`. It runs three steps:
+
+1. **Skip incognito threads.** If `isIncognito` is true, it immediately returns empty ([server.mjs L14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+2. **Rewrite the query into English.** `rewriteQueryForMemorySearch` ([server.mjs L14087–14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) asks the tool model to turn the user message into English search terms matching storage phrasing (e.g., turning a Chinese "what is my name" prompt into `User's name is`).
+3. **Cosine search and access tracking.** `searchMemories` runs `1 - vec_distance_cosine(embedding, ?) >= threshold` ([server.mjs L344–352](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)), filters by `userId` (cross-linking `telegram_id` and `discord_id` via `resolveLinkedUserIds` from `~/.config/alma/people/*.md`, [server.mjs L14087](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)), increments `accessCount`, and formats hits via `Due()` as `## Relevant Memories` with an explicit warning that this is only a semantic slice ([server.mjs L241–251](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). `Ajr()` then prepends the block to the user message ([server.mjs L4888–4890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+### Post-turn extraction: last 4 messages plus Top-5 LLM deduplication
+
+After a turn finishes, `runTurnMemory` / `summarizeAndStoreMemories` runs asynchronously ([server.mjs L14123–14147, L14182](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) unless incognito or `autoSummarize` is off. It slices only the last **4 messages** (`n.slice(-4)`, skipping if fewer than 2), and calls the tool model with `MEMORY_SUMMARIZATION_PROMPT` (`Jbt`, [server.mjs L356–449](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)), which defaults to `["NO_MEMORY"]` and caps typical yields at 0–2 entries.
+
+Extracted operations follow four branches:
+
+- **User-language storage.** `IV()` and the prompt instruct the model to store each memory in the user's own language while keeping JSON keys and `durability` in English ([server.mjs L251–253, L428, L14128](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). <Infer lang="en" />Because retrieval rewrites queries into English (L14090), non-English stores experience a query/storage language mismatch whose recall quality depends on the multilingual capability of the embedding model.
+- **Group-chat person routing.** In group chats, facts about non-owner participants use the prefix `PERSON:<name>: <fact>` and are dispatched via `alma people append` into `~/.config/alma/people/<name>.md` instead of the owner's vector store ([server.mjs L14127, L14140](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **Top-5 LLM semantic dedup on insert.** Every `add` embeds the candidate and calls `addMemoryWithLLMDedup`, pulling up to 5 neighbors with similarity `≥ 0.3` and asking an LLM whether the new entry is a duplicate or subset before inserting ([server.mjs L325–344, L14140](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **Explicit delete and temporary cleanup.** `delete` fetches Top-10 candidates (threshold `0`) and asks the LLM for 1-indexed IDs to remove ([server.mjs L14130–14140](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Immediately afterward, `cleanupTemporaryMemories` searches up to 20 related temporary memories (threshold `0.3`) and deletes stale or completed ones using `TEMPORARY_MEMORY_CLEANUP_PROMPT` (`Kbt`, [server.mjs L449–470, L14140–14147](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+### Nightly 03:00 three-layer sleep consolidation
+
+`MemorySleepService` (`f6e`, [server.mjs L577–615](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) checks the clock every 60 seconds and runs once daily after local `03:00`, backing off after 3 consecutive same-day failures (`CONSECUTIVE_FAIL_BACKOFF = 3`). It supports dry-run previews (`previewSleepCycle`) and executes three layers:
+
+1. **Layer 1 (deterministic, zero LLM calls).** `runLayer1Exact` groups normalized duplicates, keeps the highest-scoring survivor (`YLn`: permanent `+1e6`, `userId` `+1e5`, `importance × 1e3`, `accessCount` capped at `1e4`, updated timestamp, [server.mjs L241, L356](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)), and archives the rest as `exact_dup`. `runLayer1Expired` archives `temporary` rows whose `expiresAt` has passed or whose age exceeds **30 days** with **`accessCount === 0`** (`expired`, [server.mjs L356, L577](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+2. **Layer 2 (high-similarity direct merge with temporal guard).** `runSimilarityLayers` clusters all embeddings per namespace using Union-Find with Cauchy-Schwarz partial dot-product pruning at threshold `0.75` (`llmMergeLow`), skipping clusters larger than **50** (`MAX_CLUSTER_SIZE = 50`). Clusters whose max similarity is `≥ 0.95` (`similarityMergeThreshold`) **and pass `!BLn(R)`** keep the top-ranked row and archive the rest as `similarity_merge` without calling an LLM. Crucially, `BLn(R)` ([server.mjs L241](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) returns true whenever any row in the cluster is `temporary` or carries `originAnchors`, forcing time-sensitive clusters down to Layer 3 so distinct dates are never blindly collapsed.
+3. **Layer 3 (LLM compression and synthesis).** Remaining clusters in `[0.75, 0.95)` or protected by `BLn(R)` are batched at **20 rows** (`llmBatchSize`) and sent to the tool model under `LAYER3_MERGE_SYSTEM_PROMPT` (`m6e`, [server.mjs L579–615](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) to emit `delete` and `synthesize` actions with zero information loss. A guard aborts any batch where the LLM tries to delete every item without synthesizing a replacement ([server.mjs L579](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Archived rows older than **30 days** (`archiveRetentionDays`) are purged by `purgeArchiveBefore` ([server.mjs L356, L577](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+Two auxiliary stores round out recall: `ThreadArchiver` (`Gct`, [server.mjs L12866–12880](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) exports non-`⏰ Cron:` threads every **30 minutes** (with a 2-minute startup delay and 20-second per-thread debounce) into `threads/<YYYY-MM-DD>_<title>.md` for `alma memory grep`, and `temporal_fact_rows` ([server.mjs L91–122](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) extracts absolute calendar dates anchored to each message's sent-at timestamp and timezone.
+
+**Takeaway:** Alma pairs real-time vector recall and post-turn LLM dedup with a reversible 03:00 three-layer sleep pass guarded by `BLn` for temporal facts, though setting `ALMA_GO_MEMORY_SLEEP` can hand sleep scheduling over to the bundled Go service ([server.mjs L13994](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+## Skills: 7 roots, tool-model routing and an inverted override order
+
+Alma's system prompt puts `SKILLS FIRST` at the top of its architecture rules ([server.mjs L5114–5121](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)): core tools handle files, shell and subagents, while 48 bundled skills (`memory-management`, `self-reflection`, `skill-hub`, `skill-search`, `presentations`, etc.) plus user/project skills provide domain workflows.
+
+### Discovery, parsing and the real precedence order across 7 roots
+
+`fVt` (`nr`, [server.mjs L5889–5896](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) caches loaded skills for **30 seconds** (`CACHE_TTL_MS = 3e4`, keyed by workspace path and disabled folders) across 7 roots:
+
+1. Bundled skills in `resources/bundled-skills/` (48 skills);
+2. Personal skills in `~/.config/alma/skills/`;
+3. Claude Code skills in `~/.claude/skills/` (toggle key `"claudeCode"`);
+4. Codex CLI skills in `~/.codex/skills/` (toggle key `"codex"`);
+5. Agent skills (`skills.sh`) in `~/.agents/skills/` (toggle key `"agents"`);
+6. Claude marketplace plugins via `~/.claude/plugins/installed_plugins.json` → `<installPath>/skills` (toggle key `"claudePlugins"`);
+7. Project skills in the active workspace root only: `.claude/skills`, `.agents/skills`, and `.alma/skills` (`.alma/skills` wins within the project), with **no upward walk to the Git root**; SSH workspaces scan the same three paths via `scanRemoteProjectSkills` ([server.mjs L5889–5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+`scanSkillsDirectory` follows symlinked directories (`isSymbolicLink()` + `stat().isDirectory()`) and recurses up to **3 levels** (`SKILL_GROUP_DEPTH = 3`) for grouping directories without a `SKILL.md`, skipping dotfiles, `node_modules`, `alma-send-file` and `alma-swarm` ([server.mjs L5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). `parseSkillMd` requires string `name` and `description` in YAML frontmatter (dropping any file missing either), and reads `license`, `allowed-tools`, `always-inject` and `metadata`; **`disable-model-invocation` and `user-invocable` do not appear anywhere in the bundle** ([server.mjs L5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+The merge loop inside `loadSkills()` holds a major surprise ([server.mjs L5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)):
+
+```js title="lib/server.mjs · fVt.loadSkills merge order (reformatted) · L5890"
+let p = new Set(i.map(x => x.name.toLowerCase())),
+    h = x => Hna.has(x) && p.has(x), // Hna = new Set(["herdr"])
+    m = new Map;
+for (let x of d) { let v = x.name.toLowerCase(); h(v) || m.set(v, x); } // 1. project
+for (let x of u) { let v = x.name.toLowerCase(); p.has(v) || m.set(v, x); } // 2. marketplace
+for (let x of c) { let v = x.name.toLowerCase(); p.has(v) || m.set(v, x); } // 3. ~/.agents/skills
+for (let x of a) { let v = x.name.toLowerCase(); h(v) || m.set(v, x); } // 4. ~/.codex/skills
+for (let x of o) { let v = x.name.toLowerCase(); p.has(v) || m.set(v, x); } // 5. ~/.claude/skills
+for (let x of s) { let v = x.name.toLowerCase(); p.has(v) || m.set(v, x); } // 6. personal (~/.config/alma/skills)
+for (let x of i) { let v = x.name.toLowerCase(); m.has(v) || m.set(v, x); } // 7. bundled
+```
+
+Because `Map.set` is **last-write-wins**, this loop produces two counter-intuitive outcomes:
+
+1. **Personal skills cannot override bundled skills.** System prompt line 5165 tells the model `- skills/ — personal skills (override bundled ones)`, yet step 6 checks `p.has(v) || m.set(v, x)`—skipping every personal skill whose name matches a bundled skill, which step 7 then fills with the bundled copy. Only **project skills (`d`)** and **`~/.codex/skills` (`a`)** use the narrower `h(v)` guard (protecting only `herdr`) and can override other bundled skills.
+2. **For non-bundled name clashes, personal skills overwrite project skills.** Project skills (`d`) are inserted first, so `~/.agents/skills`, `~/.codex/skills`, `~/.claude/skills` and `~/.config/alma/skills` (`s`) all overwrite them.
+
+### Routing, invocation and what `allowed-tools` actually does
+
+Rather than imposing a character cap on the skill catalog, Alma defaults to **tool-model pre-selection** (`chat.defaultSkillSelection = "auto"`, also accepting `"all"` or `"none"`, [server.mjs L13694, L14168](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)):
+
+- **Per-turn selection and thread accumulation.** `n$i()` sends all enabled skill names, IDs and descriptions to the tool model (25-second timeout, [server.mjs L11248–11257](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). `XWr()` unions the new picks with every `autoSelectedSkills` ID recorded on earlier messages in the thread (`XHe`, [server.mjs L5456, L5901](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)), force-adds 6 skills in group chats (`telegram`, `send-file`, `web-search`, `web-fetch`, `selfie`, `image-gen`), adds `presentations` on slide regex hits, and appends all `always-inject` skills ([server.mjs L5901–5905, L11257](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **Two-tier catalog in the system prompt.** Selected skills enter `<available_skills>` with full descriptions; remaining enabled skills appear by **name only** in `<other_skills>` (`Yna`, unless `chat.listUnpickedSkills === false`), noting the model may still invoke them via `Skill` ([server.mjs L5896–5907](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Under ACP providers (which lack the `Skill` tool), both blocks include absolute `SKILL.md` paths ([server.mjs L5890–5891, L5907](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+- **On-demand loading and gating.** The `Skill` tool (`Qon`, [server.mjs L9034–9065](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) checks project restrictions (`zmi`, [server.mjs L8754](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) and thread allowlists (`skillAllow`, [server.mjs L9054](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)), then returns cached `n.content`, an absolute-path directive, and remote-host notice `mMa` when running over SSH ([server.mjs L9032](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Separately, `SlashCommand` (`Von`, [server.mjs L9065–9067](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) implements only four lightweight commands (`/pwd`, `/ls`, `/cat`, `/todo`) and does not invoke skills.
+- **`allowed-tools` expands required tools rather than sandboxing permissions.** In `XWr()`, every selected skill's `allowed-tools` entries are merged with `Bash` and `Skill` into `requiredTools` ([server.mjs L5905](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)) and passed as `skillRequiredTools` into auto-tool selection ([server.mjs L14169](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Its job is to stop dynamic tool pruning from dropping tools a skill needs; no permission rejection enforces `allowed-tools`.
+
+### Background skill extraction: enabled by default, drafts only
+
+Beyond the system prompt encouraging self-authored skills ([server.mjs L5143](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)), Alma runs `analyzeAndExtractSkill` after turns ([server.mjs L14123, L14182](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+Its defaults strike a careful compromise: `{ enabled: true, minToolCalls: 5, autoSave: false }` ([server.mjs L14123](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). Incognito threads are skipped. Regular threads trigger first at 5 cumulative tool calls, then require at least as many *new* tool calls as the previous total (`u >= Math.max(minToolCalls, c)`—firing at 5, 10, 20, 40...). Two tool-model calls judge worthiness (`l$i`) and draft `SKILL.md` (`c$i`, [server.mjs L11257–11285](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). With the default `autoSave: false`, the draft is never written to disk; it attaches to message metadata as a `suggested: true` card for user approval. Only when `autoSave: true` does `u$i` write to `~/.config/alma/skills/<name>/SKILL.md` (or overwrite `existingPath` on updates), rolling back automatically if `nr.refresh()` fails to parse the saved file ([server.mjs L11285, L14123](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)).
+
+**Takeaway:** Alma avoids a hard catalog budget through tool-model pre-selection and guards auto-generated skills with draft-only defaults, but its 7-root merge loop reverses the expected project-over-personal and personal-over-bundled ordering.
+
+## Compaction, subagents and plugin boundaries
+
+Putting the five runtime contexts side by side clarifies every operational boundary:
+
+| Context | What works | What stops (source boundary) | Source |
+|---|---|---|---|
+| **Main thread** | Global files, Top-5 vector recall, LLM skill pre-selection, post-turn memory & skill-draft extraction | Ignores `AGENTS.md`/`CLAUDE.md`; cannot call the unregistered `Recall` tool | [server.mjs L4951–5028, L10145, L14169](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **After compaction** | `<available_skills>` stays in system prompt; once old turns leave, `Ajr()` re-injects `fileMemory` on the next turn; originals saved in `compaction-archive` | **`Skill` outputs are not protected from pruning:** old skill bodies `≥ 600` chars are replaced by `[Output cleared to save context: ...]` in `nJt`/`rJt` | [server.mjs L4890, L6894](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **Incognito thread** | Normal chat and loaded skills | Skips vector retrieval, post-turn memory extraction and skill extraction | [server.mjs L14109, L14123](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **`Task` subagent** | Fresh window and own auto-compaction; 5 subagent types with `Skill` can load any enabled skill | **Zero memory:** skips `hYo`, vector recall and extraction; **unfiltered catalog:** calls `nr.buildSkillsContext()` with no ID filter, dumping every enabled skill description | [server.mjs L8601–8620](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **External plugin (`nowledge-mem`)** | Registers custom tools (13 `nowledge_mem_*` tools), rewrites messages via `chat.message.willSend`, syncs on `didReceive` | `PluginContext` exposes no native memory or skill provider API; bundled `SKILL.md` installs through standard skill roots | <Src {...PLUG} p="packages/plugin-api/src/index.ts" l="107-110" /> · <Src {...PLUG} p="packages/plugin-api/src/index.ts" l="162-173" /> · <Src {...PLUG} p="plugins/nowledge-mem/manifest.json" l="20-95" /> |
+
+Two boundary details deserve highlighting. First, **subagent catalog inflation** ([server.mjs L8611–8620](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)): the five subagent types carrying `Skill` in `eH` (`general-purpose`, `Explore`, `Plan`, `alma-guide`, `coder`) bypass the main thread's auto-selector and invoke `nr.buildSkillsContext()` with no filter. On a machine with dozens of skills across `~/.claude/skills`, `~/.codex/skills` and `~/.agents/skills`, every spawned subagent receives the full unfiltered catalog in its system prompt.
+
+Second, **plugin integration** at `yetone/alma-plugins @ ccff74c`: `PluginContext` (<Src {...PLUG} p="packages/plugin-api/src/index.ts" l="533-570" />) provides generic `tools`, `events`, `storage`, `chat` and `workspace` APIs, without a dedicated memory-provider slot. Official external memory plugins like `nowledge-mem` therefore combine 13 registered tools and chat permissions (<Src {...PLUG} p="plugins/nowledge-mem/manifest.json" l="13-95" />), `chat.message.willSend` injection, and a companion `SKILL.md` (<Src {...PLUG} p="plugins/nowledge-mem/skills/nowledge-mem/SKILL.md" l="1-20" />).
+
+## Where prompts, bundled docs and code disagree
+
+Static verification uncovered five concrete mismatches between Alma's prompts/bundled skill docs and `lib/server.mjs`:
+
+| Topic | Prompt or bundled doc claim | Actual behavior in `lib/server.mjs` | Source |
+|---|---|---|---|
+| **`Recall` semantic tool** | Auto-tool-selection examples teach the model to pick `Recall` (L11159, L11176–11178); `_1a` and `O2a` still reference it | `jwc` is defined at L571–577 but **never registered in `QLa`/`Qu` (L10145)** and has no other references; explicit recall uses `Bash` with `alma memory search` | [server.mjs L571–577, L8398, L10145, L11176](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **Personal vs. bundled skills** | System prompt L5165 says `- skills/ — personal skills (override bundled ones)` | `loadSkills()` applies `p.has(v) \|\| m.set(v, x)` to personal skills `s`, **skipping bundled name collisions** while overwriting project skills on non-bundled clashes | [server.mjs L5165, L5890](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **Thread archive interval** | `resources/bundled-skills/memory-management/SKILL.md` line 63 states "Archives are auto-updated every 5 minutes." | `ThreadArchiver` (`Gct`) sets `uHl = 1800 * 1e3` (**30 minutes**), with a 2-minute startup delay and 20-second per-thread debounce | [server.mjs L12866](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **`allowed-tools` semantics** | Often assumed (as in Claude Code) to restrict or gate tool access | `XWr()` folds `allowed-tools` into `requiredTools` so auto-tool selection keeps those tools loaded; no permission gate rejects other tools | [server.mjs L5905, L14169](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+| **Query vs. storage language** | Extraction instructs storing memories in the user's language (L251–253, L428) | Query rewriting instructs "ALWAYS output in English" (L14090), translating non-English queries before vector lookup | [server.mjs L428, L14090](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167) |
+
+One closed-source caveat applies throughout: Alma ships a Go server binary (`go/alma-server`), and several Node entry points (`/__alma_go/turn/persona`, `/__alma_go/turn/skills`, `ALMA_GO_MEMORY_SLEEP`, `ALMA_GO_THREAD_AUTO_ARCHIVE`) delegate to Go first and fall back to the Node paths audited here ([server.mjs L4951, L5896, L13994, L14109](https://github.com/yetone/alma-releases/releases/tag/v0.4.2167)). <Infer lang="en" />Because the Go binary was not decompiled, edge cases under Go ownership may differ from the Node fallback.
+
+## Revisiting the opening questions
+
+**1. Since Alma ignores `AGENTS.md` and `CLAUDE.md`, where do long-term rules and daily notes live, which part of the request carries them, and why does `MEMORY.md` stay out of the system prompt?**
+
+**They split by update frequency: `SECURITY.md`, `SOUL.md` and `USER.md` enter the system prompt, while `MEMORY.md` and today/yesterday notes enter the user message's `[Context: ...]` prefix.** Only `USER.md` checks `<workspace>/USER.md` before `~/.config/alma/`; today's and yesterday's notes keep their last 12,000 and 6,000 characters via `Ojr`/`Pjr`. Placing file memory inside `dynamicContext` and replaying per-message snapshots via `Ajr()` keeps the prompt cache warm, deduplicates unchanged content across turns, and automatically re-injects it after compaction drops older turns.
+
+**2. How does the vector memory loop handle retrieval, extraction, consolidation and cleanup, and how does the 03:00 sleep pass avoid blind-merging time-anchored facts?**
+
+**Retrieval, post-turn extraction and a nightly 03:00 three-layer `MemorySleepService` form the loop, with `BLn(R)` blocking blind merges on time-sensitive clusters.** Each turn rewrites the query into English and injects Top-5 hits (similarity `≥ 0.1`); post-turn extraction reads the last 4 messages, runs Top-5 LLM dedup (`≥ 0.3`) before inserts, and cleans expired temporary items. At 03:00, Layer 1 archives exact duplicates and 30-day unaccessed temporary entries, Layer 2 archives `≥ 0.95` clusters unless `BLn(R)` sees a temporary row or `originAnchors`, and Layer 3 sends `[0.75, 0.95)` or guarded clusters in batches of 20 to an LLM—archiving everything to recoverable `memory_archive` for 30 days.
+
+**3. The bundle implements a `Recall` semantic search tool, so why does the agent actually rely on `Bash` running `alma` CLI commands for explicit recall?**
+
+**Because `Recall` (`jwc`) is dead code that is never registered in the built-in tool registry `QLa`/`Qu`.** Although L571–577 defines its schema and executor and L11159/L11176–11178/L8398 still reference its name, `QLa` (L10145) omits it entirely. Following `Your Retrievable Context` (L5364–5382), the model invokes `alma memory search` and `alma memory grep` over `Bash` instead.
+
+**4. Across 7 skill roots, which directory wins on a name clash—and why does the system prompt claim personal skills override bundled ones when the code does the opposite?**
+
+**`loadSkills()` overwrites a single `Map` in insertion order while guarding bundled names, yielding an inverted `bundled > personal > project` precedence.** System prompt line 5165 claims personal skills override bundled ones, yet L5890 applies `p.has(v)` to `s` (personal), `o` (`~/.claude/skills`), `c` (`~/.agents/skills`) and `u` (marketplace), skipping bundled name clashes; only project skills (`d`) and `~/.codex/skills` (`a`) use the `herdr`-only guard and can override other bundled skills. For non-bundled clashes, personal skills run last and overwrite project skills.
+
+**5. What survives compaction, what do `Task` subagents inherit, and where do external plugins such as `nowledge-mem` attach?**
+
+**Compaction prunes old skill bodies, `Task` subagents get zero memory alongside an unfiltered skill catalog, and external plugins attach via tools and message hooks.** Compaction clears old `Skill` tool outputs `≥ 600` chars to placeholders (preserving originals in `compaction-archive`) while keeping `<available_skills>` in the system prompt; `Task` subagents skip global files, vector recall and extraction but dump all enabled skills via unfiltered `nr.buildSkillsContext()`; and `PluginContext` has no native memory/skill slot, so `nowledge-mem` registers 13 tools, hooks `chat.message.willSend`, and ships a companion `SKILL.md`.
+
+<details>
+<summary>Appendix: Core defaults, constants and source index</summary>
+<div class="d-body">
+
+| Setting / Constant | Default | Purpose | Source location |
+|---|---|---|---|
+| `Pjr.Today` / `Pjr.Yesterday` | `12,000` / `6,000` chars | Tail retention cap for `memory/<date>.md` | `lib/server.mjs` L4951 |
+| `memory.enabled` / `autoRetrieve` / `autoSummarize` | `true` / `true` / `true` | Master toggle, per-turn recall, post-turn extraction | `lib/server.mjs` L14087 |
+| `memory.maxRetrievedMemories` / `similarityThreshold` | `5` / `0.1` | Per-turn Top-K and cosine similarity floor | `lib/server.mjs` L14087 |
+| `memory.queryRewriting` | `true` | Rewrite user prompt to English before embedding | `lib/server.mjs` L14087, L14109 |
+| `memory.embeddingModel` | `text-embedding-3-small` | Default remote embedding model; `__local__` uses 384-dim worker | `lib/server.mjs` L241, L14185 |
+| `MAX_LOADED_MODELS` / `IDLE_UNLOAD_MS` | `2` / `180,000` ms | Local embedding worker residency cap and idle unload | `lib/server.mjs` L241 |
+| `DEFAULT_SLEEP_SETTINGS` (`FL`) | `enabled: true`, `dailyTime: "03:00"`, `temporaryTtlDays: 30`, `archiveRetentionDays: 30`, `similarityMergeThreshold: 0.95`, `llmMergeLow: 0.75`, `llmBatchSize: 20`, `dedupAcrossUserIds: true` | Nightly 3-layer sleep consolidation defaults | `lib/server.mjs` L577 |
+| `CONSECUTIVE_FAIL_BACKOFF` / `MAX_CLUSTER_SIZE` | `3` / `50` | Daily failure backoff and oversized-cluster skip limit | `lib/server.mjs` L577 |
+| `ThreadArchiver` (`uHl` / `dHl` / `pHl`) | `1,800,000` ms / `120,000` ms / `20,000` ms | Thread Markdown archive cycle (30 min), startup delay, debounce | `lib/server.mjs` L12866 |
+| `fVt.CACHE_TTL_MS` / `SKILL_GROUP_DEPTH` | `30,000` ms / `3` levels | Skill scan cache TTL and max recursive grouping depth | `lib/server.mjs` L5889–5890 |
+| `chat.defaultSkillSelection` | `"auto"` | Tool-model skill pre-selection (`"auto"` / `"all"` / `"none"`) | `lib/server.mjs` L13694, L14168 |
+| `skillExtraction` | `enabled: true`, `minToolCalls: 5`, `autoSave: false` | Post-turn skill extraction trigger and draft-only default | `lib/server.mjs` L14123 |
+| Go bridge touchpoints | `/__alma_go/turn/persona`, `/__alma_go/turn/skills`, `ALMA_GO_MEMORY_SLEEP`, `ALMA_GO_THREAD_AUTO_ARCHIVE` | Bundled Go service delegation entry points | `lib/server.mjs` L4951, L5896, L13994 |
+
+</div>
+</details>
