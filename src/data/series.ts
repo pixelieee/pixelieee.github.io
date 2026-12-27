@@ -139,6 +139,7 @@ export const SERIES: SeriesDef[] = [
     key: 'evals',
     zh: '评测',
     en: 'Evals',
+    compare: 'harness-evals',
     agents: {},
   },
 ];
