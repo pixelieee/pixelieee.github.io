@@ -81,6 +81,7 @@ export const SERIES: SeriesDef[] = [
     key: 'sessions',
     zh: '会话与轨迹',
     en: 'Sessions',
+    compare: 'harness-sessions',
     agents: {},
   },
   {
@@ -94,6 +95,7 @@ export const SERIES: SeriesDef[] = [
     key: 'models',
     zh: '模型接入',
     en: 'Models',
+    compare: 'harness-models',
     agents: {},
   },
   {
@@ -137,6 +139,7 @@ export const SERIES: SeriesDef[] = [
     key: 'evals',
     zh: '评测',
     en: 'Evals',
+    compare: 'harness-evals',
     agents: {},
   },
 ];

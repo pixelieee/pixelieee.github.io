@@ -1,0 +1,214 @@
+---
+title: "Sessions and Trajectories: Persistence Formats, Tree Branching and Replay Recovery"
+dek: "Across five open-source coding agents, session storage splits into JSONL trees, rollout streams with SQLite indexes, and SQLite relational tables; real engineering divergence lies in fork boundaries, dangling tool-call repair, and cross-session search."
+summary: "From the pinned public source of Pi, Codex, OpenCode, Hermes Agent, and Pure Agent: how coding agents persist session logs, handle branching and revert, repair dangling tool calls after crashes, guard concurrent writers, and search across past sessions."
+date: "2026-12-23"
+updated: "2026-12-23"
+topic: "Agent engineering"
+status: "published"
+pinned: "5 public repositories; exact commits in text and appendix"
+tags:
+  - Sessions
+  - Persistence
+  - Replay recovery
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigSessionsStorage from '../../components/FigSessionsStorage.astro';
+
+export const PI = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
+export const CODEX = { repo: 'openai/codex', rev: '6271f35f527bf7709b9af5e4e752e9f122706a17' };
+export const OC = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
+export const HM = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
+export const PURE = { repo: 'pixelieee/pure-agent', rev: '35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea' };
+
+**One-line takeaway:** Session persistence splits into JSONL trees, indexed rollout streams, and SQLite tables, with real engineering divergence in fork boundaries, dangling tool-call repair, and cross-session search.
+
+Saving a coding agent conversation looks trivial until it meets real terminal workflows, where five engineering problems surface immediately:
+
+1. What does each storage paradigm—Pi's JSONL tree, Codex's rollout stream plus SQLite index, and OpenCode/Hermes's SQLite relational tables—gain and give up?
+2. When a user rewinds three turns to try another direction, does the agent move a pointer in place, append a rollback marker, or clone a session and delete rows?
+3. When a process is killed mid-tool-call, leaving an unanswered `tool_use` or `FunctionCall`, why do some agents synthesize `"aborted"` while others split read-only from side-effecting calls?
+4. When two terminals resume the same session ID simultaneously, or SQLite is replaced underneath a live process, how do agents prevent silent overwrites?
+5. Where is the inflection point between scanning files, invoking `ripgrep`, and maintaining SQLite FTS5 plus trigram indexes across hundreds of past sessions?
+
+## Overview: Three Storage Paradigms Across Five Agents
+
+Four core terms anchor the comparison: **JSONL** (newline-delimited JSON objects, one event per line), **rollout** (a chronologically appended session trajectory log), **WAL** (Write-Ahead Logging in SQLite, enabling concurrent reads and atomic crash recovery), and **FTS5** (SQLite's inverted full-text search extension).
+
+This study examines pinned public commits of Pi (`653f332`), Codex (`6271f35`), OpenCode (`d33b578`), and Hermes Agent (`0d5fdd6`), alongside Pure Agent (`35f96f9`) as a lightweight engineering contrast:
+
+| Agent | Storage format & path | Branch / fork / revert | Crash & tool-call replay alignment | Concurrency & corruption guards | Cross-session search |
+|---|---|---|---|---|---|
+| **Pi** | Append-only JSONL tree (`id`/`parentId`); `~/.pi/agent/sessions/--<path>--/*.jsonl` | In-file `leafId` move; `/fork` extracts path into new file | Skips malformed lines; `transformMessages` synthesizes `No result provided` | Reverts in-memory entry on write failure to avoid dangling parents | Concurrent JSONL scan with tiered in-memory literal/fuzzy match |
+| **Codex** | Rollout JSONL stream + SQLite index; `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | Rollback appends `ThreadRolledBack`; fork trims prefix; revert creates new immutable file | Skips corrupt lines with count; `normalize_history` inserts `"aborted"` and drops orphan outputs | Cross-process `thread-writer-locks`; NFS switches to `DELETE` journal mode | SQLite `threads` table for listing; `ripgrep` + `.zst` scan for full text |
+| **OpenCode** | SQLite relational tables (WAL); `opencode.db` (`session_v2`, `session_message`, `session_part`) | `stage` sets `revert` + Git snapshot; next prompt `commit` deletes rows; fork inserts new session | Boot sweep checks execution claim and reattaches live shell daemons; drops unrun calls | `busy_timeout = 5000` ms; durable 10-attempt per-turn resume cap | SQLite `GLOB` filter on title; no message FTS5 table |
+| **Hermes Agent** | SQLite relational tables (WAL) + dual FTS5; `state.db` (`sessions`, `messages`) | `/branch` clones display view to child session (idempotent); `rewind_user_turn` rewinds active transcript by turn | Drops interrupted read-only blocks; marks side-effecting calls `unknown` and co-located read-only calls `none` | macOS `checkpoint_fullfsync`; diverts pending rows to rescue JSONL if DB replaced | Dual FTS5 (word + CJK trigram) exposed to the model via `session_search` |
+| **Pure Agent** | Flat JSONL + `.meta.json` sidecar; `~/.pure/sessions/<project>/<id>.jsonl` | No in-session revert; auto-forks to a new session ID on concurrent write conflict | Graceful interrupt/wrap-up logs error `tool_result`; `fold()` omits `refusal` turns | Length + SHA-256 fingerprint check before every save prevents overwrites | Per-directory `.meta.json` listing only; no full-text search |
+
+Plotted along the spectrum from plain files to relational databases, the three paradigms diverge across every lifecycle stage:
+
+<FigSessionsStorage lang="en" />
+
+Takeaway: **JSONL trees put version control inside one file, rollout streams pair immutable audit logs with an external metadata index, and SQLite tables trade plain-text simplicity for atomic transactions, execution leases, and native search.**
+
+## Persistence Formats: JSONL Trees, Rollout Streams and Relational Tables
+
+Consider an everyday run: a developer asks an agent to refactor a function, runs two test turns, and closes the terminal. Storing `messages[]` as a single monolithic JSON array forces a full rewrite on every turn and risks leaving half-written brackets on power loss. Each agent avoids this differently.
+
+### Paradigm 1: Pi's Single-File JSONL Tree and Pure Agent's Flat Sidecar
+
+Pi stores a conversation as an append-only JSONL tree under `~/.pi/agent/sessions/--<path>--/<timestamp>_<session-id>.jsonl`. Line 1 is a `SessionHeader` at `version: 3`, and every subsequent entry carries `id` and `parentId`.<Src {...PI} p="packages/coding-agent/docs/session-format.md" l="8-30" /> <Src {...PI} p="packages/coding-agent/docs/session-format.md" l="53-76" />
+
+```json
+{"type":"session","version":3,"id":"s1","cwd":"/repo"}
+{"type":"message","id":"a1","parentId":null,"message":{"role":"user","content":"Fix login timeout"}}
+{"type":"message","id":"a2","parentId":"a1","message":{"role":"assistant","content":[...]}}
+```
+
+Two write guards stand out in Pi's `SessionManager`. First, **lazy file creation**: setup entries stay in memory until the first `user` or `assistant` message arrives, at which point `_persist()` opens the file exclusively with `openSync(file, "wx")` and flushes buffered entries; later entries use `appendFileSync`.<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="1168-1197" /> Starting at the first user message rather than the first assistant reply keeps the prompt on disk if turn 1 fails (`#10000`). Second, **in-memory rollback on write error**: if `_persist()` throws, `_appendEntry()` pops the entry and restores `leafId` so later entries never point to a missing parent.<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="1199-1214" />
+
+Pure Agent also picks JSONL, but stays intentionally flat: `~/.pure/sessions/<project>/<id>.jsonl` paired with a tiny `<id>.meta.json` sidecar (`0600` permissions) for `/resume`.<Src {...PURE} p="packages/code/src/session/store.ts" l="1-24" /> <Src {...PURE} p="packages/code/src/session/store.ts" l="76-96" /> It rewrites the full log once per completed task and projects provider-normalized Anthropic Messages blocks back through `fold()`.<Src {...PURE} p="packages/core/src/log.ts" l="79-93" /> Keeping persistence under 200 lines trades mid-task durability: a hard `SIGKILL` mid-task drops the unfinished task while preserving earlier ones.<Src {...PURE} p="packages/code/docs/sessions.md" l="15-16" />
+
+### Paradigm 2: Codex's Rollout Stream Plus SQLite Index
+
+Codex separates canonical history from fast metadata queries. Canonical history lives in date-nested rollout JSONL files (`~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<thread_id>.jsonl`), while archived threads move to a flat `archived_sessions/` directory.<Src {...CODEX} p="codex-rs/rollout/src/lib.rs" l="88-89" /> <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="74-101" /> <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1706-1714" /> <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1592-1593" />
+
+`RolloutRecorder` dispatches writes through a Tokio channel to a background writer task, guarded across processes by lock files under `thread-writer-locks`.<Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="82-87" /> <Src {...CODEX} p="codex-rs/rollout/src/writer_lock.rs" l="20-34" /> Alongside the JSONL stream, Codex maintains a local SQLite runtime `state_5.sqlite` (`codex-rs/state`, 64 migrations) caching thread metadata and reconciled from disk via `state_db::reconcile_rollout` during thread listing and search.<Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="53" /> <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="674-756" /> <Src {...CODEX} p="codex-rs/rollout/src/state_db.rs" l="40-54" /> A background worker compresses cold rollouts to `.zst`, and NFS mounts automatically switch SQLite from WAL to `DELETE` journaling with `synchronous = EXTRA`.<Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="26-53" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/connection.rs" l="15-54" />
+
+### Paradigm 3: OpenCode and Hermes Agent's SQLite Relational Tables
+
+OpenCode and Hermes make SQLite the sole source of truth. OpenCode models sessions with typed Drizzle tables (`session_v2`, `session_message` ordered by `seq`, and `session_part`), tracking active turns via an execution claim timestamp (historically named `time_suspended`) and opening local databases with WAL, `busy_timeout = 5000` ms, and `0600` permissions.<Src {...OC} p="packages/core/src/session/sql.ts" l="28-128" /> <Src {...OC} p="packages/core/src/database/database.ts" l="43-50" /> <Src {...OC} p="packages/core/src/database/database.ts" l="89-95" />
+
+Hermes Agent at `0d5fdd6` has deprecated the legacy monolithic `hermes_state.py` (scheduled for removal in `v0.27.0`) in favor of `persistence/sqlite` at schema version 33.<Src {...HM} p="hermes_state.py" l="1-8" /> <Src {...HM} p="persistence/sqlite/_schema_ddl.py" l="74" /> Its `messages` table stores soft-archive flags (`active`, `compacted`) and `effect_disposition`, alongside process heartbeat and turn lease tables.<Src {...HM} p="persistence/sqlite/_schema_ddl.py" l="197-228" /> <Src {...HM} p="persistence/sqlite/_schema_ddl.py" l="361-382" /> Hermes's source comments also document three SQLite stability guards (macOS `checkpoint_fullfsync`, WAL size limits, and JSONL rescue diversion on live DB replacement), detailed alongside OpenCode's full table layout in the appendix.<Src {...HM} p="sqlite_support.py" l="94-120" /> <Src {...HM} p="session_rescue.py" l="10-23" />
+
+Takeaway: **Plain-file logs optimize for inspectability and zero dependencies until concurrency and indexing force locks and sidecar databases; SQLite gives atomic transactions out of the box but requires careful WAL, NFS, and fsync engineering.**
+
+## Branching, Forking and Revert: Pointers, Markers and Two-Phase Deletes
+
+Suppose an agent spends eight turns pursuing refactor approach A before hitting a dead end. The developer wants to jump back to turn 3 to try approach B without losing track of what failed. Across the five repos, four distinct physical strategies emerge.
+
+### 1. Pi: In-File `leafId` Navigation With Zero Deletion
+
+In Pi, `branch(branchFromId)` deletes nothing—it moves `leafId` back to an earlier entry so the next append creates a sibling branch; `branchWithSummary()` appends a `branch_summary` node carrying lessons from `fromId` while leaving the old branch intact.<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="1597-1643" />
+
+Before each request, `buildSessionPath()` walks `parentId` from `leafId` back to the root, ignoring off-path branches.<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="390-416" /> Extracting a standalone file (`/fork`) runs `createBranchedSession()`, writing the active root-to-leaf path with `parentSession` and re-chaining `parentId` plus `compaction.firstKeptEntryId` whenever intermediate `label` entries are stripped so no orphaned subtrees form.<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="1650-1701" />
+
+### 2. Codex: Append Rollback Markers, Mint New Files on Fork and Revert
+
+Because a rollout is a linear stream, Codex splits rollback from fork/revert:
+- **In-stream rollback:** Appends `EventMsg::ThreadRolledBack(num_turns)`. When computing fork boundaries, `user_message_positions_in_rollout()` replays rollback markers first so nth-user-message indexing reflects post-rollback history.<Src {...CODEX} p="codex-rs/core/src/thread_rollout_truncation.rs" l="43-69" />
+- **Fork and revert:** Forking slices the rollout before the nth user message or after a completed `lastTurnId` (rejecting `InProgress` turns) and creates a new thread—copied or reference-backed (`ForkPersistence::Referenced`).<Src {...CODEX} p="codex-rs/core/src/thread_rollout_truncation.rs" l="79-139" /> <Src {...CODEX} p="codex-rs/core/src/thread_manager.rs" l="1876-1921" /> For `thread/revert`, Codex keeps `conversation_id` stable while setting `rollout_id_override` to mint a new immutable file `rollout-<ts>-<conversation_id>_<rollout_id>.jsonl`.<Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="95-101" />
+
+### 3. OpenCode: Two-Phase Undoable Revert Coupled With Git Snapshots
+
+OpenCode binds message rollback and workspace file restoration into a two-phase flow:
+1. **`SessionRevert.stage()`:** Captures the current workspace into `original`, finds the earliest `snapshot.start` across assistant messages after the target `seq`, restores those files, and writes `{ messageID, snapshot, files }` into `session_v2.revert`—deleting zero rows yet.<Src {...OC} p="packages/core/src/session/revert.ts" l="22-56" /> <Src {...OC} p="packages/core/src/session/revert.ts" l="83-112" />
+2. **`SessionRevert.clear()`:** If the user cancels before sending a new prompt, files restore from `revert.snapshot` and `revert` clears, restoring both conversation and files to their prior state.<Src {...OC} p="packages/core/src/session/revert.ts" l="58-73" />
+3. **`SessionRevert.commit()`:** Only when the next user prompt arrives does `RevertEvent.Committed` physically `DELETE` rows with `seq >= boundary.seq` from `session_message` and `session_inbox`, rewind `InstructionState`, and release `BlobRef` entries.<Src {...OC} p="packages/core/src/session/session.ts" l="167-168" /> <Src {...OC} p="packages/core/src/session/projector.ts" l="1132-1163" />
+
+Forking inserts a new `session_v2` row recording `fork_session_id` and `fork_boundary`, while usage stats filter `message.time_created >= session.time_created` so inherited history is not double-counted.<Src {...OC} p="packages/core/src/session/projector.ts" l="162-188" /> <Src {...OC} p="packages/core/src/session/stats.ts" l="96" />
+
+### 4. Hermes Agent and Pure Agent: Cloned Display Lineage vs Conflict Auto-Fork
+
+Hermes `/branch` clones a child row tagged with `parent_session_id` and `model_config._branched_from` (keeping it out of ephemeral subagent cascades), while `rewind_user_turn()` rewinds the active transcript by user-turn ordinal (`/undo n`).<Src {...HM} p="persistence/sqlite/_schema_ddl.py" l="34-65" /> <Src {...HM} p="persistence/sqlite/conversation/_store/rewind.py" l="117-145" /> `_branch_source_history()` reads the persisted **display** projection rather than compacted live memory so children keep archived turns, and enforces an `idempotency_key` (`#65410`) against duplicate retries.<Src {...HM} p="tui_gateway/methods_session_branch.py" l="69-95" />
+
+Pure Agent omits in-session branching or revert; its only automatic fork happens on **multi-window write conflicts**. `SessionStore` checks byte size and SHA-256 fingerprint before every save, refusing to overwrite another terminal's turns and continuing under a fresh session ID.<Src {...PURE} p="packages/code/src/session/store.ts" l="50-55" /> <Src {...PURE} p="packages/code/src/session/store.ts" l="76-109" /> <Src {...PURE} p="packages/code/src/session/agent-session.ts" l="307-313" />
+
+Takeaway: **Pointer trees and rollback markers preserve every dead-end attempt cheaply, while OpenCode's two-phase staged revert shows how relational state and Git snapshots can keep code and conversation rollbacks synchronized.**
+
+## Crash Recovery and Tool-Call Replay Alignment
+
+Session storage is truly tested when a process dies mid-tool-call. Upon restart, model APIs require tool calls and tool results to remain paired so requests are not rejected;<Src {...PI} p="packages/ai/src/api/transform-messages.ts" l="179-180" /> even if accepted, an unanswered tail call can prompt the model to re-run it.
+
+### Layer 1: Surviving Truncated Disk Writes
+
+JSONL-based agents recover line by line. Pi's `parseSessionEntries()` silently skips malformed lines,<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="355-370" /> and Codex's `get_rollout_history()` counts `parse_errors` while skipping corrupt lines and anchoring identity to the first `SessionMeta`.<Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1175-1223" /> OpenCode and Hermes rely on SQLite WAL atomicity, while Pure Agent's task-boundary full-file write avoids partial lines at the cost of losing an in-flight task on hard crash.
+
+### Layer 2: Repairing Dangling Tool Calls on Replay
+
+Handling unpaired tool calls separates into five concrete implementations:
+
+- **Pi — Synthetic error results and cross-provider ID normalization:** `transformMessages()` runs two passes: normalizing cross-provider tool call IDs (such as 450+ character OpenAI Responses IDs containing `|` into Anthropic's 64-character format), skipping `error`/`aborted` assistant turns, synthesizing `No result provided` for orphaned `toolCall`s, and holding intervening `system` patches until after tool results.<Src {...PI} p="packages/ai/src/api/transform-messages.ts" l="86-115" /> <Src {...PI} p="packages/ai/src/api/transform-messages.ts" l="179-255" />
+- **Codex — Bidirectional invariants with deterministic UUIDv5 IDs:** `normalize_history()` calls `ensure_call_outputs_present()` to insert `"aborted"` immediately after missing `FunctionCall`, `CustomToolCall`, or `ToolSearchCall` items, and `remove_orphan_outputs()` to prune unmatched outputs.<Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="1227-1250" /> <Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="21-96" /> <Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="171-241" /> The source comment notes that changing `SYNTHETIC_OUTPUT_ID_NAMESPACE` changes model-visible IDs and invalidates prompt caches;<Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="18-19" /> <Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="165-169" /> <Infer lang="en" />using deterministic UUIDv5 therefore keeps replayed synthetic IDs identical across recoveries.
+- **OpenCode — Execution claims, daemon reattachment, and stream filtering:**
+  - **Durable claim and crash-loop cap:** Turns write `session_v2.time_suspended` at start and release it on terminal events; on reboot, `SessionRestart` increments durable `resume_attempts` and terminates turns exceeding `DEFAULT_MAX_ATTEMPTS = 10`.<Src {...OC} p="packages/core/src/session/execution/restart.ts" l="38-48" /> <Src {...OC} p="packages/core/src/session/execution/restart.ts" l="101-123" />
+  - **Live daemon reattach and projection filter:** `settleBackgroundedCalls()` checks whether unsettled shell commands are still running in the daemon—reattaching live jobs via `ShellTool.reattach` and reporting cancellation only when genuinely lost.<Src {...OC} p="packages/core/src/session/execution/restart.ts" l="125-136" /> <Src {...OC} p="packages/core/src/session/execution/restart.ts" l="276-344" /> Meanwhile, `to-llm-message.ts` drops unrun tool calls from interrupted streams while keeping calls that ran or failed input validation.<Src {...OC} p="packages/core/src/session/runner/to-llm-message.ts" l="142-171" />
+- **Hermes Agent — Side-effect-aware cleanup against reboot loops:**
+  - **Interrupted blocks:** `strip_interrupted_tool_tails()` drops purely read-only interrupted blocks, but keeps blocks containing any side-effecting tool, marking side-effecting calls `effect_disposition = "unknown"` and co-located read-only calls `"none"`.<Src {...HM} p="agent/replay_cleanup.py" l="70-117" />
+  - **Dangling tail guard:** `strip_dangling_tool_call_tail()` closes the infinite reboot loop recorded in `#49201` (for example, `docker restart` killing the gateway before any `tool` row is written): read-only tails are stripped while side-effecting tails receive unknown-effect results so resume does not trigger another reboot.<Src {...HM} p="agent/replay_cleanup.py" l="120-145" />
+- **Pure Agent — Paired graceful stops and deterministic ordinal replay:** Graceful interrupts and wrap-ups record `Not run` or `Cancelled` error results for every pending `tool_use`, and `fold()` omits `refusal` turns.<Src {...PURE} p="packages/core/src/agent.ts" l="1056-1061" /> <Src {...PURE} p="packages/core/src/agent.ts" l="1632-1655" /> <Src {...PURE} p="packages/core/src/log.ts" l="13-16" /> The core loop also supports deterministic `options.replay` (`tools: "replay" | "execute"`), anchoring compactions and hooks by prompt/turn ordinal.<Src {...PURE} p="packages/core/src/agent.ts" l="506-545" /> <Src {...PURE} p="packages/core/src/agent.ts" l="1271-1278" />
+
+Takeaway: **Synthesizing an error placeholder satisfies API schemas, but production-grade recovery also demands cache-stable synthetic IDs, daemon reattachment for live commands, and side-effect awareness to avoid crash-looping.**
+
+## Cross-Session Search and Engineering Boundaries
+
+Searching across hundreds of past sessions mirrors each agent's storage choice:
+
+- **Sidecar metadata only (Pure Agent):** `/resume` lists per-directory `.meta.json` files sorted by `updated` with index or unique-prefix lookup, skipping full-text search.<Src {...PURE} p="packages/code/src/session/store.ts" l="129-154" />
+- **Concurrent file scan in memory (Pi):** `SessionManager` loads `.jsonl` summaries concurrently and `session-selector-search.ts` runs tiered literal/fuzzy matching over `WeakMap`-cached lowercased `allMessagesText`.<Src {...PI} p="packages/coding-agent/src/core/session-manager.ts" l="961-978" /> <Src {...PI} p="packages/coding-agent/src/modes/interactive/components/session-selector-search.ts" l="27-86" />
+- **SQLite metadata + `ripgrep` full text (Codex):** Listing hits SQLite `threads` indexes, while full-text search invokes `ripgrep` over plain `.jsonl` rollouts followed by streaming `.zst` scans with cancellation.<Src {...CODEX} p="codex-rs/rollout/src/search.rs" l="71-100" />
+- **Title `GLOB` in SQLite (OpenCode):** `SessionStore` filters `session_v2.title` via `GLOB` without a message-body FTS5 table.<Src {...OC} p="packages/core/src/session/store.ts" l="162" /> <Src {...OC} p="packages/core/src/session/store.ts" l="307-308" />
+- **Dual FTS5 + model-facing search tool (Hermes Agent):** Hermes exposes `session_search` directly to the model with lineage resolution.<Src {...HM} p="tools/session_search_tool.py" l="50-131" /> Base `messages_fts` reads through fixed view `messages_fts_src` capping `tool` rows at 8,192 characters to prevent FTS5 checksum drift, while `messages_fts_trigram` enables CJK and Thai substring matching.<Src {...HM} p="persistence/sqlite/_schema_ddl.py" l="100" /> <Src {...HM} p="persistence/sqlite/_schema_ddl.py" l="623-649" /> Because the trigram index costs ~2.6× raw text size, its source view excludes tool outputs (~90% of bytes), cron logs, and delegated subagent transcripts (~70% on fan-out-heavy installs); these rows remain searchable through `messages_fts`, while explicit tool or cron CJK queries fall back to `LIKE`.<Src {...HM} p="persistence/sqlite/_schema_ddl.py" l="716-768" /> <Src {...HM} p="persistence/sqlite/conversation/_store/search.py" l="75-87" />
+
+### Decision-Boundary Table
+
+<Infer lang="en" /> The table below breaks the three paradigms into four concrete persistence shapes—listing Pure Agent's flat JSONL separately from Pi's tree—to summarize engineering boundaries:
+
+| Persistence shape | Representative | When to use | What it enables | Boundaries (what it cannot easily do) |
+|---|---|---|---|---|
+| **Flat JSONL + sidecar** | Pure Agent | Lightweight CLIs and SDK kernels valuing transparency and deterministic replay | Zero dependencies; trivial `jq` inspection and replay; SHA-256 fingerprint fork-on-conflict | No in-file branching; mid-task hard kills drop the unfinished turn; no full-text search |
+| **Append-only JSONL tree** | Pi | Interactive CLIs with frequent branching/experimentation and no database dependency | Zero-delete in-file branches, branch-scoped compaction, lazy file creation, line-level tolerance | Full-text search scans files into RAM; hard to couple atomically with external file snapshots |
+| **Rollout stream + SQLite index** | Codex | Desktop/CLI platforms needing immutable audit trails, cold `.zst` archiving, and fast lists | Human-readable immutable logs + indexed pagination + `ripgrep`/`.zst` search | Cross-process writer locks, index reconciliation, and backfill machinery add real complexity |
+| **SQLite relational tables (WAL)** | OpenCode, Hermes Agent | Multi-client servers needing background job reattachment, staged Git revert, or model search | Atomic transactions; durable execution claims; sub-second FTS5 + trigram search | Must manage WAL size limits, NFS locking, macOS `checkpoint_fullfsync`, and trigram index bloat |
+
+## Revisiting the Opening Questions
+
+**1. What does each storage paradigm—Pi's JSONL tree, Codex's rollout stream plus SQLite index, and OpenCode/Hermes's SQLite relational tables—gain and give up?**
+
+**The core trade-off sits between inspectable immutable text and transactional queryable state.** Pi's JSONL tree gets zero-dependency in-file branching via `id`/`parentId` at the expense of indexed search; Codex keeps immutable rollout JSONL for auditing while adding `state_5.sqlite` for listing, paying the cost of writer locks and reconciliation; OpenCode and Hermes make SQLite the sole truth for transactions, execution leases, and FTS5 search, trading away plain-text simplicity and taking on WAL, NFS, and macOS `checkpoint_fullfsync` hardening.
+
+**2. When a user rewinds three turns to try another direction, does the agent move a pointer in place, append a rollback marker, or clone a session and delete rows?**
+
+**Four physical models fit different workflows.** Pi moves `leafId` in place with zero deletion and extracts paths only on `/fork`; Codex appends `ThreadRolledBack` in-stream, slices prefixes on fork, and mints new immutable files via `rollout_id_override` on `thread/revert`; OpenCode stages `revert` with Git snapshots so users can undo before `commit()` physically deletes `seq >= boundary.seq` rows; Hermes clones the full display projection into a child row with `idempotency_key` and rewinds active turns via `rewind_user_turn()`, while Pure Agent auto-forks only on multi-window write conflicts.
+
+**3. When a process is killed mid-tool-call, leaving an unanswered `tool_use` or `FunctionCall`, why do some agents synthesize `"aborted"` while others split read-only from side-effecting calls?**
+
+**Synthesizing an error placeholder satisfies API validation, but does not prevent destructive retries.** Pi synthesizes `No result provided` in `transformMessages()`; Codex inserts `"aborted"` with deterministic UUIDv5 IDs from `SYNTHETIC_OUTPUT_ID_NAMESPACE` and prunes orphan outputs; OpenCode reattaches live daemon shell jobs via `time_suspended` execution claims with a 10-attempt cap; Hermes drops interrupted read-only blocks in `replay_cleanup.py` while marking side-effecting calls `effect_disposition = "unknown"` (and co-located read-only calls `"none"`) to break infinite reboot loops like `#49201`.
+
+**4. When two terminals resume the same session ID simultaneously, or SQLite is replaced underneath a live process, how do agents prevent silent overwrites?**
+
+**Each paradigm guards concurrency at a different layer.** Pure Agent compares file length and SHA-256 fingerprints before writing and forks the second writer to a new ID; Codex serializes writers with `thread-writer-locks`; OpenCode relies on SQLite WAL with `busy_timeout = 5000` ms to coordinate concurrent readers and writers; Hermes diverts unsaved in-memory turns to a rescue JSONL via `divert_session_transcript_jsonl()` if `state.db` is swapped out mid-run.
+
+**5. Where is the inflection point between scanning files, invoking `ripgrep`, and maintaining SQLite FTS5 plus trigram indexes across hundreds of past sessions?**
+
+**The boundary depends on whether the model itself searches history and whether CJK substring queries matter.** Sidecar `.meta.json` lists suffice for per-directory resume; concurrent file scans (Pi) and `ripgrep` over `.jsonl`/`.zst` (Codex) serve human lookup without index maintenance; once the model needs low-latency cross-session recall including CJK substrings, SQLite `messages_fts` plus `messages_fts_trigram` (Hermes) becomes necessary—provided tool outputs and delegated subagent logs are excluded from the ~2.6× trigram index so database size stays bounded.
+
+<details>
+<summary>Appendix: SQLite Schema Details, Stability Guards and Pinned Commits</summary>
+<div class="d-body">
+
+### OpenCode SQLite Tables and Pragmas
+
+In `packages/core/src/session/sql.ts`, OpenCode splits session state across six core tables: `session_v2` (metadata, `fork_session_id`/`fork_boundary`, usage totals, and execution claim `time_suspended`/`resume_attempts`), `session_message` (ordered by `seq`), `session_part` (per-message parts indexed by `(message_id, ordinal)` with `call_id`), `session_inbox`, `instruction_state`, and `blob`.<Src {...OC} p="packages/core/src/session/sql.ts" l="28-196" /> Local files open with `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000` ms, `cache_size = -64000` (≈64 MB), and `foreign_keys = ON`.<Src {...OC} p="packages/core/src/database/database.ts" l="43-50" />
+
+### Hermes Agent's Three SQLite Stability Guards
+
+1. **macOS shutdown corruption (`#30636`):** Because macOS `fsync(2)` does not guarantee platter ordering during a launchd shutdown, Hermes enables `PRAGMA checkpoint_fullfsync` on macOS only (~0.1 ms per commit vs ~4 ms for `fullfsync = 1`).<Src {...HM} p="sqlite_support.py" l="111-120" />
+2. **WAL high-water cap:** With SQLite's default `journal_size_limit = -1`, a single 3 GB optimize leaves a 3 GB `-wal` file behind forever; Hermes caps `journal_size_limit` on connect.<Src {...HM} p="sqlite_support.py" l="94-101" />
+3. **Live DB replacement rescue:** If `state.db` is swapped out underneath a running process, `divert_session_transcript_jsonl()` flushes pending in-memory messages to `<sessions_dir>/<id>.jsonl` instead of dropping them.<Src {...HM} p="session_rescue.py" l="10-23" />
+
+### Pinned Commits and Core Source Files
+
+Every source claim above was verified line-by-line against these five public GitHub repositories at pinned commits via `git show <commit>:<path>`:
+
+| Repository | Pinned Commit SHA | Key Files Inspected |
+|---|---|---|
+| `earendil-works/pi` | `653f332b6fe22e2e927dd3d553d20234a3de27f0` | `packages/coding-agent/src/core/session-manager.ts`, `packages/coding-agent/docs/session-format.md`, `packages/ai/src/api/transform-messages.ts`, `packages/coding-agent/src/modes/interactive/components/session-selector-search.ts` |
+| `openai/codex` | `6271f35f527bf7709b9af5e4e752e9f122706a17` | `codex-rs/rollout/src/recorder.rs`, `codex-rs/rollout/src/writer_lock.rs`, `codex-rs/rollout/src/search.rs`, `codex-rs/rollout/src/compression.rs`, `codex-rs/rollout/src/state_db.rs`, `codex-rs/state/src/sqlite.rs`, `codex-rs/state/src/sqlite/connection.rs`, `codex-rs/core/src/thread_rollout_truncation.rs`, `codex-rs/core/src/thread_manager.rs`, `codex-rs/core/src/context_manager/normalize.rs` |
+| `anomalyco/opencode` | `d33b5783338b8b350aafc09f7dc2701eeba52a9a` | `packages/core/src/session/sql.ts`, `packages/core/src/database/database.ts`, `packages/core/src/session/revert.ts`, `packages/core/src/session/projector.ts`, `packages/core/src/session/execution/restart.ts`, `packages/core/src/session/runner/to-llm-message.ts`, `packages/core/src/session/store.ts` |
+| `NousResearch/hermes-agent` | `0d5fdd60da58153b07f6197d95664389a28e4cb5` | `hermes_state.py`, `persistence/sqlite/_schema_ddl.py`, `persistence/sqlite/conversation/_store/rewind.py`, `sqlite_support.py`, `session_rescue.py`, `tui_gateway/methods_session_branch.py`, `agent/replay_cleanup.py`, `persistence/sqlite/conversation/_store/search.py`, `tools/session_search_tool.py` |
+| `pixelieee/pure-agent` | `35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea` | `packages/code/docs/sessions.md`, `packages/code/src/session/store.ts`, `packages/code/src/session/agent-session.ts`, `packages/core/src/log.ts`, `packages/core/src/agent.ts` |
+
+</div>
+</details>

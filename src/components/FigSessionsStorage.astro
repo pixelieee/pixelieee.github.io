@@ -1,0 +1,519 @@
+---
+// 三种会话存储范式（JSONL 树 / Rollout 追加流 + 索引 / SQLite 关系表）在「追加写入 / 分叉与回退 / 崩溃与回放恢复」下的结构差异。
+const { lang = 'zh' } = Astro.props;
+const en = lang === 'en';
+
+const T = {
+  zh: {
+    aria: '三种会话存储范式在追加写入、分叉与回退、崩溃与回放恢复三个场景下的结构对比',
+    groupLabel: '操作阶段',
+    tabs: ['追加写入', '分叉与回退', '崩溃与回放恢复'],
+    lanes: [
+      { name: 'JSONL 树', agents: 'Pi · 另有 Pure Agent 扁平 JSONL', path: '~/.pi/agent/sessions/*.jsonl' },
+      { name: 'Rollout 流 + 索引', agents: 'Codex', path: 'rollout-*.jsonl + state_5.sqlite' },
+      { name: 'SQLite 关系表', agents: 'OpenCode · Hermes', path: 'opencode.db / state.db (WAL)' },
+    ],
+    // Stage 0: Append
+    s0: {
+      l0Note1: '单次 appendFileSync 写入一行',
+      l0Note2: '首条消息落地前仅驻内存',
+      l1Node0: 'SessionMeta',
+      l1Node1: 'TurnContext',
+      l1Node2: 'ResponseItem',
+      l1Index: 'SQLite threads',
+      l1Note1: '异步队列写 JSONL + 列表对账',
+      l1Note2: '文件锁防多进程并发写冲突',
+      l2T1: 'sessions',
+      l2T2: 'messages (seq)',
+      l2T3: 'part / FTS5',
+      l2Note1: '单事务落盘，触发器同步索引',
+      l2Note2: '大附件与指令快照独立分表',
+    },
+    // Stage 1: Fork & Revert
+    s1: {
+      l0Old: '旧支 m2（保留）',
+      l0New: '新支 m3 (leaf)',
+      l0Note1: '同文件移动 leaf 指针，零删除',
+      l0Note2: '/fork 抽路径另建新文件',
+      l1Orig: '原 rollout.jsonl',
+      l1Mark: 'ThreadRolledBack',
+      l1Copy: '新 rollout.jsonl',
+      l1Note1: '回退追加标记；分叉截断前缀',
+      l1Note2: 'revert 新建不可变 rollout 文件',
+      l2Stage: 'stage：记 revert + Git 快照',
+      l2Commit: 'commit：DELETE seq >= 边界',
+      l2Note1: 'OpenCode 两段回退可反悔',
+      l2Note2: 'Hermes 按父子会话复制行',
+    },
+    // Stage 2: Crash & Replay
+    s2: {
+      l0Bad: '坏行跳过',
+      l0Call: '孤立 toolCall',
+      l0Fix: '补 No result',
+      l0Note1: '截断尾行解析时直接跳过',
+      l0Note2: '发送前补齐错误工具结果',
+      l1Bad: '坏行计数跳过',
+      l1Call: '悬空 FunctionCall',
+      l1Fix: '补 aborted',
+      l1Note1: '缺输出补 aborted，孤立输出删除',
+      l1Note2: '合成 ID 用固定命名空间 UUIDv5',
+      l2Wal: 'WAL 原子回放',
+      l2Oc: '重接运行中 Shell',
+      l2Hm: '只读删 / 副作用标未知',
+      l2Note1: 'OpenCode 按租约重接后台任务',
+      l2Note2: 'Hermes 区分只读与副作用调用',
+    },
+    cap: '三种会话持久化范式在追加、分叉回退与崩溃恢复中的结构与修补位置对照。',
+  },
+  en: {
+    aria: 'Comparison of three session storage paradigms across append, fork and revert, and crash and replay recovery',
+    groupLabel: 'Lifecycle stage',
+    tabs: ['Append', 'Fork & Revert', 'Crash & Replay'],
+    lanes: [
+      { name: 'JSONL Tree', agents: 'Pi (plus Pure Agent flat JSONL)', path: '~/.pi/agent/sessions/*.jsonl' },
+      { name: 'Rollout Stream + Index', agents: 'Codex', path: 'rollout-*.jsonl + state_5.sqlite' },
+      { name: 'SQLite Relational Tables', agents: 'OpenCode · Hermes', path: 'opencode.db / state.db (WAL)' },
+    ],
+    s0: {
+      l0Note1: 'One appendFileSync per entry',
+      l0Note2: 'File created on first message',
+      l1Node0: 'SessionMeta',
+      l1Node1: 'TurnContext',
+      l1Node2: 'ResponseItem',
+      l1Index: 'SQLite threads',
+      l1Note1: 'Async writer + list reconcile',
+      l1Note2: 'Writer lock guards concurrent writes',
+      l2T1: 'sessions',
+      l2T2: 'messages (seq)',
+      l2T3: 'part / FTS5',
+      l2Note1: 'Atomic WAL commit + FTS triggers',
+      l2Note2: 'Blobs and prompts in side tables',
+    },
+    s1: {
+      l0Old: 'old m2 (kept)',
+      l0New: 'new m3 (leaf)',
+      l0Note1: 'Move leaf in place, zero deletes',
+      l0Note2: '/fork extracts path to new file',
+      l1Orig: 'source rollout',
+      l1Mark: 'ThreadRolledBack',
+      l1Copy: 'new rollout file',
+      l1Note1: 'Rollback appends marker; fork trims',
+      l1Note2: 'Revert writes immutable rollout',
+      l2Stage: 'stage: revert col + Git tree',
+      l2Commit: 'commit: DELETE seq >= cut',
+      l2Note1: 'OpenCode two-phase undoable revert',
+      l2Note2: 'Hermes clones rows to child session',
+    },
+    s2: {
+      l0Bad: 'skip bad line',
+      l0Call: 'orphan toolCall',
+      l0Fix: 'synth No result',
+      l0Note1: 'Truncated tail line skipped on load',
+      l0Note2: 'Synthetic error closes dangling call',
+      l1Bad: 'skip bad line',
+      l1Call: 'dangling call',
+      l1Fix: 'synth aborted',
+      l1Note1: 'Synthesizes aborted; drops orphan out',
+      l1Note2: 'Fixed UUIDv5 namespace for IDs',
+      l2Wal: 'WAL recovery',
+      l2Oc: 'reattach shell job',
+      l2Hm: 'drop RO / mark side-effect',
+      l2Note1: 'OpenCode reattaches live daemon jobs',
+      l2Note2: 'Hermes splits read-only vs side-effect',
+    },
+    cap: 'Structural differences across three session persistence paradigms during append, fork/revert, and crash recovery.',
+  },
+}[en ? 'en' : 'zh'];
+
+const grp = `ss-stor-${lang}`;
+---
+
+<figure class="ss-fig" lang={en ? 'en' : 'zh-CN'} aria-label={T.aria} data-visible="0">
+  <div class="ss-bar" role="radiogroup" aria-label={T.groupLabel}>
+    {T.tabs.map((label, i) => (
+      <label class="ss-tab" data-tab-idx={String(i)}>
+        <input type="radio" name={grp} value={String(i)} checked={i === 0} />
+        <span>{label}</span>
+      </label>
+    ))}
+  </div>
+
+  <!-- Stage 0: Append -->
+  <div class="ss-stage" data-idx="0">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 840 324" role="img" aria-label={`${T.tabs[0]} — ${T.aria}`}>
+        <defs>
+          <marker id={`ss-ah0-${lang}`} viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10z" fill="var(--mute)" />
+          </marker>
+          <marker id={`ss-ag0-${lang}`} viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10z" fill="var(--plat)" />
+          </marker>
+        </defs>
+
+        <!-- Lane 0: JSONL Tree -->
+        <rect x="8" y="8" width="824" height="94" rx="10" class="lane" />
+        <text x="24" y="34" class="lh">{T.lanes[0].name}</text>
+        <text x="24" y="54" class="ls">{T.lanes[0].agents}</text>
+        <text x="24" y="76" class="lm">{T.lanes[0].path}</text>
+        <line x1="212" y1="22" x2="212" y2="88" class="div" />
+
+        <g class="diag">
+          <rect x="228" y="38" width="66" height="32" rx="6" class="nd" />
+          <text x="261" y="58" text-anchor="middle" class="nt">header</text>
+          <path d="M294 54 H316" class="edge" marker-end={`url(#ss-ah0-${lang})`} />
+          <rect x="318" y="38" width="70" height="32" rx="6" class="nd" />
+          <text x="353" y="58" text-anchor="middle" class="nt">m1</text>
+          <path d="M388 54 H410" class="edge" marker-end={`url(#ss-ah0-${lang})`} />
+          <rect x="412" y="38" width="70" height="32" rx="6" class="nd" />
+          <text x="447" y="58" text-anchor="middle" class="nt">m2</text>
+          <path d="M482 54 H504" class="edge hi" marker-end={`url(#ss-ag0-${lang})`} />
+          <rect x="506" y="38" width="84" height="32" rx="6" class="nd hi" />
+          <text x="548" y="58" text-anchor="middle" class="nt hi">m3 · leaf</text>
+          <text x="408" y="87" text-anchor="middle" class="sub">id / parentId</text>
+        </g>
+
+        <line x1="604" y1="22" x2="604" y2="88" class="div" />
+        <text x="618" y="48" class="rn">{T.s0.l0Note1}</text>
+        <text x="618" y="70" class="rs">{T.s0.l0Note2}</text>
+
+        <!-- Lane 1: Rollout Stream + Index -->
+        <rect x="8" y="114" width="824" height="94" rx="10" class="lane" />
+        <text x="24" y="140" class="lh">{T.lanes[1].name}</text>
+        <text x="24" y="160" class="ls">{T.lanes[1].agents}</text>
+        <text x="24" y="182" class="lm">{T.lanes[1].path}</text>
+        <line x1="212" y1="128" x2="212" y2="194" class="div" />
+
+        <g class="diag">
+          <rect x="228" y="128" width="94" height="28" rx="6" class="nd" />
+          <text x="275" y="146" text-anchor="middle" class="nt">{T.s0.l1Node0}</text>
+          <path d="M322 142 H344" class="edge" marker-end={`url(#ss-ah0-${lang})`} />
+          <rect x="346" y="128" width="94" height="28" rx="6" class="nd" />
+          <text x="393" y="146" text-anchor="middle" class="nt">{T.s0.l1Node1}</text>
+          <path d="M440 142 H462" class="edge hi" marker-end={`url(#ss-ag0-${lang})`} />
+          <rect x="464" y="128" width="124" height="28" rx="6" class="nd hi" />
+          <text x="526" y="146" text-anchor="middle" class="nt hi">{T.s0.l1Node2}</text>
+          <path d="M526 156 V171 H454" class="edge dash" marker-end={`url(#ss-ah0-${lang})`} />
+          <rect x="290" y="169" width="162" height="26" rx="6" class="nd soft" />
+          <text x="371" y="186" text-anchor="middle" class="nt">{T.s0.l1Index}</text>
+        </g>
+
+        <line x1="604" y1="128" x2="604" y2="194" class="div" />
+        <text x="618" y="154" class="rn">{T.s0.l1Note1}</text>
+        <text x="618" y="176" class="rs">{T.s0.l1Note2}</text>
+
+        <!-- Lane 2: SQLite Relational -->
+        <rect x="8" y="220" width="824" height="94" rx="10" class="lane" />
+        <text x="24" y="246" class="lh">{T.lanes[2].name}</text>
+        <text x="24" y="266" class="ls">{T.lanes[2].agents}</text>
+        <text x="24" y="288" class="lm">{T.lanes[2].path}</text>
+        <line x1="212" y1="234" x2="212" y2="300" class="div" />
+
+        <g class="diag">
+          <rect x="228" y="250" width="90" height="34" rx="6" class="nd" />
+          <text x="273" y="271" text-anchor="middle" class="nt">{T.s0.l2T1}</text>
+          <path d="M318 267 H344" class="edge hi" marker-end={`url(#ss-ag0-${lang})`} />
+          <rect x="346" y="250" width="114" height="34" rx="6" class="nd hi" />
+          <text x="403" y="271" text-anchor="middle" class="nt hi">{T.s0.l2T2}</text>
+          <path d="M460 267 H486" class="edge hi" marker-end={`url(#ss-ag0-${lang})`} />
+          <rect x="488" y="250" width="100" height="34" rx="6" class="nd soft" />
+          <text x="538" y="271" text-anchor="middle" class="nt">{T.s0.l2T3}</text>
+          <text x="408" y="302" text-anchor="middle" class="sub">BEGIN ... COMMIT (WAL)</text>
+        </g>
+
+        <line x1="604" y1="234" x2="604" y2="300" class="div" />
+        <text x="618" y="260" class="rn">{T.s0.l2Note1}</text>
+        <text x="618" y="282" class="rs">{T.s0.l2Note2}</text>
+      </svg>
+    </div>
+  </div>
+
+  <!-- Stage 1: Fork & Revert -->
+  <div class="ss-stage" data-idx="1">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 840 324" role="img" aria-label={`${T.tabs[1]} — ${T.aria}`}>
+        <defs>
+          <marker id={`ss-ah1-${lang}`} viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10z" fill="var(--mute)" />
+          </marker>
+          <marker id={`ss-ag1-${lang}`} viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10z" fill="var(--plat)" />
+          </marker>
+        </defs>
+
+        <!-- Lane 0: JSONL Tree -->
+        <rect x="8" y="8" width="824" height="94" rx="10" class="lane" />
+        <text x="24" y="34" class="lh">{T.lanes[0].name}</text>
+        <text x="24" y="54" class="ls">{T.lanes[0].agents}</text>
+        <text x="24" y="76" class="lm">{T.lanes[0].path}</text>
+        <line x1="212" y1="22" x2="212" y2="88" class="div" />
+
+        <g class="diag">
+          <rect x="228" y="40" width="60" height="30" rx="6" class="nd" />
+          <text x="258" y="59" text-anchor="middle" class="nt">root</text>
+          <path d="M288 55 H310" class="edge" marker-end={`url(#ss-ah1-${lang})`} />
+          <rect x="312" y="40" width="54" height="30" rx="6" class="nd" />
+          <text x="339" y="59" text-anchor="middle" class="nt">m1</text>
+          <!-- Upper kept branch -->
+          <path d="M366 49 L412 31 H428" class="edge dash" marker-end={`url(#ss-ah1-${lang})`} />
+          <rect x="430" y="18" width="154" height="28" rx="6" class="nd dim" />
+          <text x="507" y="36" text-anchor="middle" class="nt dim">{T.s1.l0Old}</text>
+          <!-- Lower active branch -->
+          <path d="M366 61 L412 76 H428" class="edge hi" marker-end={`url(#ss-ag1-${lang})`} />
+          <rect x="430" y="61" width="154" height="28" rx="6" class="nd hi" />
+          <text x="507" y="79" text-anchor="middle" class="nt hi">{T.s1.l0New}</text>
+        </g>
+
+        <line x1="604" y1="22" x2="604" y2="88" class="div" />
+        <text x="618" y="48" class="rn">{T.s1.l0Note1}</text>
+        <text x="618" y="70" class="rs">{T.s1.l0Note2}</text>
+
+        <!-- Lane 1: Rollout Stream + Index -->
+        <rect x="8" y="114" width="824" height="94" rx="10" class="lane" />
+        <text x="24" y="140" class="lh">{T.lanes[1].name}</text>
+        <text x="24" y="160" class="ls">{T.lanes[1].agents}</text>
+        <text x="24" y="182" class="lm">{T.lanes[1].path}</text>
+        <line x1="212" y1="128" x2="212" y2="194" class="div" />
+
+        <g class="diag">
+          <rect x="228" y="126" width="144" height="28" rx="6" class="nd" />
+          <text x="300" y="144" text-anchor="middle" class="nt">{T.s1.l1Orig}</text>
+          <path d="M372 140 H414" class="edge" marker-end={`url(#ss-ah1-${lang})`} />
+          <rect x="416" y="126" width="170" height="28" rx="6" class="nd soft" />
+          <text x="501" y="144" text-anchor="middle" class="nt">{T.s1.l1Mark}</text>
+
+          <path d="M300 154 V180 H414" class="edge hi" marker-end={`url(#ss-ag1-${lang})`} />
+          <rect x="416" y="166" width="170" height="28" rx="6" class="nd hi" />
+          <text x="501" y="184" text-anchor="middle" class="nt hi">{T.s1.l1Copy}</text>
+        </g>
+
+        <line x1="604" y1="128" x2="604" y2="194" class="div" />
+        <text x="618" y="154" class="rn">{T.s1.l1Note1}</text>
+        <text x="618" y="176" class="rs">{T.s1.l1Note2}</text>
+
+        <!-- Lane 2: SQLite Relational -->
+        <rect x="8" y="220" width="824" height="94" rx="10" class="lane" />
+        <text x="24" y="246" class="lh">{T.lanes[2].name}</text>
+        <text x="24" y="266" class="ls">{T.lanes[2].agents}</text>
+        <text x="24" y="288" class="lm">{T.lanes[2].path}</text>
+        <line x1="212" y1="234" x2="212" y2="300" class="div" />
+
+        <g class="diag">
+          <rect x="228" y="234" width="358" height="28" rx="6" class="nd soft" />
+          <text x="407" y="252" text-anchor="middle" class="nt">{T.s1.l2Stage}</text>
+          <path d="M407 262 V273" class="edge hi" marker-end={`url(#ss-ag1-${lang})`} />
+          <rect x="228" y="275" width="358" height="28" rx="6" class="nd hi" />
+          <text x="407" y="293" text-anchor="middle" class="nt hi">{T.s1.l2Commit}</text>
+        </g>
+
+        <line x1="604" y1="234" x2="604" y2="300" class="div" />
+        <text x="618" y="260" class="rn">{T.s1.l2Note1}</text>
+        <text x="618" y="282" class="rs">{T.s1.l2Note2}</text>
+      </svg>
+    </div>
+  </div>
+
+  <!-- Stage 2: Crash & Replay -->
+  <div class="ss-stage" data-idx="2">
+    <div class="fig-scroll">
+      <svg viewBox="0 0 840 324" role="img" aria-label={`${T.tabs[2]} — ${T.aria}`}>
+        <defs>
+          <marker id={`ss-ah2-${lang}`} viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10z" fill="var(--mute)" />
+          </marker>
+          <marker id={`ss-ag2-${lang}`} viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0 0L10 5L0 10z" fill="var(--plat)" />
+          </marker>
+        </defs>
+
+        <!-- Lane 0: JSONL Tree -->
+        <rect x="8" y="8" width="824" height="94" rx="10" class="lane" />
+        <text x="24" y="34" class="lh">{T.lanes[0].name}</text>
+        <text x="24" y="54" class="ls">{T.lanes[0].agents}</text>
+        <text x="24" y="76" class="lm">{T.lanes[0].path}</text>
+        <line x1="212" y1="22" x2="212" y2="88" class="div" />
+
+        <g class="diag">
+          <rect x="228" y="38" width="96" height="32" rx="6" class="nd dim" />
+          <text x="276" y="58" text-anchor="middle" class="nt dim">{T.s2.l0Bad}</text>
+          <path d="M324 54 H346" class="edge" marker-end={`url(#ss-ah2-${lang})`} />
+          <rect x="348" y="38" width="110" height="32" rx="6" class="nd" />
+          <text x="403" y="58" text-anchor="middle" class="nt">{T.s2.l0Call}</text>
+          <path d="M458 54 H480" class="edge hi" marker-end={`url(#ss-ag2-${lang})`} />
+          <rect x="482" y="38" width="106" height="32" rx="6" class="nd hi" />
+          <text x="535" y="58" text-anchor="middle" class="nt hi">{T.s2.l0Fix}</text>
+        </g>
+
+        <line x1="604" y1="22" x2="604" y2="88" class="div" />
+        <text x="618" y="48" class="rn">{T.s2.l0Note1}</text>
+        <text x="618" y="70" class="rs">{T.s2.l0Note2}</text>
+
+        <!-- Lane 1: Rollout Stream + Index -->
+        <rect x="8" y="114" width="824" height="94" rx="10" class="lane" />
+        <text x="24" y="140" class="lh">{T.lanes[1].name}</text>
+        <text x="24" y="160" class="ls">{T.lanes[1].agents}</text>
+        <text x="24" y="182" class="lm">{T.lanes[1].path}</text>
+        <line x1="212" y1="128" x2="212" y2="194" class="div" />
+
+        <g class="diag">
+          <rect x="228" y="144" width="102" height="32" rx="6" class="nd dim" />
+          <text x="279" y="164" text-anchor="middle" class="nt dim">{T.s2.l1Bad}</text>
+          <path d="M330 160 H352" class="edge" marker-end={`url(#ss-ah2-${lang})`} />
+          <rect x="354" y="144" width="116" height="32" rx="6" class="nd" />
+          <text x="412" y="164" text-anchor="middle" class="nt">{T.s2.l1Call}</text>
+          <path d="M470 160 H492" class="edge hi" marker-end={`url(#ss-ag2-${lang})`} />
+          <rect x="494" y="144" width="94" height="32" rx="6" class="nd hi" />
+          <text x="541" y="164" text-anchor="middle" class="nt hi">{T.s2.l1Fix}</text>
+        </g>
+
+        <line x1="604" y1="128" x2="604" y2="194" class="div" />
+        <text x="618" y="154" class="rn">{T.s2.l1Note1}</text>
+        <text x="618" y="176" class="rs">{T.s2.l1Note2}</text>
+
+        <!-- Lane 2: SQLite Relational -->
+        <rect x="8" y="220" width="824" height="94" rx="10" class="lane" />
+        <text x="24" y="246" class="lh">{T.lanes[2].name}</text>
+        <text x="24" y="266" class="ls">{T.lanes[2].agents}</text>
+        <text x="24" y="288" class="lm">{T.lanes[2].path}</text>
+        <line x1="212" y1="234" x2="212" y2="300" class="div" />
+
+        <g class="diag">
+          <rect x="228" y="250" width="108" height="32" rx="6" class="nd" />
+          <text x="282" y="270" text-anchor="middle" class="nt">{T.s2.l2Wal}</text>
+          <path d="M336 260 L374 246 H388" class="edge hi" marker-end={`url(#ss-ag2-${lang})`} />
+          <rect x="390" y="232" width="196" height="28" rx="6" class="nd soft" />
+          <text x="488" y="250" text-anchor="middle" class="nt">{T.s2.l2Oc}</text>
+          <path d="M336 272 L374 287 H388" class="edge hi" marker-end={`url(#ss-ag2-${lang})`} />
+          <rect x="390" y="274" width="196" height="28" rx="6" class="nd hi" />
+          <text x="488" y="292" text-anchor="middle" class="nt hi">{T.s2.l2Hm}</text>
+        </g>
+
+        <line x1="604" y1="234" x2="604" y2="300" class="div" />
+        <text x="618" y="260" class="rn">{T.s2.l2Note1}</text>
+        <text x="618" y="282" class="rs">{T.s2.l2Note2}</text>
+      </svg>
+    </div>
+  </div>
+
+  <figcaption>{T.cap}</figcaption>
+</figure>
+
+<script is:inline>
+  if (!window.__ssFigBound) {
+    window.__ssFigBound = true;
+    const init = () => {
+      document.querySelectorAll('.ss-fig').forEach((fig) => {
+        if (fig.dataset.inited) return;
+        fig.dataset.inited = '1';
+        const tabs = Array.from(fig.querySelectorAll('.ss-tab'));
+        const select = (tab) => {
+          const input = tab.querySelector('input[type="radio"]');
+          if (input && !input.checked) {
+            input.checked = true;
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        };
+        tabs.forEach((tab) => {
+          tab.addEventListener('pointerenter', () => select(tab));
+        });
+        if ('IntersectionObserver' in window) {
+          const io = new IntersectionObserver((entries) => {
+            entries.forEach((e) => { fig.dataset.visible = e.isIntersecting ? '1' : '0'; });
+          }, { threshold: 0.2 });
+          io.observe(fig);
+        } else {
+          fig.dataset.visible = '1';
+        }
+      });
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+    else init();
+  }
+</script>
+
+<style>
+  .ss-fig { margin: 1.8em 0; font-family: var(--sans); }
+  .ss-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 24px;
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 14px;
+  }
+  .ss-tab {
+    position: relative;
+    cursor: pointer;
+    padding: 8px 2px 9px;
+    color: var(--mute);
+    font: 400 13.5px/1.4 var(--sans);
+    transition: color .18s ease;
+  }
+  .ss-tab::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    background: var(--plat);
+    transform: scaleX(0);
+    transform-origin: center;
+    transition: transform .22s cubic-bezier(.2,.8,.2,1);
+  }
+  .ss-tab:hover { color: var(--fg-2); }
+  .ss-tab input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .ss-tab:has(:checked) { color: var(--fg); font-weight: 500; }
+  .ss-tab:has(:checked)::after { transform: scaleX(1); }
+  .ss-tab:has(:focus-visible) { outline: 1.5px solid var(--plat); outline-offset: 2px; border-radius: 3px; }
+
+  .ss-stage { display: none; }
+  .ss-fig:has([value="0"]:checked) [data-idx="0"],
+  .ss-fig:has([value="1"]:checked) [data-idx="1"],
+  .ss-fig:has([value="2"]:checked) [data-idx="2"] {
+    display: block;
+    animation: ss-fade .2s ease;
+  }
+  @keyframes ss-fade { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: none; } }
+
+  .ss-fig svg { width: 100%; height: auto; display: block; }
+  .lane { fill: var(--card); stroke: var(--line); stroke-width: 1; }
+  .div { stroke: var(--line); stroke-width: 1; }
+  .nd { fill: var(--code); stroke: var(--line); stroke-width: 1; }
+  .nd.soft { fill: var(--bg); stroke: var(--mute); stroke-width: 1; }
+  .nd.hi { fill: var(--plat-soft); stroke: var(--plat); stroke-width: 1.25; }
+  .nd.dim { fill: var(--bg); stroke: var(--line); stroke-dasharray: 3 2.5; }
+  .edge { fill: none; stroke: var(--mute); stroke-width: 1.25; }
+  .edge.hi { stroke: var(--plat); stroke-width: 1.45; }
+  .edge.dash { stroke-dasharray: 4 3; }
+
+  .ss-fig[data-visible="1"] .edge.hi {
+    stroke-dasharray: 6 3;
+    animation: ss-flow 1.8s linear infinite;
+  }
+  @keyframes ss-flow { from { stroke-dashoffset: 18; } to { stroke-dashoffset: 0; } }
+
+  .ss-fig text { fill: var(--fg); font-family: var(--sans); }
+  .lh { font-size: 13.5px; font-weight: 600; }
+  .ls { fill: var(--fg-2); font-size: 11px; }
+  .lm { fill: var(--mute); font: 10.5px var(--mono); }
+  .nt { font: 11px var(--mono); fill: var(--fg); }
+  .nt.hi { fill: var(--fg); font-weight: 600; }
+  .nt.dim { fill: var(--mute); }
+  .sub { fill: var(--mute); font: 10.5px var(--mono); }
+  .rn { fill: var(--fg); font-size: 11.5px; font-weight: 500; }
+  .rs { fill: var(--mute); font-size: 11px; }
+
+  .ss-fig figcaption { margin-top: 8px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ss-tab::after { transition: none; }
+    .ss-fig[data-visible="1"] .edge.hi { stroke-dasharray: none; animation: none; }
+    .ss-fig:has([value="0"]:checked) [data-idx="0"],
+    .ss-fig:has([value="1"]:checked) [data-idx="1"],
+    .ss-fig:has([value="2"]:checked) [data-idx="2"] { animation: none; }
+  }
+  @media print {
+    .ss-bar { display: none; }
+    .ss-stage { display: block !important; margin-bottom: 12px; }
+  }
+</style>
