@@ -81,6 +81,7 @@ export const SERIES: SeriesDef[] = [
     key: 'sessions',
     zh: '会话与轨迹',
     en: 'Sessions',
+    compare: 'harness-sessions',
     agents: {},
   },
   {
