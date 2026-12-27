@@ -1,0 +1,298 @@
+---
+title: "mini-SWE-agent: Zero Memory, YAML Templates and Write-Only Trajectories"
+dek: "mini-SWE-agent has no cross-session memory, project rule files or skill layer; all instructions come from explicitly merged YAML templates, each subprocess is stateless, and trajectories are write-only."
+summary: "From the SWE-agent/mini-swe-agent source at commit 04d809c: why it ships no memory store, rule discovery or skill layer, and how layered YAML configs, Jinja2 templates, stateless subprocesses and write-only trajectories divide the work."
+date: "2026-12-27"
+updated: "2026-12-27"
+topic: "Agent engineering"
+status: "published"
+pinned: "SWE-agent/mini-swe-agent @ 04d809c"
+tags:
+  - Memory
+  - Skills
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigMiniSweAgentMemorySkills from '../../components/FigMiniSweAgentMemorySkills.astro';
+
+export const MSA = { repo: 'SWE-agent/mini-swe-agent', rev: '04d809ceab9df28f9adaed044884180159172930' };
+
+**One-line takeaway**: mini-SWE-agent ships no memory store, rule discovery or skill layer; it injects instructions via merged YAML templates, runs commands in stateless subprocesses, and keeps trajectories write-only.
+
+The subject is the full `src/` tree of mini-SWE-agent 2.4.6 pinned at commit `04d809c`, matching the site's [Tools](/notes/mini-swe-agent-tools/) and [Context](/notes/mini-swe-agent-context/) studies. <Src {...MSA} p="src/minisweagent/__init__.py" l="11" /> Compared with the heavier harnesses in this column that ship memory stores, rule scanners and skill registries, mini-SWE-agent sits at the opposite extreme: `DefaultAgent` is 190 lines of Python and contains no built-in cross-session memory, rule scanner or skill registry. <Src {...MSA} p="src/minisweagent/agents/default.py" l="1-190" />
+
+Five concrete questions anchor this inspection:
+
+1. Does the source really contain zero cross-session memory, zero `AGENTS.md` discovery and zero `SKILL.md` loading?
+2. Without rule files, how do workflows, environment variables and task boundaries actually enter the model's prompt?
+3. Inside a single run, which state survives to the next step and which state resets every step?
+4. Who reads the files written to disk (`.env`, `interactive_history.txt`, `.traj.json` and `preds.json`), and do any of them flow back into a later run's prompt?
+5. Without skills or plugins, where does reusable task specialization live—and where does this minimalism shine or break down?
+
+## Overview
+
+mini-SWE-agent keeps instruction input, in-run state and cross-run disk outputs strictly separated:
+
+| Mechanism | Approach | Key numbers or defaults | Source |
+|---|---|---|---|
+| Memory files & rules | No cross-session memory store and no `AGENTS.md` / `CLAUDE.md` scan; all instructions come from explicit YAML templates | Defaults to `mini.yaml`; opening templates are ~3,400 chars | <Src {...MSA} p="src/minisweagent/run/mini.py" l="22-23" /> <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="1-100" /> |
+| Session & in-run state | `self.messages` is append-only in RAM; each `execute()` spawns a fresh subprocess (`cd` and `export` reset); only disk writes persist in-run | `step_limit` 0 (unlimited), `cost_limit` $3.0; local timeout 30 s | <Src {...MSA} p="src/minisweagent/agents/default.py" l="26-31" /> <Src {...MSA} p="src/minisweagent/environments/local.py" l="13-30" /> |
+| Skills & extensions | No `SKILL.md` catalog, no hook bus, no MCP client; interactive mode has only 5 hardcoded control commands | 5 commands: `/y`, `/c`, `/u`, `/m`, `/h`; customization via YAML overlays or Python subclasses | <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="34" /> <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="184-209" /> |
+| Disk persistence | `.traj.json` overwrites per step only when `output_path` is set (SWE-bench batch runs save at instance end by default) for human TUI viewing only; `.env` loads on import; `preds.json` skips recorded IDs | `mini` defaults to `last_mini_run.traj.json`; 0 loaders feed trajectories back to the LM | <Src {...MSA} p="src/minisweagent/agents/default.py" l="34" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="120-121" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="162-176" /> <Src {...MSA} p="src/minisweagent/run/utilities/inspector.py" l="302-312" /> |
+| Scope & isolation | Each `run()` resets `self.messages = []`; sandboxed environments destroy containers/temp dirs on cleanup; local edits remain on host disk | Docker defaults to `--rm` and `container_timeout: "2h"` | <Src {...MSA} p="src/minisweagent/agents/default.py" l="91" /> <Src {...MSA} p="src/minisweagent/environments/docker.py" l="30-35" /> |
+
+<FigMiniSweAgentMemorySkills lang="en" />
+
+The diagram puts the contrast with fuller harnesses on one canvas: the left column is one-shot startup assembly, the center splits in-run state across RAM, subprocesses and disk, and the right separates write-only artifacts from the three dashed absent layers. <Infer lang="en" />Structurally, it collapses core inputs to config plus task text and outputs to workspace edits plus an audit trajectory, leaving no dedicated layer for cross-session accumulation.
+
+## Zero memory, zero rule discovery, zero skills: negative verification
+
+Consider an everyday test: place `AGENTS.md`, `CLAUDE.md`, `MEMORY.md` and `.agents/skills/release/SKILL.md` in a repository root, then run `mini -t "fix login error"`. Not even the filenames of those four files appear in the first request sent to the model.
+
+Searching the entire `src/` tree at pinned commit `04d809c` and reading through `agents/`, `config/`, `models/`, `environments/` and `run/` confirms that four standard harness layers are absent:
+
+- **No cross-session memory or background review.** Searching `src/` for `MEMORY.md` returns 0 matches; searching for `memory` returns only 3 hits, all container RAM flags (`--memory`, `--memory-swap`, `# memory: 4096`). <Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="195-197" /> <Src {...MSA} p="src/minisweagent/config/benchmarks/swebench_modal.yaml" l="38" /> The model receives only one tool, `bash`, with no memory write/search tool and no post-turn extraction job. <Src {...MSA} p="src/minisweagent/models/utils/actions_toolcall.py" l="11-27" />
+- **No project rule discovery.** Searching `src/` for `AGENTS.md`, `CLAUDE.md` and `.cursorrules` returns 0 hits. `run/mini.py` takes the CLI or prompted `task` string and passes it straight to `agent.run(run_task)` without scanning the working directory or walking upward to the Git root. <Src {...MSA} p="src/minisweagent/run/mini.py" l="94-102" />
+- **No skill layer or extensible slash commands.** Searching `src/` for `SKILL.md` and `skill` returns 0 hits. `InteractiveAgent._prompt_and_handle_slash_commands` handles exactly 5 hardcoded terminal controls—`/y` (yolo), `/c` (confirm), `/u` (human), `/m` (multiline) and `/h` (help)—with no command registry and no Markdown expansion. <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="34" /> <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="184-209" />
+- **No plugin hook bus or MCP client.** Searching `src/` for `mcp` and `plugin` returns 0 hits; the single occurrence of `hook` in `src/` is the docstring on `DefaultAgent.query`: `"Override to add hooks."`—meaning subclass in Python if you want hooks. <Src {...MSA} p="src/minisweagent/agents/default.py" l="130-131" />
+
+In-run context compaction is also absent at `04d809c`, as detailed in the [Context note](/notes/mini-swe-agent-context/). <Src {...MSA} p="src/minisweagent/agents/default.py" l="69-72" /> **In short: the framework never auto-discovers repository `AGENTS.md` files or local runbooks and never reloads prior conversations into prompts; if such text appears in a run, it came from custom YAML templates, the model reading files via `bash`, or the user supplying it in the task text or interactive input.** <Src {...MSA} p="src/minisweagent/agents/default.py" l="88-95" /> <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="60-71" /> <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="173-182" />
+
+## The real instruction chain: global `.env`, `-c` YAML overlays and Jinja2 templates
+
+Without repository scanning, workflows, environment variables and constraints enter through an explicit three-stage startup pipeline: `.env` loading on import, left-to-right `-c` config merging, and Jinja2 template rendering.
+
+### Stage 1: global `.env` loaded at import time
+
+Importing `minisweagent` resolves `global_config_dir` from `MSWEA_GLOBAL_CONFIG_DIR` or `platformdirs.user_config_dir("mini-swe-agent")`, creates the directory if missing, and runs `dotenv.load_dotenv(dotenv_path=global_config_file)` on `<global_config_dir>/.env`. <Src {...MSA} p="src/minisweagent/__init__.py" l="25-36" />
+
+When `mini` starts with `MSWEA_CONFIGURED` unset, `configure_if_first_time()` launches an interactive setup prompt where both `MSWEA_MODEL_NAME` and the API key can be left blank and skipped (each is written only if non-empty), and `MSWEA_CONFIGURED=true` is always written at the end. <Src {...MSA} p="src/minisweagent/run/mini.py" l="68" /> <Src {...MSA} p="src/minisweagent/run/utilities/config.py" l="62-96" /> Users manage the same file later via `mini-extra config set`, `unset` and `edit`. <Src {...MSA} p="src/minisweagent/run/utilities/config.py" l="99-128" />
+
+### Stage 2: explicit `-c` layering and `recursive_merge`
+
+`get_config_path` appends `.yaml` if omitted and checks 5 candidate locations in fixed order, returning the first match: <Src {...MSA} p="src/minisweagent/config/__init__.py" l="12-28" />
+
+1. `Path(config_spec)` as passed
+2. `Path(os.getenv("MSWEA_CONFIG_DIR", ".")) / config_spec`
+3. Built-in `src/minisweagent/config/`
+4. Built-in `src/minisweagent/config/extra/` (not present in the repo at `04d809c`)
+5. Built-in `src/minisweagent/config/benchmarks/`
+
+If a `-c` argument contains `=` (such as `-c model.model_kwargs.temperature=0.5`), `get_config_from_spec` splits the left side on `.` into nested dictionaries and runs `json.loads` on the value, falling back to a raw string if JSON parsing fails. <Src {...MSA} p="src/minisweagent/config/__init__.py" l="31-62" />
+
+`run/mini.py` then appends CLI flags (`-m`, `-y`, `-l`, `-o`, etc.) as a final overlay and merges all layers left to right with `recursive_merge`, skipping `UNSET` sentinels. <Src {...MSA} p="src/minisweagent/run/mini.py" l="72-92" /> <Src {...MSA} p="src/minisweagent/utils/serialize.py" l="3-29" />
+
+One CLI pitfall catches many users: `-c` defaults to `[str(DEFAULT_CONFIG_FILE)]` (`mini.yaml`, overridable via `MSWEA_MINI_CONFIG_PATH`). **Passing any `-c` option replaces that default list completely, dropping `mini.yaml`.** <Src {...MSA} p="src/minisweagent/run/mini.py" l="22" /> <Src {...MSA} p="src/minisweagent/run/mini.py" l="33-47" /> <Src {...MSA} p="src/minisweagent/run/mini.py" l="63" /> Running `mini -c model.model_kwargs.temperature=0` therefore fails validation because `system_template` and `instance_template` are missing; you must pass `mini -c mini.yaml -c model.model_kwargs.temperature=0`.
+
+### Stage 3: 6-layer template variables and Jinja2 rendering
+
+Templates are rendered with `StrictUndefined` against a 6-layer variable pool assembled by `DefaultAgent.get_template_vars` (later layers override earlier ones), so referencing an undefined variable raises immediately instead of rendering blank text:
+
+```python title="src/minisweagent/agents/default.py · DefaultAgent.get_template_vars · 52–67"
+def get_template_vars(self, **kwargs) -> dict:
+    return recursive_merge(
+        self.config.model_dump(),
+        self.env.get_template_vars(),
+        self.model.get_template_vars(),
+        {
+            "n_model_calls": self.n_calls,
+            "model_cost": self.cost,
+            "elapsed_seconds": int(time.time() - self._start_time),
+        },
+        self.extra_template_vars,
+        kwargs,
+    )
+
+def _render_template(self, template: str) -> str:
+    return Template(template, undefined=StrictUndefined).render(**self.get_template_vars())
+```
+<Src {...MSA} p="src/minisweagent/agents/default.py" l="52-67" />
+
+Rendering timing splits cleanly into two groups:
+
+- **Rendered once at startup: `system_template` and `instance_template`.** `DefaultAgent.run()` clears `self.messages`, renders both templates into the opening `system` and first `user` messages, and never re-renders them during the run. <Src {...MSA} p="src/minisweagent/agents/default.py" l="88-95" /> In `mini.yaml`, `system_template` is a single sentence while the entire workflow, submission marker and `sed`/`nl` examples live in `instance_template`. <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="2-100" />
+- **Rendered every step: `observation_template` (and `format_error_template` on parse failure).** `execute_actions` passes a fresh `self.get_template_vars()` on every turn, exposing live `n_model_calls`, `model_cost` and `elapsed_seconds`. <Src {...MSA} p="src/minisweagent/agents/default.py" l="154-157" /> <Src {...MSA} p="src/minisweagent/models/utils/actions_toolcall.py" l="91-94" /> ProgramBench uses this dynamic hook to inject an `<IMPORTANT>` wrap-up warning whenever fewer than 20 steps or 600 seconds remain. <Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="238-255" />
+
+There is one subtle asymmetry across environments: `LocalEnvironment.get_template_vars()` merges the entire `os.environ` dictionary into the template namespace, whereas `DockerEnvironment` and `BubblewrapEnvironment` merge only their config and `platform.uname()`. <Src {...MSA} p="src/minisweagent/environments/local.py" l="58-59" /> <Src {...MSA} p="src/minisweagent/environments/docker.py" l="61-62" /> <Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="140-141" /> Combined with `dotenv.load_dotenv` at import time, custom keys in global `.env` are directly templateable as `{{KEY}}` under `LocalEnvironment`, yet the same template raises `StrictUndefined` when moved to Docker or Bubblewrap.
+
+**In short: mini-SWE-agent replaces implicit repository rule scanning with explicit `.env` loading, `-c` YAML merging and Jinja2 templates.**
+
+## In-run state boundaries: append-only RAM, stateless subprocesses and disk persistence
+
+Under the default `LocalEnvironment`, suppose the model runs one compound command on step 1:
+
+```bash
+cd src && export DEBUG_FLAG=1 && echo "step1" > /tmp/memo.txt
+```
+
+On step 2 it runs `pwd && echo "$DEBUG_FLAG" && cat /tmp/memo.txt`. In `LocalEnvironment`, `pwd` is back at the initial directory, `$DEBUG_FLAG` is empty, and only `step1` in `/tmp/memo.txt` survives. (By contrast, `BubblewrapEnvironment` mounts a fresh `--tmpfs /tmp` on every `execute()` call, so `/tmp/memo.txt` disappears between steps there; only writes inside the bound `cwd` survive across steps. <Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="55-56" /> <Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="84-86" />)
+
+Inside a single run, three distinct state layers follow different lifecycles:
+
+| State layer | Location | Survives next step? | Survives next run? | Source |
+|---|---|---|---|---|
+| Conversation list `self.messages` | Python RAM | Yes (append-only) | No (`run()` clears it) | <Src {...MSA} p="src/minisweagent/agents/default.py" l="69-72" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="91" /> |
+| Shell state (`cwd`, env vars) | Fresh subprocess | **No** (new process per call; `LocalEnvironment` only kills the process group on timeout, so non-timing-out detached background jobs are not guaranteed to vanish) | No | <Src {...MSA} p="src/minisweagent/environments/local.py" l="24-30" /> <Src {...MSA} p="src/minisweagent/environments/local.py" l="86-92" /> <Src {...MSA} p="src/minisweagent/environments/docker.py" l="101-119" /> |
+| Workspace / container filesystem | Host or container disk | **Yes** (except `/tmp` in `BubblewrapEnvironment`) | Depends on environment and whether an external `cwd` is bound | <Src {...MSA} p="src/minisweagent/environments/docker.py" l="153-161" /> <Src {...MSA} p="src/minisweagent/environments/singularity.py" l="134-139" /> <Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="84-86" /> |
+
+### 1. Conversation memory: linear growth with two subtle reuse boundaries
+
+`DefaultAgent` keeps all turns in `self.messages`, and `add_messages` only calls `self.messages.extend(messages)`. <Src {...MSA} p="src/minisweagent/agents/default.py" l="42" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="69-72" />
+
+Two practical boundaries matter:
+
+- **Follow-up tasks in interactive mode keep the same list.** `InteractiveAgentConfig.confirm_exit` defaults to `True` and can be disabled either via `--exit-immediately` or via config overlay (`-c agent.confirm_exit=false`). <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="29-30" /> <Src {...MSA} p="src/minisweagent/run/mini.py" l="72-92" /> When the model submits and the user types a new task at the prompt, mini does not call `run()` again; it raises `UserInterruption` and appends `"The user added a new task: ..."` onto the **same `self.messages` list**, so earlier task outputs remain in context. <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="144-160" />
+- **Reusing one `DefaultAgent` instance in Python resets messages, not counters.** `run()` resets `self.messages = []` and merges the new `task` into `self.extra_template_vars`, while `self.cost`, `self.n_calls` and `self._start_time` are initialized only in `__init__` and carry across calls. <Src {...MSA} p="src/minisweagent/agents/default.py" l="45-50" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="88-95" />
+
+### 2. Subprocess execution: why every environment drops stateful shells
+
+Every built-in environment runs each action in a fresh subprocess:
+
+- **`LocalEnvironment`**: calls `subprocess.Popen(command, shell=True, cwd=cwd, env=os.environ | self.config.env, ...)` on each step; note `_run()` kills the process group (POSIX) or shell process (Windows) only on `TimeoutExpired`, so detached background children that do not cause a timeout are not automatically reaped. <Src {...MSA} p="src/minisweagent/environments/local.py" l="27-30" /> <Src {...MSA} p="src/minisweagent/environments/local.py" l="72-92" />
+- **`DockerEnvironment`**: starts a long-lived container with `docker run -d ... sleep <container_timeout>` (default `2h`), then executes each step with a fresh `docker exec -w <cwd> ... <container_id> bash -lc <command>`. <Src {...MSA} p="src/minisweagent/environments/docker.py" l="34-38" /> <Src {...MSA} p="src/minisweagent/environments/docker.py" l="74-119" />
+- **`SingularityEnvironment` and `BubblewrapEnvironment`**: invoke `singularity exec --writable <sandbox_dir> bash -c <command>` and `bwrap ... --bind cwd cwd --chdir cwd bash -c <command>` per step. <Src {...MSA} p="src/minisweagent/environments/singularity.py" l="80-97" /> <Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="81-96" />
+- **`SwerexDockerEnvironment`, `SwerexModalEnvironment` and `ContreeEnvironment`**: the first two dispatch independent `RexCommand(command=command, shell=True, ...)` calls, and the third invokes `self.session.run(shell=..., disposable=False)` with a fresh `bash -c` command per step. <Src {...MSA} p="src/minisweagent/environments/extra/swerex_docker.py" l="29-44" /> <Src {...MSA} p="src/minisweagent/environments/extra/swerex_modal.py" l="63-79" /> <Src {...MSA} p="src/minisweagent/environments/extra/contree.py" l="82-100" />
+
+The FAQ states three concrete engineering reasons for abandoning persistent shell sessions: detecting when a command finishes in an interactive shell is flaky, a bad command can kill the shell session, and interrupting a command corrupts subsequent shell output. <Src {...MSA} p="docs/faq.md" l="102-120" />
+
+Accordingly, `mini.yaml` warns the model that `Directory or environment variable changes are not persistent`, advising prefixes like `MY_ENV_VAR=1 cd /path && ...` or sourcing files. <Src {...MSA} p="src/minisweagent/config/mini.yaml" l="39-40" /> `swebench.yaml` handles the same constraint for conda by setting `interpreter: ["bash", "-c"]` alongside `BASH_ENV: /root/.bashrc`, so every non-login subshell activates the `testbed` environment automatically. <Src {...MSA} p="src/minisweagent/config/benchmarks/swebench.yaml" l="118-127" />
+
+### 3. Filesystem: persistent layers across steps
+
+Although working directory and shell variables reset each step, writes to persistent filesystem layers (excluding `BubblewrapEnvironment`'s per-step `--tmpfs /tmp`) remain visible on the next command; what happens after the run ends depends on the environment:
+
+- **`LocalEnvironment`**: has no `cleanup()`, so file changes stay on host disk permanently. <Src {...MSA} p="src/minisweagent/environments/local.py" l="19-70" />
+- **`DockerEnvironment`**: defaults to `--rm` and runs `docker stop || docker rm -f` in `cleanup()` / `__del__()`, discarding container edits when the run finishes. <Src {...MSA} p="src/minisweagent/environments/docker.py" l="30" /> <Src {...MSA} p="src/minisweagent/environments/docker.py" l="153-161" />
+- **`SingularityEnvironment` and `BubblewrapEnvironment`**: `SingularityEnvironment` creates a temporary sandbox directory and deletes it with `shutil.rmtree` in `cleanup()` / `__del__()`. <Src {...MSA} p="src/minisweagent/environments/singularity.py" l="134-139" /> `BubblewrapEnvironment` mounts a fresh `--tmpfs /tmp` per command, and `cleanup()` removes only its auto-created temp `self.working_dir`—writes inside an explicitly configured external `cwd` (`--bind cwd cwd`) are **not** deleted on cleanup. <Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="55-56" /> <Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="78-86" /> <Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="132-138" />
+
+**In short: during a run, ordinary cross-step state consists of `self.messages` in RAM and writes on persistent workspace/container disk layers (not `BubblewrapEnvironment`'s `/tmp`); directory and shell variables reset each step, and `LocalEnvironment` reaps process groups only on timeout.**
+
+## Cross-run disk artifacts: write-only trajectories, terminal history and skip lists
+
+Even without a memory store, mini-SWE-agent writes several files to disk. Auditing every file written in `src/` reveals a strict one-way boundary: **no run artifact ever flows back into a later run's model prompt.**
+
+| File & default path | When written | Who reads it back | Enters next LM prompt? | Source |
+|---|---|---|---|---|
+| `<global_config_dir>/.env` | First-time wizard or `mini-extra config set/edit` | `dotenv.load_dotenv` on import | **Indirectly via `os.environ`**: under `LocalEnvironment`, values are passed to subprocesses and merged into template variables (entering prompts if referenced), without ever reloading prior conversations or repo rules | <Src {...MSA} p="src/minisweagent/__init__.py" l="26-36" /> <Src {...MSA} p="src/minisweagent/environments/local.py" l="29" /> <Src {...MSA} p="src/minisweagent/environments/local.py" l="58-59" /> |
+| `<global_config_dir>/interactive_history.txt` | Every submitted terminal prompt | `prompt_toolkit` arrow-up/down and `Ctrl+R` | **No**; human operator input recall only | <Src {...MSA} p="src/minisweagent/agents/utils/prompt_user.py" l="7-9" /> |
+| `.traj.json` (`mini` default `last_mini_run.traj.json`, etc.) | Overwritten per step in `DefaultAgent.run()` `finally` only when `output_path` is set; SWE-bench batch runs leave `output_path` unset by default and save once at instance end | Only `mini-extra inspect` TUI browser | **No**; 0 code paths load trajectories back into an agent's messages | <Src {...MSA} p="src/minisweagent/agents/default.py" l="34" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="120-121" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="182-190" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="162-176" /> <Src {...MSA} p="src/minisweagent/run/utilities/inspector.py" l="302-312" /> |
+| `preds.json` / `submission.tar.gz` | When each benchmark instance finishes (`preds.json` also writes an entry in `finally` on failure) | Batch runner on restart (skips `instance_id`s with an existing key or file by default) | **No**; controls queue skipping only | <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="97-108" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="157-176" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="229-232" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="107-115" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="146-150" /> |
+| `AGENT_REPORT.md` (prompt convention only) | Prompted near ProgramBench limits as a handoff to the next agent | 0 readers in `src/` | **No**; explicitly framed for handing off to the next agent, with zero loader in `src/` | <Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="238-255" /> |
+
+Three nuances are easy to miss:
+
+1. **Per-step trajectory saving depends on `output_path`.** `DefaultAgent.run()` calls `self.save(self.config.output_path)` in every loop `finally` block, and `save()` writes to disk only when `path` is truthy (`AgentConfig.output_path` defaults to `None`). <Src {...MSA} p="src/minisweagent/agents/default.py" l="34" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="120-121" /> <Src {...MSA} p="src/minisweagent/agents/default.py" l="182-190" /> `mini` sets `output_path` to `last_mini_run.traj.json` (overwriting every step, and overwriting the previous run if `-o` is omitted), and `programbench.py` sets a per-instance `output_path`; by contrast, `swebench.py` leaves `agent.output_path` unset by default and calls `agent.save(traj_path, ...)` once in its instance-level `finally` block. <Src {...MSA} p="src/minisweagent/run/mini.py" l="23" /> <Src {...MSA} p="src/minisweagent/run/mini.py" l="64" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="92" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="147-176" />
+2. **ProgramBench strips `raw_output` to shrink trajectories.** While ordinary runs store full untruncated command output in `extra.raw_output`, `ProgramBenchAgent.serialize()` removes `raw_output` from messages and observations to prevent huge trajectory files. <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="33-43" />
+3. **Batch skip logic checks record or file presence, not prior success.** `swebench.py` writes the `instance_id` into `preds.json` in `finally` even after an exception (storing `""` as `model_patch`), so without `--redo-existing` any recorded ID is skipped on restart; rerunning removes the old `preds.json` key and `.traj.json` first. <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="132-133" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="157-176" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="229-232" /> `programbench.py` skips based on whether `submission.tar.gz` exists; on rerun it unlinks only the old `.traj.json` (not `submission.tar.gz`), and `finally` only calls `copy_submission` when `agent` was initialized (`agent is not None`), so if a rerun fails before creating `agent` or while copying the archive, the stale `submission.tar.gz` stays on disk and causes the next batch run to skip that instance. <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="72" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="80-115" /> <Src {...MSA} p="src/minisweagent/run/benchmarks/programbench.py" l="146-150" />
+
+**In short: mini-SWE-agent writes configs, terminal history, audit trajectories and benchmark outputs to disk, yet every new run still begins with a blank slate for the model.**
+
+## Where specialization lives without a skill layer
+
+Other harnesses rely on `SKILL.md` for progressive disclosure and on hooks or MCP for extensions. Because mini-SWE-agent does not ship those layers, task-specific customization relies on three conventional Python mechanisms:
+
+| Mechanism | How it works | What it can do | What it cannot do (boundary) | Source |
+|---|---|---|---|---|
+| YAML config variants & `-c` overlays | Place `.yaml` files in `MSWEA_CONFIG_DIR` or a repo and merge via `-c base -c overlay` | Swap full workflows, boundaries (e.g., `swebench.yaml` forbidding test edits), env vars, observation truncation and cost/step limits; conditional Jinja2 logic in `observation_template` can also inject dynamic warnings mid-run (as in `programbench.yaml`) | **No on-demand skill discovery**; base rules live statically in templates and cannot discover new procedure files dynamically mid-run | <Src {...MSA} p="src/minisweagent/config/__init__.py" l="12-62" /> <Src {...MSA} p="src/minisweagent/config/benchmarks/swebench.yaml" l="25-29" /> <Src {...MSA} p="src/minisweagent/config/benchmarks/programbench.yaml" l="238-255" /> |
+| Python subclasses & dotted import paths | Subclass `DefaultAgent`, `LocalEnvironment`, etc., and point `agent_class` / `environment_class` / `model_class` at a full module path | Override `step()`, `query()`, `execute_actions()` or `serialize()` for confirmations, progress bars, custom hooks or runtimes (`InteractiveAgent`, `ProgressTrackingAgent`, `ProgramBenchAgent`) | No declarative lifecycle hook bus or per-skill permission sandbox; changing behavior requires shipping Python code rather than a Markdown file | <Src {...MSA} p="src/minisweagent/agents/__init__.py" l="14-28" /> <Src {...MSA} p="src/minisweagent/environments/__init__.py" l="19-33" /> <Src {...MSA} p="src/minisweagent/models/__init__.py" l="92-113" /> |
+| Container / OS CLIs + startup commands | Pre-install scripts or CLIs in the image/host and invoke via `bash`; SWE-bench also supports `run.env_startup_command` | Zero adapter overhead: the model calls `pytest`, `rg`, `git` or custom scripts directly | No catalog tells the model which bespoke scripts exist unless you manually document them in a YAML template | <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="89-93" /> <Src {...MSA} p="README.md" l="42-44" /> |
+
+The **8 bundled YAML files** illustrate this split: `mini.yaml` serves local interactive use, `swebench.yaml` and `programbench.yaml` serve two benchmark suites, and `mini_textbased.yaml` / `default.yaml` / `swebench_backticks.yaml` / `swebench_xml.yaml` provide text-block action templates—at `04d809c`, the first three omit `model_class` (falling back to native tool-calling `LitellmModel`) while `swebench_xml.yaml` specifies `model_class: openrouter` (also tool-calling), so running them in text mode requires selecting a text-based model class explicitly (later commit [`d72a4da`](https://github.com/SWE-agent/mini-swe-agent/commit/d72a4da9fc04b568c93f30676e9bc6cc387d7843) updated `swebench_xml.yaml` to `openrouter_textbased` and added `litellm_textbased` to `mini_textbased.yaml` and `swebench_backticks.yaml`, leaving `default.yaml` unchanged). Meanwhile, `swebench_modal.yaml` acts as an overlay (`-c swebench -c swebench_modal`) that swaps Docker for Modal **and** overrides the model to `gpt-5-mini` via Portkey. <Src {...MSA} p="src/minisweagent/models/__init__.py" l="100-113" /> <Src {...MSA} p="src/minisweagent/config/mini_textbased.yaml" l="114-145" /> <Src {...MSA} p="src/minisweagent/config/benchmarks/swebench_xml.yaml" l="228-229" /> <Src {...MSA} p="src/minisweagent/config/benchmarks/swebench_modal.yaml" l="1-46" />
+
+In short, reusable task specialization in mini-SWE-agent is not a runtime skill catalog—it is an explicit pre-run combination of YAML overlays, container images and Python subclasses.
+
+## Design trade-offs and column comparison
+
+Placed beside the other harnesses studied in this column, mini-SWE-agent marks the pure stateless endpoint:
+
+| Agent | Cross-session memory | Project rule files | Progressive skill loading | Session resume | Sweet spot |
+|---|---|---|---|---|---|
+| **[Hermes](/notes/hermes-memory-skills/)** | `MEMORY.md` / `USER.md` + background review + SQLite search | Loads rule files | Catalog resident + `skill_view` + auto-extraction | Yes | Long-lived personal assistant with continuous accumulation |
+| **[Claude Code](/notes/claude-code-memory-skills/)** | Per-repo auto memory (200-line / 25 KB index) | `CLAUDE.md` + lazy subdir rules | 1% catalog budget + `Skill` tool + post-compact reattach | Yes | Daily multi-session work in large codebases |
+| **[Codex](/notes/codex-memory-skills/)** | Two-stage background extraction & consolidation | `AGENTS.md` (32 KiB cap) | Per-cwd discovery + shell read | Yes | Interactive CLI paired with async background runs |
+| **[OpenCode](/notes/opencode-memory-skills/)** | No built-in store | `AGENTS.md` re-read every turn | Bodies cached at startup + permission prompts | Yes (SQLite) | Open-source local agent with live rule edits |
+| **[Pi](/notes/pi-memory-skills/)** | No built-in store; extension hooks instead | `AGENTS.md` on startup / `/reload` | `<skills>` catalog + fresh disk read | Yes (JSONL branch tree) | Minimal programmable base delegating policy to extensions |
+| **mini-SWE-agent** | **None** | **None** | **None** | **No (`.traj.json` write-only)** | **Stateless benchmarks, SFT/RL trajectory collection and isolated one-off tasks** |
+
+### What works well
+
+- **Zero hidden cross-session state, aiding benchmark auditing and training collection.** The README and FAQ highlight linear history and stateless execution for benchmarks and SFT/RL; starting every run from explicit templates and an empty list <Infer lang="en" />keeps stale memories or a home-directory `AGENTS.md` out of the run. Stored trajectories still differ from API payloads beyond stripped `extra` metadata and optional cache markers: on the Chat Completions path, `LitellmModel._prepare_messages_for_api` also calls `_reorder_anthropic_thinking_blocks` to move Anthropic thinking blocks ahead of other blocks and backfill an empty text block when an assistant message contains only thinking blocks; on the Responses API path, `LitellmResponseModel._prepare_messages_for_api` additionally flattens `object == "response"` messages into their `output` items before sending. <Src {...MSA} p="README.md" l="45-51" /> <Src {...MSA} p="docs/faq.md" l="11-17" /> <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="76-79" /> <Src {...MSA} p="src/minisweagent/models/utils/anthropic_utils.py" l="11-28" /> <Src {...MSA} p="src/minisweagent/models/litellm_response_model.py" l="29-38" />
+- <Infer lang="en" /> **Tiny diagnostic surface.** You never debug why a rule edit did not reload, why a skill description was clipped by a budget, or why compaction dropped a constraint; inspecting the merged YAML and `get_template_vars()` accounts for the prompt assembly. <Src {...MSA} p="src/minisweagent/agents/default.py" l="52-67" />
+- **Clean subprocess and sandbox boundaries.** The FAQ explains that running every step as an independent subprocess eliminates PTY prompt-detection flakiness, broken shells and interrupt corruption across local and container runtimes. <Src {...MSA} p="docs/faq.md" l="102-120" />
+
+### Costs and risks
+
+<Infer lang="en" />The following points follow from the source mechanisms rather than being listed as flaws in the documentation:
+
+- **High friction for daily multi-session repo work.** Without automatic `AGENTS.md` loading, progressive `SKILL.md` disclosure or `.traj.json` resume, team conventions must be copied into custom YAML configs or pasted into each task prompt.
+- **No progressive disclosure for long runbooks.** Stuffing multiple release or debugging procedures into `instance_template` inflates every turn-1 prompt; leaving them out leaves the model unaware of bespoke repository scripts.
+- **Easy to drop defaults with `-c`.** Passing `-c model.model_kwargs.temperature=0` without `-c mini.yaml` first drops the default template entirely. <Src {...MSA} p="src/minisweagent/run/mini.py" l="33-47" />
+- **Full `os.environ` exposure in `LocalEnvironment` templates.** Custom local templates share a namespace with all environment variables loaded from `.env`, and templates relying on those variables fail with `StrictUndefined` when ported to Docker or Bubblewrap. <Src {...MSA} p="src/minisweagent/environments/local.py" l="58-59" /> <Src {...MSA} p="src/minisweagent/environments/docker.py" l="61-62" />
+- **Unbounded accumulation across interactive follow-up tasks.** Typing several unrelated tasks into one `mini` process appends all of them to the same `self.messages` list, increasing cost and window pressure. <Src {...MSA} p="src/minisweagent/agents/interactive.py" l="144-160" />
+
+### Where documentation and implementation disagree
+
+| Topic | Documentation or help text | Implementation |
+|---|---|---|
+| SWE-bench step-limit option name | `swebench.py` help example shows `-c swebench.yaml -c agent.max_iterations=50` <Src {...MSA} p="src/minisweagent/run/benchmarks/swebench.py" l="48" /> | `AgentConfig` names the field `step_limit` and defines no `max_iterations` <Src {...MSA} p="src/minisweagent/agents/default.py" l="26-27" /> |
+| `extra/` in config search order | `get_config_path` checks `builtin_config_dir / "extra" / config_spec` as candidate #4 <Src {...MSA} p="src/minisweagent/config/__init__.py" l="21" /> | No `src/minisweagent/config/extra/` directory exists at commit `04d809c` (only `benchmarks/`) |
+| When the global `.env` path is printed | FAQ says `mini --help` prints the global config location <Src {...MSA} p="docs/faq.md" l="54-55" /> | It is printed at package import time in `__init__.py` and suppressed when `MSWEA_SILENT_STARTUP` is set <Src {...MSA} p="src/minisweagent/__init__.py" l="29-35" /> |
+
+## Revisiting the opening questions
+
+**1. Does the source really contain zero cross-session memory, zero `AGENTS.md` discovery and zero `SKILL.md` loading?**
+
+**Yes—all three have zero implementation across `src/` at `04d809c`.** There is no `MEMORY.md`, memory tool or background review; no `AGENTS.md` / `CLAUDE.md` scanner; no `SKILL.md` loader, hook bus or MCP client; and interactive slash commands consist solely of the 5 hardcoded controls `/y`, `/c`, `/u`, `/m` and `/h`.
+
+**2. Without rule files, how do workflows, environment variables and task boundaries actually enter the model's prompt?**
+
+**Through three explicit startup stages: global `.env` loaded on import, left-to-right `recursive_merge` of `-c` YAML and `key=value` overlays, and Jinja2 rendering against a 6-layer variable pool.** `system_template` and `instance_template` render once when `run()` begins, while `observation_template` re-renders every step with live call count, cost and elapsed time. Passing any `-c` flag drops the default `mini.yaml` unless you include it explicitly.
+
+**3. Inside a single run, which state survives to the next step and which state resets every step?**
+
+**`self.messages` in RAM and workspace file writes survive across steps (except `/tmp` remounted per step in `BubblewrapEnvironment`); working-directory changes and shell variables reset every step.** Every built-in environment spawns a fresh subprocess per `execute()`, with `LocalEnvironment` reaping the process group only on timeout; after the run ends, host edits and any explicitly bound external `cwd` in Bubblewrap remain on disk, while Docker containers, Singularity sandboxes and Bubblewrap auto-created temp dirs are removed by `cleanup()`.
+
+**4. Who reads the files written to disk (`.env`, `interactive_history.txt`, `.traj.json` and `preds.json`), and do any of them flow back into a later run's prompt?**
+
+**Aside from `.env` values entering `os.environ`—which are passed into `LocalEnvironment` subprocesses and unconditionally merged into `LocalEnvironment.get_template_vars()` (entering the rendered prompt only when referenced by a template)—no prior conversation or run artifact re-enters a future model prompt.** `interactive_history.txt` serves only terminal arrow-key recall; `.traj.json` writes per step only when `output_path` is set (SWE-bench batch runs save at instance end by default) for `mini-extra inspect` human viewing; and `preds.json` / `submission.tar.gz` only tell batch runners which recorded instance IDs to skip.
+
+**5. Without skills or plugins, where does reusable task specialization live—and where does this minimalism shine or break down?**
+
+**Specialization lives in the 8 bundled and custom YAML config variants, Python subclasses loaded by dotted import path (such as `InteractiveAgent` and `ProgramBenchAgent`), and CLIs pre-installed in the environment.** That trade-off excels at auditable benchmarks and SFT/RL trajectory collection with zero hidden cross-session state, but creates real friction in daily multi-session repository work that expects automatic repo rules, progressive skill loading and session resumption.
+
+<details>
+<summary>Appendix: <code>MSWEA_*</code> environment variables, verification commands and post-<code>04d809c</code> note</summary>
+<div class="d-body">
+
+### `MSWEA_*` environment variables read in source (`04d809c`)
+
+| Variable | Default | Purpose & source |
+|---|---|---|
+| `MSWEA_GLOBAL_CONFIG_DIR` | `user_config_dir("mini-swe-agent")` | Global directory holding `.env`, `interactive_history.txt` and default trajectory outputs <Src {...MSA} p="src/minisweagent/__init__.py" l="26-28" /> |
+| `MSWEA_CONFIG_DIR` | `.` (current directory) | Candidate #2 directory searched by `get_config_path` <Src {...MSA} p="src/minisweagent/config/__init__.py" l="19" /> |
+| `MSWEA_MINI_CONFIG_PATH` | `builtin_config_dir / "mini.yaml"` | Overrides the default config file loaded by `mini` <Src {...MSA} p="src/minisweagent/run/mini.py" l="22" /> |
+| `MSWEA_MODEL_NAME` | None | Fallback default model name read by `get_model_name` and `hello_world.py` <Src {...MSA} p="src/minisweagent/models/__init__.py" l="73-74" /> |
+| `MSWEA_CONFIGURED` | Unset | Triggers first-time setup wizard in `mini` when unset <Src {...MSA} p="src/minisweagent/run/utilities/config.py" l="62-66" /> |
+| `MSWEA_SILENT_STARTUP` | Unset | Suppresses import-time version and `.env` path banner when non-empty <Src {...MSA} p="src/minisweagent/__init__.py" l="30-35" /> |
+| `MSWEA_GLOBAL_COST_LIMIT` / `MSWEA_GLOBAL_CALL_LIMIT` | `0` (unlimited) | Process-wide cost and call circuit breakers <Src {...MSA} p="src/minisweagent/models/__init__.py" l="20-31" /> |
+| `MSWEA_COST_TRACKING` | `default` | Set to `ignore_errors` to ignore LiteLLM/OpenRouter/Portkey pricing errors <Src {...MSA} p="src/minisweagent/models/litellm_model.py" l="36-37" /> |
+| `MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT` | `10` | Maximum total tenacity attempts for model requests (including the initial call, i.e., up to 9 retries) <Src {...MSA} p="src/minisweagent/models/utils/retry.py" l="21" /> |
+| `MSWEA_DOCKER_EXECUTABLE` / `MSWEA_SINGULARITY_EXECUTABLE` / `MSWEA_BUBBLEWRAP_EXECUTABLE` | `docker` / `singularity` / `bwrap` | Overrides the container/sandbox binary path <Src {...MSA} p="src/minisweagent/environments/docker.py" l="28" /> <Src {...MSA} p="src/minisweagent/environments/singularity.py" l="27" /> <Src {...MSA} p="src/minisweagent/environments/extra/bubblewrap.py" l="36" /> |
+| `MSWEA_INSPECTOR_STYLE_PATH` | `config/inspector.tcss` | Stylesheet path for the trajectory inspector TUI <Src {...MSA} p="src/minisweagent/run/utilities/inspector.py" l="98-100" /> |
+
+### Negative verification commands (run at commit `04d809c`)
+
+```bash
+REV=04d809ceab9df28f9adaed044884180159172930
+for pat in 'AGENTS\.md' 'CLAUDE\.md' 'cursorrules' 'MEMORY\.md' 'SKILL\.md' 'memory' 'skill' 'mcp' 'plugin' 'hook' '\.traj\.json' 'preds\.json'; do
+  echo "=== $pat ==="
+  git grep -n -i -E "$pat" "$REV" -- src/
+done
+```
+
+### Upstream evolution after `04d809c`
+
+This note stays pinned on `04d809c` for cross-column consistency with the [Tools](/notes/mini-swe-agent-tools/) and [Context](/notes/mini-swe-agent-context/) studies. Later upstream commits [`8139c1d`](https://github.com/SWE-agent/mini-swe-agent/commit/8139c1d6e0ead73a075062f2a0c79115ede3bb08) and [`da8ca98`](https://github.com/SWE-agent/mini-swe-agent/commit/da8ca98705d38f731922886b06e23c0d66712277) added in-run context truncation and default compaction under `src/minisweagent/context/`, while still shipping no cross-session memory store, no rule-file discovery and no skill layer.
+
+</div>
+</details>
