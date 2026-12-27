@@ -1,0 +1,551 @@
+---
+// 开源工程流水线工厂的六大核心子系统结构图（支持按子系统切换查看实测机制）。
+// 遵循 W3C ARIA Tabs 模式（焦点轮廓、方向键、tabpanel 关联），支持明暗主题与移动端自适应。
+const { lang = 'zh' } = Astro.props;
+const uid = `ofa-${lang}`;
+
+const STAGES = {
+  zh: [
+    {
+      id: 'entry',
+      num: '01',
+      short: '入口门禁',
+      title: '入口门禁自动化',
+      trigger: 'pull_request / 定时扫仓',
+      goal: '在维护者阅读 Diff 之前拦截缺关联 Issue、空模板占位、超大文件与低质 PR。',
+      items: [
+        { repo: 'Orca', detail: 'pr-linked-issue.yml 每 10 分钟扫仓提醒并在关联后删评；check-pr-sections.mjs 剥离代码块与 HTML 注释后校验 Problem 与 Performance。' },
+        { repo: 'OpenCode', detail: 'triage-pr-standards.yml 校验标题正则与 5 个模板段落并贴标签，由 triage-compliance-close.yml 每 30 分钟关闭满 72 小时未修项；triage-slop.yml 贴 slop 标签后关闭、改标题为 ai slop 并替换正文说明。' },
+        { repo: 'Codex / OpenCode', detail: 'Codex blob-size-policy.yml 限制新增文件体积上限 512,000 字节（500 KiB / 512 kB）；OpenCode check-bot-scope.yml 限定自动合入分支只能改动 nix/hashes.json。' },
+      ],
+    },
+    {
+      id: 'ci',
+      num: '02',
+      short: '增量 CI 选测',
+      title: '增量 CI、影子选测与耗时预算',
+      trigger: '路径分类 → 并行 workflow_call',
+      goal: '通过路径路由、分片并行、本地同口径检查和耗时预算，控制 PR 反馈延迟与算力账单。',
+      items: [
+        { repo: 'Hermes', detail: 'ci.yaml 先跑 detect 再并行派发子工作流，汇总到 All required checks pass (v2)；tests.yml 拆 6 台 16 vCPU 分片并按历史耗时 3 倍动态调超时。' },
+        { repo: 'Orca', detail: 'unit-plan.yml 默认 shadow 影子模式规划 32 分片，仅对 Draft PR 开启 selected；unit-selection-evidence.yml 留存 30 天召回对比证据。' },
+        { repo: 'OpenCode / Codex', detail: 'OpenCode 用 bun run lint:changed HEAD^1 只对 PR 改动启用严格规则；Codex 在 rust-ci.yml 内做路径检测，顶层 blocking-ci.yml 由 CI required（6 项）与 bazel-result 分别汇总。' },
+      ],
+    },
+    {
+      id: 'cache',
+      num: '03',
+      short: '缓存与棘轮',
+      title: '缓存配额治理与质量棘轮',
+      trigger: '定时预热 / 定时清理 / push main 棘轮',
+      goal: '避免分支缓存逼近默认 10 GB 配额触发最久未访问淘汰，并用静态棘轮锁死历史技术债不再新增。',
+      items: [
+        { repo: 'Orca', detail: 'ci-cache-warmup.yml 每 6 小时预热 main 缓存（禁用收益为负的根 pnpm store）；ci-branch-cache-sweep.yml 每 3 小时清理闲置超 6 小时分支缓存，超 7 GB 主动报红。' },
+        { repo: 'Orca / Hermes', detail: 'Orca 在每次合入 main 后跑 main-blocking-work.yml 同步启动棘轮；Hermes 在 repo-guards.yml 中单 Job 聚合 20 余项低成本仓库守卫。' },
+        { repo: 'Hermes', detail: 'ci-review-comment.yml 通过 workflow_run 从受信任默认分支启动（排除 Fork PR），实时更新单条评论汇报缓存命中字节数与超预算任务。' },
+      ],
+    },
+    {
+      id: 'throughput',
+      num: '04',
+      short: '社区吞吐',
+      title: '社区 PR 吞吐、大 Feature 拆栈与分支拓扑',
+      trigger: '外部 PR 评估 → 拆栈 / 线性化 Salvage',
+      goal: '在外部贡献与大特性并行推进时，保留原作者署名并维持可审计的线性主干历史。',
+      items: [
+        { repo: 'Orca', detail: 'CONTRIBUTING.md 明确在合适时以新 PR 重做/适配并保留共同署名与原 PR 链接；大特性可拆栈控单 PR 低于 1,000 非测行（#62826），或走特性分支（#57460）；最近 20 次 main 抽样均为单亲提交，并存 release-prep 分支。' },
+        { repo: 'Hermes', detail: '[Hermes Evolution R&D Factory] 批量改编社区 PR 并附 Main vs This PR 实测表（#174699）；大特性可见单提交合入（#166770）与线性化 salvage/* 分支（#173705）。' },
+        { repo: 'Codex', detail: 'close-stale-contributor-prs.yml 每日定时关闭超过 14 天无更新的协作者（admin/maintain/write）滞留 PR，避免队列积压。' },
+      ],
+    },
+    {
+      id: 'review',
+      num: '05',
+      short: '多角色评审',
+      title: 'AI 与人类多角色评审及防刷屏触发',
+      trigger: '静态初审 → 探针复现 → SHA 锚定复核',
+      goal: '用分层角色、精确 HEAD SHA 锚定与防刷屏并发取消取代重复低噪评论，把阻断项与非阻断 P2 明确分开。',
+      items: [
+        { repo: 'Orca (Pullfrog)', detail: 'pullfrog.yml（108 行）在传入 PR 号时按 PR 并发取消过时评审（未传时按 run_id），配 PULLFROG_PAUSED 开关并在解析到 PR 号后二次核对 head_sha；.coderabbit.yaml（11 行）以 warning 提示非夹具截图。' },
+        { repo: 'Hermes (Greptile / Bearptile)', detail: 'Greptile 纯源码扫描并注明 tests were not run；Bearptile 标注 Confidence Score、Tier、verified live 探针与 Checked/Not checked，声明非阻断 P2。' },
+        { repo: 'Hermes (whyyagswhy)', detail: '锚定精确 HEAD SHA 与 origin/main SHA 复核测试结果，参考并复现前序评审发现且排查竞争 PR，明确给出阻断项与非阻断 P2 分级。' },
+      ],
+    },
+    {
+      id: 'release',
+      num: '06',
+      short: '多端与发版',
+      title: '多平台构建、供应链与受控发版',
+      trigger: 'tag 推送 / main workflow_dispatch',
+      goal: '杜绝本机脏工作树发版，将不受信任的 PR 执行环境与签名凭据物理隔离。',
+      items: [
+        { repo: 'Orca', detail: 'release-cut.yml（4,012 行）限从 main 触发，用工作流版本脚本把源码当数据算版本号；支持 PT 03:00/15:00 槽位去重与 Windows ARM64 沿用省签名配额。' },
+        { repo: 'Hermes', detail: 'stable-release.yml（1,401 行）统一 stable/canary/commit 三通道并支持 resume-from 断点续跑；ci.yaml 绝不继承签名 secrets。' },
+        { repo: 'Codex / OpenCode', detail: 'Codex rust-release.yml（2,001 行）核验标签与 Cargo.toml 并跑 Cargo/Bazel；OpenCode release.yml（1,630 行）调用 _build-desktop.yml（271 行）强制 require-digests 校验产物摘要。' },
+      ],
+    },
+  ],
+  en: [
+    {
+      id: 'entry',
+      num: '01',
+      short: 'Entry gates',
+      title: 'Entry-Gate Automation',
+      trigger: 'pull_request / scheduled sweep',
+      goal: 'Catch missing linked issues, untouched placeholders, oversized blobs, and low-effort PRs before maintainer review.',
+      items: [
+        { repo: 'Orca', detail: 'pr-linked-issue.yml sweeps every 10 min and deletes reminders once linked; check-pr-sections.mjs strips code/comments to validate Problem and Performance.' },
+        { repo: 'OpenCode', detail: 'triage-pr-standards.yml checks titles and 5 template sections while triage-compliance-close.yml closes expired items every 30 min after 72 h; triage-slop.yml closes, sets title to ai slop, and replaces the body with an appeal note.' },
+        { repo: 'Codex / OpenCode', detail: 'Codex blob-size-policy.yml caps changed blobs at 512,000 bytes (500 KiB / 512 kB); OpenCode check-bot-scope.yml restricts auto-merged bot branches to nix/hashes.json.' },
+      ],
+    },
+    {
+      id: 'ci',
+      num: '02',
+      short: 'Incremental CI',
+      title: 'Incremental CI, Shadow Selection & Budgets',
+      trigger: 'Path classifier → parallel workflow_call',
+      goal: 'Control PR feedback latency and runner spend via path routing, sharding, local parity checks, and execution budgets.',
+      items: [
+        { repo: 'Hermes', detail: 'ci.yaml runs detect once, fans out reusable lanes, and aggregates in All required checks pass (v2); tests.yml shards 6×16-vCPU boxes with 3× historical timeouts.' },
+        { repo: 'Orca', detail: 'unit-plan.yml defaults to shadow selection over 32 shards, applying selected mode only on draft PRs; unit-selection-evidence.yml archives 30-day recall reports.' },
+        { repo: 'OpenCode / Codex', detail: 'OpenCode scopes strict oxlint rules via bun run lint:changed HEAD^1; Codex filters paths inside rust-ci.yml and splits top-level blocking-ci.yml into CI required (6 needs) plus bazel-result.' },
+      ],
+    },
+    {
+      id: 'cache',
+      num: '03',
+      short: 'Cache & ratchets',
+      title: 'Cache Quota Governance & Ratchets',
+      trigger: 'Scheduled warmup / sweep / main ratchets',
+      goal: 'Prevent branch caches from triggering least-recently-accessed eviction at the default 10 GB ceiling, and lock down debt with static ratchets.',
+      items: [
+        { repo: 'Orca', detail: 'ci-cache-warmup.yml seeds main caches every 6 h (skipping net-negative root pnpm stores); ci-branch-cache-sweep.yml prunes > 6 h idle branch caches and fails over 7 GB.' },
+        { repo: 'Orca / Hermes', detail: 'Orca runs main-blocking-work.yml ratchets on every main merge; Hermes packs 20+ cheap guards into one repo-guards.yml job.' },
+        { repo: 'Hermes', detail: 'ci-review-comment.yml launches via workflow_run from the trusted default branch (excluding fork PRs) to update one live comment with cache bytes and budget alerts.' },
+      ],
+    },
+    {
+      id: 'throughput',
+      num: '04',
+      short: 'PR throughput',
+      title: 'Community Throughput, Stacked Features & Branching',
+      trigger: 'External triage → stack split / linear salvage',
+      goal: 'Absorb community ideas and large features rapidly while preserving author credit and a clean linear trunk.',
+      items: [
+        { repo: 'Orca', detail: 'CONTRIBUTING.md notes maintainers may adapt fixes in a fresh PR with co-authorship where appropriate; large work splits under 1,000 non-test lines (#62826) or uses feature branches (#57460); 20/20 sampled main commits are single-parent alongside release-prep branches.' },
+        { repo: 'Hermes', detail: '[Hermes Evolution R&D Factory] batches adapted fixes with live Main vs This PR tables (#174699); large work includes single-commit merges (#166770) and linearizing salvage/* branches (#173705).' },
+        { repo: 'Codex', detail: 'close-stale-contributor-prs.yml runs daily to close collaborator (admin/maintain/write) PRs idle for > 14 days.' },
+      ],
+    },
+    {
+      id: 'review',
+      num: '05',
+      short: 'Multi-role review',
+      title: 'Multi-Role AI & Human Review + Anti-Spam Bots',
+      trigger: 'Static scan → live probes → SHA-anchored validation',
+      goal: 'Replace repetitive noisy bot comments with HEAD-SHA-anchored evidence, concurrency cancellation, and Blocking vs P2 separation.',
+      items: [
+        { repo: 'Orca (Pullfrog)', detail: 'pullfrog.yml (108 lines) cancels superseded runs per PR when pull_request_number is passed (else by run_id), supports PULLFROG_PAUSED, and rechecks head_sha when a PR number resolves; .coderabbit.yaml (11 lines) adds a warning on non-fixture media.' },
+        { repo: 'Hermes (Greptile / Bearptile)', detail: 'Greptile runs source-only scans stating tests were not run; Bearptile reports Confidence Score, Tier, verified live probes, Checked vs Not checked, and non-blocking P2s.' },
+        { repo: 'Hermes (whyyagswhy)', detail: 'Anchors validation to exact HEAD SHA and origin/main SHA, references and reproduces prior reviewer findings, checks competing PRs, and separates blocking vs P2 items.' },
+      ],
+    },
+    {
+      id: 'release',
+      num: '06',
+      short: 'Build & release',
+      title: 'Multi-Platform Builds & Controlled Releases',
+      trigger: 'Signed tag push / main workflow_dispatch',
+      goal: 'Eliminate dirty local releases and physically isolate signing secrets from untrusted PR execution.',
+      items: [
+        { repo: 'Orca', detail: 'release-cut.yml (4,012 lines) requires dispatch from main, runs workflow-ref scripts over source as data, deduplicates PT 03:00/15:00 slots, and optionally carries forward Windows ARM64.' },
+        { repo: 'Hermes', detail: 'stable-release.yml (1,401 lines) unifies stable/canary/commit claims with resume-from retries while keeping ci.yaml secret-free.' },
+        { repo: 'Codex / OpenCode', detail: 'Codex rust-release.yml (2,001 lines) checks Cargo.toml across Cargo and Bazel; OpenCode release.yml (1,630 lines) calls _build-desktop.yml (271 lines) with require-digests.' },
+      ],
+    },
+  ],
+};
+
+const T = {
+  zh: {
+    aria: '开源工程流水线工厂六大核心子系统结构图：从 PR 入口门禁、增量 CI、缓存棘轮、社区吞吐、多角色评审到多端受控发版',
+    caption: '开源工程流水线工厂的六大核心子系统与反馈闭环',
+    triggerLabel: '触发链路',
+    goalLabel: '设计目标',
+    loopCache: '定时预热 / 7 GB 清理闭环',
+    loopReview: '失败回退 / 非阻断 P2 拆单',
+    nodes: [
+      { id: 'entry', x: 14, y: 28, w: 112, h: 66, n: '01', l1: '入口门禁', l2: '模板 · Issue · 体积' },
+      { id: 'ci', x: 142, y: 28, w: 112, h: 66, n: '02', l1: '增量 CI', l2: '路径路由 · 选测' },
+      { id: 'cache', x: 270, y: 28, w: 112, h: 66, n: '03', l1: '缓存与棘轮', l2: '预热 · 清理 · 守卫' },
+      { id: 'throughput', x: 398, y: 28, w: 112, h: 66, n: '04', l1: '社区吞吐', l2: 'Salvage · 拆栈' },
+      { id: 'review', x: 526, y: 28, w: 112, h: 66, n: '05', l1: '多角色评审', l2: 'SHA · 探针 · 防刷屏' },
+      { id: 'release', x: 654, y: 28, w: 112, h: 66, n: '06', l1: '多端发版', l2: '隔离签名 · 校验和' },
+    ],
+  },
+  en: {
+    aria: 'Six-subsystem architecture of an open-source engineering factory from entry gates and incremental CI through multi-role review and controlled release',
+    caption: 'Six core subsystems and feedback loops of an open-source engineering factory',
+    triggerLabel: 'Trigger',
+    goalLabel: 'Objective',
+    loopCache: 'Scheduled warmup / 7 GB sweep',
+    loopReview: 'Retry loop / non-blocking P2 split',
+    nodes: [
+      { id: 'entry', x: 14, y: 28, w: 112, h: 66, n: '01', l1: 'Entry gates', l2: 'Template · Issue' },
+      { id: 'ci', x: 142, y: 28, w: 112, h: 66, n: '02', l1: 'Incremental CI', l2: 'Routing · Shards' },
+      { id: 'cache', x: 270, y: 28, w: 112, h: 66, n: '03', l1: 'Cache & ratchet', l2: 'Warmup · Sweep' },
+      { id: 'throughput', x: 398, y: 28, w: 112, h: 66, n: '04', l1: 'Throughput', l2: 'Salvage · Stacks' },
+      { id: 'review', x: 526, y: 28, w: 112, h: 66, n: '05', l1: 'Multi-role review', l2: 'SHA · Probes' },
+      { id: 'release', x: 654, y: 28, w: 112, h: 66, n: '06', l1: 'Release cut', l2: 'Isolated · Digests' },
+    ],
+  },
+};
+
+const stages = STAGES[lang] ?? STAGES.zh;
+const t = T[lang] ?? T.zh;
+---
+<figure class="fig-ofa" data-ofa={uid} lang={lang === 'en' ? 'en' : 'zh-CN'}>
+  <div class="ofa-tabs" role="tablist" aria-label={t.caption}>
+    {stages.map((s, idx) => (
+      <button
+        type="button"
+        role="tab"
+        id={`${uid}-tab-${s.id}`}
+        aria-controls={`${uid}-panel-${s.id}`}
+        aria-selected={idx === 0 ? 'true' : 'false'}
+        tabindex={idx === 0 ? 0 : -1}
+        class:list={['ofa-tab', { on: idx === 0 }]}
+        data-stage={s.id}
+      >
+        <span class="ofa-num">{s.num}</span>
+        <span>{s.short}</span>
+      </button>
+    ))}
+  </div>
+
+  <div class="fig-scroll">
+    <svg viewBox="0 0 780 156" role="img" aria-label={t.aria}>
+      <defs>
+        <marker id={`ofa-ah-${lang}`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0 1L9 5L0 9z" fill="var(--mute)" />
+        </marker>
+        <marker id={`ofa-ag-${lang}`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0 1L9 5L0 9z" fill="var(--plat)" />
+        </marker>
+      </defs>
+
+      <g class="ofa-ln">
+        <path d="M126 61 H140" marker-end={`url(#ofa-ah-${lang})`} />
+        <path d="M254 61 H268" marker-end={`url(#ofa-ah-${lang})`} />
+        <path d="M382 61 H396" marker-end={`url(#ofa-ah-${lang})`} />
+        <path d="M510 61 H524" marker-end={`url(#ofa-ah-${lang})`} />
+        <path d="M638 61 H652" marker-end={`url(#ofa-ah-${lang})`} />
+      </g>
+
+      <g class="ofa-loop">
+        <path d="M326 94 V126 H198 V96" marker-end={`url(#ofa-ag-${lang})`} />
+        <path d="M582 94 V126 H454 V96" marker-end={`url(#ofa-ag-${lang})`} />
+      </g>
+      <text x="262" y="144" class="ofa-loop-lbl" text-anchor="middle">{t.loopCache}</text>
+      <text x="518" y="144" class="ofa-loop-lbl" text-anchor="middle">{t.loopReview}</text>
+
+      {t.nodes.map((nd, idx) => (
+        <g class:list={['ofa-node', { on: idx === 0 }]} data-node={nd.id}>
+          <rect x={nd.x} y={nd.y} width={nd.w} height={nd.h} rx="8" />
+          <text x={nd.x + 10} y={nd.y + 18} class="ofa-n">{nd.n}</text>
+          <text x={nd.x + nd.w / 2} y={nd.y + 39} class="ofa-l1" text-anchor="middle">{nd.l1}</text>
+          <text x={nd.x + nd.w / 2} y={nd.y + 56} class="ofa-l2" text-anchor="middle">{nd.l2}</text>
+        </g>
+      ))}
+    </svg>
+  </div>
+
+  <div class="ofa-panels">
+    {stages.map((s, idx) => (
+      <div
+        class="ofa-panel"
+        role="tabpanel"
+        tabindex="0"
+        id={`${uid}-panel-${s.id}`}
+        aria-labelledby={`${uid}-tab-${s.id}`}
+        data-panel={s.id}
+        hidden={idx !== 0}
+      >
+        <div class="ofa-panel-head">
+          <div class="ofa-panel-title">
+            <span class="ofa-panel-num">{s.num}</span>
+            <strong>{s.title}</strong>
+          </div>
+          <span class="ofa-panel-trigger">{t.triggerLabel}: {s.trigger}</span>
+        </div>
+        <p class="ofa-panel-goal"><span class="ofa-goal-k">{t.goalLabel}：</span>{s.goal}</p>
+        <ul class="ofa-panel-list">
+          {s.items.map((it) => (
+            <li>
+              <span class="ofa-repo">{it.repo}</span>
+              <span class="ofa-detail">{it.detail}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    ))}
+  </div>
+
+  <figcaption>{t.caption}</figcaption>
+</figure>
+
+<script is:inline>
+(function () {
+  document.querySelectorAll('.fig-ofa').forEach(function (root) {
+    if (root.dataset.ofaInit) return;
+    root.dataset.ofaInit = '1';
+    var tabs = [].slice.call(root.querySelectorAll('.ofa-tab'));
+    var nodes = [].slice.call(root.querySelectorAll('.ofa-node'));
+    var panels = [].slice.call(root.querySelectorAll('.ofa-panel'));
+
+    function ensureTabVisible(tab) {
+      var list = tab && tab.parentElement;
+      if (!list || list.scrollWidth <= list.clientWidth) return;
+      var lRect = list.getBoundingClientRect();
+      var tRect = tab.getBoundingClientRect();
+      if (tRect.left < lRect.left) {
+        list.scrollLeft -= (lRect.left - tRect.left) + 8;
+      } else if (tRect.right > lRect.right) {
+        list.scrollLeft += (tRect.right - lRect.right) + 8;
+      }
+    }
+
+    function activate(id, moveFocus) {
+      tabs.forEach(function (b) {
+        var on = b.dataset.stage === id;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+        b.tabIndex = on ? 0 : -1;
+        if (on && moveFocus) {
+          b.focus({ preventScroll: true });
+          ensureTabVisible(b);
+        }
+      });
+      nodes.forEach(function (n) {
+        var on = n.dataset.node === id;
+        n.classList.toggle('on', on);
+      });
+      panels.forEach(function (p) {
+        p.hidden = p.dataset.panel !== id;
+      });
+    }
+
+    tabs.forEach(function (b, idx) {
+      b.addEventListener('click', function () { activate(b.dataset.stage, false); });
+      b.addEventListener('mouseenter', function () { activate(b.dataset.stage, false); });
+      b.addEventListener('keydown', function (e) {
+        var next = null;
+        if (e.key === 'ArrowRight') next = (idx + 1) % tabs.length;
+        else if (e.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = tabs.length - 1;
+        if (next !== null) {
+          e.preventDefault();
+          activate(tabs[next].dataset.stage, true);
+        }
+      });
+    });
+
+    nodes.forEach(function (n) {
+      n.addEventListener('click', function () { activate(n.dataset.node, false); });
+      n.addEventListener('mouseenter', function () { activate(n.dataset.node, false); });
+    });
+  });
+})();
+</script>
+
+<style>
+.fig-ofa {
+  margin: 2.2em 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  padding: 14px 18px 16px;
+}
+.ofa-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 18px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 14px;
+}
+.ofa-tab {
+  all: unset;
+  position: relative;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 6px 2px 9px;
+  font: 400 13px/1.3 var(--sans);
+  color: var(--mute);
+  transition: color .15s;
+}
+.ofa-tab:focus-visible {
+  outline: 1.5px solid var(--plat);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+.ofa-tab::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--plat);
+  transform: scaleX(0);
+  transform-origin: center;
+  transition: transform .2s cubic-bezier(.2, .8, .2, 1);
+}
+.ofa-tab:hover { color: var(--fg-2); }
+.ofa-tab.on { color: var(--fg); font-weight: 500; }
+.ofa-tab.on::after { transform: scaleX(1); }
+.ofa-num { font: 500 11px var(--mono); color: var(--faint); }
+.ofa-tab.on .ofa-num { color: var(--plat-ink); }
+
+.fig-ofa svg { width: 100%; height: auto; display: block; }
+.ofa-ln path { fill: none; stroke: var(--mute); stroke-width: 1.3; }
+.ofa-loop path { fill: none; stroke: var(--plat); stroke-width: 1.25; stroke-dasharray: 4 3; }
+.ofa-loop-lbl { fill: var(--plat-ink); font: 11px var(--mono); }
+
+.ofa-node { cursor: pointer; }
+.ofa-node:focus-visible {
+  outline: 1.5px solid var(--plat);
+  outline-offset: 2px;
+}
+.ofa-node rect {
+  fill: var(--bg);
+  stroke: var(--line);
+  stroke-width: 1.2;
+  transition: stroke .15s, fill .15s;
+}
+.ofa-node:hover rect { stroke: var(--mute); }
+.ofa-node.on rect {
+  fill: var(--plat-soft);
+  stroke: var(--plat);
+  stroke-width: 1.6;
+}
+.ofa-node text {
+  font-family: var(--sans);
+  pointer-events: none;
+}
+.ofa-node .ofa-n {
+  font: 500 10.5px var(--mono);
+  fill: var(--faint);
+}
+.ofa-node.on .ofa-n { fill: var(--plat-ink); }
+.ofa-node .ofa-l1 {
+  font-size: 13px;
+  font-weight: 600;
+  fill: var(--fg);
+}
+.ofa-node .ofa-l2 {
+  font-size: 10.5px;
+  fill: var(--mute);
+}
+
+.ofa-panels {
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-2);
+}
+.ofa-panel[hidden] { display: none; }
+.ofa-panel:focus-visible {
+  outline: 1.5px solid var(--plat);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+.ofa-panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-bottom: 6px;
+}
+.ofa-panel-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 15px;
+  color: var(--fg);
+}
+.ofa-panel-num {
+  font: 600 12px var(--mono);
+  color: var(--plat-ink);
+}
+.ofa-panel-trigger {
+  font: 11.5px var(--mono);
+  color: var(--mute);
+}
+.ofa-panel-goal {
+  margin: 0 0 10px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--fg-2);
+}
+.ofa-goal-k {
+  font-weight: 600;
+  color: var(--fg);
+}
+.ofa-panel-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 7px;
+}
+.ofa-panel-list li {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+  font-size: 13.5px;
+  line-height: 1.62;
+  color: var(--fg-2);
+  padding-top: 7px;
+  border-top: 1px solid var(--line-2);
+}
+.ofa-repo {
+  font: 500 12px/1.45 var(--mono);
+  color: var(--plat-ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ofa-detail {
+  overflow-wrap: anywhere;
+}
+.fig-ofa figcaption {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-2);
+  font-size: 12.5px;
+  color: var(--mute);
+}
+
+@media (max-width: 600px) {
+  .fig-ofa { padding: 12px 12px 14px; }
+  .ofa-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 0 14px;
+  }
+  .ofa-tabs::-webkit-scrollbar { display: none; }
+  .ofa-tab { font-size: 12.5px; padding: 6px 0 8px; white-space: nowrap; flex-shrink: 0; }
+  .ofa-panel-list li {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ofa-tab::after, .ofa-node rect { transition: none !important; }
+}
+</style>
