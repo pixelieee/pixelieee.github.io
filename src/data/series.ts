@@ -95,6 +95,7 @@ export const SERIES: SeriesDef[] = [
     key: 'models',
     zh: '模型接入',
     en: 'Models',
+    compare: 'harness-models',
     agents: {},
   },
   {
