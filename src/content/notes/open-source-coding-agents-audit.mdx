@@ -1,0 +1,250 @@
+---
+title: "六大主流开源 Coding Agent 架构横评：协议边界、演进重构与依赖环实测"
+titleEn: "Architecture Audit of Six Open-Source Coding Agents: Protocol Boundaries, Migrations, and Dependency Cycles"
+dek: "基于精确 40 位提交快照与全量源码 Tarjan 强连通分量实测，横向拆解 OpenHands、Gemini CLI、Goose、Cline、Aider 与 SWE-agent 的标志性架构范式、真实结构债务与选型边界。"
+summary: "对 OpenHands、Gemini CLI、Goose、Cline、Aider 与 SWE-agent 六个主流开源 Coding Agent 做一手源码静态依赖图审计，联动姊妹篇八仓建立 14 仓三语系坐标，提炼可复用协议与重构模式、四类真实架构债及自研 Agent 的选型与落地边界。"
+summaryEn: "A first-hand static architecture and Tarjan SCC audit of six open-source coding agents (OpenHands, Gemini CLI, Goose, Cline, Aider, and SWE-agent), linked with the eight-repo sister audit into a 14-repo tri-language map covering reusable protocol patterns, real structural debt, and engineering trade-offs."
+date: "2026-12-24"
+updated: "2026-12-24"
+topic: "Agent 工程"
+status: "published"
+pinned: "openhands @ a8218f2c6 · gemini-cli @ 2c4e541ce · goose @ 2c15ebd09 · cline @ 9989d1432 · aider @ 5dc9490bb · swe-agent @ 3ea751c08"
+tags:
+  - 架构
+  - 依赖治理
+  - 运行时
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import CodingAgentArchMatrix from '../../components/CodingAgentArchMatrix.astro';
+
+export const OH = { repo: 'OpenHands/OpenHands', rev: 'a8218f2c6bb54366dc95a0bf382920c6c331454f' };
+export const GC = { repo: 'google-gemini/gemini-cli', rev: '2c4e541ce7e0b0b01800f46a6c64c35a4c316979' };
+export const GS = { repo: 'aaif-goose/goose', rev: '2c15ebd09365436b0e81a1d482f0e9bfef1708f8' };
+export const CL = { repo: 'cline/cline', rev: '9989d14323e87ca176c90916100e9437751b9129' };
+export const AD = { repo: 'Aider-AI/aider', rev: '5dc9490bb35f9729ef2c95d00a19ccd30c26339c' };
+export const SW = { repo: 'SWE-agent/SWE-agent', rev: '3ea751c087f32b16e039a2233dd6eefecef325d5' };
+export const PA = { repo: 'pixelieee/pure-agent', rev: '35f96f9b2aab56ce7502d2f72d96c7b1eeb622ea' };
+
+**一句话结论：** 物理拆仓和协议边界只能挡住跨包耦合，决定开源 Coding Agent 长期演进质量的，是拦截相对路径反引根桶、克制懒加载与用适配层稳步替换旧巨石。
+
+在上一篇[八个前沿 Coding Agent 架构横评](/notes/frontier-agents-architecture-audit/)里，我们用源码级依赖图体检了 Pure Agent、Pi、OpenCode、OpenAI Codex、Grok Build、Hermes Agent、Orca 与 FlowInk。本篇把同一套静态分析标尺推进到社区使用最广的 **6 个开源 Coding Agent**——**OpenHands、Gemini CLI、Goose、Cline、Aider、SWE-agent**，把横评样本扩充到覆盖 TypeScript、Rust 与 Python 三大语系的 **14 个真实仓库**。
+
+动笔之前，先抛出 5 个直接影响架构决策的问题：
+
+1. 同样在 TypeScript 工作区里守住了“跨包 0 环”，为什么 OpenHands 只剩 2 个运行期环（最大 19 文件），而写了专门 ESLint 禁自引规则的 Gemini CLI 却在核心包里长出 97 文件大环？
+2. 同样面对历史单体架构的重构，为什么 Cline 用 `SdkController` 适配层把旧 VS Code 扩展桥接到新 SDK 的做法，比推倒双栈并行重写更稳妥？
+3. 在 Rust 阵营里，16 个 Crate 的 Goose 对比 153 个 Crate 的 OpenAI Codex 和 107 个 Crate 的 Grok Build，中粒度拆包究竟换来了什么，又没挡住什么？
+4. 在 Python 阵营里，把顶层导入与函数内懒加载导入一起算入依赖图后，SWE-agent、Aider 与 Hermes Agent 为什么呈现 4.4%、26.3% 到 65.0% 的三阶分化？
+5. 从这 6 个开源仓库的一手源码里，哪些协议与工程边界最值得直接吸收到自研 Coding Agent（如 Pure Agent 与桌面端多内核工程）中，哪些坑必须提前绕开？
+
+## 六仓硬指标全景与 2026-12 一手实况
+
+在拆解具体代码前，先对齐本次实测的统一口径。所有数据均在 **2026-12-24** 对 6 个仓库精确 40 位 `HEAD` 提交运行只读静态扫描得到，**生产有效代码行（SLOC）** 剔除了空行、注释行、文档配置、锁文件以及自动生成代码（例如 Cline 的模型目录生成文件 `catalog.generated.ts` 单文件就占 266,588 行）。对于 Rust 仓库 Goose，我们额外把源码文件内联的 `#[cfg(test)]` 单元测试块从生产 SLOC 中剥离出来并入测试 SLOC，避免高密度内联测试虚高生产体量。
+
+源码扫描还揭示了一个不能靠旧印象判断的 2026-12 关键变化：**`OpenHands/OpenHands` 主仓已经不再是早年的 Python 单体架构**。它把 Python 执行引擎（`agent-server` 与 `software-agent-sdk`）拆出独立仓库，主仓本体已经演进为 `@openhands/agent-canvas`（v1.58.0）——一套 TypeScript 占 92.8% 的多后端与 ACP（Agent-Client Protocol，代理客户端协议）控制平面。<Src {...OH} p="package.json" l="1-29" /> <Src {...OH} p="README.md" l="32-46" /> 同样完成代际演进的还有 **Cline**：主仓已经从单一 VS Code 插件重组为 30 个子包的 Bun Monorepo，一边保留老 `apps/vscode` 扩展，一边长出四层分明的 `sdk/packages/*` 运行时。<Src {...CL} p="package.json" l="1-15" />
+
+下面两张表汇总了 6 个仓库的精确基线、生产与测试规模、真实 Tarjan 强连通分量（SCC，任意两个文件都能沿导入边互相到达的循环集合）与最大手写生产文件。
+
+**第一张表：六大开源 Coding Agent 快照基线与生产/测试规模**
+
+| 仓库 | 精确提交与日期 | 主语言占比 | 生产规模（文件 / SLOC） | 测试规模（文件 / SLOC） | 测试比 / 测试占比 |
+|---|---|---|---:|---:|---:|
+| **OpenHands** | `a8218f2c6` (2026-12-23) | TypeScript 92.8% | 1,671 / 191,275 行 | 1,068 / 274,358 行 | 1 : 1.43 / 58.9% |
+| **Gemini CLI** | `2c4e541ce` (2026-12-22) | TypeScript 95.2% | 1,220 / 251,961 行 | 1,152 / 394,332 行 | 1 : 1.57 / 61.0% |
+| **Goose** | `2c15ebd09` (2026-12-22) | Rust 66.2% + TS 29.2% | 1,141 / 242,117 行 | 280 (+内联) / 150,967 行 | 1 : 0.62 / 38.4% |
+| **Cline** | `9989d1432` (2026-12-16) | TypeScript 97.2% | 2,486 / 459,042 行 | 1,212 / 324,678 行 | 1 : 0.71 / 41.4% |
+| **Aider** | `5dc9490bb` (2026-05-22) | Python 99.6% | 101 / 17,859 行 | 73 / 10,702 行 | 1 : 0.60 / 37.5% |
+| **SWE-agent** | `3ea751c08` (2026-07-16) | Python 96.1% | 85 / 10,450 行 | 37 / 2,025 行 | 1 : 0.19 / 16.2% |
+
+**第二张表：物理拆包拓扑、Tarjan SCC 真实循环依赖与最大手写生产文件**
+
+| 仓库 | 物理拆包与跨包环 | 包内/文件级真实循环依赖（SCC） | 最大手写生产文件 |
+|---|---|---|---|
+| **OpenHands** | 单主包控制面（后端已拆离）；跨包 0 环 | 静态运行期 2 环（21 文件，最大 19）；计入 47 处动态导入不变；全量含类型 6 环（最大 28） | `automation-setup-panel.tsx`（3,874 行 / 3,650 SLOC） |
+| **Gemini CLI** | 7 个核心 npm 工作区包（含辅助子包共 10 个）；跨包 0 环 | 静态运行期 8 环（129 文件，最大 92）；含动态导入最大 97；全量含类型最大 298（占 `core` 62.2%） | `shell-utils.ts`（5,689 行 / 4,936 SLOC） |
+| **Goose** | 16 个 Cargo Crate；常规 0 环、`dev-deps` 0 环；前 4 包占 Rust 82.7% | `goose` 主包内 10 模块环（55 / 343 模块，最大 23）；`goose-mcp` 与 `oi-kit-providers` 均为 0 环；`ui/` TS 5 环 | `session_manager.rs`（6,243 行 / 2,844 生产 SLOC） |
+| **Cline** | 30 个 Bun 子包（`sdk/` + `apps/`）；跨包 0 环 | 全仓运行期 8 环（含动态 10 环，最大 94）；旧 `apps/vscode` 占 94 文件环，新 `@cline/core`（395 文件）仅 1 个 2 文件环 | `use-chat-session.ts`（4,463 行 / 3,933 SLOC） |
+| **Aider** | 单 Python 包（`aider/`） | 顶层 1 环（15 / 95 文件，15.8%）；计入 50 条函数内懒加载后扩为 2 环（25 文件，26.3%，最大 23） | `base_coder.py`（2,485 行 / 1,939 SLOC） |
+| **SWE-agent** | 单 Python 包（`sweagent/`）加 `tools/` ACI 工具束 | 顶层 0 环（0 / 68 文件，0.0%）；计入 22 条函数内懒加载后仅 1 个 3 文件小环（4.4%） | `agents.py`（1,294 行 / 1,054 SLOC） |
+
+下面这组交互对照矩阵整合了上述 6 仓的规模、依赖环、核心范式，以及与姊妹篇 8 仓合并后的 14 仓三语系坐标。
+
+<CodingAgentArchMatrix lang="zh" />
+
+一句话总结：无论语言是 TypeScript、Rust 还是 Python，所有多包仓库都做到了“跨包 0 环”，真正决定工程健康度的依然是包内边界纪律与历史巨石的演进策略。
+
+## 六大开源 Coding Agent 标志性架构范式拆解
+
+跳过表层功能清单，每个仓库都有一组经过高强度实战验证的底层设计值得直接拆下来研究。
+
+### 1. OpenHands：控制面与执行面物理拆仓、协议信封隔离与双层 API 围栏
+
+早年 Agent 产品常把 Web 前端、编排循环和 Docker 沙箱塞进同一仓库，结果前后端依赖交织、升级互相卡死。OpenHands 在 2026 年给出的方案非常彻底：把执行引擎拆进独立后端，主仓 `@openhands/agent-canvas` 只做控制平面，通过 `@openhands/typescript-client` 与多环境后端和 ACP 代理通信。<Src {...OH} p="README.md" l="58-80" />
+
+这套拆仓在协议层有一处极克制的设计：`session-frames.ts` 明确把 WebSocket 传输信封与持久事件本身拆开（源码注释直言 `The envelope is deliberately not an Event`），定义 7 类帧将已落盘的 `DurableFrame`（带单调递增 `seq` 序号）、不落盘的 `TransientFrame` 与流式占位帧（`ItemStartedFrame` / `DeltaFrame` / `ItemAbortedFrame`）彻底分开。<Src {...OH} p="src/types/agent-server/session-frames.ts" l="3-79" /> 在客户端状态库 `use-event-store.ts` 里，流式占位槽只写进渲染用的 `uiEvents`，绝不污染持久事件数组 `events`，防止流式分片提前占据 `item_id` 导致真正落盘的事件被误去重。<Src {...OH} p="src/stores/use-event-store.ts" l="111-149" />
+
+为了防止业务代码绕过类型化客户端偷发请求，OpenHands 设了**双层机械门禁**：一层是 `eslint.config.js` 里的自定义 AST 规则 `createNoDirectAgentServerFetchRule()`，在静态检查阶段拦截裸 `fetch("/api/...")`；<Src {...OH} p="eslint.config.js" l="57-94" /> 另一层是 Vitest 架构单测 `no-direct-agent-server-calls.test.ts`，遍历整个 `src/` 拦截裸 `axios`、`createHttpClient` 与底层 `HttpClient` 导入，只放行 3 个白名单文件。<Src {...OH} p="src/api/no-direct-agent-server-calls.test.ts" l="7-80" /> 配合 58.9% 的测试占比，这套围栏把 1,663 个 TS 生产文件稳稳压在仅 2 个运行期环以内。
+
+### 2. Gemini CLI：声明式策略引擎、检索豁免压缩与精细 ESLint 边界
+
+Gemini CLI 在 6 个仓库里拥有最高的测试投入（测试比 1 : 1.57，测试占比 61.0%），其 `packages/core` 与 `packages/cli`、`packages/sdk`、`packages/a2a-server` 保持严格单向依赖。它最值得借鉴的是工具调用链路上的两道设计：
+
+- **调度器与声明式策略引擎解耦**：`scheduler.ts` 把工具校验、权限确认、并行分组（相邻可并行调用共享 group ID）和执行拆成清晰管线，借助 `MessageBus` 解耦审批交互；<Src {...GC} p="packages/core/src/scheduler/scheduler.ts" l="10-72" /> 策略判定则收束进 `policy-engine.ts`，支持 TOML 声明式规则、通配符匹配（包含 `mcp_serverName_*` 前缀格式），并结合 `shell-utils.ts` 剥离多层 Shell 包装命令（最多 5 层）来识破绕过审批的 `git` 或重定向操作。<Src {...GC} p="packages/core/src/policy/policy-engine.ts" l="68-140" />
+- **区分工具语义的分级上下文压缩**：很多 Agent 压缩历史时一刀切截断旧工具输出，导致模型刚读过的关键代码丢失。`chatCompressionService.ts` 把默认压缩阈值设在窗口 50%，固定保留最近 3 轮完整工具返回，并对 `read_file`、`grep`、`glob`、`read_mcp_resource` 等检索类工具输出做折叠豁免（累计豁免上限 64 KB，常规旧响应单条折叠至 2 KB，历史总字节超过 256 KB 时触发内存回收）。<Src {...GC} p="packages/core/src/context/chatCompressionService.ts" l="45-104" />
+
+此外，`eslint.config.js` 里有几条极高价值的工程规则：全局禁止直接调用 `node:os` 的 `homedir()` 与 `tmpdir()`（统一走核心隔离辅助函数）、强制 `code_assist` 目录所有 `*Response` 接口字段全部声明为可选 `?` 防止后端字段变更引发空指针崩溃、在产品代码中禁用 `Object.create()` 与 `Reflect`。<Src {...GC} p="eslint.config.js" l="172-239" />
+
+### 3. Goose：16 Crate 中粒度 Rust 架构与内存 `DuplexStream` MCP-first 扩展
+
+把 Goose 放进与姊妹篇 Codex（153 Crate）和 Grok Build（107 Crate）同一个 Rust 坐标系里观察，差异一目了然。Goose 只拆了 **16 个 Cargo Crate**，不仅常规依赖 0 环，连 `dev-dependencies` 也保持 **0 环**（对比 Codex 的 23 Crate 测试依赖环），并且把通用底层抽成了 8 个干净的 `oi-kit-*` Crate（其中 `oi-kit-providers`、`oi-kit-acp`、`oi-kit-context-management` 内部全部 0 模块环）。<Src {...GS} p="Cargo.toml" l="1-25" />
+
+Goose 最漂亮的架构决策是彻底贯彻 **MCP-first**：所有外部工具走 `rmcp`（v3.9.0），连自带的内置扩展（`autovisualiser`、`computercontroller`、`memory`、`tutorial`）也不开后门走内部特权函数，而是由 `goose-mcp/src/lib.rs` 通过 `tokio::io::DuplexStream` 内存双向流拉起标准 `rmcp::ServerHandler` 服务。<Src {...GS} p="crates/goose-mcp/src/lib.rs" l="49-101" /> 这与 Codex `in_process.rs` 的思路不谋而合——本地内嵌可以省掉进程和网络开销，但绝不绕开统一协议边界。工具编排侧则通过 `extension_manager/mod.rs` 统一管理租约、客户端能力协商与 `ExtensionMutation` 元数据。<Src {...GS} p="crates/goose/src/agents/extension_manager/mod.rs" l="32-120" />
+
+在全局代码纪律上，Goose 在工作区 `Cargo.toml` 开了 `clippy::string_slice = "warn"` 防御 Rust 按字节切 UTF-8 字符串触发 panic，用 `deny.toml` 禁止撤回的 yanked crate，并在 `clippy.toml` 把函数长度告警线定在 200 行。<Src {...GS} p="Cargo.toml" l="16-18" /> <Src {...GS} p="clippy.toml" l="1" /> <Src {...GS} p="deny.toml" l="1-7" />
+
+### 4. Cline：Proto/gRPC 桥接、事务性 Git 快照与“绞杀者”迁移重构
+
+Cline 的工程价值在于它完整展示了“大型老牌插件如何不崩盘地迁移到分层 SDK”。
+
+在 IDE 桥接层，`apps/vscode` 用 25 份 Proto3 文件（`proto/host/*.proto` 定义窗口、工作区、差异视图、环境变量等服务；`proto/cline/*.proto` 定义任务、检查点、MCP、状态同步）作为跨语言和跨进程唯一契约，由单例 `HostProvider` 统一屏蔽 VS Code 扩展与独立运行时的平台差异。<Src {...CL} p="apps/vscode/proto/host/window.proto" l="10-40" /> <Src {...CL} p="apps/vscode/src/hosts/host-provider.ts" l="18-136" />
+
+在工作区回滚能力上，Cline 的新 SDK `checkpoint-restore.ts` 把 Git 快照恢复做成了严格的事务：因为 `git stash create` 会漏掉未跟踪文件，而恢复流程又要执行破坏性的 `git clean -fd`，所以它先跑一次短命的 `git stash push --include-untracked`，立刻把生成的对象转存到私有引用 `refs/cline/restore-transactions/<uuid>` 并从用户可见的 `stash@{0}` 中删掉，随后提供原子 `commit()` 与 `rollback()`，任何一步失败都能还原现场而不弄脏用户的 Git stash 列表。<Src {...CL} p="sdk/packages/core/src/session/checkpoint-restore.ts" l="42-140" /> 对应的差异对比模块 `checkpoint-diff.ts` 则用长驻 `git cat-file --batch` 批量读 blob，避免面对大量未跟踪文件时逐个起 git 子进程引发进程风暴，并通过检查 stash 第三父节点 `ref^3` 精准还原快照时的未跟踪文件。<Src {...CL} p="sdk/packages/core/src/session/checkpoint-diff.ts" l="53-137" />
+
+更值得称道的是它的**渐进式重构手法**。Cline 新建了四层清晰的单向 SDK（`@cline/shared` ← `@cline/llms` ← `@cline/agents` ← `@cline/core` + 独立 WebSocket Hub 守护进程），<Src {...CL} p="sdk/ARCHITECTURE.md" l="22-42" /> 其中 `@cline/agents/src/agent-runtime.ts` 保持无状态循环并把输出截断恢复、供应商瞬态重试与内容过滤空回复严格分流。<Src {...CL} p="sdk/packages/agents/src/agent-runtime.ts" l="61-108" /> 而在迁移老 VS Code 插件时，Cline 没有像 OpenCode 那样把 V1 和 V2 长期双栈硬拼，而是把经典 `apps/vscode/src/core/controller/index.ts` 直接替换成 7 行转发入口——让 `SdkController` 接管控制器，原有几十个 gRPC handler 继续充当 Webview 与新 SDK 之间的薄适配层，平滑完成内核切换。<Src {...CL} p="apps/vscode/src/core/controller/index.ts" l="1-7" />
+
+### 5. Aider：Tree-sitter + PageRank 仓库地图与宽容多格式编辑协议
+
+Aider 的全部生产代码只有 17,859 行 SLOC，却贡献了 Coding Agent 领域生命力最强的两项设计：
+
+- **预算感知的全局代码地图 `RepoMap`**：不把整个仓库塞进上下文，也不完全依赖模型盲目 `grep`。`repomap.py` 用 Tree-sitter 的 `.scm` 标签查询抽取全仓每个文件的符号定义（`def`）与引用（`ref`）（对只提供 `def` 的语言自动用 Pygments 词法补齐 `ref`），按文件修改时间缓存到 `diskcache`，再构建 `nx.MultiDiGraph` 有向多重图并运行个性化 PageRank（把当前对话文件和用户提及的标识符写入 `personalization` 权重），最后在动态 token 预算内输出高相关性代码骨架。<Src {...AD} p="aider/repomap.py" l="279-363" /> <Src {...AD} p="aider/repomap.py" l="470-530" />
+- **面向模型错误模式的多格式编辑容错**：`editblock_coder.py` 执行 `SEARCH/REPLACE` 替换时，如果目标文件匹配失败且原片段非空，会自动在会话内其余已加载文件中尝试匹配；真正失败后不抛出冷冰冰的异常，而是用 `find_similar_lines` 回传最相近的真实源码行，并专门检测“要替换的内容是不是已经存在于文件中”，精准引导下一轮自纠。<Src {...AD} p="aider/coders/editblock_coder.py" l="41-120" /> 对统一补丁格式，`udiff_coder.py` 则会对重复 hunk 去重、明确区分“无匹配”与“匹配不唯一”两类错误，要求模型补充上下文行再试。<Src {...AD} p="aider/coders/udiff_coder.py" l="69-119" />
+
+### 6. SWE-agent：三层极简高内聚与面向模型人体工学的 ACI 工具壳
+
+SWE-agent 是 6 个仓库里最轻盈的（生产代码仅 10,450 行 SLOC），也是结构最干净的。它把整个系统清晰地切成三层，每层职责绝不越界：
+
+1. **环境层 `SWEEnv`**：将容器与进程执行全部委托给外部 `SWE-ReX` 部署抽象，自身只负责容器启动、仓库拷贝、重置与生命周期 `EnvHook` 挂接，配置模型启用 Pydantic `ConfigDict(extra="forbid")` 拒绝拼错字段静默放行。<Src {...SW} p="sweagent/environment/swe_env.py" l="24-115" />
+2. **工具层 `ToolHandler`（ACI，Agent-Computer Interface）**：以声明式 `tools/` 工具束组织能力，内置面向无交互终端的防护细节——通过 `ToolFilterConfig` 拦截 `vim`、`less`、`gdb`、裸 `python` 等会把会话卡死的交互命令，并通过默认环境变量（`PAGER=cat`、`GIT_PAGER=cat`、`TQDM_DISABLE=1`、`PIP_PROGRESS_BAR=off`）主动关闭分页器和进度条噪音。<Src {...SW} p="sweagent/tools/tools.py" l="29-105" />
+3. **代理层 `DefaultAgent`**：在 `TemplateConfig` 中统一收敛观测长度硬截断（默认 100,000 字符，超限给出明确裁剪提示引导模型改用 `head`/`grep`）、`bash -n` 语法预检错误模板与命令超时取消模板，并用 `@model_validator` 在启动期校验 Jinja 模板语法。<Src {...SW} p="sweagent/agent/agents.py" l="60-134" />
+
+## 四个真实反模式与架构债务解剖
+
+好看的范式讲完，把静态依赖图拉回高倍放大镜下，这 6 个仓库同样显现出 **4 类真实且具共性的结构债务**。
+
+### 债务 1：只禁“按包名自引”、不管相对路径根桶，97 文件环从门禁眼皮下溜过（Gemini CLI）
+
+Gemini CLI 在 `eslint.config.js` 里专门写了规则禁止 `packages/core/src/**` 导入包名 `@google/gemini-cli-core`，理由是“请使用包内相对路径导入”。<Src {...GC} p="eslint.config.js" l="254-264" /> 但它没有启用 `import/no-cycle`，也没有拦截通过相对路径反引包根桶 `index.js` 的写法。
+
+源码实测直接抓出了 5 处绕过点：`packages/core/src/core/contentGenerator.ts` 第 31 行写了 `import { getVersion, resolveModel } from '../../index.js'`，<Src {...GC} p="packages/core/src/core/contentGenerator.ts" l="31" /> `packages/core/src/tools/shell.ts` 第 11 行写了 `import { debugLogger } from '../index.js'`，<Src {...GC} p="packages/core/src/tools/shell.ts" l="11" /> 再加上 `scheduler/tool-executor.ts`、`utils/tool-utils.ts` 与 `context/toolDistillationService.ts` 的 `../index.js` 导入，以及 4,305 行的全局配置枢纽 `config.ts`（顶层直接导入全部内置工具、客户端、沙箱与遥测服务），<Src {...GC} p="packages/core/src/config/config.ts" l="9-84" /> 共同把 `packages/core` 里的 **92 个文件（含动态导入 97 个，含类型导入高达 298 / 479 个，占 62.2%）** 锁进同一个大环。此外，单文件 `packages/core/src/utils/shell-utils.ts` 已膨胀至 **5,689 行（4,936 SLOC）**，成为 6 仓中最大的手写生产单文件。<Src {...GC} p="packages/core/src/utils/shell-utils.ts" l="1-80" />
+
+这与姊妹篇里 Pi 的 `virtual-modules.ts` 反引 `../../index.ts` 如出一辙——只要允许内部文件导入包根桶，任何“按包名禁自引”都会形同虚设。
+
+### 债务 2：16 Crate 挡住了跨包环，却挡不住主包 58.3% 集中度与单文件测试混排（Goose）
+
+把 Goose、Grok Build 与 OpenAI Codex 三家 Rust 仓并排对照，能清楚看到“拆包粒度”的真实收益与天花板：
+
+- **跨包维度**：Goose（16 Crate）和 Grok Build（107 Crate）都做到了常规和 `dev-deps` 0 环；Codex（153 Crate）反而因测试固件出现 23 Crate `dev-deps` 环。
+- **核心包内部维度**：Goose 主包 `crates/goose` 吃掉了工作区 **58.3%** 的 Rust 生产代码（99,679 行 SLOC，前 4 大 Crate 合计 82.7%），内部仍有 **55 / 343 个模块（16.0%）锁在 10 个环里（最大 23 模块、次大 13 模块）**——虽比 Codex `codex-core`（53 / 96 模块、55.2% 塌成 1 个大环）健康不少，但巨型文件同样开始冒头：`session_manager.rs` 达 **6,243 行（2,844 行生产 SLOC）**，`acp/server.rs` 达 **4,109 行（2,455 行生产 SLOC）**。<Src {...GS} p="crates/goose/src/session/session_manager.rs" l="1-43" /> <Src {...GS} p="crates/goose/src/acp/server.rs" l="1-45" />
+
+这里还有一个容易误判的统计细节：Goose 原始总行数排第一的是 `crates/oi-kit-provider-types/src/formats/openai.rs`（6,688 行），但剥离内联 `#[cfg(test)]` 后，它的真实生产代码只有 **1,771 行 SLOC**，其余近 5,000 行都是协议转换单元测试。这再次印证了姊妹篇的结论：不把测试与生产剥离开，单看文件总行数就会找错重构靶子。
+
+### 债务 3：Python 工厂懒加载与包桶文件的“三阶耦合梯度”（SWE-agent vs Aider vs Hermes）
+
+把本篇的 SWE-agent、Aider 与姊妹篇的 Hermes Agent 放进同一套 Python AST 扫描口径（精确区分顶层导入与函数内懒加载导入），得到了一条极具说服力的**三阶梯度**：
+
+| Python 仓库 | 生产 `.py` 文件数 | 顶层导入数 | 函数内懒加载数 | 仅看顶层环占比 | 计入懒加载后环占比（最大 SCC） | 根因模式 |
+|---|---:|---:|---:|---:|---:|---|
+| **SWE-agent** | 68 | 511 | **22** | **0.0%**（0 文件） | **4.4%**（3 文件） | 仅 `agents.py` 两处懒加载引出 3 文件小环 |
+| **Aider** | 95 | 553 | **50** | **15.8%**（15 文件） | **26.3%**（25 文件，最大 23） | `coders/__init__.py` 桶文件加 `Coder.create()` 懒加载 |
+| **Hermes Agent** | 3,115 | — | **22,372** | 15 个顶层环 | **65.0%**（2,025 文件，最大 2,025） | 14/17 Mixin 多继承加海量函数内懒加载 |
+
+在 Aider 中，`aider/coders/__init__.py` 顶层导出基类 `Coder` 与 13 个具体子类（共 14 个类），而 `editblock_prompts.py` 等文件又写了 `from . import shell` 触发包初始化回环，先造出 15 文件顶层环；<Src {...AD} p="aider/coders/__init__.py" l="1-34" /> <Src {...AD} p="aider/coders/editblock_prompts.py" l="1-6" /> 随后基类 `base_coder.py`（2,485 行）在工厂方法 `Coder.create()` 第 134 行懒加载 `import aider.coders as coders`，把基类与剩余子类一并拖进 **23 文件大环**，`main.py` 第 236 行与 `gui.py` 第 13 行又互引出 2 文件环。<Src {...AD} p="aider/coders/base_coder.py" l="124-136" /> 而在 SWE-agent 里，哪怕极度克制，只要在 `agents.py` 里懒加载子类 `ShellAgent` 与上层 `RunSingleConfig`，也会立刻拉出 3 文件环。<Src {...SW} p="sweagent/agent/agents.py" l="249" /> <Src {...SW} p="sweagent/agent/agents.py" l="535" /> <Src {...SW} p="sweagent/agent/extra/shell_agent.py" l="4" />
+
+结论非常清楚：**基类工厂方法不应反查具体子类清单**，而应由外部注册表在装配层完成映射；否则为了绕开 `ImportError` 写下的每一条函数内懒加载，都在悄悄把架构拉向 Hermes 式的全局大环。
+
+### 债务 4：双标准 Lint 豁免与 UI 表单巨石（Cline 与 OpenHands）
+
+Cline 的新旧对比给所有存量重构团队提了醒：新写的 `@cline/shared`（107 文件）、`@cline/ui`（59 文件）、`@cline/cline-hub`（136 文件）和 `@cline/code` 桌面应用（311 文件）运行期环全部为 **0**，`@cline/core`（395 文件）也仅剩 1 个 2 文件运行期环；但老 `apps/vscode`（924 文件）里依然压着 **90/94 文件运行期大环**，而且 `biome.json` 为 `apps/vscode/**` 开了 76 行的降级豁免块（把 `noExplicitAny`、`noNonNullAssertion`、`useImportType` 降为 `info` 或关闭）。<Src {...CL} p="biome.json" l="20-95" /> 更需警惕的是，新 SDK 与新示例里的大文件已经开始膨胀：`use-chat-session.ts` 达 4,463 行，`sdk/packages/core/src/cloud/controller.ts` 达 3,465 行，`local-runtime-host.ts` 达 3,043 行，`@cline/core` 的全量（含类型）环也已经长到 27 文件。
+
+OpenHands 虽然在后端接口边界上极其自律，但控制平面内部也出现了两类典型前端债：单文件 `automation-setup-panel.tsx` 膨胀到 **3,874 行（3,650 SLOC）**，`automation-service.api.ts` 达 2,249 行；同时 React Context（`active-backend-context.tsx`、`conversation-websocket-context.tsx`）与 query/mutation hooks、API 服务模块之间纠缠出全仓最大的 **19 文件运行期环**。<Src {...OH} p="src/contexts/active-backend-context.tsx" l="1-30" />
+
+## 选型决策边界与自研 Coding Agent 落地启发
+
+不是每套优秀设计都适合照搬。下面这张选型边界表总结了 6 套开源范式的适用场景与不适用边界：
+
+| 架构范式（代表仓库） | 什么时候值得直接借鉴 | 什么时候不要硬套（边界与代价） |
+|---|---|---|
+| **控制面与执行面物理拆仓 + 帧信封分离**（OpenHands） | 需要同时接入本地、Docker、远端 VM、云端和多 ACP 代理的桌面/Web 工作台 | 纯单机 CLI 或嵌入库无需多套部署形态时，拆仓会增加协议镜像与版本同步成本 |
+| **声明式 TOML 策略 + 检索豁免压缩**（Gemini CLI） | 面向企业或高权限本机终端、需要细粒度 Shell 审计与长会话代码阅读保真的 Agent | 一次性短任务批量评测场景不需要复杂的策略规则引擎 |
+| **中粒度 Rust Workspace + 内存 `DuplexStream` MCP**（Goose） | 用 Rust 构建跨端核心、希望内置工具与第三方扩展走同一协议与安全边界 | 小团队追求快速原型迭代时，Rust 编译与多 Crate 接口调整节奏偏重 |
+| **Proto/gRPC 桥接 + `SdkController` 绞杀者迁移 + Git 事务快照**（Cline） | 已有重型 IDE 插件或桌面老架构，需要渐进抽离可复用 SDK 并提供可撤回文件修改 | 绿地新项目不必先背上 Protobuf 生成代码与双层适配包袱 |
+| **Tree-sitter + PageRank `RepoMap` + 宽容 Diff 纠错**（Aider） | 面向中小型代码库、需要低成本注入全局符号视图并容忍模型轻微编辑偏差 | 超大单仓需配合增量索引与按需检索工具，避免全仓扫描延迟 |
+| **三层极简 ACI + 交互命令黑名单**（SWE-agent） | 自主无人值守批跑（评测、CI 自动修 Bug）、需要极低维护成本与强可复现轨迹 | 交互式多面板桌面工作台需要流式 UI、审批挂起与持久会话管理 |
+
+把这 6 仓与姊妹篇 8 仓的 14 仓实测收拢回来，对轻量开源运行时 **[Pure Agent](https://github.com/pixelieee/pure-agent)** 与桌面端多内核工作台（如 FlowInk 路线）有 4 条可以直接落地的工程启发：
+
+1. **包内防环门禁必须连根桶相对路径一起封死**：在扩展 Pure Agent 的 `scripts/check-deps.mjs` <Src {...PA} p="scripts/check-deps.mjs" l="1-40" /> 时，不能像 Gemini CLI 那样只禁包名导入，必须同时禁止任何 `src/**` 文件以相对路径反引包入口 `index.ts`，并给核心文件设定 450 行软告警 / 700 行硬拦截（参考 Goose/Gemini CLI 的 4,000–5,600 行单文件教训，同时避开 Orca 300 行红线的极端碎片化）。
+2. **多内核与扩展接入坚持“传输本地化、协议不绕路”**：桌面端同时驱动多个 Agent 内核或内置工具时，直接借鉴 OpenHands 的耐久/临时/流式帧信封分离与 Goose 的内存 `DuplexStream` MCP 思路，让流式占位槽与已落盘事件彻底分轨，并补一条像 OpenHands `no-direct-agent-server-calls.test.ts` 一样的全仓围栏单测，锁死业务层绕过类型化客户端的口子。
+3. **上下文压缩按工具语义分流保护**：吸收 Gemini CLI `chatCompressionService.ts` 的检索豁免设计，把 `read_file`/`grep`/`glob` 等读代码工具与高噪音命令输出分开处理，结合近期 3 轮硬保护与单条异常截断，避免长会话压缩后模型反复重读同一批文件。
+4. **存量重构用绞杀者适配层，绝不让豁免变成永久双栈**：借鉴 Cline 把经典 `Controller` 换成 `SdkController` 转发层的平滑迁法，但同时对老代码的 lint 降级清单与大文件体量挂上只减不增棘轮，并在新 SDK 诞生第一天就开启包内 Tarjan SCC 与文件预算检查，防止新包像 `@cline/core`（3,465 行 `cloud/controller.ts`）那样二次长胖。
+
+<Infer />综合 14 个仓库的实测曲线，一个 Coding Agent 在 20K–500K SLOC 区间内最稳健的形态，不是盲目拆出上百个微服务或包，而是“5–20 个职责清晰的单向包 + 严禁内部反引根桶 + 协议单一真相源 + 温和文件预算”的四件套组合。
+
+## 回看开篇的几个问题
+
+**1. 同样在 TypeScript 工作区里守住了“跨包 0 环”，为什么 OpenHands 只剩 2 个运行期环（最大 19 文件），而写了专门 ESLint 禁自引规则的 Gemini CLI 却在核心包里长出 97 文件大环？**
+
+**是否把协议后端拆离并拦截相对路径反引根桶，决定了包内会不会长出大环。** OpenHands 把执行引擎拆出独立仓库，并用自定义 ESLint 规则加 Vitest 围栏测试锁死客户端访问边界，1,663 个 TS 文件只剩 2 个运行期环（最大 19 文件）；Gemini CLI 的 `eslint.config.js` 虽然禁止按包名 `@google/gemini-cli-core` 自引，却放过了 `contentGenerator.ts`、`shell.ts` 等 5 处相对路径导入 `../index.js` / `../../index.js`，叠加 4,305 行的 `config.ts` 全局枢纽，把 92/97 个运行期文件（含类型 298 个）锁进同一个强连通分量。
+
+**2. 同样面对历史单体架构的重构，为什么 Cline 用 `SdkController` 适配层把旧 VS Code 扩展桥接到新 SDK 的做法，比推倒双栈并行重写更稳妥？**
+
+**用薄适配层替换核心入口能让新架构立刻承受真实流量，同时把旧债隔离在可逐步下线的壳里。** Cline 新建 4 层单向 SDK（`@cline/shared` ← `@cline/llms` ← `@cline/agents` ← `@cline/core`）后，把老 `apps/vscode/src/core/controller/index.ts` 缩成 7 行转发到 `SdkController`，既保住原有 Proto/gRPC Webview 协议不断裂，又把新 SDK 核心层的运行期环控制在极低水平（`@cline/core` 395 文件仅 1 个 2 文件环），避免了 OpenCode 那样 V1 与 V2 长期双栈维护且 V2 首日再造大环的困局。不过 Cline 仍需收紧 `biome.json` 对 `apps/vscode/**` 的豁免，并控制 `cloud/controller.ts` 等新大文件继续膨胀。
+
+**3. 在 Rust 阵营里，16 个 Crate 的 Goose 对比 153 个 Crate 的 OpenAI Codex 和 107 个 Crate 的 Grok Build，中粒度拆包究竟换来了什么，又没挡住什么？**
+
+**16 个 Crate 让 Goose 做到了常规与 `dev-deps` 双 0 环、并抽出了内部 0 环的 `goose-mcp` 与 `oi-kit-*` 底座，但没挡住主包集中度与单文件膨胀。** 相比 Codex（23 Crate `dev-deps` 环、`codex-core` 内 53/96 模块成环），Goose 的 `goose` 主包虽内部环比例更低（55/343 模块，16.0%），但单个 `goose` 包仍占工作区 Rust 生产 SLOC 的 58.3%，且长出了 6,243 行的 `session_manager.rs`（2,844 生产 SLOC）与 4,109 行的 `acp/server.rs`。拆包数量适中可以降低编排与测试环税，但包内仍需要子模块分层和文件预算约束。
+
+**4. 在 Python 阵营里，把顶层导入与函数内懒加载导入一起算入依赖图后，SWE-agent、Aider 与 Hermes Agent 为什么呈现 4.4%、26.3% 到 65.0% 的三阶分化？**
+
+**是否把工厂分发与公共导出塞进包根 `__init__.py`、以及是否靠函数内懒加载掩盖反向依赖，直接放大循环耦合。** SWE-agent 保持环境/工具/代理三层单向分离，顶层 0 环，仅 `agents.py` 两处懒加载引出 3 文件小环（4.4%）；Aider 因 `aider/coders/__init__.py` 聚合并被子模块回引形成 15 文件顶层环，再加上 `base_coder.py` `Coder.create()` 懒加载 `aider.coders`，扩至 26.3%（最大 23 文件）；而 Hermes Agent 叠出 14/17 个 Mixin 与 22,372 条函数内懒加载，最终让 65.0%（2,025/3,115）的生产 Python 模块塌成一个超级环。
+
+**5. 从这 6 个开源仓库的一手源码里，哪些协议与工程边界最值得直接吸收到自研 Coding Agent（如 Pure Agent 与桌面端多内核工程）中，哪些坑必须提前绕开？**
+
+**最值得直接落地的四件事是：相对路径根桶禁令、帧信封加内存协议通道、检索豁免分级压缩，以及绞杀者迁移配债务棘轮。** 具体做法包括把相对路径反引 `index.ts` 与 450/700 行温和文件预算写进 Pure Agent 的 `scripts/check-deps.mjs`；在桌面端借鉴 OpenHands 的 7 类帧信封与全仓客户端围栏单测、Goose 的 `DuplexStream` 内置扩展协议边界；用 Gemini CLI 式的检索豁免规则保护读代码上下文；并在存量改造时以 Cline `SdkController` 思路平滑切换内核，避免放任永久 lint 豁免与新大文件失控。
+
+<details>
+<summary>附录：6 仓精确 40 位提交哈希、统计口径说明与静态分析可复现方法</summary>
+<div class="d-body">
+
+### 1. 六仓精确快照基线（审计日期：2026-12-24）
+
+| 仓库 | GitHub 仓库 | 精确 40 位 Commit SHA | 提交时间 |
+|---|---|---|---|
+| **OpenHands** | `OpenHands/OpenHands` | `a8218f2c6bb54366dc95a0bf382920c6c331454f` | `2026-12-23 14:56:45 +0100` |
+| **Gemini CLI** | `google-gemini/gemini-cli` | `2c4e541ce7e0b0b01800f46a6c64c35a4c316979` | `2026-12-22 13:36:10 -0500` |
+| **Goose** | `aaif-goose/goose` | `2c15ebd09365436b0e81a1d482f0e9bfef1708f8` | `2026-12-22 18:05:23 +0000` |
+| **Cline** | `cline/cline` | `9989d14323e87ca176c90916100e9437751b9129` | `2026-12-16 11:26:01 -0800` |
+| **Aider** | `Aider-AI/aider` | `5dc9490bb35f9729ef2c95d00a19ccd30c26339c` | `2026-05-22 07:02:20 -0700` |
+| **SWE-agent** | `SWE-agent/SWE-agent` | `3ea751c087f32b16e039a2233dd6eefecef325d5` | `2026-07-16 11:21:18 -0400` |
+
+### 2. 统计口径与可复现方法
+
+1. **生产 vs 测试与生成代码剥离**：扫描全部编程语言源码文件（`.ts`/`.tsx`/`.js`/`.mjs`/`.py`/`.rs`/`.go`/`.sh`/`.proto` 等），排除构建产物、依赖缓存、文档/JSON/YAML/CSS、`.agents` 内部辅助脚本与文档站点（如 `aider/website/`），并将测试目录、测试命名文件与自动生成文件（如 Cline 266,588 行的 `sdk/packages/llms/src/catalog/catalog.generated.ts`）单列。SLOC 按去空行与去单行/块注释行统计；Rust 源码额外把 `#[cfg(test)]` 块从生产 SLOC 中切分计入测试 SLOC。
+2. **TypeScript 依赖图解析**：按就近父级 `tsconfig*.json` 作用域解析路径别名（含 OpenHands `#/*`、Cline `@/*`/`@core/*`/`@shared/*`/`@hosts/*` 等）与 ESM `.js` → `.ts`/`.tsx` 映射及工作区子包入口，剥离注释后分别构建静态运行期导入图、含动态 `import()` 运行期图与全量（含 `import type`）导入图，再运行迭代式 Tarjan 算法提取所有规模 ≥ 2 的强连通分量。
+3. **Python AST 依赖图解析**：使用 Python 3.12 标准库 `ast.parse` 遍历全部生产 `.py` 文件，精确解析绝对与相对导入，按 AST 上下文分为模块顶层运行期导入、函数体/方法体内懒加载导入与 `if TYPE_CHECKING:` 类型导入三组，分别运行 Tarjan SCC 对比顶层环与真实运行期环。
+4. **Rust Workspace 与 Crate 内模块图解析**：使用 `tomllib` 解析根目录与全部 16 个子 Crate 的 `Cargo.toml` 构建常规依赖与 `dev-dependencies` 两张 Crate 级有向图；并在排除 `#[cfg(test)]` 代码块后解析 `crate::` 与 `super::` 模块引用，计算每个 Crate 内部（不含 `lib.rs` 根声明）的模块级 Tarjan SCC。
+
+### 3. 各仓最大手写生产单文件 Top 5 明细
+
+| 仓库 | Top 1 | Top 2 | Top 3 | Top 4 | Top 5 |
+|---|---|---|---|---|---|
+| **OpenHands** | `automation-setup-panel.tsx` (3,874 行) | `automation-service.api.ts` (2,249 行) | `scripts/dev-with-automation.mjs` (2,200 行) | `routes/agent-settings.tsx` (2,165 行) | `conversation-panel.tsx` (2,042 行) |
+| **Gemini CLI** | `shell-utils.ts` (5,689 行) | `config/config.ts` (4,305 行) | `text-buffer.ts` (4,285 行) | `settingsSchema.ts` (3,684 行) | `AppContainer.tsx` (3,232 行) |
+| **Goose** | `formats/openai.rs` (6,688 行 / 1,771 生产 SLOC) | `session_manager.rs` (6,243 行 / 2,844 生产 SLOC) | `formats/openai_responses.rs` (4,162 行 / 1,403 生产 SLOC) | `acp/server.rs` (4,109 行 / 2,455 生产 SLOC) | `formats/anthropic.rs` (3,598 行 / 1,254 生产 SLOC) |
+| **Cline** | `use-chat-session.ts` (4,463 行) | `sidecar/commands.ts` (3,961 行) | `desktop-app/webview/app/page.tsx` (3,635 行) | `cloud/controller.ts` (3,465 行) | `local-runtime-host.ts` (3,043 行) |
+| **Aider** | `coders/base_coder.py` (2,485 行) | `aider/commands.py` (1,712 行) | `aider/models.py` (1,338 行) | `aider/main.py` (1,274 行) | `aider/io.py` (1,191 行) |
+| **SWE-agent** | `agent/agents.py` (1,294 行) | `agent/models.py` (903 行) | `agent/reviewer.py` (664 行) | `tools/parsing.py` (621 行) | `run/inspector_cli.py` (493 行) |
+
+</div>
+</details>

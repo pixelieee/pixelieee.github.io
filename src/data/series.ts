@@ -81,6 +81,7 @@ export const SERIES: SeriesDef[] = [
     key: 'sessions',
     zh: '会话与轨迹',
     en: 'Sessions',
+    compare: 'harness-sessions',
     agents: {},
   },
   {
@@ -94,6 +95,7 @@ export const SERIES: SeriesDef[] = [
     key: 'models',
     zh: '模型接入',
     en: 'Models',
+    compare: 'harness-models',
     agents: {},
   },
   {
@@ -102,12 +104,16 @@ export const SERIES: SeriesDef[] = [
     en: 'Memory & skills',
     compare: 'harness-memory-skills',
     agents: {
+      'zcode': 'zcode-memory-skills',
       'hermes': 'hermes-memory-skills',
+      'alma': 'alma-memory-skills',
       'claude-code': 'claude-code-memory-skills',
       'codex': 'codex-memory-skills',
       'deepseek-harness': 'dsh-memory-skills',
       'opencode': 'opencode-memory-skills',
       'pi': 'pi-memory-skills',
+      'kimi-code': 'kimi-code-memory-skills',
+      'grok-build': 'grok-build-memory-skills',
       'mini-swe-agent': 'mini-swe-agent-memory-skills',
     },
   },
@@ -138,7 +144,35 @@ export const SERIES: SeriesDef[] = [
     key: 'evals',
     zh: '评测',
     en: 'Evals',
+    compare: 'harness-evals',
     agents: {},
+  },
+];
+
+export interface ResearchTrackDef {
+  key: string;
+  zh: string;
+  en: string;
+  summaryZh: string;
+  summaryEn: string;
+  /** Published or draft notes in reading order (01, 02, 03...). */
+  notes: string[];
+  /** Upcoming episodes shown in the track index to keep the 01/02/03 roadmap clear. */
+  planned?: Array<{ num: string; zh: string; en: string }>;
+}
+
+/** Independent research tracks outside the 21-agent harness matrix. */
+export const RESEARCH_TRACKS: ResearchTrackDef[] = [
+  {
+    key: 'oss-factory',
+    zh: '开源工程流水线工厂',
+    en: 'OSS Engineering Factory',
+    summaryZh: '拆解高吞吐开源仓库的入口门禁、增量 CI、缓存治理、多角色盲审与受控发版流水线，服务真实团队的工程底座落地。',
+    summaryEn: 'Source-backed studies of high-throughput open-source PR gates, incremental CI, cache governance, multi-role review protocols, and controlled release pipelines.',
+    notes: ['oss-engineering-factory-overview', 'oss-engineering-factory-governance'],
+    planned: [
+      { num: '03', zh: '防退化终极护栏：Flaky 首红留证、防 AI 假绿灯与安全发版', en: 'Regression Guardrails: First-Red Evidence, Anti-False-Green Boundaries, and Safe Releases' },
+    ],
   },
 ];
 
@@ -152,6 +186,10 @@ export function seriesOf(id: string): SeriesDef | undefined {
   return SERIES.find((s) => orderOf(s).includes(id));
 }
 
+export function trackOf(id: string): ResearchTrackDef | undefined {
+  return RESEARCH_TRACKS.find((t) => t.notes.includes(id));
+}
+
 export function canonicalOrder(): string[] {
-  return SERIES.flatMap(orderOf);
+  return [...SERIES.flatMap(orderOf), ...RESEARCH_TRACKS.flatMap((t) => t.notes)];
 }

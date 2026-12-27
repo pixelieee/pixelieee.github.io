@@ -1,0 +1,267 @@
+---
+title: "高并发 AI 产码下的交付治理：快回滚、4 层 CI 漏斗与分级信任协议"
+titleEn: "Delivery Governance Under High-Concurrency AI Coding: Fast Reverts, Four-Layer CI Funnels, and Tiered Trust"
+dek: "拆解 Orca 11.9–20.2 分钟回滚实录、Hermes 线性化 Salvage、开源 4 层 CI 漏斗源码，以及面向 2–5 人高并发 AI 产码团队的分级授权与异步协作协议。"
+summary: "基于 Orca 与 Hermes Agent 固定提交的工作流源码、真实 Revert/Salvage PR 与公开工程规范，讲透高吞吐团队如何靠快速止血、轻量快检漏斗、单双向门分级与异步通信协议消化 AI 时代的 PR 洪峰。"
+summaryEn: "A source-backed study of fast reverts in Orca, linear salvage in Hermes Agent, four-layer CI funnel mechanics, and tiered trust plus async collaboration protocols for 2–5 person high-concurrency AI coding teams."
+date: "2026-12-25"
+updated: "2026-12-25"
+topic: "开源工程流水线工厂"
+status: "published"
+pinned: "stablyai/orca @ 4146957 · NousResearch/hermes-agent @ 4995029"
+tags:
+  - CI/CD
+  - Code Review
+  - Engineering Pipeline
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigRevertDecisionTree from '../../components/FigRevertDecisionTree.astro';
+import FigCiFunnelComparison from '../../components/FigCiFunnelComparison.astro';
+
+**一句话结论**：高并发 AI 产码不会自动加速交付，团队必须把 15 分钟回滚止血、3 分钟快检漏斗、单双向门分级和在制品上限同时立起来，才能消化 PR 洪峰。
+
+上一篇 [《开源工程流水线工厂：六大子系统与落地蓝图》](/notes/oss-engineering-factory-overview/) 拆完了高吞吐仓库的机器底座。但在真实小团队里，机器刚搭到一半就会撞上另一堵墙：**AI 让写代码的速度涨了五倍，评审带宽和 CI 算力却没有同比例膨胀**。结果往往不是交付变快，而是打开的 PR 越堆越高、热点文件天天冲突、重型门禁不敢常开，最后回到最原始的人肉逐行审阅。
+
+这篇文章接着上一篇往里走一层，从**回滚纪律、门禁分层、风险分级授权、异步协作协议**四个维度，结合 [`stablyai/orca`](https://github.com/stablyai/orca)（[`4146957`](https://github.com/stablyai/orca/commit/4146957f2884875d9c3045ac6b73b9f2a10f5869)）、[`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent)（[`4995029`](https://github.com/NousResearch/hermes-agent/commit/4995029f53e5034b8df9698351072c63625011e5)）的真实 PR 与工作流源码，以及 Google Engineering Practices、Stripe、Linear 与 Amazon 的公开工程实践，给出一套 2–5 人高并发 AI 团队可以直接落地的治理模型。
+
+以下五个问题贯穿全文：
+
+1. 主干出现回归或在途分支反复冲突时，怎么用明确判据区分 15 分钟内立刻回滚（Revert）、定向前向修复（Fix-Forward）与关闭重做（线性化 Salvage）？
+2. 为什么许多桌面端或全栈单仓的 CI 门禁会同时显得“又重又单薄”？开源 4 层漏斗是怎么把 45 分钟串行重门禁拆成 3 分钟高频快检加按需重型验证的？
+3. 在私有仓库按分钟与操作系统阶梯计费的现实下，单 Runner 打包、`detect` 条件路由、`reused_run_id` 复用和带版本号的聚合门禁各自省掉了什么成本与漏洞？
+4. 2–5 人的小团队如何借用“单向门 vs 双向门”框架设计 Tier 1 快车道与 Tier 2 深审道，并用热点文件串行栈与 WIP（在制品）上限防住冲突螺旋？
+5. 在高频异步协作里，什么时候该先聊 5 分钟对齐 1 页短案、什么时候直接提交小 PR，又怎样用“Top 5 合入列车”和施工区避让降低对方认知负担？
+
+## 先建地图：高吞吐交付不是“审得更严”，而是四根柱子互相兜底
+
+在 AI 辅助编码普及之前，多数小团队默认一条隐性假设：代码写得慢，所以每个 PR 都可以走同一套重量级流程——等一次全量构建、等核心维护者逐行精审、磨完所有细节再合入。一旦每人每天靠多 Agent 产出的 PR 从 1 个涨到 5–10 个，这套单一流程会立刻失灵。
+
+把高吞吐开源仓库拆开看，会发现真正撑住交付速度的不是某一个神奇工具，而是四根互相咬合的柱子：
+
+- **兜底柱（快回滚与线性重做）**：合错了能在 15 分钟内干净撤回，在途分支烂掉了敢直接关闭重做，上游才敢放快节奏。
+- **过滤柱（4 层 CI 漏斗）**：用 2–3 分钟廉价 Linux 快检挡掉 80% 静态低级错误，把昂贵的 Windows 原生验证和端到端测试留给真正命中路径的 PR。
+- **分流柱（单向门 vs 双向门授权）**：把可逆的局部改动和不可逆的公共契约分开治理，不再拿同一把重锁卡死所有改动。
+- **节奏柱（异步高信噪比协议）**：用 1 页短案提前对齐高风险改动，用 WIP 上限和有序合入列车控制评审队列长度，不让任何一方陷入选择瘫痪。
+
+下面按这四根柱子逐一展开。我们先从最反直觉、却最决定团队上限的第一根柱子——**回滚心态与止血纪律**说起。
+
+---
+
+## 一、回滚 Mindset 与止血纪律：15 分钟止血比“硬修往前顶”便宜十倍
+
+很多小团队不敢放宽低风险 PR 的合入节奏，根子在于一个隐性恐惧：一旦代码合进 `main` 出了问题，仿佛就是一次重大失误，作者下意识想“赶紧再打个补丁修好”。但在高并发主干上，带着红主干或性能退化去现场排查，往往会一边拖延半天、一边挡住所有人的变基与发版。
+
+### 1.1 `stablyai/orca` 实录：四起 11.9–20.2 分钟的闪电回滚
+
+翻看 [`stablyai/orca`](https://github.com/stablyai/orca) 在 2026 年 12 月的真实合并记录，可以看到一种极度克制、几乎没有情绪阻力的回滚纪律。下面四起真实 Revert PR 均由原作者在发现回归后亲手发起，从开 PR 到合入 `main` 全部压缩在 **11.9 到 20.2 分钟**之内：
+
+| Revert PR | 撤回的原 PR | 原 PR 合入 → 发起回滚 | 回滚 PR 开单 → 合入耗时 | 改动规模 | 触发回滚的真实原因 |
+| --- | --- | ---: | ---: | --- | --- |
+| [orca#76466](https://github.com/stablyai/orca/pull/76466) | [orca#76158](https://github.com/stablyai/orca/pull/76158) | 32.6 分钟 | **11.9 分钟**（`19:18:07Z` → `19:30:02Z`） | `+94 / -357`（20 文件） | 移动端输入框图片胶囊每次按键重建临时段落，并触发整篇草稿二次扫描 |
+| [orca#70458](https://github.com/stablyai/orca/pull/70458) | [orca#69245](https://github.com/stablyai/orca/pull/69245) | 95.0 分钟 | **12.6 分钟**（`22:07:42Z` → `22:20:16Z`） | `+104 / -1,347`（17 文件） | 打开 `@` 菜单向所有配对主机扇出 3 类 RPC，并在通知时整表克隆状态 |
+| [orca#76447](https://github.com/stablyai/orca/pull/76447) | [orca#76222](https://github.com/stablyai/orca/pull/76222) | 59.0 分钟 | **13.3 分钟**（`18:18:33Z` → `18:31:49Z`） | `+112 / -1,385`（16 文件） | 同一跨主机 `@` 特性重新设计合入后，冷发现阶段仍触发 `O(b · H²)` 重复重建 |
+| [orca#70671](https://github.com/stablyai/orca/pull/70671) | [orca#69639](https://github.com/stablyai/orca/pull/69639) | 82.5 分钟 | **20.2 分钟**（`03:05:52Z` → `03:26:06Z`） | `+199 / -986`（18 文件） | 移动端冷启动向中继服务器重复拉取两次 bot 列表，立即撤回以保护当次发版 |
+
+这组数据里最值得细看的是 [`#70458`](https://github.com/stablyai/orca/pull/70458) 和 [`#76447`](https://github.com/stablyai/orca/pull/76447) 的连续剧情：同一作者 `brennanb2025` 在 12 月 15 日合入跨主机 `@` 发现功能（[`#69245`](https://github.com/stablyai/orca/pull/69245)），95 分钟后发现扇出风暴，12.6 分钟撤回；6 天后他重新设计出限流版本（[`#76222`](https://github.com/stablyai/orca/pull/76222)）合入主干，59 分钟后发现冷发现仍有平方级重建，**没有一丝犹豫或沉没成本包袱，13.3 分钟内再次亲手回滚**。
+
+每一笔 Revert PR 都严格遵循两个特点：**纯逆向单提交**（`Exact revert of commit ...`，不夹带任何“顺手修一下”的二次改动），以及**把修复工作完整留给后续独立 PR**。因为改动是精确逆操作，CI 与评审几乎零心智成本，所以能在 12 分钟左右完成止血。
+
+### 1.2 `NousResearch/hermes-agent` 实录：何时不硬解冲突，直接线性化 Salvage
+
+回滚解决的是“已合入主干”的止血，而另一种常见内耗发生在“尚未合入的在途 PR”上：分支拉得太久、反复从 `main` 反向 merge 形成网状历史，或者多轮返工后冲突越解越乱。
+
+看一个真实案例：[hermes-agent#172548](https://github.com/NousResearch/hermes-agent/pull/172548) 是一条包含 9 个提交、改动 40 个文件的功能分支（`feat/local041225`），它其实已经通过了 18/18 项 CI 并且清零了评审线程，却因为包含网状合并提交而无法干净变基到最新主干。维护者没有继续在旧分支上硬解冲突，而是直接从最新 `main`（[`02b8f335346`](https://github.com/NousResearch/hermes-agent/commit/02b8f335346)）切出线性分支 `salvage/172548-preapproved-only-chat`，发起 [hermes-agent#173705](https://github.com/NousResearch/hermes-agent/pull/173705)（`+931 / -30`，43 文件）：在提交 [`7978c09`](https://github.com/NousResearch/hermes-agent/commit/7978c09796d57b22677879bb9a353697f3d36221) 中保留原作者 `teknium1` 为提交 `Author`、将重做维护者 `kshitijk4poor` 记为 `Co-authored-by`，完整带入既有评审修复，44 分钟完成验证并合入，合入 10 秒后关闭旧 PR `#172548`。
+
+Orca 在贡献指南里把这条习惯写得更加直白：为了保持 AI 辅助下的高速交付，维护者经常直接采纳旧 PR 的思路和有效修复，在新分支上干净重做并保留共同署名，而不是在已经漂移的旧分支上来回拉锯 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/CONTRIBUTING.md" l="86-88" />。
+
+### 1.3 可执行决策树：15 分钟 Revert vs Fix-Forward vs 线性化 Salvage
+
+<FigRevertDecisionTree />
+
+把上面的开源实录压成一张团队可直接照搬的判据表：
+
+| 决策路径 | 适用状态 | 必须满足的判断条件 | 操作动作与时限 | 绝对禁区 |
+| --- | --- | --- | --- | --- |
+| **立刻 Revert（先止血）** | 已合入 `main` | 满足任一：破坏构建/主链路；出现性能退化或竞态；5 分钟内无法 100% 确定根因；临近发版窗口发现回归 | 确认触发后立即发起纯逆向单提交 PR，目标在开单后 **15 分钟内**快检绿即合，免等长审（按开单至合入计时；参考 Orca 4 笔实测样本为 11.9–20.2 分钟，其中 3 笔 ≤ 15 分钟，`#70671` 为 20.2 分钟） | 禁止在 Revert PR 里顺手混入半成品修复 |
+| **Fix-Forward（定向小修）** | 已合入 `main` | **同时满足全部**：5 分钟内定位精确根因；修复 ≤ 30 行且不改公共契约/迁移；能写出删掉修复行即红的回归测试 | **30 分钟内**提交小 PR 并合入；若超时或牵出第二处文件，立刻转 Revert | 禁止在红主干上连续追加 3–4 个“再试一次”补丁 |
+| **关闭旧 PR + 线性化 Salvage** | 尚未合入 | 满足任一：反向 merge 成网状历史无法干净变基；已连续冲突 ≥ 2 轮；评审发现根因或模块归属走偏；积压超 14 天不如基于新 `main` 抽干货重做 | 关闭旧 PR 并留 1 句说明；从最新 `main` 拉单亲分支只提纯修复与测试，保留原作者署名 | 禁止花数小时给僵尸分支反复解冲突或死守旧 PR 编号 |
+
+**一句话总结**：能 15 分钟干净退回的改动，才配拥有高频快合的权限；把回滚当成标准安全阀而非事故追责，团队速度才能真正放开。
+
+---
+
+## 二、门禁为什么“又重又单薄”？拆解开源 4 层 CI 漏斗
+
+解决了“合错怎么撤”，接下来看第二个系统瓶颈：**为什么许多团队明明写了 CI，日常 PR 却依然频频把低级格式、类型错误和跨模块越权留到人工评审？**
+
+### 2.1 反面案例拆解：单体 45 分钟串行重门禁的恶性循环
+
+设想一个很典型的跨端桌面应用或 AI 工具单仓（TypeScript + Node + Electron/原生模块 + 浏览器布局测试）。早期团队为了省事，往往把所有校验塞进**同一个** Windows Runner Job，配一个 45 分钟超时上限，从头到尾串行执行：安装依赖 → 架构边界测试 → 全量 `typecheck` → 局部 lint → 原生运行时校验 → 现场拉取外部 CLI 夹具 → Node 单测 → 桌面端单测 → 前后端构建 → 集成测试 → 现场下载 Chromium 跑 Playwright 布局测试。
+
+这套设计跑起来后会迅速陷入“**又重又单薄**”的双重陷阱：
+
+- **为什么“重”**：
+  1. **单机串行叠加**：所有轻重步骤排成一条长队，单次完整跑通轻易耗时 25–35 分钟，超时线不得不拉到 45 分钟；
+  2. **平台费率错配**：按 [GitHub Actions 官方费率表](https://docs.github.com/en/billing/reference/actions-runner-pricing) 与 [月度含额说明](https://docs.github.com/en/billing/concepts/product-billing/github-actions)，私有仓库 Free 含 `$12`/月、Pro/Team 含 `$18`/月；标准 2 核 x64 费率为 **Linux `$0.006`/分钟**、**Windows `$0.010`/分钟（约 1.67 倍）**，标准 3 核或 4 核（M1 / Intel）**macOS 为 `$0.062`/分钟（约 10.33 倍）**。把纯静态检查、Node 单测和全量类型检查全绑在 `windows-2022` 上，单次 30 分钟运行就会烧掉 `$0.30`（`$12` / `$18` 含额仅够 **40 / 60 次**）；若账号无有效付款方式或开启了零超额预算限制，含额用尽便会令整条流水线停跑，即便开启超额付费也会迅速推高月度支出。
+- **为什么“单薄”**：
+  1. **被迫关掉自动触发**：因为太慢太贵，团队只能把它改成“手动贴标签才跑”，结果绝大多数日常 `push` 与 PR 编辑处于 **0 自动校验**状态；
+  2. **前门漏筛廉价错误**：原本在 Linux 上 2–3 分钟、花不到两美分就能拦截的格式、编码、越权导出、测试文件漏过类型检查，全都被迫由人工审阅者肉眼排查。
+
+### 2.2 开源 4 层漏斗：如何把 45 分钟拆成“3 分钟高频快检 + 按需重型验证”
+
+<FigCiFunnelComparison />
+
+对照 [`stablyai/orca`](https://github.com/stablyai/orca) 与 [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent) 的固定提交源码，高吞吐仓库把单体门禁拆成了四层严密衔接的漏斗，每一层都在解决一个具体浪费：
+
+#### 第 0 层：本地等价快检（推送前 10–30 秒先拦 80%）
+
+不要让远端 Runner 充当语法报错终端。Orca 要求作者在推送前执行一条 `pnpm check:changed`，按变更路径只跑必要检查，并明确告知“CI 会跑全量，本地不必重复全量” <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/CONTRIBUTING.md" l="46-52" />；Hermes 则提供统一入口 `python scripts/check` 与 `pre-push` 钩子，使用与 CI 相同版本锁定的工具链，在本地直接复现远端阻断规则 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="CONTRIBUTING.md" l="439-439" />。
+
+#### 第 1 层：单 Runner 打包快检 + `detect` 路径路由 + `reused_run_id` 与 Draft 跳过
+
+这一层是把成本压低一个数量级的关键，由四项具体工程手法组成：
+
+1. **单 Runner 打包廉价守卫（消灭冷启动计费尾差）**：Hermes 的 `repo-guards.yml` 把 20 多项各只需 0–13 秒的仓库守卫（拦截误提大图、CRLF 换行、大小写冲突文件名、超 500 KiB 二进制文件、硬编码 `/tmp`、过长 `AGENTS.md`、无关历史分支等）全部塞进**同一个** Linux Job，共享一次 checkout <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/repo-guards.yml" l="3-20" />。注释写得很透彻：拆成独立 Job 时，每项 5 秒的工作都要付整整 1 分钟 Runner 计费。为了防止第一项报错盖住后面的红项，每个步骤统一挂 `if: !cancelled()`，一次运行暴露全部违规 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/repo-guards.yml" l="11-13" />。
+2. **`detect` 稀疏检出条件路由（未命中车道零开机）**：Hermes 的顶层编排器 `ci.yaml` 先跑一个 3 分钟超时的 `detect` Job，仅用 `sparse-checkout` 拉取 5 个分类器路径（绕开全仓 3,800 个 refs 镜像刷新带来的 1–38 秒开销），一次性输出 23 项路由结果（含 21 个车道开关、变更 E2E spec 列表字符串与事件名） <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="74-122" />。后续 13 条子工作流中，12 条按 `if: needs.detect.outputs.<lane> == 'true'` 条件启动（未命中车道**压根不分配 Runner**），而 `repo-guards` 只依赖 `detect` 并在内部筛选步骤 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="350-354" />；最昂贵的全量 E2E 套件在普通 PR 和 `push` 上默认关闭，仅在 `release` 或手工 `workflow_dispatch` 开启全量，但普通 PR 若直接修改了 E2E spec 文件仍允许触发定向 deflake <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="123-180" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="290-306" />。
+3. **Draft PR 跳过重任务 + `reused_run_id` 零重复烧机**：Orca 的 `pr.yml` 在入口直接拦截草稿态（`github.event.pull_request.draft != true`）跳过重型路径检测与最终门禁 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="39-43" />；当 PR 转为 `ready_for_review` 时，运行 `pr-ready-check-reuse.mjs` <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/workflow/pr-admission/pr-ready-check-reuse.mjs" /> 查询最近 20 条记录中同 PR 号、同 `head_sha`、同 `sourceSha`、同 `workflowSha` 且为 `unit full` 的历史成功运行，命中后输出 `reused_run_id` 并通过 `steps.readiness.outputs.reused != 'true'` 屏蔽对应必需车道，避免对未改代码重复构建 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="48-66" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="142-150" />。注意这条复用严格绑定当时的 `sourceSha`，并不能担保后续 `main` 推进后两个各自绿灯的 PR 叠加不越线——“双绿合红”、Flaky 假绿灯与安全发版将在下一篇第 03 篇单独深拆。
+4. **单机内部后台并行重叠**：Orca 的 `preflight` Job 在同一台免费 ARM Linux Runner 上先稀疏检出装依赖，同时用 `background: true` 后台拉满源码，再并行跑进程导入边界、主进程同步启动棘轮、原生 `oxlint` 与 JS 插件规则，最后 `wait` 汇聚 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="241-365" />。
+
+#### 第 2 层：按需精准选测（先影子验证，再渐进放权）与增量棘轮
+
+当单测规模大到全量跑不动时，盲目上线“按依赖图挑测试”很容易漏放回归。开源和工业界的共识是**用可验证的召回证据换取加速**：
+
+- **Orca 的影子选测体系**：可复用工作流 `unit-plan.yml` 在定义上默认运行于 `shadow` 模式，并写明仅当 `draft == true` 且仓库变量开启 `selected` 时才按选测子集执行 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/unit-plan.yml" l="4-57" />；但在当前固定提交的 `pr.yml` 入口中，正式 PR 直接在 `code_paths` 内联发出 32/40 分片全量矩阵（避免额外排队一台规划 Runner），而草稿 PR 在入口就被 `draft != true` 跳过 `code_paths`，导致依赖 `code_paths` 且要求其成功及 `test == 'true'` 的 `unit_plan` 与 `test` 均无法触发——也就是说，从 `pr.yml` 入口实际执行时，正式 PR 跑全量、草稿 PR 当前走不到选测分支 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="39-43" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="215-228" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="733-742" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="784-792" />。旁路 `unit-selection-evidence.yml` 挂在 `verify.needs` 之外（注释记录这省掉了末片结束后约 36 秒的等待），异步把影子计划和全量结果比对，上传保留 30 天的 `selection-review.json` 证据包 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="801-808" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/unit-selection-evidence.yml" l="1-83" />。
+- **Stripe 的规模化实证**：在 [Selective Test Execution at Stripe](https://stripe.dev/blog/selective-test-execution)（2026 年 4 月公开）中，面对 5,000 万行代码、约 10 万个测试文件的 Ruby 单仓，Stripe 通过精准选测将单次构建均值压到全量测试的 **约 5%（中位数 0.5%）**，算力成本低于全量策略的 10%。
+- **老仓治理靠“增量棘轮（Ratchet）”防炸锅**：存量代码总有历史债，一次性全仓开启严规则会把所有在途 PR 瞬间打红。Orca 在每次合入 `main` 后运行 `main-blocking-work.yml` 锁定主进程同步调用与阻塞棘轮基线 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/main-blocking-work.yml" l="1-31" />；Hermes 则为每个函数与文件设上限（新函数圈复杂度 ≤ 20、≤ 300 行、嵌套 ≤ 6，文件 ≤ 2,000 行），存量超标文件只准变小不准变大，且强执行开关 `ENFORCEMENT` **始终从 `main` 读取而非 PR 分支**，防止 PR 自己改配置绕过检查 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="CONTRIBUTING.md" l="439-439" />。
+
+#### 第 3 层：唯一聚合门禁 + 版本号防旧绿灯绕过
+
+路径路由一旦上线，分支保护立刻面临两类相反的隐患：按 [GitHub 必需状态检查跳过规则](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks#handling-skipped-but-required-checks)，如果靠工作流级 `paths` 过滤跳过整个必需工作流，对应检查会永远停在 `Pending` 卡死合入；反之，如果在同一工作流内用 Job 级 `if` 条件跳过必需 Job，GitHub 会将该跳过状态报告为成功，一旦分类器出错导致应跑测试被意外跳过，PR 就会带着漏跑门禁直接放行。
+
+标准解法是用一个 `if: always()` 的**唯一聚合门禁 Job**收口分支保护，但这里藏着两个极易踩坑的细节：
+
+1. **严格核对“选了必绿、没选必跳”**：Orca 的 `verify`（`PR checks passed`）跑在极轻的 `ubuntu-slim` 上，用 `check_job()` 逐项校验 `should == true` 时结果必须为 `success`、`should == false` 时结果必须为 `skipped`，防止某个车道因语法错误意外跳过却蒙混过关 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="1438-1543" />。
+2. **给聚合检查名加版本号防“旧绿灯绕过”**：Hermes 的 `ci.yaml` 把唯一必需检查命名为 **`All required checks pass (v2)`**。工作流注释里公开了一起真实教训：GitHub Ruleset 按检查名称匹配，旧 head SHA 上记录的绿灯会永久有效，导致新增 code-health 棘轮后有 **32 个旧 PR 凭借历史绿灯直接绕过新门禁合入**；把版本号写进检查名并在升级必检集合时同步改 Ruleset，就能强制所有在途 PR 重跑一次新门禁 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="379-391" />。
+
+### 2.3 小团队落地账本：把 45 分钟单体拆成 3 分钟快检 + 按需重型验证
+
+把上面的开源机制剪裁到 2–5 人的私有仓库，不需要 67 个工作流，**1 个顶层编排器 + 4 条车道**就足够解决主要瓶颈：
+
+| 拆分车道 | 覆盖内容与触发条件 | Runner 与单价 | 目标耗时 | 单次费用 |
+| --- | --- | --- | ---: | ---: |
+| `fast-static` | 元数据 + 格式 + 架构 + 棘轮 + 变更测试类型；每次 PR `opened / synchronize / reopened` 自动必跑（若需覆盖未开 PR 的裸分支推送，可按需追加 `push` 触发） | `ubuntu-latest`（`$0.006`/分） | **2–3 分钟** | **$0.018** |
+| `node-and-typecheck` | 全量类型检查 + 纯 Node 单测；改动非纯文档代码时自动并行 | `ubuntu-latest`（`$0.006`/分） | **4–6 分钟** | `$0.030` |
+| `windows-native` | 桌面原生模块 + Windows 路径/权限验证；**非 Draft 且**命中原生/主进程/打包路径，或显式贴标签 | `windows-2022`（`$0.010`/分） | **10–15 分钟** | `$0.10–$0.15`（按需） |
+| `all-required-checks (v1)` | 唯一分支保护汇聚门禁；`if: always()` | `ubuntu-latest`（`$0.006`/分） | **~15 秒** | `$0.006` |
+
+对比一下投入产出：过去跑一次 30 分钟 Windows 单体门禁要花 **$0.30**，还不敢在 `push` 时自动开；拆成 4 层漏斗后，**常规逻辑和前端 PR 跑完全套 Linux 车道（`fast-static` + `node-and-typecheck` + `all-required-checks`）合计约 `$0.054`/次**（若另拆元数据步约 `$0.060`/次，较单机 Windows 降约 **5 倍**），仅纯文档/纯静态改动跳过 `node-and-typecheck` 时降至 **$0.024/次**（降约 **12.5 倍**；单项 `fast-static` 3 分钟为 `$0.018`，但不应把单项降幅外推到整套检查），且 3 分钟内就能把静态红项反馈给作者。
+
+**一句话总结**：好门禁的标准不是“全量跑得最重”，而是“最廉价的那一层每次 PR 更新都 100% 自动跑完（裸分支推送按需补 `push`），最昂贵的那一层只在真正触碰高风险路径时开机”。
+
+---
+
+## 三、单向门 vs 双向门：2–5 人高并发 AI 团队的 Trust Tiers 授权模型
+
+有了 15 分钟回滚兜底和 3 分钟快检拦网，接下来就能解决人这一侧最痛的问题：**评审带宽成了全队唯一单点瓶颈。**
+
+### 3.1 四家公开工程实践的共同底层逻辑
+
+把几家公认交付速度极高的工程组织摆在一起，会发现它们都在反对同一件事——**用最重的流程去审最轻的改动**：
+
+1. **Amazon（单向门 vs 双向门）**：Jeff Bezos 在 [2015 年致股东信](https://www.sec.gov/Archives/edgar/data/1018724/000119312516530910/d168744dex991.htm)（SEC EDGAR 原始归档 Exhibit 99.1；2016 年信中亦再次回指该框架）中区分了 **Type 1**（单向门，不可逆、代价极高，必须慢审慎行）与 **Type 2**（双向门，可逆、做错了随时退回，应交给高判断力小团队快速决定），并警告组织失速的头号病因是“把 Type 1 重流程套到所有 Type 2 决策上”。
+2. **Google Engineering Practices（提升健康度即批准 + 评审速度优先 + 小 CL）**：
+   - [The Standard of Code Review](https://google.github.io/eng-practices/review/reviewer/standard.html) 明确提出“没有完美代码，只有更健康的代码”——只要改动明确提升系统整体代码健康度，评审者就应倾向批准，不要为了微观偏好反复卡单；
+   - [Speed of Code Reviews](https://google.github.io/eng-practices/review/reviewer/speed.html) 强调优化的是**团队整体交付速度**而非个人写码速度，目标在 1 个工作日内响应；拖延数日的评审会放大作者对“过于严苛”的负面体感，并直接扼杀主动重构的意愿；
+   - [Small CLs](https://google.github.io/eng-practices/review/developer/small-cls.html) 指出小改动审得更快、漏错更少、冲突更少、回滚更轻松，评审者有权仅因体量过大直接打回。
+3. **Linear Method（持续动量与可控待办池）**：[Linear Method](https://linear.app/method) 反对堆积上百个无人维护的僵尸待办与流程表演，强调“先做务实决定再持续迭代（Decide and move on）”，保护每日稳定合入的动量。
+4. **Orca 与 Hermes 的一线代码级印证**：
+   - **大特性拆栈 vs 巨无霸回归**：Orca 的 [orca#62826](https://github.com/stablyai/orca/pull/62826)（`+441 / -37`，11 文件）在正文第一句就写明为了把每个 PR 压在 **1,000 非测行以内**，主动把渲染端状态客户端从大特性里拆出，挂载入口延迟到后续 [`#62735`](https://github.com/stablyai/orca/pull/62735) 与 [`#60546`](https://github.com/stablyai/orca/pull/60546)；反观一次性合入 215 个文件、`+6,056 / -2,706` 行的 [orca#57460](https://github.com/stablyai/orca/pull/57460)，合入后很快就被实锤报出多标签页宽度压缩导致标题不可读的回归。
+   - **阻断与非阻断 P2 明确分层**：在 [hermes-agent#174699](https://github.com/NousResearch/hermes-agent/pull/174699) 与 [hermes-agent#175445](https://github.com/NousResearch/hermes-agent/pull/175445) 中，独立评审者每次复核都锚定精确 `HEAD SHA`、贴出 `Main vs This PR` 实测对照与 `Not Run` 未覆盖边界，并在结论区把 **`Blocking`** 与 **`Non-blocking P2`** 彻底分开——一旦 0 Blocking，直接写明“下方各项均不阻断合入，无需再等下一轮评审”。
+
+### 3.2 面向 2–5 人高并发 AI 团队的 Trust Tiers 分级表
+
+结合上述实践，一个 2–5 人的小团队可以直接落地两级授权模型（Tier 1 快车道 vs Tier 2 深审道）：
+
+| 治理维度 | Tier 1：快车道（双向门） | Tier 2：深审道（单向门 / 高耦合区） |
+| --- | --- | --- |
+| **改动边界** | 单模块内部 bug 修复、补齐单测、文案与局部样式、文档/脚手架整理、不改公共接口的局部优化 | 公共 API/IPC/Schema 契约、数据库迁移、权限/沙箱/安全边界、核心状态机与并发时序、设计系统底层 Token、新增外部依赖、跨模块重构 |
+| **热点文件与体量** | 不触碰团队声明的“热点枢纽文件”；非测净改动 **≤ 400 行**且改动文件 **≤ 10 个** | 触碰热点枢纽文件，或非测净改动 **> 400 行**或文件 `> 10` 个（硬红线：单 PR 超 **1,000 非测行**必须先拆栈，不进深审） |
+| **自动化前置门槛** | 本地快检 + 3 分钟 Linux CI 全绿 + 独立上下文跨模型盲审 0 Blocking | 除 Tier 1 全部绿灯外，必附精确 `HEAD SHA` 锚定的 `Main vs This PR` 实测表、显式 `Not Run` 清单，UI/桌面改动必附真机前后截图 |
+| **合入与审核 SLA** | 目标 **4 小时内**轻量异步明确核准；试运行无 P1 回归且经团队明确书面授权后，方可对指定垂直域低风险目录开放自合（**沉默不能代替授权**），始终绑定 **15 分钟回滚承诺** | 必须由域 Owner 或核心维护者人工深审；结论严分 `Blocking` 与 `Non-blocking P2`，**0 Blocking 即放行**，P2 拆后续单 |
+
+### 3.3 垂直域所有权、热点文件串行栈与 WIP 硬上限
+
+只有分级还不够，高并发 AI 产码还会引发“多分支同时改同一个总入口文件”的雪崩冲突。必须补上三条结构性护栏：
+
+1. **垂直域所有权切分**：2–5 人团队把仓库按垂直业务域与公共底座划清主责人（例如底座/契约/设计系统归 A，特定垂直 Feature 与测试流水线归 B）。在自己主责域内部改代码优先走 Tier 1；跨进对方主责域或动公共底座必走 Tier 2。
+2. **热点文件强制串行栈（Stacked PR）**：统计近 30 天被最多分支同时修改的 5–6 个“枢纽文件”（通常是应用启动装配文件、主壳层 UI、IPC 桥接总表、路由清单）。同一作者连改同一热点文件时，**严禁从 `main` 平行拉 5 条分支**，必须排成 `PR-1 (main) → PR-2 (PR-1) → PR-3 (PR-2)` 串行栈，只把栈底第 1 个标为 Ready，其余标 `Draft`。中长期则把手工总表重构成“各模块自注册数组”，从架构上拆掉冲突磁铁。
+3. **WIP（在制品）硬上限**：<Infer />以下上限数值基于小团队评审吞吐估算，需结合团队合入速率微调：每位成员处于 `Ready for Review` 状态的 OPEN PR 硬上限设为 **≤ 5 个**，2–5 人全仓活跃 Ready PR 上限设为 **≤ 12–15 个**。一旦触顶，**立刻停开新 PR**，优先合入、合并拆栈或直接关闭过时分支。没有 WIP 上限，AI 产码只会把百条 PR 堆成一座每天都要重解冲突的“死水池”。
+
+---
+
+## 四、异步高信噪比合作协议：少开会、不撞车、零选择瘫痪
+
+机器、回滚和分级授权都就位后，最后剩下每天都在发生的“人与人协同”。高并发小团队最怕两种极端：一种是事事拉会拖垮心流，另一种是沉默狂写三天、丢出 2,000 行 PR 后才发现方案和对方正在改的文件迎面相撞。
+
+### 4.1 什么时候先聊 5 分钟对齐 1 页短案 vs 什么时候直接开干
+
+| 动作 | 适用情况 | 原因 |
+| --- | --- | --- |
+| **先发 1 页短案**（≤ 10 行，5 分钟异步对齐） | 命中任意 **Tier 2** 条件（改公共契约、数据迁移、设计系统底层、新增依赖、动热点枢纽文件结构），或产品交互有明显取舍，或预计改动超过 `600` 行 | 5 分钟对齐方向，能省掉 3 天写偏重写与 5 轮评审拉锯 |
+| **直接开干**（拿小 PR + 实测证据说话） | 明确根因的局部 bug、主责域内 Tier 1 小优化、补齐回归测试、改动 `< 400` 行且零契约变更 | 写短案的沟通成本反而高于直接看 100 行干净 Diff |
+
+这份短案不需要写成长篇 PRD，只回答五个工程问题：**解决什么问题、放进哪个模块/暴露哪些出口、复用哪些现有轮子、碰不碰热点文件、怎么验证以及哪些暂不覆盖**。
+
+### 4.2 用“Top 5 Merge Train”消灭审阅者的选择瘫痪
+
+当审阅者打开仓库看到几十个 OPEN PR 时，最耗能的不是审代码，而是“不知道哪几个已经就绪、哪几个互相依赖、先看哪一个最值”。
+
+把推送评审的动作改成一份有序的 **Top 5 合入列车（Merge Train）**：作者每天或每批次只把 **最多 5 个**已变基无冲突、已过全量快检、按上下游依赖排好顺序的 PR 列成清单发出，每条只用两三行交代：编号、风险等级（Tier 1 / Tier 2）、净改动行数、核心收益与实测证据、预计审阅耗时。队列之外的探索分支全部保持 `Draft`。审阅者 10 秒内就能排定顺序，一口气清完一趟列车。
+
+### 4.3 主动避让施工区（Construction Zone Etiquette）
+
+在多 Agent 并发开发里，无意间撞车比恶意破坏常见十倍。约定一条极低成本的职业习惯：**凡是准备改动热点枢纽文件或公共目录，开工前先用 2 秒查一遍对方当前 OPEN PR 触碰的文件列表**（例如 `gh pr list --state open --json number,headRefName,files`）。如果发现对方正在同一文件上施工，绝不默默另起并行分支，而是直接问一句：“等你合完再基于 `main` 提，还是直接 stack 在你的分支上？”
+
+---
+
+## 回看开篇的几个问题
+
+**1. 主干出现回归或在途分支反复冲突时，怎么用明确判据区分 15 分钟内立刻回滚（Revert）、定向前向修复（Fix-Forward）与关闭重做（线性化 Salvage）？**
+
+**已合入主干且 5 分钟内无法 100% 锁定根因、或涉及性能退化/核心链路/发版窗口时，立刻发起纯逆向单提交 Revert PR，目标在开单后 15 分钟内合入**（参考 Orca 4 笔实测样本：开单至合入分别为 `#76466` 11.9 分钟、`#70458` 12.6 分钟、`#76447` 13.3 分钟、`#70671` 20.2 分钟）。只有同时满足“5 分钟定根因、≤ 30 行无契约改动、带反向证伪单测”才走 30 分钟内 Fix-Forward。尚未合入但已形成网状合并历史、连续冲突 ≥ 2 轮或方向走偏的 PR，直接关闭并基于最新 `main` 线性化 Salvage（参考 Hermes `#173705`）。
+
+**2. 为什么许多桌面端或全栈单仓的 CI 门禁会同时显得“又重又单薄”？开源 4 层漏斗是怎么把 45 分钟串行重门禁拆成 3 分钟高频快检加按需重型验证的？**
+
+**重来自把纯静态与单测全绑在单台昂贵 Windows 机器上串行执行（动辄 30–45 分钟），单薄来自因为太慢太贵被迫改成手工触发导致日常推送零防护**。开源 4 层漏斗靠本地等价快检（第 0 层）、单 Runner 打包廉价守卫与 `detect` 条件路由（第 1 层）、影子验证精准选测与增量棘轮（第 2 层）、唯一带版本号聚合门禁与按需重型车道（第 3 层），把常态 PR 压到 2–3 分钟、几美分的 Linux 全自动快检。
+
+**3. 在私有仓库按分钟与操作系统阶梯计费的现实下，单 Runner 打包、`detect` 条件路由、`reused_run_id` 复用和带版本号的聚合门禁各自省掉了什么成本与漏洞？**
+
+**单 Runner 打包消除零碎 Job 的整分钟冷启动计费尾差**（Hermes `repo-guards.yml`）；**`detect` 条件路由让未命中车道零开机**（借鉴 Hermes `ci.yaml` 的路径分流思路，在私有桌面仓落地时借此把 1.67 倍标准双核单价的 Windows 算力留给原生与打包路径）；**Orca `pr.yml` 在 PR 离开 Draft 时查询历史同 SHA 绿灯，输出 `reused_run_id` 并通过 `steps.readiness.outputs.reused != 'true'` 屏蔽对应必需车道，避免同一代码重复构建**；**带版本号的 `All required checks pass (v2)` 堵死了新增必检项后旧 PR 凭历史绿灯绕过门禁的漏洞**（Hermes 曾因此漏过 32 个 PR）。
+
+**4. 2–5 人的小团队如何借用“单向门 vs 双向门”框架设计 Tier 1 快车道与 Tier 2 深审道，并用热点文件串行栈与 WIP 上限防住冲突螺旋？**
+
+**把非热点、无公共契约变动且 ≤ 400 非测行的局部改动划入 Tier 1（双向门）走快检 + 快速异步放行 + 15 分钟回滚承诺；把契约、迁移、安全、底层 Token、热点文件和 > 400 行改动划入 Tier 2（单向门）走 `HEAD SHA` 锚定实测证据与严格 `Blocking` / `Non-blocking P2` 人工深审**。同时强制超 1,000 非测行拆栈、热点文件串行排栈，并将个人 Ready PR 锁死在 ≤ 5 个的 WIP 红线内。
+
+**5. 在高频异步协作里，什么时候该先聊 5 分钟对齐 1 页短案、什么时候直接提交小 PR，又怎样用“Top 5 合入列车”和施工区避让降低对方认知负担？**
+
+**触及 Tier 2 条件、交互取舍或预计超 600 行时，先发 10 行以内短案 5 分钟异步对齐；明确的 Tier 1 小修直接拿小 PR 说话**。推送评审时只发按依赖排好序的 **Top 5 Merge Train**（其余保持 Draft），开工改热点文件前用 2 秒命令检查对方活跃 PR 文件清单，遇到撞车主动改为排队或 Stacked PR。
+
+<details>
+<summary>附录：一手公开出处清单与复核命令</summary>
+<div class="d-body">
+
+- **Orca 闪电回滚 PR 实录**：[`stablyai/orca#76466`](https://github.com/stablyai/orca/pull/76466)（撤回 [`#76158`](https://github.com/stablyai/orca/pull/76158)，11.9 分钟）、[`stablyai/orca#70458`](https://github.com/stablyai/orca/pull/70458)（撤回 [`#69245`](https://github.com/stablyai/orca/pull/69245)，12.6 分钟）、[`stablyai/orca#76447`](https://github.com/stablyai/orca/pull/76447)（撤回 [`#76222`](https://github.com/stablyai/orca/pull/76222)，13.3 分钟）、[`stablyai/orca#70671`](https://github.com/stablyai/orca/pull/70671)（撤回 [`#69639`](https://github.com/stablyai/orca/pull/69639)，20.2 分钟）。
+- **Hermes 线性化 Salvage 与多角色评审实录**：[`NousResearch/hermes-agent#173705`](https://github.com/NousResearch/hermes-agent/pull/173705)（替代 [`#172548`](https://github.com/NousResearch/hermes-agent/pull/172548)）、[`#174699`](https://github.com/NousResearch/hermes-agent/pull/174699)、[`#175445`](https://github.com/NousResearch/hermes-agent/pull/175445)。
+- **大特性拆栈对照**：[`stablyai/orca#62826`](https://github.com/stablyai/orca/pull/62826)（拆栈 `< 1,000` 非测行）vs [`stablyai/orca#57460`](https://github.com/stablyai/orca/pull/57460)（215 文件大合并后回归）。
+- **固定提交工作流源码**：
+  - [`stablyai/orca`](https://github.com/stablyai/orca) @ [`4146957f2884875d9c3045ac6b73b9f2a10f5869`](https://github.com/stablyai/orca/commit/4146957f2884875d9c3045ac6b73b9f2a10f5869)：<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" />、<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/unit-plan.yml" />、<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/unit-selection-evidence.yml" />、<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/main-blocking-work.yml" />、<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/CONTRIBUTING.md" />、<Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/workflow/pr-admission/pr-ready-check-reuse.mjs" />。
+  - [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent) @ [`4995029f53e5034b8df9698351072c63625011e5`](https://github.com/NousResearch/hermes-agent/commit/4995029f53e5034b8df9698351072c63625011e5)：<Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" />、<Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/repo-guards.yml" />、<Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="CONTRIBUTING.md" />。
+- **公开工程规范与计费文档**：
+  - [Google Engineering Practices — Code Review Developer Guide](https://google.github.io/eng-practices/review/)（[`standard.html`](https://google.github.io/eng-practices/review/reviewer/standard.html)、[`speed.html`](https://google.github.io/eng-practices/review/reviewer/speed.html)、[`small-cls.html`](https://google.github.io/eng-practices/review/developer/small-cls.html)）
+  - [Stripe Engineering — Selective Test Execution at Stripe](https://stripe.dev/blog/selective-test-execution)
+  - [The Linear Method](https://linear.app/method)
+  - [GitHub Actions Billing & Runner Pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing) / [Included Allowances](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+
+</div>
+</details>

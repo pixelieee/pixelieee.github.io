@@ -1,0 +1,211 @@
+---
+title: "Evaluation Harnesses in Seven Coding Agents: Isolation, Caps, Failure Triage and Replay"
+dek: "Pi strips internal dependency docs during image build and permanently drops its UID against cheating; OpenHands walks exception chains to triage resource vs protocol errors; Gemini CLI logs and skips persistent 500/503 outages; OpenCode switches HTTP auto-mode to cassette replay under truthy CI and checks unused recordings on clean runs."
+summary: "From the pinned public source of mini-SWE-agent, OpenHands Benchmarks, Gemini CLI, Pi, Hermes Agent, Codex and OpenCode: how coding agent evaluation pipelines handle task isolation and anti-cheat, headless drivers and budget caps, grading and failure triage, and trajectory capture with deterministic replay."
+date: "2026-12-24"
+updated: "2026-12-24"
+topic: "Agent engineering"
+status: "published"
+pinned: "mini-swe-agent @ eea7bc9 · OpenHands/benchmarks @ 07f0e16 · gemini-cli @ 6506765 · pi @ 653f332 · hermes @ 0d5fdd6 · codex @ 6271f35 · opencode @ d33b578"
+tags:
+  - Evals
+  - Benchmarks
+  - Trajectory replay
+  - Anti-cheat
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigEvalsPipeline from '../../components/FigEvalsPipeline.astro';
+
+export const MINI = { repo: 'SWE-agent/mini-swe-agent', rev: 'eea7bc9f9c5eed05a176203c4eb8734c95d26e1e' };
+export const OHB = { repo: 'OpenHands/benchmarks', rev: '07f0e162072b71f43379d46d603bce9786fa07c8' };
+export const GEM = { repo: 'google-gemini/gemini-cli', rev: '65067659da4db7a7f354379b7aa118b3cf2b749a' };
+export const PI = { repo: 'earendil-works/pi', rev: '653f332b6fe22e2e927dd3d553d20234a3de27f0' };
+export const HM = { repo: 'NousResearch/hermes-agent', rev: '0d5fdd60da58153b07f6197d95664389a28e4cb5' };
+export const CODEX = { repo: 'openai/codex', rev: '6271f35f527bf7709b9af5e4e752e9f122706a17' };
+export const OC = { repo: 'anomalyco/opencode', rev: 'd33b5783338b8b350aafc09f7dc2701eeba52a9a' };
+
+**One-sentence takeaway:** Across seven coding agents, evaluation pipelines split isolation, budget caps, failure triage and deterministic replay into four gates so cheating, infra noise and model variance never collapse into one number.
+
+This study reads the pinned public source of seven repositories: mini-SWE-agent (`eea7bc9`), OpenHands Benchmarks (`07f0e16`), Gemini CLI (`6506765`), Pi (`653f332`), Hermes Agent (`0d5fdd6`), Codex (`6271f35`) and OpenCode (`d33b578`). On paper, evaluating a coding agent looks like sending prompts in a loop and counting passes. In production codebases, five concrete engineering questions decide whether the numbers can be trusted:
+
+1. If each task already runs inside a container, why does Pi permanently drop to an unprivileged UID inside Docker, why does OpenHands scrub setup files out of git patches, and why does Codex ship `--ignore-user-config` and `--ignore-rules`?
+2. When running hundreds of benchmark tasks overnight, where do command timeouts, dollar caps, wall-clock limits and resume checkpoints belong — and why write tombstone rows to disk even for discarded samples?
+3. When an upstream model API returns HTTP 503, a container hits OOM, or one arm of an A/B pair fails, should the harness score a zero, scale up container resources, skip without blocking CI, or withhold the headline metric?
+4. When should a team run containerized deterministic test suites, when is majority-vote LLM-as-a-judge worth the noise, and when must regressions stay on offline recorded replay?
+5. Why do mini-SWE-agent and OpenHands maintain full benchmark orchestrators, while Gemini CLI, Pi and Hermes build targeted in-repo evals, and Codex and OpenCode keep large benchmarks outside their core repos?
+
+## Overview: Four Evaluation Gates and Three Repository Shapes
+
+Five terms anchor the rest of this note:
+
+- **Trajectory**: the full per-task log of system prompts, messages, tool calls, errors and token usage.
+- **Git diff patch**: the workspace diff against the baseline commit extracted after a run so an independent grader can apply and test it.
+- **Anti-contamination**: safeguards that stop an agent from reading grader code, test suites, user config files or control-arm reference docs.
+- **LLM-as-a-judge**: a separate model call grading free-form or semantic answers against an explicit rubric.
+- **Cassette replay**: recording real HTTP or WebSocket provider traffic to files and replaying it deterministically in offline tests and CI.
+
+Across the seven repositories, evaluation infrastructure falls into three distinct shapes:
+
+1. **Benchmark-native**: mini-SWE-agent embeds a SWE-bench batch runner directly in its main repo; OpenHands keeps its core SDK in `OpenHands/software-agent-sdk` and maintains a dedicated sibling repo (`OpenHands/benchmarks`) for multi-benchmark orchestration.
+2. **Built-in behavioral and subsystem evals**: Gemini CLI keeps dozens of fine-grained behavioral `.eval.ts` tests under `evals/`; Pi ships a paired-container documentation-lift harness in `packages/evals/`; Hermes Agent ships both a parallel trajectory collector (`batch_runner.py`) and targeted subsystem scorecards such as `evals/compaction/`.
+3. **Headless driver plus deterministic replay**: Codex and OpenCode delegate large external benchmarks outside their core repos, focusing inside the repo on clean non-interactive drivers (`codex exec`, `opencode run`) and zero-network mock/replay harnesses.
+
+The two tables below map all seven repositories across the four gates (isolation and execution first, then grading and replay):
+
+| Repository | Shape | Isolation & Anti-Cheat | Driver & Budget Caps |
+|---|---|---|---|
+| **mini-SWE-agent** | Benchmark-native | Container per instance (Docker/Singularity/Modal); submit requires exit code 0 | `step_limit=250`, `$3` cost cap, 60 s command timeout; resumes via `preds.json` |
+| **OpenHands Benchmarks** | Benchmark-native (sibling repo) | Docker/Apptainer/remote workspace; `git commit --no-verify` plus setup-file scrubbing | `asyncio` plus bounded thread pool; 4 h instance timeout; resumes via `output.critic_attempt_{attempt}.jsonl` |
+| **Gemini CLI** | In-repo behavioral evals | `TestRig` temp dirs, path-traversal guard, isolated `GEMINI_CLI_HOME` | Vitest 5 min timeout; `ALWAYS_PASSES` plus gated `USUALLY_PASSES` / `USUALLY_FAILS` |
+| **Pi** | In-repo A/B evals | Separate `without_docs`/`with_docs` images, build-time dep doc strip, permanent UID drop | Harness runs `AgentSession` in-process (separate headless `print-mode`); alternates arm order per run |
+| **Hermes Agent** | Batch + subsystem evals | Throwaway `HERMES_HOME`, stripped web-fetch creds; local copy of `state.db` for lineage | Multiprocessing batches (`batch_N.jsonl`); tombstones prevent re-running discarded prompts |
+| **Codex** | Headless + offline mock | `--ignore-user-config`, `--ignore-rules`, `--ephemeral` skip user config and rules | `codex exec` with `--json`, `--output-schema`, `--output-last-message` |
+| **OpenCode** | Headless + cassette replay | Standalone or shared server; non-interactive rejects prompts/permissions by default (`auto` allows once) | `opencode run` traps abort signals, cancels session, shells and subagents before exit |
+
+| Repository | Grading & Failure Triage | Trajectories & Replay |
+|---|---|---|
+| **mini-SWE-agent** | Separates `Submitted`, `LimitsExceeded`, `TimeExceeded`, `RepeatedFormatError` | Core saves each step only when `output_path` is set; SWE-bench writes `<id>.traj.json` in `finally` if `agent` was created, and updates `preds.json` |
+| **OpenHands Benchmarks** | Walks exception chains (`RESOURCE` incl. unknown errors scales up to cap vs `NON_RESOURCE`); pre-grading `CriticBase` | `EvalOutput` stores full events and metrics; aggregates into `output.jsonl` for `swebench.harness` |
+| **Gemini CLI** | Retries 500/503 up to 3x then skips; `LLMJudge` defaults to 1 vote (plurality on multi-run); forbids restricting `tools.core` | Writes tool-call chains, `api-reliability.jsonl` and `report.json` |
+| **Pi** | Separates `scored` from `errored`/`skipped`; withholds headline lift per affected `evalSet` and CLI sets exit code 1 | Emits `schemaVersion: 3` comparison reports and JSONL session snapshots |
+| **Hermes Agent** | Compaction exam calls live models, simulates `session_search` via SQLite FTS5, splits compaction vs eval spend | Leaf-wise secret redaction; batch pads schema while keeping unknown keys, merge filters invalid-tool rows |
+| **Codex** | No built-in benchmark grader; external orchestrators consume typed events and final output | Typed `ThreadEvent` JSONL with cache and reasoning tokens; `wiremock` strict HTTP request count |
+| **OpenCode** | No built-in benchmark grader; tests assert protocol and state via cassettes | `http-recorder` switches HTTP `auto` mode to replay under truthy `CI`, checks unused hits on clean runs |
+
+<FigEvalsPipeline lang="en" />
+
+## Task Isolation and Anti-Cheat: Containers, Privilege Drops and Patch Scrubbing
+
+Running an evaluated agent directly inside a developer checkout corrupts results in subtle ways: the agent can pick up private rules from `~/.codex/config.toml`, read grading scripts in the same repository, or edit `setup.py` and test files to pass checks artificially.
+
+Across the seven codebases, isolation operates at three layers: **runtime environment isolation**, **process-privilege and file-visibility isolation**, and **post-run patch scrubbing**.
+
+At the **container and workspace layer**, mini-SWE-agent starts one dedicated container per SWE-bench instance, keeps it alive via `sleep <container_timeout>`, and runs every bash call through `docker exec`; the same entry point switches across `docker`, `swerex_docker`, `swerex_modal`, `singularity` and `contree`. <Src {...MINI} p="src/minisweagent/environments/docker.py" l="75-125" /> <Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="79-94" /> Task submission uses an explicit sentinel: `_check_finished` strips leading whitespace and requires the first line to equal `COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` with `returncode == 0` before raising `Submitted` with the remaining raw stdout; it does not filter patch files in code, relying on prompt instructions to keep test and build files untouched. <Src {...MINI} p="src/minisweagent/environments/docker.py" l="140-151" /> <Src {...MINI} p="src/minisweagent/config/benchmarks/swebench.yaml" l="80-104" />
+
+OpenHands Benchmarks likewise provisions `Docker`, `Apptainer` or `APIRemoteWorkspace` per instance, and adds two practical defenses on patch extraction. First, it runs `git commit --no-verify` inside the workspace so repository pre-commit or husky hooks cannot abort patch capture. <Src {...OHB} p="benchmarks/swebench/run_infer.py" l="490-501" /> Second, during SWE-bench format conversion, `remove_files_from_patch` strips `SETUP_FILES_TO_REMOVE` (`pyproject.toml`, `tox.ini`, `setup.py`) so build-file edits cannot interfere with the grading container; for test-only benchmarks like SWT-bench, `keep_only_test_files` retains only test diffs while ignoring root-level scratch reproduction scripts. <Src {...OHB} p="benchmarks/swebench/constants.py" l="34-39" /> <Src {...OHB} p="benchmarks/swebench/eval_infer.py" l="89-103" /> <Src {...OHB} p="benchmarks/utils/patch_utils.py" l="8-120" />
+
+At the **anti-contamination and privilege-drop layer**, Pi's `packages/evals/` goes the furthest. To measure whether bundled documentation actually improves task completion, it builds separate `without_docs` and `with_docs` Docker images from local workspace tarballs:
+
+1. **Build-time stripping plus startup verification.** During image assembly, `install-runtime.mjs` deletes `docs`, `examples`, `src`, `test`, `tests` and readme/changelog files from every internal dependency other than `pi-coding-agent`. At container startup, `entrypoint.ts` verifies that `without_docs` omits `pi-coding-agent`'s `README.md`, `CHANGELOG.md`, `docs` and `examples`, and confirms no internal dependency documentation remains model-visible. <Src {...PI} p="packages/evals/docker/install-runtime.mjs" l="41-53" /> <Src {...PI} p="packages/evals/docker/entrypoint.ts" l="27-63" />
+2. **Root-only evaluator files plus permanent UID drop.** Evaluator source, fixtures and Vitest configs must be owned by `root` with `(mode & 0o077) === 0`, verified at startup by spawning an unprivileged probe (`assertSandboxCannotRead`). Before invoking the agent, `enterToolSandbox` runs `chmod 0o600` on transformed Vitest SSR cache files under `/tmp`, calls `process.setgroups([])`, `process.setgid` and `process.setuid` to drop privileges permanently, and verifies that reading each protected path fails with `EACCES` or `ENOENT`. <Src {...PI} p="packages/evals/docker/entrypoint.ts" l="73-101" /> <Src {...PI} p="packages/evals/src/harness.ts" l="130-188" />
+3. **Environment and tool scoping.** `applyIsolatedEnvironment` strips every `PI_EVAL_*` variable and redirects `HOME` and `PI_CODING_AGENT_DIR`; documentation evals expose only `read`, `write`, `edit`, `grep`, `find` and `ls`, withholding shell and web-search tools. <Src {...PI} p="packages/evals/src/harness.ts" l="82-100" /> <Src {...PI} p="packages/evals/README.md" l="71-90" />
+
+Lightweight non-container evals still have to guard against host state leakage. Gemini CLI's `prepareWorkspace` rejects `..` and absolute fixture paths, while `internalEvalTest` temporarily points `GEMINI_CLI_HOME` at the temporary sandbox dir when seeding resumed session files and restores it afterward. <Src {...GEM} p="evals/test-helper.ts" l="122-166" /> <Src {...GEM} p="evals/test-helper.ts" l="289-307" /> Hermes's browser benchmark assigns a throwaway `HERMES_HOME` per cell and strips web-fetch credentials so every arm must actually drive the browser instead of taking an HTTP shortcut. <Src {...HM} p="evals/browser_use/README.md" l="9-23" /> Codex surfaces isolation flags in its headless CLI: `codex exec` accepts `--ignore-user-config` (skipping `$CODEX_HOME/config.toml`), `--ignore-rules` (skipping user and project execpolicy `.rules`) and `--ephemeral` (no session disk writes); note that authentication still reads from `CODEX_HOME`, and the config loader still loads the system config layer. <Src {...CODEX} p="codex-rs/exec/src/cli.rs" l="63-74" /> <Src {...CODEX} p="codex-rs/config/src/loader/mod.rs" l="275-292" />
+
+In short, containers keep the host machine clean; trustworthy evals also require blocking config leakage, dropping process privileges against grader peeking, and scrubbing extracted patches.
+
+## Execution Drivers and Budget Caps: Headless Modes, Four Limits and Checkpointing
+
+Consider running 500 SWE-bench instances overnight. One interactive confirmation prompt hangs the batch; one stuck edit loop burns hundreds of dollars; one network drop at instance 420 wastes hours if resume is broken.
+
+A **headless non-interactive driver** is the foundation of every automated runner. Codex exposes `codex exec` with `--json` (stdout JSONL event stream), `--output-schema <FILE>` (JSON Schema validation on the final response) and `--output-last-message <FILE>`. <Src {...CODEX} p="codex-rs/exec/src/cli.rs" l="75-103" /> Pi's standalone `print-mode.ts` supports single-shot `text` or `json` event streams and calls `killTrackedDetachedChildren()` on `SIGTERM`/`SIGHUP`; inside Pi's own `packages/evals/src/harness.ts`, however, the harness instantiates and drives `AgentSession` in-process directly rather than going through `print-mode`. <Src {...PI} p="packages/coding-agent/src/modes/print-mode.ts" l="1-75" /> <Src {...PI} p="packages/evals/src/harness.ts" l="345-380" /> OpenCode's `runNonInteractivePrompt` handles unattended prompts in tiers: user questions always return `QUESTION_CANCELLED_FEEDBACK`; permission requests default to rejecting with `PERMISSION_REJECTED_FEEDBACK`, unless `input.auto` (`--auto` / `--yolo` / `--dangerously-skip-permissions`) is enabled, which replies `decision: "once"`. On abort, it cancels the session, shell jobs and subagents, and stops waiting once only non-cancellable image, video or Code Mode jobs remain. <Src {...OC} p="packages/cli/src/run/noninteractive.ts" l="54-66" /> <Src {...OC} p="packages/cli/src/run/noninteractive.ts" l="97-111" /> <Src {...OC} p="packages/cli/src/run/noninteractive.ts" l="259-288" />
+
+**Four budget limits** guard steps, dollars, wall clock and repeated parse errors. mini-SWE-agent defines `step_limit`, `cost_limit`, `wall_time_limit_seconds` (default `0`, disabled unless configured) and `max_consecutive_format_errors = 3` in `AgentConfig`, with SWE-bench defaults of `250` steps, `$3` per instance and `60` s per command. <Src {...MINI} p="src/minisweagent/agents/default.py" l="20-38" /> <Src {...MINI} p="src/minisweagent/config/benchmarks/swebench.yaml" l="112-118" /> Step, cost and wall-clock limits run before every `query()` call; consecutive format errors are counted *after* catching `FormatError` in `DefaultAgent.run`, where the handler also charges `self.cost += e.messages[0].get("extra", {}).get("cost", 0.0)` because the provider already billed the malformed call, and exits with `RepeatedFormatError` once the cap is hit. <Src {...MINI} p="src/minisweagent/agents/default.py" l="105-123" /> <Src {...MINI} p="src/minisweagent/agents/default.py" l="134-156" />
+
+**Concurrency and checkpointing** decide whether large batches stay affordable and recoverable:
+
+- **Async thread pools over multiprocessing memory bloat.** OpenHands Benchmarks notes in `evaluation.py` that switching from `ProcessPoolExecutor` to `asyncio` plus a bounded `ThreadPoolExecutor` (`max_asyncio_thread_workers = 20`, SWE-bench default `num_workers = 30`) eliminates a 30x memory multiplication for I/O-bound LLM/runtime calls. Each instance carries `instance_timeout = 4 * 60 * 60` (14,400 s), cancelling the asyncio task and discarding any straggling thread result on timeout. <Src {...OHB} p="benchmarks/utils/evaluation.py" l="1-9" /> <Src {...OHB} p="benchmarks/utils/evaluation.py" l="134-156" /> <Src {...OHB} p="benchmarks/swebench/config.py" l="17-22" />
+- **Per-attempt checkpoints and stale-artifact cleanup.** mini-SWE-agent skips `instance_id` keys already present in `preds.json`, and when `process_instance` does run an instance it deletes any leftover entry in `preds.json` and stale `.traj.json` first so a mid-run crash never leaves mismatched files. <Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="122-135" /> <Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="229-233" /> OpenHands Benchmarks runs through `_run_iterative_mode`, persisting each attempt to `output.critic_attempt_{attempt}.jsonl`; `_get_instances_for_attempt` derives resume and retry sets from those on-disk attempt files, and `aggregate_results` builds the final `output.jsonl` summary only after all attempts finish. <Src {...OHB} p="benchmarks/utils/evaluation.py" l="453-519" /> <Src {...OHB} p="benchmarks/utils/evaluation.py" l="615-693" />
+- **Write tombstones even for discarded samples.** Hermes's `batch_runner.py` writes per-batch `batch_N.jsonl` files across a multiprocessing pool. When a prompt completes with zero reasoning turns and is discarded, leaving no row behind would cause `--resume` to re-run and re-pay for that prompt on every restart. Referencing `#93527`, the runner appends a tombstone row (`{"discarded": "no_reasoning"}`) that resume recognizes and the final merge step skips. <Src {...HM} p="batch_runner.py" l="340-355" /> <Src {...HM} p="batch_runner.py" l="745-747" />
+
+In short, headless drivers prevent interactive hangs, while four budget limits plus clean, tombstone-aware checkpointing keep overnight batches bounded and resumable.
+
+## Grading and Failure Triage: Separating Model Errors from Infra Noise
+
+The easiest way for an evaluation suite to mislead an engineering team is collapsing three different failures into one pass rate: **model capability gaps**, **prompt/task stochasticity**, and **infrastructure failures** such as container OOMs or HTTP 503s.
+
+### Three Grading Patterns: Deterministic Tests, Behavioral Assertions + Judge, and Subsystem Exams
+
+1. **Deterministic test suites with a pre-grading critic.** OpenHands Benchmarks separates inference (`run_infer.py`) from grading (`eval_infer.py`), converting aggregated `output.jsonl` and invoking `swebench.harness.run_evaluation` (default 12 workers, Modal enabled, 3,600 s timeout). <Src {...OHB} p="benchmarks/swebench/eval_infer.py" l="147-174" /> <Src {...OHB} p="benchmarks/swebench/config.py" l="24-31" /> Before paying for full grading, an optional `CriticBase` checks each attempt: the default `finish_with_patch` requires both `AgentFinishAction` and a non-empty git patch before accepting the run, triggering another iterative attempt otherwise. <Src {...OHB} p="benchmarks/utils/critics.py" l="28-50" />
+2. **Tiered behavioral evals and plurality-vote judging.** Gemini CLI's `evals/README.md` distinguishes behavioral evals from integration tests and SWE-bench: integration tests ask whether a file writer works, whereas behavioral evals ask whether a prompt or tool change steers the model to choose the right tool. <Src {...GEM} p="evals/README.md" l="13-36" /> Comments in `test-helper.ts` define `ALWAYS_PASSES` as the stable regression baseline while `USUALLY_PASSES` and `USUALLY_FAILS` (wrapped in Vitest `it.fails`) stay skipped unless `RUN_EVALS` is set, with a 5-minute Vitest timeout. <Src {...GEM} p="evals/test-helper.ts" l="33-53" /> <Src {...GEM} p="evals/test-helper.ts" l="359-390" /> <Src {...GEM} p="evals/vitest.config.ts" l="17-23" /> In actual CI wiring, `.github/workflows/eval-pr.yml` triggers conditionally on changes under `prompts/`, `tools/`, `agents/` or `evals/` behind a manual `eval-gate` environment, and `scripts/run_regression_check.js` filters targeted evals while setting `RUN_EVALS=1`. <Src {...GEM} p=".github/workflows/eval-pr.yml" l="4-12" /> <Src {...GEM} p=".github/workflows/eval-pr.yml" l="87-92" /> <Src {...GEM} p="scripts/run_regression_check.js" l="39-43" /> Crucially, `ForbiddenToolSettings` types `tools.core` as `never`, blocking eval authors at compile time from hiding default core tools to make a test pass artificially. <Src {...GEM} p="evals/test-helper.ts" l="414-425" /> For semantic checks, `LLMJudge.judgeYesNo` (default `gemini-3-flash-base`, default `1` run, or `3` / `5` parallel runs via `selfConsistencyRuns`) passes on plurality (`yes > no && yes > other`). <Src {...GEM} p="evals/llm-judge.ts" l="9-113" />
+3. **Live-model subsystem exams.** Tuning context compaction rarely warrants running 500 end-to-end coding tasks per tweak. Hermes's `evals/compaction/` reconstructs and deduplicates a real session lineage from a local copy of `state.db` (`reconstruct_lineage.py` strips synthetic compaction artifacts while retaining original text verbatim), then `runner.py` calls live models to generate cached factual recall questions, compress transcripts under candidate policies, answer from post-compaction context (optionally simulating production `session_search` over an in-memory SQLite FTS5 BM25 index), and grade answers on a `0 / 1 / 2` JSON rubric. Each policy's compaction spend is written into its per-policy JSON and `scorecard.json`, while the harness's own question/answer/judge token usage goes to `eval_usage.json`. <Src {...HM} p="evals/compaction/scripts/reconstruct_lineage.py" l="62-87" /> <Src {...HM} p="evals/compaction/runner.py" l="37-120" /> <Src {...HM} p="evals/compaction/runner.py" l="156-176" /> <Src {...HM} p="evals/compaction/runner.py" l="330-408" /> <Src {...HM} p="evals/compaction/runner.py" l="466-469" />
+
+### Failure Triage: Do Not Blame the Model for OOMs or 503s
+
+OpenHands, Gemini CLI and Pi each implement explicit triage rules tailored to their failure modes:
+
+| Repository | Failure Mode | Triage Mechanism | Why Not Score Zero | Source |
+|---|---|---|---|---|
+| **OpenHands Benchmarks** | `OOMKill`, `ImagePullBackOff`, unknown errors vs `503 Service Unavailable`, `ACPPromptError`, malformed calls | `classify_failure` walks `__cause__`/`__context__` to split `RESOURCE` (incl. image and unmatched unknown errors) vs `NON_RESOURCE`; only `RESOURCE` scales via `min(max_resource_factor, base * 2^n)` | Blindly doubling CPU/RAM on every retry wasted large cloud pods on upstream 503s and protocol bugs | <Src {...OHB} p="benchmarks/utils/failure_classifier.py" l="21-132" /> <Src {...OHB} p="benchmarks/utils/evaluation.py" l="877-893" /> <Src {...OHB} p="benchmarks/utils/evaluation.py" l="991-1020" /> |
+| **Gemini CLI** | Transient or persistent upstream HTTP 500 / 503 | `withEvalRetries` retries up to 3 times, appends every `RETRY`/`SKIP` synchronously to `evals/logs/api-reliability.jsonl`, and skips persistent API errors while re-throwing real assertion failures | Stops provider outages from blocking unrelated PRs while keeping a durable reliability audit trail | <Src {...GEM} p="evals/test-helper.ts" l="55-91" /> <Src {...GEM} p="evals/test-helper.ts" l="228-280" /> |
+| **Pi** | Missing, errored or skipped arm in paired A/B runs; order bias and ceiling effects | `createTaskPlan` alternates `without_docs`/`with_docs` order on odd/even runs; `report.ts` withholds headline pass rates and lift for any `evalSet` with `blockedPairs` and `cli.ts` sets exit code 1; emits `no-lift`, `negative-delta`, `control-saturated`, `flaky` flags | Averaging surviving pairs creates survivorship bias; automated flags expose saturation and flakiness immediately | <Src {...PI} p="packages/evals/src/plan.ts" l="39-59" /> <Src {...PI} p="packages/evals/src/report.ts" l="337-404" /> <Src {...PI} p="packages/evals/src/cli.ts" l="186-192" /> |
+
+Note one conservative default in OpenHands's `classify_failure`: any unrecognized exception defaults to `FailureCategory.RESOURCE` so novel resource failures still trigger escalation. <Src {...OHB} p="benchmarks/utils/failure_classifier.py" l="112-132" /> <Infer />The flip side is that a newly introduced model-side error string will keep scaling container resources up to `max_resource_factor` until added to the regex table.
+
+In short, a reliable score is never just raw pass counts; it is the combination of deterministic or calibrated grading, exception triage and strict pair-completeness rules.
+
+## Trajectory Capture and Deterministic Replay: Zero-Cost Regression Nets
+
+Live model evals are expensive, slow and stochastic. Running them on every change to stream parsing, tool dispatch, compaction or encrypted-thinking replay would make CI unusable. Mature repos therefore pair **clean trajectory capture** with **offline deterministic replay**.
+
+On **trajectory capture and data hygiene**, three details stand out:
+
+- **Optional per-step saves plus conditional end-of-run save.** mini-SWE-agent's `DefaultAgent.run` calls `self.save(self.config.output_path)` in its loop `finally` block, but `save()` writes to disk only when `path` is non-empty; in `swebench.py`, `output_path` is left unset by default: when `process_instance` enters `finally` and `agent` has been instantiated, it writes the trajectory collected so far with `exit_status` and `submission` to `<id>.traj.json` (attaching `traceback` only when an exception was caught); if environment setup fails before `agent` is created, `.traj.json` is skipped while `preds.json` still updates. <Src {...MINI} p="src/minisweagent/agents/default.py" l="35-36" /> <Src {...MINI} p="src/minisweagent/agents/default.py" l="124-126" /> <Src {...MINI} p="src/minisweagent/agents/default.py" l="188-196" /> <Src {...MINI} p="src/minisweagent/run/benchmarks/swebench.py" l="140-177" />
+- **Redaction on write and invalid-tool filtering on merge.** Hermes's `batch_runner.py` passes every trajectory through `redact_trajectory_value` before writing `batch_N.jsonl` so credentials in tool outputs never leak into exported datasets. During batch write, `_normalize_tool_stats` zero-fills `ALL_POSSIBLE_TOOLS` while keeping any unexpected tool keys intact; whole corrupted entries containing unknown tool names are filtered out during the final merge pass. <Src {...HM} p="batch_runner.py" l="44-80" /> <Src {...HM} p="batch_runner.py" l="357-375" /> <Src {...HM} p="batch_runner.py" l="745-756" />
+- **Cache- and reasoning-aware typed event streams.** Codex's `exec_events.rs` emits strongly typed `ThreadEvent` JSONL records whose `Usage` struct separates `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens` and `reasoning_output_tokens`, populated from `usage.total` in `usage_from_last_total`, letting external harnesses track prompt-cache efficiency and reasoning spend without scraping terminal output. <Src {...CODEX} p="codex-rs/exec/src/exec_events.rs" l="8-73" /> <Src {...CODEX} p="codex-rs/exec/src/event_processor_with_jsonl_output.rs" l="120-131" />
+
+On **offline deterministic replay**, Codex and OpenCode offer two reusable blueprints:
+
+- **Codex: sequential mock Responses server.** `mock_model_server.rs` wraps `wiremock` in `create_mock_responses_server_sequence`, matching `POST .*/responses$` to replay scripted SSE streams with `.expect(num_calls as u64)` enforcing exact HTTP request counts. Tests exercise the real Rust loop, tools and compaction while replacing only the model HTTP endpoint. <Src {...CODEX} p="codex-rs/app-server/tests/common/mock_model_server.rs" l="14-66" />
+- **OpenCode: matcher-based cassette recorder with CI auto-replay.** `packages/http-recorder` defines a typed `CassetteSchema` (version `1`) covering both HTTP and WebSocket transports. In the HTTP layer's default `"auto"` mode, `resolveAutoMode` returns `"replay"` whenever `process.env.CI` is non-empty and neither `"false"` nor `"0"`, while callers may still explicitly request `"passthrough"` or `"record"`. During replay, HTTP uses `selectFirstMatching` to claim the first unused matching entry rather than strict sequential order; `makeReplayPoolState` attaches a finalizer that dies with `Unused recorded interactions` on successful runs unless replay was attempted with zero claimed hits, catching silent regressions where a loop skips an expected request. <Src {...OC} p="packages/http-recorder/src/cassette/model.ts" l="22-41" /> <Src {...OC} p="packages/http-recorder/src/http/recorder.ts" l="87-100" /> <Src {...OC} p="packages/http-recorder/src/http/recorder.ts" l="137-152" /> <Src {...OC} p="packages/http-recorder/src/replay/state.ts" l="5-63" />
+
+In short, live evals test whether the model makes good decisions; deterministic replay verifies on every PR, at zero token cost, that the harness itself did not regress.
+
+## Engineering Selection and Trade-Offs
+
+When building an evaluation stack for a coding agent, matching each layer to its feedback loop avoids burning hours on end-to-end benchmarks for every prompt or parser tweak:
+
+| Layer | When to Use | What It Catches | What It Cannot Replace | Reference Implementations |
+|---|---|---|---|---|
+| **Offline mocks & cassette replay** | Every PR touching wire protocols, thinking blocks, tool loops or compaction | Stream parsing bugs, skipped tool turns, prefix-cache breaks, state-machine regressions | Cannot detect model policy regressions caused by weaker prompts | Codex `mock_model_server.rs`, OpenCode `http-recorder` |
+| **In-repo behavioral evals** | Editing system prompts, tool descriptions, routing or safety rules | Tool selection shifts, redundant reads, prompt-injection compliance | Small 2–3 file fixtures cannot measure long-horizon multi-file debugging | Gemini CLI `evals/`, Pi `packages/evals/` |
+| **Subsystem exams** | Tuning compaction, retrieval or deferred tool loading in isolation | Recall-vs-token Pareto frontiers and clean A/B deltas for one subsystem | Subsystem recall does not map linearly to end-to-end task solve rate | Hermes `evals/compaction/`, `evals/browser_use/` |
+| **End-to-end public benchmarks** | Releases, model swaps or major loop redesigns | Real-repo debugging, patch quality, end-to-end token cost and pass rate | Multi-hour runs and benchmark drift make them too slow to gate daily PRs | mini-SWE-agent `swebench.py`, OpenHands Benchmarks |
+
+The table below summarizes the five major architectural trade-offs across the seven repos. <Infer />The "Trade-Offs" column is synthesized from the observed source behavior above.
+
+| Question | Options | Trade-Offs | Adopters |
+|---|---|---|---|
+| Where should benchmark orchestration live? | Inside core repo; dedicated sibling repo; external only via headless CLI | In-repo is self-contained but adds dependencies; sibling repos decouple runtime from clusters; headless-only keeps core lean but lacks built-in behavioral nets | In-repo: mini-SWE-agent; Sibling: OpenHands; Headless-only: Codex, OpenCode |
+| How strict should anti-cheat isolation be? | Prompt rules; patch scrubbing; dual images + permanent UID drop | Prompt rules and patch scrubbing are lightweight but cannot stop in-container grader reads; UID drops are airtight but require POSIX container plumbing | Prompt rules: mini-SWE-agent; Patch scrubbing: OpenHands; UID drop: Pi |
+| How should infra failures affect scores? | Score zero; triage exception chains; skip persistent 500/503s; withhold affected set lift | Scoring zero poisons leaderboards; skipping 503s keeps PRs moving but requires monitoring reliability logs; withholding set lift is strictest but blocks headlines on partial outages | Triage: OpenHands; Skip + log: Gemini CLI; Withhold set lift: Pi |
+| How should non-determinism be handled? | Single pass; policy tiers (`ALWAYS`/`USUALLY`); alternating multi-run + `flaky` flags | Single passes are cheap but noisy; tiered policies need promotion upkeep; alternating multi-runs multiply API spend | Single/Critic: mini-SWE-agent, OpenHands; Tiers: Gemini CLI; Multi-run: Pi |
+| How should trajectories be stored? | Per-instance JSON; batched JSONL with tombstones & redaction; typed JSONL event stream | Per-instance JSON is easy to inspect but creates many files; JSONL streams resume cleanly but require redaction, tombstones and merge filtering | Per-instance: mini-SWE-agent; Batched JSONL: Hermes, OpenHands; Event stream: Codex, Pi |
+
+## Revisiting the Opening Questions
+
+**1. If each task already runs inside a container, why does Pi permanently drop to an unprivileged UID inside Docker, why does OpenHands scrub setup files out of git patches, and why does Codex ship `--ignore-user-config` and `--ignore-rules`?**
+
+**Because containers only isolate the host machine; they do not prevent in-container grader peeking, setup-file edits in patches, or user config leakage in non-container runs.** Pi strips internal dependency docs during build in `install-runtime.mjs`, verifies their absence in `entrypoint.ts`, and locks down Vitest SSR caches before calling `setgroups`/`setgid`/`setuid` permanently in `packages/evals/src/harness.ts` (expecting `EACCES` or `ENOENT`); OpenHands's `eval_infer.py` calls `remove_files_from_patch` on `pyproject.toml`, `tox.ini` and `setup.py` after `git commit --no-verify`; Codex exposes `--ignore-user-config`, `--ignore-rules` and `--ephemeral` to skip user config and rules (while auth still reads `CODEX_HOME` and the system config layer still loads).
+
+**2. When running hundreds of benchmark tasks overnight, where do command timeouts, dollar caps, wall-clock limits and resume checkpoints belong — and why write tombstone rows to disk even for discarded samples?**
+
+**Budget caps belong inside the per-task loop, while concurrency and idempotent checkpointing belong in the batch orchestrator.** mini-SWE-agent checks `step_limit` (250), `cost_limit` ($3) and optional `wall_time_limit_seconds` (default 0) before each query in `AgentConfig`/`swebench.yaml`, enforces the 60 s per-command timeout in the container execution layer (`docker.py`), and after catching `FormatError` still accumulates the call cost into `self.cost` while enforcing `max_consecutive_format_errors` (3); OpenHands uses `asyncio` plus a bounded thread pool with a 4-hour `instance_timeout` and resumes from `output.critic_attempt_{attempt}.jsonl`; Hermes's `batch_runner.py` writes `{"discarded": "no_reasoning"}` tombstones so `--resume` does not re-pay full API cost for previously discarded prompts.
+
+**3. When an upstream model API returns HTTP 503, a container hits OOM, or one arm of an A/B pair fails, should the harness score a zero, scale up container resources, skip without blocking CI, or withhold the headline metric?**
+
+**Never collapse infra noise into model accuracy; match the triage policy to the eval's purpose.** OpenHands's `failure_classifier.py` walks exception chains to distinguish `RESOURCE` (`OOMKill`, `ImagePullBackOff` and unmatched unknown errors, scaling `resource_factor` up to `max_resource_factor` via `min(max_resource_factor, base * 2^n)`) from `NON_RESOURCE` (`503 Service Unavailable`, `ACPPromptError`, keeping the current resource factor on retry); Gemini CLI's `withEvalRetries` retries 500/503s up to 3 times, logs to `evals/logs/api-reliability.jsonl`, and skips persistent outages rather than blocking PRs; Pi's `report.ts` withholds headline pass rates and lift for any `evalSet` containing `blockedPairs`, while `cli.ts` sets exit code 1.
+
+**4. When should a team run containerized deterministic test suites, when is majority-vote LLM-as-a-judge worth the noise, and when must regressions stay on offline recorded replay?**
+
+**Split by whether you are testing harness code or model policy, and whether a machine oracle exists.** Use Codex's `mock_model_server.rs` (enforcing exact HTTP request counts on `POST .*/responses$`) or OpenCode's `http-recorder` (HTTP `auto` mode replays under truthy `CI` and checks `Unused recorded interactions` on clean runs) on every PR for wire-protocol and loop regressions; use Gemini CLI's tiered behavioral assertions plus `LLMJudge.judgeYesNo` (default 1 vote, plurality on multi-run) or Hermes's live-model FTS5 compaction exam (`evals/compaction/runner.py`) when tuning prompts or subsystems; reserve full containerized SWE-bench runs (mini-SWE-agent, OpenHands) for releases, model changes and major loop overhauls.
+
+**5. Why do mini-SWE-agent and OpenHands maintain full benchmark orchestrators, while Gemini CLI, Pi and Hermes build targeted in-repo evals, and Codex and OpenCode keep large benchmarks outside their core repos?**
+
+<Infer /> **Repository scope largely follows each project's primary product boundary.** mini-SWE-agent is purpose-built as a minimal SWE-bench harness, and OpenHands isolates multi-benchmark cluster orchestration into `OpenHands/benchmarks`; Gemini CLI, Pi and Hermes ship high-frequency in-repo evals to guard their own prompts, docs, tools and compaction policies; Codex and OpenCode keep core repositories focused on runtime and CLI execution, exposing clean headless drivers (`codex exec`, `opencode run`) for external benchmark suites while building fast `wiremock` and `http-recorder` replay nets internally.
+
+<details>
+<summary>Appendix: Pinned Commit Index and Verified Paths</summary>
+<div class="d-body">
+
+- **`SWE-agent/mini-swe-agent`** @ [`eea7bc9f9c5eed05a176203c4eb8734c95d26e1e`](https://github.com/SWE-agent/mini-swe-agent/commit/eea7bc9f9c5eed05a176203c4eb8734c95d26e1e): `src/minisweagent/agents/default.py`, `src/minisweagent/environments/docker.py`, `src/minisweagent/run/benchmarks/swebench.py`, `src/minisweagent/config/benchmarks/swebench.yaml`.
+- **`OpenHands/benchmarks`** @ [`07f0e162072b71f43379d46d603bce9786fa07c8`](https://github.com/OpenHands/benchmarks/commit/07f0e162072b71f43379d46d603bce9786fa07c8): `benchmarks/utils/evaluation.py`, `benchmarks/utils/failure_classifier.py`, `benchmarks/utils/patch_utils.py`, `benchmarks/utils/critics.py`, `benchmarks/swebench/config.py`, `benchmarks/swebench/constants.py`, `benchmarks/swebench/run_infer.py`, `benchmarks/swebench/eval_infer.py`.
+- **`google-gemini/gemini-cli`** @ [`65067659da4db7a7f354379b7aa118b3cf2b749a`](https://github.com/google-gemini/gemini-cli/commit/65067659da4db7a7f354379b7aa118b3cf2b749a): `evals/README.md`, `evals/test-helper.ts`, `evals/llm-judge.ts`, `evals/vitest.config.ts`, `.github/workflows/eval-pr.yml`, `scripts/run_regression_check.js`.
+- **`earendil-works/pi`** @ [`653f332b6fe22e2e927dd3d553d20234a3de27f0`](https://github.com/earendil-works/pi/commit/653f332b6fe22e2e927dd3d553d20234a3de27f0): `packages/evals/README.md`, `packages/evals/docker/install-runtime.mjs`, `packages/evals/docker/entrypoint.ts`, `packages/evals/src/harness.ts`, `packages/evals/src/plan.ts`, `packages/evals/src/report.ts`, `packages/evals/src/cli.ts`, `packages/coding-agent/src/modes/print-mode.ts`.
+- **`NousResearch/hermes-agent`** @ [`0d5fdd60da58153b07f6197d95664389a28e4cb5`](https://github.com/NousResearch/hermes-agent/commit/0d5fdd60da58153b07f6197d95664389a28e4cb5): `batch_runner.py`, `evals/compaction/README.md`, `evals/compaction/scripts/reconstruct_lineage.py`, `evals/compaction/runner.py`, `evals/browser_use/README.md`.
+- **`openai/codex`** @ [`6271f35f527bf7709b9af5e4e752e9f122706a17`](https://github.com/openai/codex/commit/6271f35f527bf7709b9af5e4e752e9f122706a17): `codex-rs/exec/src/cli.rs`, `codex-rs/exec/src/exec_events.rs`, `codex-rs/exec/src/event_processor_with_jsonl_output.rs`, `codex-rs/config/src/loader/mod.rs`, `codex-rs/app-server/tests/common/mock_model_server.rs`.
+- **`anomalyco/opencode`** @ [`d33b5783338b8b350aafc09f7dc2701eeba52a9a`](https://github.com/anomalyco/opencode/commit/d33b5783338b8b350aafc09f7dc2701eeba52a9a): `packages/cli/src/run/noninteractive.ts`, `packages/http-recorder/src/cassette/model.ts`, `packages/http-recorder/src/http/recorder.ts`, `packages/http-recorder/src/replay/state.ts`.
+
+</div>
+</details>
