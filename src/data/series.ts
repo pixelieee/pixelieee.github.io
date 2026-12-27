@@ -111,6 +111,7 @@ export const SERIES: SeriesDef[] = [
       'deepseek-harness': 'dsh-memory-skills',
       'opencode': 'opencode-memory-skills',
       'pi': 'pi-memory-skills',
+      'kimi-code': 'kimi-code-memory-skills',
     },
   },
   {
