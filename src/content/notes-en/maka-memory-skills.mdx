@@ -1,0 +1,368 @@
+---
+title: "Maka: Dual-Track Memory, Three-File Instructions and Bounded Skill Governance"
+dek: "Maka maintains both a user-edited MEMORY.md bundle and a three-stage extracted memory.sqlite store whose recall path is not yet wired at b2b1b27; it loads all three rule files, budgets skills at 2% behind dual tools, and hands built-in child agents a skill catalog without the Skill tool."
+summary: "From the M4n5ter/maka-agent source at commit b2b1b27: Maka's dual-track memory (readable MEMORY.md vs write-only memory.sqlite), three-file workspace instructions under a shared 14,000-char budget, five-root skills with a 2% catalog budget, dual tools and lockfile governance, plus the absence of user hooks and subagent scope asymmetries."
+date: "2026-12-28"
+updated: "2026-12-28"
+topic: "Agent engineering"
+status: "published"
+pinned: "M4n5ter/maka-agent @ b2b1b27"
+tags:
+  - Memory
+  - Skills
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigMakaMemorySkills from '../../components/FigMakaMemorySkills.astro';
+
+export const MAKA = { repo: 'M4n5ter/maka-agent', rev: 'b2b1b279e93d33776497def10e522665c05f0c66' };
+
+**One-line takeaway:** Maka runs two separate memory planes—readable `MEMORY.md` and write-only `memory.sqlite`—composes all three rule files plus a 2% skill catalog per turn, and keeps child agents locked out of memory.
+
+This study reads `M4n5ter/maka-agent` at pinned commit `b2b1b27` (2026-10-01), matching [Maka: Tools](/notes/maka-tools/) and [Maka: Context](/notes/maka-context/). Maka is an Apache-2.0 local desktop and CLI agent whose desktop app and CLI share `@maka/runtime-host` to hold storage leases, compose prompts and run tools. <Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="614-680" />
+
+Five questions frame the walkthrough:
+
+1. Why does Maka's codebase maintain both `MEMORY.md` and `memory.sqlite`? What does each plane own, and why does an item committed via `memory_remember` not automatically appear in the next session's context?
+2. How does automatic memory extraction (`memory_remember`, `memory_extract` and automatic compaction) prevent fabrication with zero-arg tools while preserving prompt cache prefixes—and why is it turned off for native OpenAI Responses, Plan mode and child agents?
+3. In what order do `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` share the 14,000-char cap, and what two silent truncation traps appear under intra-directory symlinks or total-budget clipping?
+4. Across five-root discovery, strict YAML validation, the 2% catalog budget, `SkillSearch`/`Skill` tools and `/skill:<name>` explicit invocation, how does Maka decouple permissions from long-tail discovery—and why do symlinked user skill folders disappear silently?
+5. Does Maka ship user-configurable lifecycle hooks, a plugin system or workspace trust prompts? And what scope asymmetry emerges when delegating to `agent_spawn` child agents versus `ExploreAgent`?
+
+## Overview: dual-track memory, per-turn composition and bounded governance
+
+Start with the top-level map. Inside `@maka/runtime-host`, durable context splits across four clear boundaries: the transparent `MEMORY.md` bundle feeds optional prompt reads, `memory.sqlite` receives evidence-locked extraction writes, three workspace rule files compose per turn into the system prompt, and skills flow through five discovery roots, a 2% catalog budget and two dedicated read tools.
+
+| Mechanism | Implementation | Key numbers & defaults | Source |
+|---|---|---|---|
+| Transparent local memory (`MEMORY.md`) | User-edited `<workspaceRoot>/memory/MEMORY.md` and `PENDING.md` via Settings/IPC; redacted into `<local-memory>` when enabled; no model write tool | `enabled: true`, **`agentReadEnabled: false`**; **128 KiB** file cap; **12,000-char** prompt cap; **5** restore backups | <Src {...MAKA} p="packages/core/src/local-memory.ts" l="229-239" /> <Src {...MAKA} p="packages/core/src/local-memory.ts" l="271-294" /> <Src {...MAKA} p="packages/storage/src/memory-bundle-io.ts" l="34-41" /> |
+| Atomic long-term memory (`memory.sqlite`) | Dedicated SQLite DB (schema v5, WAL + `synchronous=FULL`), written by zero-arg `memory_remember`, `memory_extract` and automatic compaction | Max **3** model calls/trigger, **60,000 ms** timeout; **12,000-char** evidence JSON; **1** retry then discard; **0 production recall calls** | <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-schema.ts" l="3-4" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="238" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="261-311" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="24-29" /> |
+| Rule files & prompt composition | Loads `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` from `~/.maka/` then `cwd` (no upward walk); cached per `(sessionId, turnId)` | **6,000 codepoints**/file, **14,000 chars** total, stops at ≤ **80 chars** left; **100**-entry cache; volatile env in `turnTailPrompt` | <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="20-23" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="58-74" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="182-294" /> |
+| Skill discovery, budget & governance | 5 roots first-found wins, real directories only (skips symlink dirs); `skills-state.json` v2 for enabled/pinned; `skill.lock.json` SHA-256 governance | Catalog **2%** of window (**4,000–8,000 tokens**, **18,000-char** fallback); `SkillSearch` top **8**; `Skill` body **24,000 codepoints** | <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="159-188" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="31-37" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="190-200" /> <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="16" /> |
+| Explicit invocation & compaction | `/skill:<name>` tokens & `skillIds` stripped before send and injected as `<invoked-skill>`; no compaction exemption for `Skill` outputs | Max **50** distinct skills/turn; results > **2,048 est. tokens** become `maka://archive/...` placeholders; no post-compaction re-attach | <Src {...MAKA} p="packages/runtime/src/skill-invocation.ts" l="25" /> <Src {...MAKA} p="packages/runtime/src/skill-invocation.ts" l="242-305" /> <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="54" /> |
+| Extensions & subagent scope | **No user hooks, no external plugin system, no workspace trust prompt**; MCP proxied behind sandbox network approval; child agents get catalog without `Skill` tool | **20** built-in slash commands; `ExploreAgent` non-LLM scanner (**30** files / **2 MiB** default); 0 built-in children register `Skill` | <Src {...MAKA} p="packages/core/src/slash-command-catalog.ts" l="11-32" /> <Src {...MAKA} p="packages/runtime/src/explore-agent-tool.ts" l="9-17" /> <Src {...MAKA} p="packages/runtime/src/agent-catalog.ts" l="113-202" /> |
+
+<FigMakaMemorySkills lang="en" />
+
+The single most telling detail in the figure is the **one-way downward arrow** at bottom right: workspace rules and user-edited `MEMORY.md` flow up into the system prompt, whereas extracted `memory.sqlite` records only flow downward with no recall arrow wired back up at `b2b1b27`.
+
+## Dual-track memory: readable `MEMORY.md` vs write-only `memory.sqlite`
+
+Ground the split with a concrete scenario. If you add "Always reply in concise bullet points" to `MEMORY.md` in Settings and toggle on "Available to model context", the next request immediately carries a `<local-memory>` block in the system prompt. By contrast, if you tell Maka in chat "Remember this repo uses pnpm", the model calls `memory_remember` and receives `status: 'remembered'`—the fact is atomically written to `memory.sqlite`, yet **no production code at `b2b1b27` reads `memory.sqlite` back into future prompts or tools**.
+
+`packages/core/src/long-term-memory.ts` explains this transition explicitly: the `MEMORY.md` bundle remains a separate legacy product surface while the automatic memory lifecycle is introduced incrementally. <Src {...MAKA} p="packages/core/src/long-term-memory.ts" l="1-7" /> The two planes do not bridge to each other.
+
+### Track 1: transparent local memory bundle (`MEMORY.md` + `PENDING.md`)
+
+The transparent bundle lives under `<workspaceRoot>/memory/`, where the default profile root resolves to `~/Library/Application Support/Maka/workspaces/default` on macOS, `${XDG_CONFIG_HOME:-~/.config}/Maka/workspaces/default` on Linux, and `%APPDATA%\Maka\workspaces\default` on Windows. <Src {...MAKA} p="packages/storage/src/workspace-root.ts" l="36-78" /> <Src {...MAKA} p="packages/storage/src/memory-bundle-io.ts" l="34-41" /> Alongside `MEMORY.md` and `PENDING.md`, Maka keeps `MEMORY.md.bak`, `MEMORY.md.reset.bak` and up to **5** `MEMORY.md.restore.*.bak` snapshots.
+
+Entries are plain Markdown `##` headings paired with HTML-comment metadata so users can edit them directly:
+
+```markdown title="<workspaceRoot>/memory/MEMORY.md entry format"
+# Maka Memory
+
+## Package manager preference
+<!-- maka-memory: id=mem-a1b2c3d4e5f60718 origin=manual createdAt=1780000000000 status=active scope=workspace tags=tooling -->
+Use pnpm for frontend packages; never generate package-lock.json.
+```
+
+Four guardrails govern this plane:
+
+- **Model read access is opt-in.** Both `defaultLocalMemorySettings()` and `createDefaultRuntimePolicy()` default to `enabled: true` and **`agentReadEnabled: false`**. <Src {...MAKA} p="packages/core/src/local-memory.ts" l="237-239" /> <Src {...MAKA} p="packages/core/src/runtime-policy.ts" l="178" /> `HostMemoryCoordinator.readPromptProjection` returns an empty body whenever incognito is active, memory is disabled or `agentReadEnabled` is false. <Src {...MAKA} p="packages/runtime-host/src/server/memory-coordinator.ts" l="143-173" />
+- **128 KiB file ceiling with `safe_mode`.** Files exceeding `LOCAL_MEMORY_MAX_BYTES = 128 * 1024` (128 KiB) or containing invalid UTF-8 drop into `safe_mode`, blocking prompt injection and normal edits until trimmed or reset. <Src {...MAKA} p="packages/core/src/local-memory.ts" l="229" /> <Src {...MAKA} p="packages/core/src/local-memory.ts" l="621-631" /> <Src {...MAKA} p="packages/storage/src/memory-bundle-model.ts" l="169-192" />
+- **Session filtering, redaction and a 12,000-char prompt cap.** `buildLocalMemoryPromptBody` keeps only `status === 'active'` entries (hiding other sessions' `scope=session` items), runs `redactSecrets` on every entry, truncates at `LOCAL_MEMORY_PROMPT_MAX_CHARS = 12_000` chars on a UTF-16 surrogate-safe boundary with `[本地记忆已按长度截断]`, and wraps the result in `<local-memory>` framed as untrusted context. <Src {...MAKA} p="packages/core/src/local-memory.ts" l="230-231" /> <Src {...MAKA} p="packages/core/src/local-memory.ts" l="271-294" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="701-708" />
+- **No model write tool.** `HostMemoryCoordinator` exposes `memory.query` and `memory.mutate` (guarded by SHA-256 `expectedRevision` optimistic concurrency) to UI/IPC clients only. <Src {...MAKA} p="packages/runtime-host/src/server/memory-coordinator.ts" l="79-83" /> <Src {...MAKA} p="packages/runtime-host/src/server/memory-coordinator.ts" l="245-394" /> The model-visible `MakaSettingsUpdate` tool can patch `memory.enabled` or `agentReadEnabled`, but only after explicit user confirmation via `askUserQuestion`. <Src {...MAKA} p="packages/runtime-host/src/server/agent-settings-tools.ts" l="15-17" /> <Src {...MAKA} p="packages/runtime-host/src/server/agent-settings-tools.ts" l="89-105" />
+
+### Track 2: atomic long-term memory (`memory.sqlite`) and three-stage bounded extraction
+
+In parallel, Maka opens `<workspaceRoot>/memory.sqlite` (schema version **5**, WAL mode, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, 5,000 ms busy timeout). <Src {...MAKA} p="packages/storage/src/long-term-memory-store.ts" l="19" /> <Src {...MAKA} p="packages/storage/src/long-term-memory-store.ts" l="71" /> <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-schema.ts" l="3-5" /> <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-schema.ts" l="397-402" /> Eight tables store atomic items (`memory_items` across 6 kinds—`preference`, `identity`, `context`, `knowledge`, `failure`, `note`—capped at **2,000 codepoints**), normalized keys (`memory_item_keys`), exact event provenance (`memory_item_sources`), idempotent write receipts (`memory_write_operations`, `memory_extraction_receipts`), session watermarks (`memory_extraction_cursors`), single-retry failures (`memory_extraction_failures`) and denied compaction checkpoints (`memory_compaction_policy_denials`). <Src {...MAKA} p="packages/core/src/long-term-memory.ts" l="9-44" /> <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-schema.ts" l="19-204" />
+
+Writes enter through **three triggers**, and both model tools accept **zero arguments**:
+
+1. **Foreground `memory_remember`**: schema `z.object({}).strict()`, `executionSemantics: 'exclusive_step'`. Because the model cannot pass free-form text arguments, it cannot fabricate memories; the runtime freezes the session prefix, extracts synchronously and returns the committed `requestedItems`. <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="261-293" />
+2. **Post-turn `memory_extract`**: also zero arguments; sets `memoryExtractRequested = true` and returns `{ status: 'accepted' }` immediately, running asynchronously on the per-session `MemoryExtractionSessionLane` after the turn finishes. <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="294-310" /> <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="1125-1131" />
+3. **Automatic compaction (`trigger: 'compaction'`)**: added in commit `c012a69b4` (PR `#2597`). After automatic compaction writes a checkpoint, background extraction rebuilds an attachment-free, tool-free text projection up to the checkpoint boundary; policy-denied checkpoints are recorded in `memory_compaction_policy_denials` so they are never retried later. <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="1226-1295" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="190-236" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="332-361" />
+
+`MemoryExtractionEngine` caps every trigger at **`MAX_MEMORY_EXTRACTION_MODEL_CALLS = 3`** auxiliary calls (**60,000 ms** timeout each; output budget `min(sourceMaxOutputTokens ?? 2048, floor(contextWindow / 6))`) across three isolated stages: <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="174-184" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="238" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="1147-1177" />
+
+- **Stage 1 (`proposal`)**: projects **only `role === 'user' && author === 'user'`** stable text events into a `12,000`-char JSON evidence index (assistant text, tool calls/results, thinking and attachments are strictly excluded from the evidence domain) and references already-sent messages by `messagePositions`. <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="24-29" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="76-158" />
+- **Stage 2 (`localized`, optional)**: if a user request is elliptical ("remember that scheme"), Stage 1 may return `search_required` with up to 8 terms; the runtime searches same-session history, selects matching turns plus a 1-turn neighborhood (max **7 turns**, **12,000 chars**, 2,000 chars/event), and runs one localization pass with `<interpretation_context_only>`. <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="27-29" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="237-311" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-proposal.ts" l="247-279" />
+- **Stage 3 (`canonicalize`, isolated)**: runtime admission requires every proposal to cite a valid `sourceRef` (`event:<id>`) with a verbatim quote of at least **4 codepoints** and pass `deterministicMemoryPolicyRejection` (`redactSecrets`; user-requested secrets settle deterministically with `noOpReason: 'sensitive_information'`). Validated user quotes are then sent to an **isolated model call with zero access to the source conversation** for canonical rewriting, re-verified and atomically committed alongside the updated session cursor. <Src {...MAKA} p="packages/runtime/src/memory-extraction-proposal.ts" l="182-203" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-proposal.ts" l="289-347" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="958-1117" />
+
+Notice how `createHostMemoryExtractionModel` pairs prompt-cache reuse in Stages 1–2 with strict conversation isolation in Stage 3:
+
+```ts title="packages/runtime-host/src/server/execution-model-authority.ts · createHostMemoryExtractionModel · 156–179"
+          buildRequest: () =>
+            stage === 'canonicalize'
+              ? {
+                  prompt,
+                  maxOutputTokens,
+                  maxRetries: 0,
+                }
+              : snapshot.trigger === 'compaction'
+                ? {
+                    messages: [...snapshot.sourceMessages, { role: 'user', content: prompt }],
+                    maxOutputTokens,
+                    maxRetries: 0,
+                  }
+                : {
+                    ...(snapshot.sourceSystemPrompt ? { system: snapshot.sourceSystemPrompt } : {}),
+                    messages: [...snapshot.sourceMessages, { role: 'user', content: prompt }],
+                    tools: snapshot.sourceTools,
+                    activeTools: snapshot.sourceActiveTools,
+                    ...(snapshot.sourceProviderOptions
+                      ? { providerOptions: snapshot.sourceProviderOptions }
+                      : {}),
+                    maxOutputTokens,
+                  },
+```
+
+Failed ranges never loop forever: a counted failure is stored in `memory_extraction_failures` for **exactly one retry** on the next trigger cycle, after which a second failure writes a `status: 'discarded'` receipt and advances the cursor. <Src {...MAKA} p="packages/core/src/long-term-memory.ts" l="167-212" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="402-461" /> Oversized ranges may split once into two segments (`processSplit`), keeping the requested turn in the second segment for `remember`. <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="595-689" />
+
+**Explicit gates and the `b2b1b27` punchline:**
+
+1. **Disabled for child sessions, Plan mode, archived/incognito sessions and disabled memory**: `execution-model-composition.ts` requires `!context.tools && !header.subagentParent && collaborationMode !== 'plan'`, while `HostMemoryExtractionCoordinator` additionally blocks `incognitoActive`, `!memory.enabled` and `isArchived`. <Src {...MAKA} p="packages/runtime-host/src/server/execution-model-composition.ts" l="371-384" /> <Src {...MAKA} p="packages/runtime-host/src/server/memory-extraction-coordinator.ts" l="147-166" />
+2. **Disabled on native OpenAI Responses**: when `modelUsesNativeOpenAiResponses` (`providerType === 'openai' && wire === 'openai-responses'`) holds, `memory_remember` and `memory_extract` return `reason: 'provider_unsupported'` and automatic compaction extraction skips silently. <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="1132-1134" /> <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="1236-1279" /> <Src {...MAKA} p="packages/runtime/src/model-runtime.ts" l="110-119" />
+3. **Write-only at `b2b1b27`**: `SqliteMemoryItemStore` implements `readItem(itemId)` and `searchByKeys(request)`, yet across all non-test code in `packages/` and `apps/`, `longTermMemoryStore` is passed exclusively to `HostMemoryExtractionCoordinator`—**there are 0 production calls to `readItem` or `searchByKeys`, and no prompt, tool or UI surface reads `memory.sqlite`**. <Src {...MAKA} p="packages/core/src/long-term-memory.ts" l="311-312" /> <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-store.ts" l="823-866" /> <Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="276" /> <Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="620-622" />
+
+**Takeaway: at `b2b1b27`, `MEMORY.md` is an opt-in, human-edited read plane with no model write tool, while `memory.sqlite` is an evidence-locked, cache-friendly write plane with no recall path wired yet.**
+
+## Workspace instructions and per-turn prompt composition
+
+Maka reads all three filenames—`AGENTS.md`, `CLAUDE.md` and `GEMINI.md`—with no fallback hierarchy: first from `~/.maka/` (`scope="global"`), then from the session `cwd` (`scope="project"`). It never walks up to parent or git-root directories and never lazy-loads subdirectory instructions. <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="20" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="43-47" /> Loading is governed by `workspaceInstructions.enabled` (default `true`). <Src {...MAKA} p="packages/core/src/runtime-policy.ts" l="179" />
+
+```text title="Workspace instruction scan order (all 3 loaded, global before project, no upward walk)"
+1. ~/.maka/AGENTS.md      (scope="global")   # 6,000 codepoints per file
+2. ~/.maka/CLAUDE.md      (scope="global")
+3. ~/.maka/GEMINI.md      (scope="global")
+4. <cwd>/AGENTS.md        (scope="project")  # shares 14,000-char total cap with global
+5. <cwd>/CLAUDE.md        (scope="project")
+6. <cwd>/GEMINI.md        (scope="project")
+```
+
+### Main-session assembly order and per-turn caching
+
+`createInteractiveRunComposer` assembles the main-session system prompt in fixed order while pushing volatile details (`cwd`, Git branch, platform, date, task ledger and plan state) into `turnTailPrompt` appended to the current user message: <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="224-238" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="267-294" />
+
+1. **Static identity line** (`assembleMainSessionSystemPrompt`, `#2352`), kept constant to stabilize the prefix hash. <Src {...MAKA} p="packages/runtime/src/system-prompt/main-session-prompt.ts" l="16-25" />
+2. **Personalization**: `displayName` (≤ **60 codepoints**) and `assistantTone` (≤ **500 codepoints**), with regex warnings for override attempts or leaked secrets. <Src {...MAKA} p="packages/runtime/src/system-prompt/personalization-prompt.ts" l="17-75" />
+3. **Skill catalog**: 2%-budgeted `<available-skill>` blocks.
+4. **Workspace instructions**: `<workspace-instructions>` blocks prefixed by an untrusted-context disclaimer.
+5. **Local memory**: optional `<local-memory>` block.
+6. **Trailing mode contracts**: Plan mode, Deep Research or Side Chat isolation fragments placed last so earlier user text cannot weaken them. <Src {...MAKA} p="packages/runtime/src/system-prompt/main-session-prompt.ts" l="11-15" />
+
+Resolved prompts are cached in `resolvedSystemPrompts` keyed by `(sessionId, turnId)` (capacity **100** entries, FIFO eviction). <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="182-194" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="253-257" /> Edits to rule files, skills or `MEMORY.md` therefore take effect on the **next turn**, rewriting the system prompt prefix and invalidating provider prefix caches (see [Maka: Context](/notes/maka-context/)).
+
+### Three verified traps inside the shared 14,000-char budget
+
+```ts title="packages/runtime/src/system-prompt/workspace-instructions.ts · 58–74 & 91–110"
+  for (const instruction of instructions) {
+    const header = [
+      '',
+      `<workspace-instructions file="${instruction.file}" scope="${instruction.scope}">`,
+    ].join('\n');
+    const footer = [
+      instruction.truncated ? '\n[instructions truncated]' : '',
+      '</workspace-instructions>',
+    ].join('\n');
+    const remaining =
+      MAX_WORKSPACE_INSTRUCTIONS_PROMPT_CHARS - usedChars - header.length - footer.length;
+    if (remaining <= 80) break;
+    const text = truncateCodepoints(instruction.text, remaining);
+    const block = `${header}\n${text}${footer}`;
+    parts.push(block);
+    usedChars += block.length;
+  }
+// ... inside readWorkspaceInstructions (lines 91–110)
+  for (const file of WORKSPACE_INSTRUCTION_FILES) {
+    const candidate = join(root, file);
+    const resolved = await realpath(candidate);
+    if (!isPathInside(root, resolved)) continue;
+    // ...
+    const chars = Array.from(cleaned).length;
+    out.push({
+      file, scope,
+      text: truncateCodepoints(cleaned, MAX_WORKSPACE_INSTRUCTION_FILE_CHARS),
+      truncated: chars > MAX_WORKSPACE_INSTRUCTION_FILE_CHARS,
+    });
+  }
+```
+
+1. **Global files can crowd out project files.** Every file caps at **6,000 codepoints** and all files plus XML framing share **14,000 chars**, breaking once `remaining <= 80`. Large files under `~/.maka/` consume the shared budget before `<cwd>` files are appended. <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="22-23" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="56-74" />
+2. **Intra-directory symlinks double-count against the budget.** `readWorkspaceInstructions` rejects symlinks escaping `root` via `isPathInside(root, resolved)`, but never deduplicates `resolved` paths—so a common `CLAUDE.md -> AGENTS.md` symlink inside the same directory passes containment and gets injected twice, consuming up to 12,000 chars of the 14,000-char cap (`#3577`). <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="91-110" />
+3. **Total-budget clipping omits `[instructions truncated]`.** `instruction.truncated` is computed only against the 6,000-codepoint per-file limit; when a shorter file is clipped a second time by `truncateCodepoints(instruction.text, remaining)`, no truncation marker is appended to `footer`. <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="63-71" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="104-110" />
+
+**Takeaway: Maka's three-file per-turn instruction loader is simple and transparent, but global-first budgeting, missing realpath deduplication and silent second-stage clipping create real truncation edges.**
+
+## Skill system: five-root discovery, 2% budget, dual tools and lockfile governance
+
+### Five discovery roots and the symlink-directory blind spot
+
+`resolveSkillDiscoveryPaths` scans 5 directories in strict precedence order, deduplicating by lowercased directory `id` (**first-found wins**) while keeping shadowed copies in `inventory` with `shadowedBy` and `duplicate_id` warnings. Maka **does not scan `.claude/skills`**. <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="159-188" /> <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="208-252" />
+
+```text title="Skill discovery precedence (first-found wins by lowercased id; each gets a stable ref)"
+1. <cwd>/.maka/skills/<id>/SKILL.md          ref = project:maka:<id>
+2. <cwd>/.agents/skills/<id>/SKILL.md        ref = project:agents:<id>
+3. <workspaceRoot>/skills/<id>/SKILL.md      ref = workspace:legacy:<id>   # Desktop install/bundled/managed target
+4. ~/.maka/skills/<id>/SKILL.md              ref = user:maka:<id>
+5. ~/.agents/skills/<id>/SKILL.md            ref = user:agents:<id>
+```
+
+Containment checks are strict—and introduce one major blind spot:
+
+- **Symlinked discovery roots are rejected with diagnostics.** `scanSkillDir` checks `lstat(dir)` (`!dirStat.isDirectory() || dirStat.isSymbolicLink()`) and verifies `realpath` containment, emitting a `SkillDiscoveryDiagnostic` (`blocked_path`) instead of silently showing an empty catalog. <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="376-394" />
+- **Symlinked skill subdirectories are silently skipped.** Line 400 checks `if (!dirEntry.isDirectory()) continue;`. <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="399-405" /> Because Node's `readdir(..., { withFileTypes: true })` returns `isDirectory() === false` for symlinked folders, symlink-installed skills under `~/.agents/skills/` or `~/.maka/skills/` vanish without warning (`#4096`), and `readContainedRegularFile` likewise rejects symlinked `SKILL.md` files.
+
+### Strict YAML validation and `allowed-tools` vs `required-tools`
+
+`validateSkillMetadata` parses YAML strictly (`merge: false, strict: true, uniqueKeys: true`, `maxAliasCount: 0` against alias bombs) with **9** supported fields: `name`, `description`, `allowed-tools`, `required-tools`, `required-capabilities`, `license`, `compatibility`, `metadata` and `category`. <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="89-100" /> <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="314-322" /> Missing/invalid frontmatter, `name`, `description`, `required-tools` or `required-capabilities` fail closed into `rejected`, while length recommendations (`name` > 64, `description` > 1,024, `compatibility` > 500, body > 24,000 codepoints) and unknown fields stay warnings. <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="113-257" />
+
+Maka separates informational tool declarations from host-compatibility gating: <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="61-70" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="163-164" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="204-222" />
+
+| Frontmatter field | Semantic role | Runtime effect | When missing on host |
+|---|---|---|---|
+| `allowed-tools` (`declaredTools`) | **Informational hint only** | Never grants or restricts tool permissions; the session sandbox boundary stays authoritative | Still advertised and loadable; records `missingDeclaredTools` |
+| `required-tools` / `required-capabilities` | **Hard host-compatibility gate** | Checked by `gateSkillsByHostCapabilities` against bound tool names and capability tags | Hard-hidden from prompt catalog and `SkillSearch`; `Skill` returns `host_incompatible` |
+
+The sole bundled skill in `b2b1b27`—`computer-use`—uses `required-tools: [maka_computer]` so it hides automatically in CLI or non-desktop sessions. <Src {...MAKA} p="packages/runtime/src/bundled-skill-catalog.generated.ts" l="1-20" />
+
+### 2% catalog budget, constant-size overflow notice and `SkillSearch` / `Skill`
+
+Only metadata enters the system prompt. `resolveSkillsPromptCharBudget` allocates **2%** of `contextWindow`, clamped to **4,000–8,000 tokens** at 4 chars/token (**16,000–32,000 chars**), falling back to `MAX_SKILLS_PROMPT_CHARS = 18,000` chars when the window is unknown. <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="31-35" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="190-200" /> Ranking puts **`pinned` first → source `precedence` → `name` → `ref`**, and when entries overflow, `selectSkillsForContext` pops tail items until a constant-size omitted-count notice fits inside the budget. <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="178-182" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="258-291" />
+
+Two read-only tools handle progressive disclosure:
+
+- **`SkillSearch`**: deterministic lexical scoring (`+1000` exact, `+240` prefix, `+160` name/id substring, `+80` description, `+40/+12` per token > 1 char up to 24 terms, `+4` pinned), query truncated to **512 chars** (4,096-char tool limit), returning up to **8** metadata-only matches. <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="36-37" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="510-599" /> It records top **20** refs in `SkillShadowSelectionTracker` (100-turn map) so a subsequent `Skill` call logs `shadowRank` and Hit@1/5/20 metrics without logging raw queries or instructions. <Src {...MAKA} p="packages/runtime/src/skills-agent-tools.ts" l="35-90" /> <Src {...MAKA} p="packages/runtime/src/skills-agent-tools.ts" l="143-158" /> <Src {...MAKA} p="packages/runtime/src/skills-agent-tools.ts" l="212-229" />
+- **`Skill`**: resolves exact `ref` → `id` → `name` (case-insensitive), truncates body at **`MAX_SKILL_TOOL_BODY_CHARS = 24,000` codepoints** with `\n[skill truncated]`, returns `relativePath`, and records a durable `skill_loaded` / `skill_load_failed` run trace. <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="16" /> <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="80-85" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="439-465" /> <Src {...MAKA} p="packages/runtime/src/skills-agent-tools.ts" l="133-167" />
+
+### Explicit `/skill:<name>`, compaction archival and lockfile governance
+
+Users can explicitly invoke skills via `/skill:<name>` or structured `skillIds`:
+
+- **Grammar and anti-spoofing strip**: `SKILL_INVOCATION_TOKEN_SOURCE` matches `/skill:([A-Za-z0-9._-]+)` only at start-of-text or after whitespace, capped at **50** distinct requests per turn (`too_many_requests` fails closed). Before provider handoff, **every token (including failed ones) is stripped** so the model cannot imitate an unloaded skill; loaded skills wrap in `<invoked-skill>` blocks, and if every requested skill fails, no provider turn is created. <Src {...MAKA} p="packages/core/src/skill-invocation-token.ts" l="11-19" /> <Src {...MAKA} p="packages/runtime/src/skill-invocation.ts" l="25" /> <Src {...MAKA} p="packages/runtime/src/skill-invocation.ts" l="170-198" /> <Src {...MAKA} p="packages/runtime/src/skill-invocation.ts" l="242-305" />
+- **Compaction and archival**: `Skill` tool outputs receive no special exemption—results over **`2,048` estimated tokens** (~8,192 chars) become `maka://archive/...` placeholders paged back via `ArchiveRead`, and compaction never automatically re-attaches old skill bodies. <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="22-33" /> <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="54" />
+- **Non-mutating state and lockfiles**: enabled/pinned state lives in `<workspaceRoot>/.maka/skills-state.json` (schema v2 keyed by `ref`; ambiguous v1 bare IDs enter `migration.needsReview` rather than guessing) instead of editing `SKILL.md`. <Src {...MAKA} p="packages/runtime/src/skills-state.ts" l="56-60" /> <Src {...MAKA} p="packages/runtime/src/skills-state.ts" l="219-237" /> Bundled and local-library (`~/.maka/skill-sources/`) installs carry `skill.lock.json` SHA-256 locks and `.maka/baseline/SKILL.md` baselines without silently overwriting local edits; self-modifying/evolving skills are explicitly out of scope. <Src {...MAKA} p="packages/runtime/src/skills-governance.ts" l="26-57" /> <Src {...MAKA} p="packages/runtime/src/managed-skill-sources.ts" l="57-63" /> <Src {...MAKA} p="docs/skill-catalog-policy.md" l="74-81" /> <Src {...MAKA} p="docs/skill-catalog-policy.md" l="138-141" />
+
+**Takeaway: Maka delivers a tight, auditable local skill lifecycle—strict YAML, hard `required-tools` gating, 2% budget with `SkillSearch`/`Skill` and SHA-256 lockfiles—bounded mainly by symlink-dir skipping and 2,048-token result archival.**
+
+## Extensions and subagent scope: no user hooks, and child agents get a catalog without `Skill`
+
+### Negative audit: no hooks, no plugin manifests, no workspace trust gate
+
+| Extension channel | Status at `b2b1b27` | Actual mechanism / boundary | Source |
+|---|---|---|---|
+| User lifecycle hooks | **None** | 0 `PreToolUse` / `PostToolUse` / `UserPromptSubmit` hook runners or config loaders in `packages/` or `apps/` | Full-repo grep = 0 |
+| External plugin system | **None** | Only built-in deferred tool surfaces (`browser`, `computer_use`, `rive`, `agent` via `load_tools`) and MCP | <Src {...MAKA} p="packages/core/src/tool-catalog.ts" l="137-196" /> |
+| Workspace trust gate | **None** | Project rules and skills load without a trust dialog; security relies on untrusted framing, containment and session sandbox boundaries | <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="50-55" /> <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="376-386" /> |
+| Slash commands | **20 built-in commands** | No custom user `.md` command directory; only `SLASH_COMMAND_CATALOG` plus `/skill:<name>` | <Src {...MAKA} p="packages/core/src/slash-command-catalog.ts" l="11-32" /> |
+| MCP servers | **Supported behind network sandbox** | Proxy names `mcp__<serverId>__<toolName>` (max **64** chars with 10-char SHA-256 suffix), default `categoryHint: 'network_send'`, requires `requestSandboxBoundary` when managed network is off; capped at **200,000 chars** & **4** images | <Src {...MAKA} p="packages/runtime/src/mcp-tools.ts" l="9-15" /> <Src {...MAKA} p="packages/runtime/src/mcp-tools.ts" l="52-115" /> |
+
+### Subagent scope asymmetry: memory locked out, skill catalog leaked without `Skill`
+
+| Execution surface | Nature | Local `<local-memory>` | Atomic extraction (`memory_*`) | Workspace rules | Skill catalog & tools |
+|---|---|---|---|---|---|
+| Main session (`agent`) | Full interactive session | Opt-in (`agentReadEnabled` default off) | Enabled (except native OpenAI Responses) | Enabled (`~/.maka/` + `cwd`) | Catalog + `Skill` & `SkillSearch` |
+| Main session (`plan`) | Read-only planning | Opt-in | **Disabled** (`collaborationMode !== 'plan'`) | Enabled | Catalog + plan-filtered tools |
+| `ExploreAgent` | **Deterministic non-LLM local scanner** | N/A | N/A | N/A (scans docs by weight) | N/A (defaults **30** files / max 80, **60** matches / max 120, **2 MiB**, skips `.env`/keys) <Src {...MAKA} p="packages/runtime/src/explore-agent-tool.ts" l="9-17" /> <Src {...MAKA} p="packages/runtime/src/explore-agent-tool.ts" l="112-127" /> |
+| `agent_spawn` child agents | Isolated child sessions (`local-read`, `web-research`, `implementation`) | **Stripped** (`omitMemory = true`, personalization stripped too) | **Disabled** (`!subagentParent`, `ineligible`) | **Inherited** | **Asymmetry: inherits `skills.text` catalog, but 0 built-in child definitions include `Skill` or `SkillSearch`** |
+
+Four files confirm this asymmetry end to end:
+
+1. In `interactive-run-composer.ts`, the `childInstruction` branch strips `<local-memory>` and personalization (`omitMemory = true`, backed by `CHILD_INSTRUCTION_BOUNDARY`), yet still composes **`joinFragments([skills.text, workspaceInstructions, CHILD_INSTRUCTION_BOUNDARY, childInstruction])`**. <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="82-86" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="195-223" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="683-690" />
+2. Meanwhile, all three built-in child profiles (`local-read`: `Read`/`Glob`/`Grep`; `web-research`: `WebSearch`; `implementation`: file + shell tools) bind exact `boundTools` via `child-agent-composition.ts` and `buildChildAgentTools`, **omitting `Skill` and `SkillSearch`**. <Src {...MAKA} p="packages/runtime/src/agent-catalog.ts" l="113-196" /> <Src {...MAKA} p="packages/runtime/src/subagent-tools.ts" l="59-70" /> <Src {...MAKA} p="packages/runtime-host/src/server/child-agent-composition.ts" l="42-60" />
+3. Because `gateSkillsByHostCapabilities` checks only explicit `required-tools` / `required-capabilities` and **never checks whether `Skill` itself is in `host.toolNames`**, ordinary skills without `required-tools` still advertise inside every child's system prompt instructing it to "call the Skill tool"—a tool the child cannot invoke, multiplying catalog token cost on fan-out. <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="204-222" />
+
+## Design evaluation and doc-vs-code mismatches
+
+### What works well
+
+- **Prompt-injection-hardened memory extraction.** Zero-arg trigger tools block model fabrication, user-only evidence locks provenance, Stages 1–2 replay the frozen prefix for prompt-cache reuse, Stage 3 canonicalizes in isolation without conversation history, and single-retry discard prevents poison loops. <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="261-311" /> <Src {...MAKA} p="packages/runtime-host/src/server/execution-model-authority.ts" l="156-179" />
+- **Clean split between `allowed-tools` and `required-tools`.** Skills never escalate permissions via `allowed-tools`, while `required-tools` / `required-capabilities` cleanly hide host-incompatible skills such as `computer-use`. <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="204-222" />
+- **Bounded catalogs and non-mutating skill state.** The 2% budget with constant-size overflow notice never overflows; `.maka/skills-state.json` v2 avoids rewriting `SKILL.md`, and `skill.lock.json` tracks local edits without destructive upgrades. <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="281-291" /> <Src {...MAKA} p="packages/runtime/src/skills-state.ts" l="219-237" />
+- **Conservative defaults on transparent `MEMORY.md`.** `agentReadEnabled` defaults off, secrets redact on write and prompt projection, oversize files enter `safe_mode`, and 5 restore backups remain recoverable. <Src {...MAKA} p="packages/core/src/local-memory.ts" l="229-239" /> <Src {...MAKA} p="packages/storage/src/memory-bundle-io.ts" l="38-41" />
+
+### Trade-offs and risks
+
+<Infer />The following trade-offs are derived directly from source behavior rather than listed as bugs in repo docs:
+
+- **Unclosed memory loop creates a silent expectation gap.** Calling `memory_remember` reports success and commits to `memory.sqlite`, yet later sessions never recall those rows and Settings only displays `MEMORY.md`. <Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="614-622" />
+- **Per-turn re-reads invalidate prefix caches.** Mid-session edits to rules, skills or `MEMORY.md` alter the next turn's system prompt hash; child agents also carry an unusable skill catalog on fan-out. <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="192-223" />
+- **Symlink and truncation blind spots.** `skills-discovery.ts` silently drops symlinked skill directories; `workspace-instructions.ts` double-loads intra-dir symlinks and omits `[instructions truncated]` on total-cap clipping. <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="400" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="63-110" />
+- **No workspace trust dialog and no post-compaction skill re-attach.** Untrusted repositories load rules and skills immediately (relying on prompt framing and sandboxes), and `Skill` outputs > 2,048 estimated tokens archive like ordinary tool outputs. <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="54" />
+
+### Doc, comment and contract mismatches
+
+| Topic | Doc / comment / prompt claim | Actual code |
+|---|---|---|
+| `memory.sqlite` recall | `MemoryItemStore` declares `readItem` & `searchByKeys`; `memory_remember` describes storing long-term info <Src {...MAKA} p="packages/core/src/long-term-memory.ts" l="311-312" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="274-275" /> | 0 production calls to `readItem` or `searchByKeys`; only `HostMemoryExtractionCoordinator` uses `longTermMemoryStore`, while prompts read only `MEMORY.md` <Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="614-622" /> |
+| Child agent skill catalog | Child prompt includes `SKILLS_PROMPT_INTRO` telling the model to "call the Skill tool ... to load its full instructions" <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="217-223" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="161" /> | Built-in child profiles (`local-read`, `web-research`, `implementation`) do not register `Skill` or `SkillSearch`, and gating never checks for `Skill` <Src {...MAKA} p="packages/runtime/src/agent-catalog.ts" l="113-196" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="204-222" /> |
+| Rule total-cap marker | `workspace-instructions.ts` defines `[instructions truncated]` <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="63-66" /> | `instruction.truncated` checks only the 6,000-codepoint per-file limit, omitting the marker when clipped by the 14,000-char total cap <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="67-71" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="104-110" /> |
+| Unused `MAX_SKILL_BODY_CHARS` | Exported as `4000` in `skills-metadata.ts` and `skills.ts` <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="15" /> | Unused across production code; actual skill loading truncates at `MAX_SKILL_TOOL_BODY_CHARS = 24_000` codepoints <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="449" /> |
+
+## Revisiting the opening questions
+
+**1. Why does Maka's codebase maintain both `MEMORY.md` and `memory.sqlite`? What does each plane own, and why does an item committed via `memory_remember` not automatically appear in the next session's context?**
+
+**The two planes are unbridged at `b2b1b27`: `MEMORY.md` is the opt-in read plane while `memory.sqlite` is write-only.** User-edited `MEMORY.md` (128 KiB cap, `agentReadEnabled: false` by default) redacts and projects up to 12,000 chars into `<local-memory>` with no model write tool; `memory.sqlite` (schema v5) stores atomic items from `memory_remember`, `memory_extract` and automatic compaction, but zero production code calls `readItem` or `searchByKeys`.
+
+**2. How does automatic memory extraction (`memory_remember`, `memory_extract` and automatic compaction) prevent fabrication with zero-arg tools while preserving prompt cache prefixes—and why is it turned off for native OpenAI Responses, Plan mode and child agents?**
+
+**Zero-arg tools keep evidence ownership in the runtime, and the 3-stage pipeline splits cache reuse from prompt-injection isolation.** Both `memory_remember` (foreground `exclusive_step`) and `memory_extract` (post-turn background) take `z.object({}).strict()`, projecting user-authored text only (`12,000`-char JSON). Stages 1 and optional 2 (7-turn search) replay the frozen conversation prefix for cache hits, while Stage 3 (`canonicalize`) runs isolated without conversation history over verified verbatim quotes (≥ 4 codepoints), retrying failed ranges once before discarding. Native OpenAI Responses is marked `provider_unsupported` due to mutable adapter continuation state, and Plan mode plus child sessions (`subagentParent`) are excluded during backend composition.
+
+**3. In what order do `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` share the 14,000-char cap, and what two silent truncation traps appear under intra-directory symlinks or total-budget clipping?**
+
+**Maka loads all three filenames from `~/.maka/` first and `cwd` second (no upward walk), capped at 6,000 codepoints per file and 14,000 chars total (stopping when ≤ 80 chars remain), cached per `(sessionId, turnId)` up to 100 entries.** Because `readWorkspaceInstructions` checks containment without deduplicating `realpath`, a local `CLAUDE.md -> AGENTS.md` symlink loads twice; and because `instruction.truncated` only checks the 6,000-codepoint per-file limit, clipping by the 14,000-char total cap drops `[instructions truncated]`.
+
+**4. Across five-root discovery, strict YAML validation, the 2% catalog budget, `SkillSearch`/`Skill` tools and `/skill:<name>` explicit invocation, how does Maka decouple permissions from long-tail discovery—and why do symlinked user skill folders disappear silently?**
+
+**`allowed-tools` stays purely informational while `required-tools` / `required-capabilities` hard-hide incompatible skills, and the 2% catalog (4k–8k tokens) delegates the long tail to `SkillSearch` (top 8) and `Skill` (24,000-codepoint body).** Explicit `/skill:<name>` accepts up to 50 requests, strips all tokens before send and blocks turns when all fail; state stays in `.maka/skills-state.json` v2 rather than mutating `SKILL.md`. Symlinked skill directories vanish because `skills-discovery.ts` line 400 checks `if (!dirEntry.isDirectory()) continue;`, which is `false` for directory symlinks in Node.js `readdir`.
+
+**5. Does Maka ship user-configurable lifecycle hooks, a plugin system or workspace trust prompts? And what scope asymmetry emerges when delegating to `agent_spawn` child agents versus `ExploreAgent`?**
+
+**No—at `b2b1b27`, Maka has zero user hooks, no external plugin manifest system and no workspace trust gate, extending via built-in deferred tool groups and network-sandboxed MCP.** `ExploreAgent` is a deterministic non-LLM local scanner; `agent_spawn` child agents strip `<local-memory>`, personalization and memory extraction, yet `interactive-run-composer.ts` still injects `<workspace-instructions>` and `skills.text` even though none of the three built-in child definitions (`local-read`, `web-research`, `implementation`) registers `Skill` or `SkillSearch`.
+
+<details>
+<summary>Appendix: Disk layout, SQLite schema and verification commands</summary>
+<div class="d-body">
+
+### 1. Storage and discovery paths (`M4n5ter/maka-agent @ b2b1b27`)
+
+| Category | Path | Source |
+|---|---|---|
+| Default `<workspaceRoot>` | macOS: `~/Library/Application Support/Maka/workspaces/default`<br />Linux: `${XDG_CONFIG_HOME:-~/.config}/Maka/workspaces/default`<br />Windows: `%APPDATA%\Maka\workspaces\default` | <Src {...MAKA} p="packages/storage/src/workspace-root.ts" l="36-78" /> |
+| Transparent local memory | `<workspaceRoot>/memory/MEMORY.md`, `PENDING.md`, `MEMORY.md.{bak,reset.bak,restore.bak}` (128 KiB cap) | <Src {...MAKA} p="packages/storage/src/memory-bundle-io.ts" l="34-41" /> |
+| Atomic long-term memory | `<workspaceRoot>/memory.sqlite` (schema v5, WAL, `synchronous=FULL`) | <Src {...MAKA} p="packages/storage/src/long-term-memory-store.ts" l="19" /> <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-schema.ts" l="3" /> |
+| Workspace instructions | `~/.maka/{AGENTS,CLAUDE,GEMINI}.md` → `<cwd>/{AGENTS,CLAUDE,GEMINI}.md` | <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="20" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="44-47" /> |
+| Skills & governance | `<cwd>/.maka/skills` → `<cwd>/.agents/skills` → `<workspaceRoot>/skills` → `~/.maka/skills` → `~/.agents/skills`; state `<workspaceRoot>/.maka/skills-state.json`; managed library `~/.maka/skill-sources/`; locks `skill.lock.json` & `.maka/baseline/SKILL.md` | <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="159-188" /> <Src {...MAKA} p="packages/runtime/src/skills-state.ts" l="64-66" /> <Src {...MAKA} p="packages/runtime/src/managed-skill-sources.ts" l="57-63" /> <Src {...MAKA} p="packages/runtime-host/src/server/skill-catalog-repository.ts" l="112-116" /> |
+
+### 2. Eight tables in `memory.sqlite` (schema v5)
+
+| Table | Role |
+|---|---|
+| `memory_items` | Atomic items (`version`, `kind`, `statement_type`, `temporal_type`, `scope_type`/`scope_key`, `lifecycle_state`, `origin`, `content_hash`) |
+| `memory_item_keys` | Normalized search keys (`exact`, `entity`, `concept`, `alias`, `code`) |
+| `memory_item_sources` | Event provenance (`session_id`, `run_id`, `turn_id`, `event_id`) |
+| `memory_write_operations` | Idempotency ledger keyed by `operation_id` |
+| `memory_extraction_cursors` | Per-session processed ordinal watermark (`processed_ordinal`) |
+| `memory_extraction_receipts` | Extraction outcomes (`remembered`, `not_applicable`, `extracted`, `discarded`, `skipped`) |
+| `memory_extraction_failures` | Single-retry queue for failed ranges (`first_trigger`, `compaction_checkpoint_id`, failure class) |
+| `memory_compaction_policy_denials` | Checkpoints denied by disabled memory or incognito mode |
+
+### 3. Negative verification commands (`b2b1b27`)
+
+```bash
+# Verify 0 production callers of readItem / searchByKeys
+git -C /path/to/maka-agent grep -n "searchByKeys\|readItem" \
+  b2b1b279e93d33776497def10e522665c05f0c66 -- packages/ apps/ ':!*__tests__*' ':!*.test.*'
+
+# Verify absence of user hooks, plugin manifests and workspace trust gates
+git -C /path/to/maka-agent grep -n -i "PreToolUse\|PostToolUse\|trustedWorkspace\|workspaceTrust\|pluginManifest" \
+  b2b1b279e93d33776497def10e522665c05f0c66 -- packages/ apps/
+
+# Verify built-in child definitions omit Skill / SkillSearch
+git -C /path/to/maka-agent grep -n "Skill\|SkillSearch" \
+  b2b1b279e93d33776497def10e522665c05f0c66 -- packages/runtime/src/agent-catalog.ts packages/runtime/src/subagent-tools.ts
+```
+
+</div>
+</details>
