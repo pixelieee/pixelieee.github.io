@@ -1,0 +1,323 @@
+---
+title: "Cline: Unified Config Watcher, Rules & Skills, and the v4 Migration Split"
+dek: "Cline ships no built-in cross-session memory store; it funnels rules, skills and workflows through one file watcher, appends full rules to the system prompt, puts the skill catalog on the skills tool description, and leaves several migration gaps between CLI and VS Code."
+summary: "From the cline/cline source at commit 6e5075d: the reality of cross-session memory (Memory Bank and Focus Chain), UnifiedConfigFileWatcher rules and enterprise remote materialization, two-tier skill parsing and the 8,000-char truncation trap, plus hooks, workspace trust and subagent scope."
+date: "2026-12-28"
+updated: "2026-12-28"
+topic: "Agent engineering"
+status: "published"
+pinned: "cline/cline @ 6e5075d"
+tags:
+  - Memory
+  - Skills
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigClineMemorySkills from '../../components/FigClineMemorySkills.astro';
+
+export const CL = { repo: 'cline/cline', rev: '6e5075d51d5a4237f11b058e8500a24b58ab5366' };
+
+**One-line takeaway:** Cline ships no built-in cross-session memory store; it manages rules, skills and workflows through one unified file watcher, concatenating full rules into the system prompt and attaching the skill catalog to the `skills` tool description for on-demand loading.
+
+This study reads `cline/cline` at pinned commit `6e5075d` (2026-12-08), aligned with [Cline CLI: Tools](/notes/cline-tools/) and [Cline: Context](/notes/cline-context/). At this revision, both `@cline/cli` 3.0.76 and the VS Code extension `claude-dev` 4.1.28 run on the shared `@cline/core` 0.2.2 SDK, yet their UI bridges, hook runners and legacy modules diverge in concrete ways. <Src {...CL} p="apps/cli/package.json" l="2-4" /> <Src {...CL} p="apps/vscode/package.json" l="2-5" /> <Src {...CL} p="sdk/packages/core/package.json" l="2-4" />
+
+Five questions frame the walkthrough:
+
+1. In v4 / CLI v3 source code, are Memory Bank and Focus Chain runtime mechanisms or prompt conventions? What actually persists on disk across sessions?
+2. Rules come from workspace, global and enterprise remote directories—how is override precedence decided, and do documented `paths:` conditional rules, `.cursorrules` and `.windsurfrules` still work in the unified SDK runtime?
+3. How do skills, deprecated workflows and Agent Plugins handle discovery, parsing and name collisions—and why does toggling a rule or skill rewrite Markdown files on disk?
+4. With the skill catalog placed on the `skills` tool description, what happens under large-body truncation, context compaction, `yolo` mode, slash commands and subagent delegation?
+5. How do hooks, workspace trust and the deprecating `.clineignore` divide responsibilities between CLI and VS Code, and where are the unwired gaps?
+
+## Overview: no built-in memory store, one watcher for three instruction types
+
+Start with the top-level map. In `@cline/core`, rules, skills and workflows no longer run separate scanners—all three flow through `UnifiedConfigFileWatcher`. Hooks and workspace trust run on separate paths, while cross-session persistence holds only transcripts, compaction sidecars and operational databases rather than an automated fact-memory store.
+
+| Mechanism | Implementation | Key numbers & defaults | Source |
+|---|---|---|---|
+| Cross-session memory & disk | **No built-in cross-session memory store**; Memory Bank is a documented rule convention and Focus Chain has left the runtime; disk holds sessions, compaction sidecars and task/team/cron DBs | 0 `MEMORY.md` or auto-extractors in `sdk/`; no `focus_chain` runtime code, only 1 test fixture and reserved proto fields | <Src {...CL} p="docs/best-practices/memory-bank.mdx" l="7-27" /> <Src {...CL} p="apps/vscode/src/core/storage/StateManager.test.ts" l="32" /> <Src {...CL} p="apps/vscode/proto/cline/state.proto" l="122" /> <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="195-288" /> |
+| Rules & remote materialization | Scans workspace, global and `.cline/<managed>/rules.md`; **last directory wins on normalized ID collision**; lazily appends `# Rules` to system prompt on every run | **75 ms** watch debounce; no length cap; CLI materializes to `.cline/enterprise/`, VS Code to `.cline/remote-config/` | <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="525-601" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/unified-config-file-watcher.ts" l="134-135" /> <Src {...CL} p="sdk/packages/core/src/runtime/safety/rules.ts" l="10-47" /> <Src {...CL} p="apps/cli/src/utils/enterprise.ts" l="154-164" /> |
+| Skill system | Merges 4 workspace roots, 2 global roots, plugin dirs and `~/.agents/plugins/`; live getter puts the catalog on `skills.description` | **15,000 ms** timeout; no catalog budget; XML-wrapped `skills` tool result hits `MessageBuilder`'s **8,000-char** middle cut | <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="468-523" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="774-829" /> <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="29-53" /> |
+| Workflows & slash commands | Workflows are deprecated and dropped on collision with a same-name skill; `/skill` passes through unexpanded when `skills` tool is active, while workflows always expand | Accepts `.md` / `.markdown` / `.txt`; SDK matches leading `/cmd` only, VS Code supports mid-message `/cmd.md` | <Src {...CL} p="sdk/packages/core/src/extensions/config/runtime-commands.ts" l="87-149" /> <Src {...CL} p="apps/vscode/src/sdk/slash-command-expansion.ts" l="168-206" /> |
+| Hooks & context injection | CLI scans 4 roots and blocks only on `PreToolUse` / `PostToolUse` (only Pre can mutate input); VS Code scans `Documents/Cline/Hooks` and trusted workspace/session-root `.clinerules/hooks` concurrently and blocks `TaskStart` / `UserPromptSubmit` in `beforeRun` | CLI blocking timeout **120,000 ms**, VS Code **30,000 ms**; **50,000-char** `contextModification` cap; `PreCompact` unwired on both | <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-config.ts" l="17-43" /> <Src {...CL} p="sdk/packages/core/src/hooks/subprocess.ts" l="52-65" /> <Src {...CL} p="apps/vscode/src/core/hooks/hook-factory.ts" l="26" /> <Src {...CL} p="apps/vscode/src/sdk/hooks-adapter.ts" l="1-13" /> |
+| Trust, ignore & subagents | `trusted-workspaces.json` shared across CLI/desktop/VS Code; `.clineignore` deprecated with 0 refs in `sdk/packages/` & `apps/cli/src/`; delegated subagents inherit `runtimeExtensions` | Non-interactive CLI rejects untrusted folders unless `CLINE_TRUST_WORKSPACE=1` | <Src {...CL} p="sdk/packages/shared/src/storage/workspace-trust.ts" l="11-67" /> <Src {...CL} p="docs/customization/clineignore.mdx" l="7-15" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/runtime-builder.ts" l="668-690" /> |
+
+<FigClineMemorySkills lang="en" />
+
+The figure organizes Cline into three tracks: rules and enterprise remote materialization feeding the system prompt at top, skills and workflows splitting between the tool description and slash expansion in the middle, and hooks plus scope boundaries along the bottom. Below we walk through each layer in order.
+
+## Persistent memory audit: no memory store, Memory Bank as a prompt convention
+
+First, separate runtime mechanisms from prompt conventions for Memory Bank and Focus Chain. Suppose you create `memory-bank/activeContext.md` and `memory-bank/progress.md` at a repository root and start a fresh `cline` session; without an explicit rule telling the model to read them, the runtime never opens any file under `memory-bank/`.
+
+Auditing `sdk/packages/core/src` and `sdk/packages/shared/src` at commit `6e5075d` yields three firm facts:
+
+- **No built-in cross-session fact memory.** Searching `memory` hits only RAM/cache bounds (such as `InMemoryMcpManager` and bounded stream collectors)—zero `MEMORY.md`, zero background consolidation (dreaming) and zero vector or lexical memory store. <Src {...CL} p="sdk/packages/core/src/ClineCore.ts" l="550" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/executors/bash.ts" l="454" />
+- **Memory Bank is a documented prompt convention, not runtime code.** `docs/best-practices/memory-bank.mdx` explicitly calls it a documentation methodology: users paste instructions into `.clinerules/memory-bank.md` and manually ask Cline to "initialize memory bank", "follow your custom instructions" or "update memory bank", letting the model read and write six Markdown files (`projectbrief.md`, `productContext.md`, `activeContext.md`, `systemPatterns.md`, `techContext.md`, `progress.md`). <Src {...CL} p="docs/best-practices/memory-bank.mdx" l="7-27" /> <Src {...CL} p="docs/best-practices/memory-bank.mdx" l="44-64" /> Zero runtime code across `sdk/`, `apps/cli/src/` or `apps/vscode/src/` auto-loads `memory-bank/`.
+- **Focus Chain has left the v4 / CLI v3 runtime.** Searching `focusChain` and `focus_chain` across runtime source (`sdk/`, `apps/cli/src/` and `apps/vscode/src/`) matches only one legacy test fixture string (`tools: focus_chain`) in `apps/vscode/src/core/storage/StateManager.test.ts`; outside runtime code, `apps/vscode/proto/cline/state.proto` keeps reserved legacy `"focus_chain_settings"` fields, with no Focus Chain state files or reminder logic left in the runtime. <Src {...CL} p="apps/vscode/src/core/storage/StateManager.test.ts" l="32" /> <Src {...CL} p="apps/vscode/proto/cline/state.proto" l="122" /> <Src {...CL} p="apps/vscode/proto/cline/state.proto" l="417" />
+
+What actually persists on disk across sessions falls into four operational stores, none of which acts as automatic long-term memory:
+
+1. **Session transcripts and compaction sidecars**: stored under `<data>/sessions` (`CLINE_SESSION_DATA_DIR`); compaction never rewrites the transcript and instead writes a `SessionCompactionState` sidecar guarded by source message count and SHA-256 prefix hash (see [Cline: Context](/notes/cline-context/)). <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="195-200" /> <Src {...CL} p="sdk/packages/core/src/session/models/session-compaction.ts" l="25-34" /> <Src {...CL} p="sdk/packages/core/src/session/models/session-compaction.ts" l="123-134" /> <Src {...CL} p="sdk/packages/core/src/session/models/session-compaction.ts" l="172-197" />
+2. **Operational SQLite databases**: `<data>/db/` splits `connectors.db`, `cron.db` and `tasks.db` for connectors, schedules and agenda queues. <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="247-288" />
+3. **Agenda task specs and team state**: global `~/.cline/tasks/`, workspace `<workspace>/.cline/tasks/` and `<data>/teams` hold task files and multi-agent team state. <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="202-208" /> <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="310-322" />
+4. **Workspace trust list and hook audit log**: `<data>/settings/trusted-workspaces.json` stores trusted folders, and default audit hooks append to `hooks.jsonl`. <Src {...CL} p="sdk/packages/shared/src/storage/workspace-trust.ts" l="11-13" /> <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-hooks.ts" l="641-650" />
+
+**Takeaway: cross-session durability in Cline v4 / CLI v3 comes from user- and enterprise-authored rule, skill and workflow files, while in-session continuity relies on immutable transcripts plus compaction sidecars; Memory Bank is purely a manual rule-file convention.**
+
+## Unified config watcher and rules: last-directory-wins, remote materialization and v4 gaps
+
+### `UnifiedConfigFileWatcher`: one watcher for rules, skills and workflows
+
+Rules (`rule`), skills (`skill`) and workflows (`workflow`) share one `UnifiedConfigFileWatcher` instance. <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="727-750" /> It watches declared roots and discovered subdirectories with a **75 ms** debounce, computes a SHA-1 content fingerprint per file, and emits `upsert` or `remove` only when the fingerprint or file path changes. <Src {...CL} p="sdk/packages/core/src/extensions/config/unified-config-file-watcher.ts" l="75-77" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/unified-config-file-watcher.ts" l="134-135" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/unified-config-file-watcher.ts" l="340-389" />
+
+Precedence across all three instruction types comes directly from `loadDefinition`:
+
+```ts title="sdk/packages/core/src/extensions/config/unified-config-file-watcher.ts · loadDefinition · 400–436"
+		for (const directoryPath of definition.directories) {
+			discoveredDirectories.add(directoryPath);
+			const fileCandidates = definition.discoverFiles
+				? await definition.discoverFiles(directoryPath)
+				: await this.readDirectoryFileCandidates(directoryPath);
+			// ...
+					const parsed = definition.parseFile(context);
+					const id = definition.resolveId(parsed, context).trim();
+					if (!id) {
+						continue;
+					}
+					records.set(id, {
+						type: definition.type,
+						id,
+						item: parsed,
+						filePath,
+						fingerprint: toFingerprint(content),
+					});
+		}
+```
+
+Because `records.set(id, ...)` overwrites prior entries keyed by lowercased `name`, **later directories win when normalized IDs collide**. <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="121-123" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="692" /> `createRulesConfigDefinition` scans nine locations in order from lowest to highest precedence:
+
+```text title="Rule scan order (later entries override earlier rules with the same normalized ID)"
+1. <workspace>/AGENTS.md                  # workspace root only (no upward walk); fallback "Workspace AGENTS.md"
+2. <workspace>/.clinerules                # legacy single file or flat dir (.md/.markdown/.txt)
+3. <workspace>/.cline/rules               # current workspace rules directory
+4. ~/.agents/AGENTS.md                    # global fallback "Global AGENTS.md"
+5. ~/.cline/rules                         # SDK-native global rules directory
+6. ~/Cline/Rules                          # WSL/headless xdg-user-dir fallback (#13542)
+7. ~/Documents/Cline/Rules                # VS Code Rules panel global directory
+8. %OneDrive*%\Documents\Cline\Rules      # Windows OneDrive Known Folder Move (#14144)
+9. <workspace>/.cline/<managed>/rules.md  # subdirs with managed.json (CLI: enterprise, VS Code: remote-config)
+```
+
+Three non-obvious consequences follow from this wiring: <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="525-601" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="329-350" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="669-694" />
+
+- **Global rules override workspace rules with the same ID.** Global roots come after workspace roots, so `~/.cline/rules/style.md` silently replaces `<workspace>/.cline/rules/style.md` (only `AGENTS.md` avoids collision via distinct fallback names `Workspace AGENTS.md` and `Global AGENTS.md`).
+- **Remote rules concatenate into one `rules.md` (ID `rules`), coexisting with differently named local rules.** `FileSystemRemoteConfigPolicyMaterializer` joins all remote `globalRules` into a single `rules.md` file (using `## <name>` headings inside), which `discoverManagedPluginRoots` loads last once it finds `.cline/<managed>/managed.json`. <Src {...CL} p="sdk/packages/shared/src/remote-config/materializer.ts" l="69-78" /> <Src {...CL} p="sdk/packages/shared/src/remote-config/materializer.ts" l="103-115" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="224-260" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="510-518" /> Because `rules.md` carries no top-level frontmatter `name`, `resolveRuleFallbackName` and `parseRuleConfigFromMarkdown` give it the single normalized ID **`rules`**—so a local `style.md` (ID `style`) and a remote rule titled `style` **coexist** in the prompt; last-directory-wins only overrides when actual normalized IDs match (such as a local `rules.md` with no `name` field, or per-file materialized remote workflows and skills). <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="329-335" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="393-404" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="692" />
+- **CLI and VS Code diverge on remote materialization directory and offline fallback.** While the SDK defaults to `.cline/remote-config/` with `cache/bundle.json` fallback, each surface customizes it: <Src {...CL} p="sdk/packages/shared/src/remote-config/paths.ts" l="4-21" /> <Src {...CL} p="sdk/packages/shared/src/remote-config/runtime.ts" l="149-220" />
+  - **CLI** (`enterprise.ts`) explicitly sets `pluginName: "enterprise"` (materializing into `<workspace>/.cline/enterprise/`) and returns `undefined` early when `loadCliRemoteConfigBundle()` yields no bundle, bypassing SDK cached-bundle fallback. <Src {...CL} p="apps/cli/src/utils/enterprise.ts" l="52-55" /> <Src {...CL} p="apps/cli/src/utils/enterprise.ts" l="144-164" />
+  - **VS Code** (`sdk-refresh.ts` + `sdk-control-plane.ts`) keeps default `.cline/remote-config/` but passes `useCachedBundle: false` to disable SDK bundle fallback; instead, `SdkRemoteConfigControlPlane` maintains its own organization cache, applies remote toggles and adapts `globalSkills` (absent from the SDK `RemoteConfig` schema) into `managedInstructions`. <Src {...CL} p="apps/vscode/src/core/storage/remote-config/sdk-refresh.ts" l="103-108" /> <Src {...CL} p="apps/vscode/src/core/storage/remote-config/sdk-control-plane.ts" l="98-111" /> <Src {...CL} p="apps/vscode/src/core/storage/remote-config/sdk-control-plane.ts" l="202-221" />
+
+### Uncapped prompt injection and VS Code's frontmatter write-back bridge
+
+`parseMarkdownFrontmatter` strips UTF-8 BOMs (`#12151`) and reads only `name`, `disabled` and `enabled` (`disabled` takes precedence over legacy `enabled: false`). <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="262-293" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="381-406" /> Enabled rules are sorted by `name` and formatted as `# Rules\n## <name>\n<instructions>`, registered as a lazy rule callback evaluated on every run by `SessionRuntime.composeSystemPrompt` **with no character or byte limit**. <Src {...CL} p="sdk/packages/core/src/runtime/safety/rules.ts" l="10-47" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-plugin.ts" l="248-254" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="130-152" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="757-774" />
+
+When VS Code 4.1 moved onto `@cline/core`, it hit a state mismatch: **the extension kept toggle maps (`globalClineRulesToggles`, `localClineRulesToggles`), while the SDK only checks `disabled: true` in the rule file's YAML frontmatter.** VS Code bridged the gap in both directions:
+
+- On toggle, `toggleClineRule` calls `setRuleDisabledInFrontmatter`, verifies the file is a direct child of an allowed rule root (after `realpath` symlink resolution), and writes `disabled: true` into the file—reverting the UI toggle if malformed frontmatter blocks a safe edit. <Src {...CL} p="apps/vscode/src/core/controller/file/toggleClineRule.ts" l="55-81" /> <Src {...CL} p="apps/vscode/src/core/context/instructions/user-instructions/cline-rules.ts" l="63-139" />
+- On panel refresh, `syncRuleTogglesFromFrontmatter` re-parses each file with the SDK's own parser so the file on disk is the sole source of truth, showing unparseable files as off. <Src {...CL} p="apps/vscode/src/core/context/instructions/user-instructions/cline-rules.ts" l="141-179" /> <Src {...CL} p="apps/vscode/src/core/context/instructions/user-instructions/frontmatter.ts" l="91-117" />
+
+### The v4 migration split: `paths:` conditional rules and `.cursorrules`/`.windsurfrules` are unwired
+
+Tracing callers under `apps/vscode/src/core/context/instructions/user-instructions/` exposes two documented features that remain in the repository but no longer reach the SDK runtime:
+
+- **`paths:` conditional rules**: `rule-conditionals.ts` implements picomatch glob evaluation and `extractPathLikeStrings`, and `rule-helpers.ts` invokes `evaluateRuleConditionals` inside `getRuleFilesTotalContentWithMetadata`. <Src {...CL} p="apps/vscode/src/core/context/instructions/user-instructions/rule-conditionals.ts" l="39-103" /> <Src {...CL} p="apps/vscode/src/core/context/instructions/user-instructions/rule-conditionals.ts" l="109-130" /> <Src {...CL} p="apps/vscode/src/core/context/instructions/user-instructions/rule-helpers.ts" l="206-297" /> Yet at `6e5075d`, **no runtime code calls `getRuleFilesTotalContentWithMetadata` or `evaluateRuleConditionals`**; `@cline/core`'s `parseRuleConfigFromMarkdown` leaves `paths:` unused inside `frontmatter`, so path-scoped rules (even `paths: []`) load unconditionally. <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="381-406" />
+- **`.cursorrules` and `.windsurfrules`**: `external-rules.ts` and the toggle handlers still synchronize UI state for these files, but `@cline/core`'s `resolveRulesConfigSearchPaths` scans only `AGENTS.md`, `.clinerules` and `.cline/rules`—**never `.cursorrules`, `.cursor/rules/*.mdc` or `.windsurfrules`**. <Src {...CL} p="apps/vscode/src/core/context/instructions/user-instructions/external-rules.ts" l="10-49" /> <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="586-601" />
+
+**Takeaway: Cline's rule pipeline is unified under the 75 ms `UnifiedConfigFileWatcher` (last-directory-wins on same ID, no size cap, remote rules merged into one `rules.md` with distinct CLI/VS Code materialization paths and cache behavior), while `paths:` scoping and `.cursorrules`/`.windsurfrules` were left behind during the v4 SDK migration.**
+
+## Skills, workflows and Agent Plugins: two-tier parsing, dynamic tool catalog and the 8,000-char cut
+
+### Discovery roots, two parser strictness tiers and three toggle tracks
+
+Skill roots follow the same last-directory-wins order on normalized IDs:
+
+```text title="Skill discovery order (later roots override earlier skills with the same ID)"
+Workspace:     .clinerules/skills/<name>/SKILL.md
+               .cline/skills/<name>/SKILL.md
+               .claude/skills/<name>/SKILL.md        # added for Claude Code repo compatibility
+               .agents/skills/<name>/SKILL.md
+Global:        ~/.cline/skills/<name>/SKILL.md
+               ~/.agents/skills/<name>/SKILL.md
+Plugins/Org:   Cline plugin skill dirs / ~/.agents/plugins/<pkg>/skills/<name>/SKILL.md
+               <workspace>/.cline/<managed>/skills/<name>/SKILL.md   # loaded last (CLI: enterprise, VS Code: remote-config)
+```
+
+`resolveSkillsConfigSearchPaths` pairs the four workspace directories with two global roots, followed by Cline plugin skill dirs, Agent Plugins (`agent-plugins.org`) skills and `<workspace>/.cline/<managed>/skills`. <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="36-49" /> <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="468-523" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="157-181" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="608-667" /> Discovery accepts both `<subdir>/SKILL.md` (following symlinked subdirectories) and a direct `SKILL.md` at the scan root. <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="466-498" />
+
+Security, validation and toggling split across **Cline native skills**, **Agent Plugin skills** and **VS Code enterprise remote skills**:
+
+| Dimension | Cline native skills | Agent Plugin skills (`agent-plugins.org`) | Source |
+|---|---|---|---|
+| Auto-discovery roots | 4 workspace + 2 global + materialized managed dir | **`~/.agents/plugins/` only** (never auto-discovered from workspace repos, blocking repo-controlled MCP activation) | <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="628-640" /> |
+| Namespace & ID | Lowercased `name` (fallback: directory basename) | `<pluginName>:<skillName>`, with `realpath` containment check against plugin root | <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="191-222" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="662-665" /> |
+| Parser strictness | Permissive: frontmatter and `description` optional; only non-empty body required | Strict: must start with `---`; closed 6-field set (`name`, `description`, `license`, `compatibility`, `metadata`, `allowed-tools`); `name` NFKC lowercase ≤ **64 chars** matching dir name; `description` required ≤ **1,024 chars**; `compatibility` ≤ **500 chars** | <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="352-379" /> <Src {...CL} p="sdk/packages/core/src/extensions/agent-plugin/agent-skill.ts" l="4-16" /> <Src {...CL} p="sdk/packages/core/src/extensions/agent-plugin/agent-skill.ts" l="65-100" /> <Src {...CL} p="sdk/packages/core/src/extensions/agent-plugin/agent-skill.ts" l="120-194" /> |
+| `allowed-tools` | Not parsed | Parsed into `metadata["allowed-tools"]`, but **0 runtime enforcement sites** | <Src {...CL} p="sdk/packages/core/src/extensions/agent-plugin/agent-skill.ts" l="179-189" /> |
+| Enable/disable toggle | CLI routes `config-data.ts` → `settings-service.ts` → `toggleSkillFrontmatter`, while VS Code `toggleSkill.ts` calls `setSkillDisabledInFrontmatter`; both rewrite `disabled: true` in `SKILL.md` | **Cannot be toggled individually**: `settings-service.ts` throws an error requiring the whole plugin to be toggled (adding `disabled` would violate the closed 6-field schema and break the next refresh) | <Src {...CL} p="apps/cli/src/runtime/interactive/config-data.ts" l="92-104" /> <Src {...CL} p="sdk/packages/core/src/settings/settings-service.ts" l="701" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/skill-frontmatter-toggle.ts" l="76-82" /> <Src {...CL} p="apps/vscode/src/core/controller/file/toggleSkill.ts" l="48" /> <Src {...CL} p="apps/vscode/src/core/context/instructions/user-instructions/skills.ts" l="25-48" /> <Src {...CL} p="sdk/packages/core/src/settings/settings-service.ts" l="670-681" /> |
+
+**Enterprise remote skills** follow a separate third toggle track in VS Code: `refreshSkills.ts` prefixes their paths with `remote:`, `toggleSkill.ts` stores their state in `remoteSkillsToggles` (while `setSkillDisabledInFrontmatter` treats `remote:` as a no-op with no backing file), and `SdkRemoteConfigControlPlane` filters enabled entries during sync materialization. <Src {...CL} p="apps/vscode/src/core/controller/file/refreshSkills.ts" l="34-55" /> <Src {...CL} p="apps/vscode/src/core/controller/file/toggleSkill.ts" l="27-48" /> <Src {...CL} p="apps/vscode/src/core/storage/remote-config/sdk-control-plane.ts" l="202-221" />
+
+### Live getter on `skills.description` and the 8,000-character truncation trap
+
+Instead of placing the skill catalog in the system prompt or user reminders, Cline attaches it directly to the `skills` tool via an `Object.defineProperty` getter on `tool.description`, rendering `Available skills:\n- <name>: <summary>` for every enabled skill with **no total budget and no per-entry truncation**. <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="810-826" /> <Infer lang="en" />Combined with per-run rule re-reads in the system prompt, mid-session skill edits rewrite the tool-definition prefix sent to providers, hurting prefix-cache reuse.
+
+Invoking the `skills` tool (**15,000 ms** timeout, non-retryable) guards against re-entrant runs with a `runningSkills` set, resolves exact IDs or `:bareName` suffixes (returning an ambiguity error on multiple matches), and returns four XML blocks: <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="778-808" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-plugin.ts" l="27-42" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-plugin.ts" l="126-217" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/skill-root.ts" l="1-13" />
+
+```xml title="skills tool output (formatSkillInvocation)"
+<command-name>deploy-check</command-name>
+<command-args>prod</command-args>
+<skill-root>/repo/.cline/skills/deploy-check</skill-root>
+<command-instructions>
+Description: ...
+
+# Skill instructions body ...
+</command-instructions>
+```
+
+A subtle runtime trap hides right after the tool returns: **while the skill catalog itself is uncapped, `MessageBuilder` middle-truncates the XML-wrapped `skills` tool result at 8,000 characters.**
+
+- `MessageBuilder` sets `DEFAULT_MAX_TOOL_RESULT_CHARS = 8_000` for generic tools and reserves `DEFAULT_MAX_FILE_CONTENT_CHARS = 50_000` exclusively for `READ_TOOL_NAMES = new Set(["read", "read_files"])`. <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="29-34" /> <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="53" /> <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="1124-1136" />
+- `createSkillsTool` does not set `resultPolicy: "cache-oversized"`, so truncated tool results are never stored under a `cline://cache/...` URI for `read_files` recovery. <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="789-808" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="1006-1010" />
+- **Compaction has no dedicated re-attachment mechanism for `skills`.** `basic-compaction.ts` retains recent tool-use/tool-result pairs from the latest typed turn while they fit in budget, and `agentic-compaction.ts` keeps the tail window after `cutIndex` (`messages.slice(cutIndex)`). A freshly loaded skill inside that retained tail survives temporarily, but once older `skills` tool results fall outside the retained tail or budget they are summarized away or dropped and never automatically re-attached. <Src {...CL} p="sdk/packages/core/src/extensions/context/basic-compaction.ts" l="513-547" /> <Src {...CL} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="65-74" /> <Src {...CL} p="sdk/packages/core/src/extensions/context/agentic-compaction.ts" l="229-235" />
+
+Thus while the skills guide advises keeping `SKILL.md` under 5,000 tokens, any XML-wrapped `skills` tool output exceeding **8,000 characters** has its middle replaced by `...[truncated N chars]...` unless `CLINE_MESSAGE_BUILDER_MAX_TOOL_RESULT_CHARS` is raised. <Src {...CL} p="docs/customization/skills.mdx" l="145" /> <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="48-52" />
+
+### Deprecated workflows and dual-track `/slash` expansion (including the `yolo` override quirk)
+
+Workflows scan four directories (`<workspace>/.clinerules/workflows`, `~/Documents/Cline/Workflows`, `~/.cline/workflows`, `<workspace>/.cline/workflows`) plus the managed remote root. <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="603-616" /> `runtime-commands.ts` states plainly that **workflows are effectively deprecated in favor of skills**: when a workflow's normalized name collides with a skill, the workflow is dropped rather than renamed. <Src {...CL} p="sdk/packages/core/src/extensions/config/runtime-commands.ts" l="87-106" />
+
+Typing `/deploy` splits by command kind, surface and tool availability: <Src {...CL} p="sdk/packages/core/src/extensions/config/runtime-commands.ts" l="108-149" /> <Src {...CL} p="apps/cli/src/runtime/prompt.ts" l="84-120" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="25-57" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/presets.ts" l="98-110" />
+
+| Context | `/skill` behavior | `/workflow` behavior | Why |
+|---|---|---|---|
+| CLI `act` / `plan` (default `skills` tool active) | **Pass through unexpanded** (`expandSkillCommands: false`); model calls `skills` tool | **Expanded inline** into prompt text | Keeps persisted transcripts clean of full skill bodies; `skills` tool does not serve workflows |
+| CLI `yolo` or `skills` tool disabled | **Expanded inline** (prefixed with `<skill-root>`) | **Expanded inline** into prompt text | `prompt.ts` checks `ToolPresets.yolo` (`enableSkills: false`) and opts for inline expansion; **yet at runtime**, `runtime-builder.ts` writes `enableSkills: !!skillsExecutor` after `...preset`, overriding the preset during probing and registration (`definitions.ts` + `user-instruction-plugin.ts`), so a `yolo` session can still register `skills` unless blocked via `toolPolicies` or `disabledTools` <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/runtime-builder.ts" l="157-175" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/runtime-builder.ts" l="197-206" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/runtime-builder.ts" l="553-575" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="1008-1011" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-plugin.ts" l="256-265" /> |
+| VS Code chat input | Configured skills **stay unexpanded**; `builtin:` commands (e.g. `/deep-planning`) expand | **Expanded inline**, matching mid-message and legacy `/name.md` spellings while honoring workflow toggles | Preserves legacy webview autocomplete and toggle behavior; expands only the first match <Src {...CL} p="apps/vscode/src/sdk/slash-command-expansion.ts" l="168-206" /> <Src {...CL} p="apps/vscode/src/sdk/SdkController.ts" l="1148-1176" /> |
+
+**Takeaway: Cline loads skills lazily via a live getter on `skills.description` and disk-backed `disabled: true` toggles (while forbidding per-skill toggles on Agent Plugins), but XML-wrapped `skills` tool results over 8,000 characters hit `MessageBuilder` truncation without cache recovery and lack dedicated compaction re-attachment.**
+
+## Hooks, trust boundaries, `.clineignore` and subagent scope
+
+### Hooks: separate discovery roots, concurrency and timeouts in CLI vs. VS Code
+
+Although CLI and VS Code look like one hook system on the surface, their discovery roots, concurrency model, timeouts and blocking semantics differ materially:
+
+- **CLI / SDK (`hook-file-config.ts` + `hook-file-hooks.ts`)**: scans four roots (`~/Documents/Cline/Hooks`, `~/.cline/hooks`, `<workspace>/.clinerules/hooks`, `<workspace>/.cline/hooks`), sorts matched files by path, and enforces a **120,000 ms** timeout on blocking tool hooks. <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="495-509" /> <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-config.ts" l="81-117" /> <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-hooks.ts" l="845-882" />
+- **VS Code (`hooks-adapter.ts` + `HookFactory`)**: filters `"hooks"` out of SDK `configExtensions` in `vscode-session-host.ts` to avoid double execution, scans `~/Documents/Cline/Hooks` and trusted workspace or session-root `.clinerules/hooks` (never `~/.cline/hooks` or `.cline/hooks`), and executes hooks across directories **concurrently** (`Promise.all`) with a **30,000 ms** timeout. Note that the reserved `--hooks-dir` / runtime-dir branch is unwired in production on both surfaces: `disk.ts`'s `setRuntimeHooksDir` is called only in tests, and CLI's `main.ts` only writes `--hooks-dir` to `CLINE_HOOKS_DIR`, which `paths.ts` does not read. <Src {...CL} p="apps/vscode/src/sdk/vscode-session-host.ts" l="168-178" /> <Src {...CL} p="apps/vscode/src/core/storage/disk.ts" l="279-287" /> <Src {...CL} p="apps/vscode/src/core/storage/disk.ts" l="301-319" /> <Src {...CL} p="apps/vscode/src/core/storage/disk.ts" l="346-361" /> <Src {...CL} p="apps/vscode/src/core/storage/__tests__/disk.test.ts" l="47" /> <Src {...CL} p="apps/vscode/src/core/storage/__tests__/disk.test.ts" l="236" /> <Src {...CL} p="apps/vscode/src/core/storage/__tests__/disk.test.ts" l="250" /> <Src {...CL} p="apps/cli/src/main.ts" l="804-806" /> <Src {...CL} p="apps/vscode/src/core/hooks/hook-factory.ts" l="26" /> <Src {...CL} p="apps/vscode/src/core/hooks/hook-factory.ts" l="683" /> <Src {...CL} p="apps/vscode/src/core/hooks/hook-factory.ts" l="826-839" />
+
+Event-by-event comparison across both surfaces:
+
+| Hook event | CLI / SDK (`hook-file-hooks.ts`) | VS Code (`hooks-adapter.ts`) | Capabilities & limits |
+|---|---|---|---|
+| `PreToolUse` / `PostToolUse` | **Blocking** (**120,000 ms** timeout); **only `PreToolUse` can modify tool input** (`overrideInput`), while `PostToolUse` can only cancel or inject `contextModification` | **Blocking & concurrent** (**30,000 ms** timeout); can cancel or inject `contextModification` | Injected text caps at `MAX_HOOK_CONTEXT_SIZE = 50,000` chars, wraps in `<hook_context>` with embedded `</hook_context>` escaping, and lands via `flushPendingHookContexts` as a `displayRole: "system"` user message <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-hooks.ts" l="845-882" /> <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-hooks.ts" l="1037-1047" /> <Src {...CL} p="sdk/packages/core/src/hooks/subprocess.ts" l="52-65" /> <Src {...CL} p="sdk/packages/agents/src/agent-runtime.ts" l="417-437" /> <Src {...CL} p="sdk/packages/agents/src/agent-runtime.ts" l="1112-1125" /> |
+| `TaskStart` / `TaskResume` | **Async detached** (fire-and-forget, stdout ignored); no production caller enables `blockingRunStartHooks` (exercised only in `hook-file-hooks.test.ts`) | `TaskStart` runs **blocking** inside `beforeRun` (can cancel or inject `<hook_context>`); `TaskResume` not wired | In CLI, returning `contextModification` from `TaskStart` never enters the prompt <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-hooks.ts" l="102-116" /> <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-hooks.ts" l="799-816" /> <Src {...CL} p="sdk/packages/core/src/services/local-runtime-bootstrap.ts" l="432-447" /> <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-hooks.test.ts" l="357" /> <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-hooks.test.ts" l="448" /> |
+| `UserPromptSubmit` | Listens on `onEvent` (`message-added`) and fires **asynchronously only when a qualifying `message-added` event is actually emitted** (no return channel) | Runs **blocking** inside `beforeRun` on latest non-system user message (can cancel or inject `<hook_context>`) | Orchestrated sessions (including CLI) pre-seed normal user turns into `initialMessages` and call `runtime.run("")`; along the `run()` input path `AgentRuntime` emits `message-added` only for non-empty `input`, so normal pre-seeded CLI prompts **do not trigger** SDK `UserPromptSubmit` (though internal reminders and mid-run queued follow-up messages can still emit user `message-added` events) <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-hooks.ts" l="1010-1027" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="931-938" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="997-1005" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="1073-1081" /> <Src {...CL} p="sdk/packages/agents/src/agent-runtime.ts" l="784-797" /> <Src {...CL} p="sdk/packages/agents/src/agent-runtime.ts" l="829-841" /> <Src {...CL} p="sdk/packages/agents/src/agent-runtime.ts" l="2329-2347" /> <Src {...CL} p="apps/vscode/src/sdk/hooks-adapter.ts" l="131-145" /> |
+| `PreCompact` | Enumerated, but `HOOK_CONFIG_FILE_EVENT_MAP[PreCompact]` is **`undefined`** | Explicitly listed as **deferred (not wired)** in `hooks-adapter.ts` | Even though VS Code ships a `PreCompact` script template, neither surface triggers it at `6e5075d` <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-config.ts" l="26-43" /> <Src {...CL} p="apps/vscode/src/core/hooks/templates.ts" l="414-463" /> <Src {...CL} p="apps/vscode/src/sdk/hooks-adapter.ts" l="11-12" /> |
+
+When a hook returns `cancel: true`, both runners keep `errorMessage` separate from injectable context so cancellation reasons surface as stop errors rather than `<hook_context>` blocks. <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-hooks.ts" l="208-222" /> <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-hooks.ts" l="596-625" />
+
+### Workspace trust and `.clineignore` deprecation
+
+Because workspace rules, skills, hooks and plugins load automatically, Cline shares `<data>/settings/trusted-workspaces.json` across CLI, desktop and VS Code (automatically trusting Cline's own config/data directories). <Src {...CL} p="sdk/packages/shared/src/storage/workspace-trust.ts" l="5-47" /> CLI's `ensureWorkspaceTrusted` prompts interactively in a TTY and refuses untrusted folders in non-interactive mode unless `CLINE_TRUST_WORKSPACE=1` is set. <Src {...CL} p="apps/cli/src/utils/workspace-trust.ts" l="11-48" />
+
+Meanwhile, `docs/customization/clineignore.mdx` marks `.clineignore` as **deprecate soon**, noting that it only filtered automatic context loading and recommending `sdk/examples/hooks/PreToolUse_ClineignoreGuard.sh` to actively block `read_files`, `editor`, `apply_patch` and `run_commands`. <Src {...CL} p="docs/customization/clineignore.mdx" l="7-15" /> <Src {...CL} p="docs/customization/clineignore.mdx" l="62-64" /> <Src {...CL} p="sdk/examples/hooks/PreToolUse_ClineignoreGuard.sh" l="1-23" /> In source, `apps/vscode/src/core/ignore/ClineIgnoreController.ts` still sits in the VS Code tree, whereas `sdk/packages/` and `apps/cli/src/` contain **0 references** to `.clineignore`. <Src {...CL} p="apps/vscode/src/core/ignore/ClineIgnoreController.ts" l="76-91" />
+
+### Subagent and configured-agent inheritance
+
+`DefaultRuntimeBuilder` passes both `hooks` and `extensions: runtimeExtensions` (which includes `userInstructionPlugin`) into `delegatedAgentConfigProvider`. <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/runtime-builder.ts" l="591-598" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/runtime-builder.ts" l="668-690" /> Generic `spawn_agent` subagents, teammates and `.cline/agents/*.yaml` (or `~/.cline/agents/*.yaml`) configured subagents all inherit those `extensions` and `hooks` through `buildDelegatedAgentConfig`. <Src {...CL} p="sdk/packages/core/src/extensions/tools/team/delegated-agent.ts" l="120-147" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/team/configured-agent-config.ts" l="8-28" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/team/configured-agent-config.ts" l="151-196" />
+
+Two concrete consequences follow:
+
+- **Subagents inherit `# Rules` and hooks.** Because each subagent runs `SessionRuntime.composeSystemPrompt`, parent rules append to subagent system prompts (even when a non-Cline provider uses a custom parent-supplied prompt), alongside plan-mode guards and file hooks. <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="757-774" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="967-996" />
+- **Configured subagents show an asymmetry between `skills:` and `tools:`.** When `.cline/agents/*.yaml` declares a **non-empty** `skills: [...]` allowlist (`toAllowedSkillSet` maps an empty list to `undefined`, leaving all skills allowed), `runtime-builder.ts` builds an allowlisted `skills` tool in `config.tools` that overrides the parent extension's `skills` tool inside `mergedToolsByName`. <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-plugin.ts" l="58-76" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/runtime-builder.ts" l="698-719" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="975-981" /> When an agent declares `tools: ["read_files"]` without `skills:`, however, `filterToolsForConfiguredAgent` filters only `config.tools` and does not strip extension-registered tools (such as `skills`) unless blocked via `toolPolicies`. <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/runtime-builder.ts" l="124-139" /> <Src {...CL} p="sdk/packages/core/src/runtime/orchestration/session-runtime-orchestrator.ts" l="967-992" />
+
+## Trade-offs and doc-vs-code discrepancies
+
+### Strengths
+
+- **One watcher for local, global and materialized enterprise policies.** Rules, skills and workflows share 75 ms debounced SHA-1 watching; enterprise policies materialize into `.cline/<managed>/` (`enterprise` in CLI; `remote-config` in VS Code with its own org cache fallback) and feed the same pipeline. <Src {...CL} p="sdk/packages/core/src/extensions/config/unified-config-file-watcher.ts" l="134-135" /> <Src {...CL} p="apps/cli/src/utils/enterprise.ts" l="154-164" /> <Src {...CL} p="apps/vscode/src/core/storage/remote-config/sdk-control-plane.ts" l="98-111" />
+- **Strict containment for Agent Plugins.** `~/.agents/plugins/` avoids repo-triggered plugin/MCP execution, validates a closed 6-field skill schema (forbidding per-skill `disabled` writes that would corrupt it) and enforces `realpath` containment against symlink escape. <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="628-640" /> <Src {...CL} p="sdk/packages/core/src/extensions/agent-plugin/loader.ts" l="94-110" /> <Src {...CL} p="sdk/packages/core/src/settings/settings-service.ts" l="670-681" />
+- **File-backed single source of truth for toggles.** VS Code validates write roots and reverts UI toggles when frontmatter cannot be safely edited, eliminating drift between sidebar state and model input. <Src {...CL} p="apps/vscode/src/core/controller/file/toggleClineRule.ts" l="61-81" />
+- **Clean transcripts and hook-tag neutralization.** Unexpanded `/skill` commands keep user transcripts compact when the `skills` tool is active, while `<hook_context>` escapes embedded closing tags and isolates cancel reasons. <Src {...CL} p="sdk/packages/core/src/extensions/config/runtime-commands.ts" l="108-118" /> <Src {...CL} p="sdk/packages/agents/src/agent-runtime.ts" l="417-437" />
+
+### Costs and risks
+
+<Infer lang="en" />The following trade-offs are inferred from the code rather than listed as bugs in the docs:
+
+- **Uncapped rules and global-over-workspace precedence on same ID.** Rules have no budget, global files silently shadow same-ID repo rules, and live per-run rule reads plus dynamic `skills.description` mutation disrupt provider prefix caching. <Src {...CL} p="sdk/packages/core/src/extensions/config/unified-config-file-watcher.ts" l="400-436" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/definitions.ts" l="810-826" />
+- **Silent middle-truncation on long `SKILL.md` files.** Any XML-wrapped `skills` tool result over 8,000 characters is cut by `MessageBuilder` with no `cline://cache/...` fallback, and once pushed past the compaction tail/budget window it is never re-attached. <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="29-53" />
+- **Surface divergence between CLI and VS Code.** The exact same `TaskStart` or `UserPromptSubmit` script blocks and injects context in VS Code, whereas in CLI `TaskStart` runs fire-and-forget and `UserPromptSubmit` never fires on normal pre-seeded prompts; discovery roots and timeouts (120 s vs. 30 s) also diverge, and configured subagents restricting `tools:` can still inherit extension-registered tools unless gated by `toolPolicies`.
+- **Unenforced `allowed-tools` in Agent Plugin skills.** Declaring `allowed-tools` passes schema validation without restricting runtime tool access. <Src {...CL} p="sdk/packages/core/src/extensions/agent-plugin/agent-skill.ts" l="179-189" />
+
+### Documentation vs. implementation discrepancies
+
+| Topic | Documentation or comment | Actual code at `6e5075d` |
+|---|---|---|
+| `paths:` conditional rules & external rules | `docs/customization/cline-rules.mdx` documents `paths:` scoping (including `paths: []` to disable) and auto-detection of `.cursorrules` and `.windsurfrules` <Src {...CL} p="docs/customization/cline-rules.mdx" l="27-28" /> <Src {...CL} p="docs/customization/cline-rules.mdx" l="154-170" /> <Src {...CL} p="docs/customization/cline-rules.mdx" l="238" /> | `@cline/core` never calls `evaluateRuleConditionals` and never scans `.cursorrules` or `.windsurfrules`; rules with `paths:` load unconditionally <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="381-406" /> <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="586-601" /> |
+| Skill size guidance & naming rules | `docs/customization/skills.mdx` says `name` must match the directory name and advises keeping `SKILL.md` under 5,000 tokens <Src {...CL} p="docs/customization/skills.mdx" l="68-70" /> <Src {...CL} p="docs/customization/skills.mdx" l="145" /> | Native skill parsing accepts omitted `name`/`description` (strict matching applies only to Agent Plugins), while `MessageBuilder` middle-truncates the XML-wrapped `skills` tool result at **8,000 characters** <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="352-379" /> <Src {...CL} p="sdk/packages/core/src/session/services/message-builder.ts" l="29-53" /> |
+| `PreCompact` hook | VS Code ships a full `PreCompact` template and `HookConfigFileName` lists `PreCompact` <Src {...CL} p="apps/vscode/src/core/hooks/templates.ts" l="414-463" /> | `HOOK_CONFIG_FILE_EVENT_MAP[PreCompact]` is `undefined` and `hooks-adapter.ts` lists `PreCompact` as deferred <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-config.ts" l="41" /> <Src {...CL} p="apps/vscode/src/sdk/hooks-adapter.ts" l="11-12" /> |
+| VS Code rule-toggle comment | `SdkController.ts` still comments that Rules panel toggles are ignored by the SDK (`CLINE-3120`) <Src {...CL} p="apps/vscode/src/sdk/SdkController.ts" l="1119-1123" /> | `toggleClineRule.ts` and `cline-rules.ts` already write `disabled: true` back to frontmatter (`#13695`), so file-backed Cline rule toggles do take effect <Src {...CL} p="apps/vscode/src/core/controller/file/toggleClineRule.ts" l="55-81" /> |
+
+## Revisiting the opening questions
+
+**1. In v4 / CLI v3 source code, are Memory Bank and Focus Chain runtime mechanisms or prompt conventions? What actually persists on disk across sessions?**
+
+**Neither is a built-in runtime memory engine.** Memory Bank is a documented convention implemented by pasting instructions into `.clinerules` so the model reads/writes six files under `memory-bank/`, with zero runtime loader code; Focus Chain appears only once in runtime source as a legacy test fixture alongside reserved fields in `state.proto`. Disk persistence consists of `<data>/sessions` (plus prefix-hashed compaction sidecars), `db/{connectors,cron,tasks}.db`, agenda/team folders and `trusted-workspaces.json`.
+
+**2. Rules come from workspace, global and enterprise remote directories—how is override precedence decided, and do documented `paths:` conditional rules, `.cursorrules` and `.windsurfrules` still work in the unified SDK runtime?**
+
+**`UnifiedConfigFileWatcher` applies last-directory-wins on normalized ID collision (`records.set(id, ...)`), so global rules override same-ID workspace rules and managed remote directories load last; however, remote rules concatenate into one `rules.md` (ID `rules`), so they coexist with differently named local rules like `style.md` and only override on actual ID collision.** Enabled rules append uncapped under `# Rules` on every run; CLI materializes into `.cline/enterprise/` without cached-bundle fallback, while VS Code uses `.cline/remote-config/` with its own org cache. Although `rule-conditionals.ts` and `external-rules.ts` remain in `apps/vscode/`, `@cline/core` never calls them.
+
+**3. How do skills, deprecated workflows and Agent Plugins handle discovery, parsing and name collisions—and why does toggling a rule or skill rewrite Markdown files on disk?**
+
+**All three feed the watcher with last-directory-wins on ID collision; Agent Plugins scan only `~/.agents/plugins/` under a `<pluginName>:<skillName>` namespace and strict 6-field schema, while deprecated workflows yield to same-name skills and are dropped.** Because `@cline/core` reads `disabled: true` from YAML frontmatter rather than VS Code's state maps, native rule and skill toggles write the flag back via `skill-frontmatter-toggle.ts`, `toggleClineRule.ts` and `setSkillDisabledInFrontmatter`; by contrast, Agent Plugin skills cannot be toggled individually (the whole plugin must be toggled), and enterprise `remote:` skills use `remoteSkillsToggles`.
+
+**4. With the skill catalog placed on the `skills` tool description, what happens under large-body truncation, context compaction, `yolo` mode, slash commands and subagent delegation?**
+
+**`skills.description` renders an uncapped catalog via a live getter, but the XML-wrapped `skills` tool result is neither in `READ_TOOL_NAMES` nor marked `cache-oversized`, so outputs over 8,000 characters get middle-truncated by `MessageBuilder` without a cache URI; compaction has no dedicated re-attachment logic, so older loaded skills are lost once pushed past the retained tail/budget.** In `act`/`plan`, `/skill` passes through unexpanded to the `skills` tool; in `yolo`, `prompt.ts` expands `/skill` inline, yet `runtime-builder.ts` overrides preset `enableSkills` with `!!skillsExecutor` so `skills` can still be registered at runtime. Delegated subagents inherit parent rules and extensions via `runtimeExtensions`, while `.cline/agents/*.yaml` files with a non-empty `skills:` allowlist override `skills` with a filtered executor.
+
+**5. How do hooks, workspace trust and the deprecating `.clineignore` divide responsibilities between CLI and VS Code, and where are the unwired gaps?**
+
+**`trusted-workspaces.json` is shared across surfaces, whereas hooks and `.clineignore` diverge sharply.** CLI scans 4 roots, blocks only on `PreToolUse`/`PostToolUse` (120,000 ms timeout; only Pre can mutate input; 50,000-char context cap), runs `TaskStart` detached and fires `UserPromptSubmit` only when `message-added` is emitted (not on normal pre-seeded prompts); VS Code actively scans `Documents/Cline/Hooks` and trusted workspace/session-root `.clinerules/hooks` concurrently (30,000 ms) and blocks `TaskStart`/`UserPromptSubmit` in `beforeRun` (with `--hooks-dir` unwired in production on both surfaces); `PreCompact` is unwired on both. `.clineignore` is marked for deprecation, has zero references in `sdk/packages/` or `apps/cli/src/`, and is replaced by `sdk/examples/hooks/PreToolUse_ClineignoreGuard.sh`.
+
+<details>
+<summary>Appendix: complete search paths and verification commands</summary>
+<div class="d-body">
+
+### 1. Complete search order across config types (`cline/cline @ 6e5075d`)
+
+| Type | Search order (rules/skills/workflows: last directory wins on normalized ID collision) | Source |
+|---|---|---|
+| Rules | `<ws>/AGENTS.md` → `<ws>/.clinerules` → `<ws>/.cline/rules` → `~/.agents/AGENTS.md` → `~/.cline/rules` → `~/Cline/Rules` → `~/Documents/Cline/Rules` → `%OneDrive*%\Documents\Cline\Rules` → `<ws>/.cline/<managed>/rules.md` (single file with ID `rules`) | <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="525-601" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="669-694" /> |
+| Skills | `<ws>/.clinerules/skills` → `<ws>/.cline/skills` → `<ws>/.claude/skills` → `<ws>/.agents/skills` → `~/.cline/skills` → `~/.agents/skills` → plugin dirs → `~/.agents/plugins/` (namespaced) → `<ws>/.cline/<managed>/skills` | <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="468-523" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="157-181" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="608-667" /> |
+| Workflows | `<ws>/.clinerules/workflows` → `~/Documents/Cline/Workflows` → `~/.cline/workflows` → `<ws>/.cline/workflows` → `<ws>/.cline/<managed>/workflows` | <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="603-616" /> <Src {...CL} p="sdk/packages/core/src/extensions/config/user-instruction-config-loader.ts" l="696-718" /> |
+| Hooks | **SDK/CLI**: `~/Documents/Cline/Hooks` → `~/.cline/hooks` → `<ws>/.clinerules/hooks` → `<ws>/.cline/hooks` (sorted by path, 120 s; `--hooks-dir` sets unread `CLINE_HOOKS_DIR`); **VS Code**: `~/Documents/Cline/Hooks` → trusted workspace/session-root `.clinerules/hooks` (concurrent, 30 s; `setRuntimeHooksDir` is test-only) | <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="495-509" /> <Src {...CL} p="sdk/packages/core/src/hooks/hook-file-config.ts" l="81-117" /> <Src {...CL} p="apps/cli/src/main.ts" l="804-806" /> <Src {...CL} p="apps/vscode/src/core/storage/disk.ts" l="301-319" /> <Src {...CL} p="apps/vscode/src/core/hooks/hook-factory.ts" l="683" /> |
+| Configured subagents | `<ws>/.cline/agents/*.{yml,yaml}` → `~/.cline/agents/*.{yml,yaml}` (first match wins; workspace overrides global) | <Src {...CL} p="sdk/packages/shared/src/storage/paths.ts" l="480-493" /> <Src {...CL} p="sdk/packages/core/src/extensions/tools/team/configured-agent-config.ts" l="151-196" /> |
+
+### 2. Negative-check verification commands
+
+```bash
+# Check Focus Chain and Memory Bank presence in runtime code
+git -C /path/to/cline grep -n -i "focusChain\|focus_chain\|memoryBank\|memory_bank" \
+  6e5075d51d5a4237f11b058e8500a24b58ab5366 -- sdk/ apps/cli/src/ apps/vscode/src/
+
+# Check whether paths: conditionals or .cursorrules/.windsurfrules are called by the SDK
+git -C /path/to/cline grep -n "evaluateRuleConditionals\|cursorrules\|windsurfrules" \
+  6e5075d51d5a4237f11b058e8500a24b58ab5366 -- sdk/ apps/cli/src/ apps/vscode/src/
+
+# Check allowed-tools and .clineignore enforcement in SDK/CLI
+git -C /path/to/cline grep -n "allowed-tools\|clineignore" \
+  6e5075d51d5a4237f11b058e8500a24b58ab5366 -- sdk/packages/ apps/cli/src/
+```
+
+</div>
+</details>
