@@ -1,0 +1,239 @@
+---
+title: "AI 产码时代的防退化终极护栏：Flaky 治理、防 AI 假绿灯、双绿合红与桌面端安全升级"
+titleEn: "Anti-Regression Guardrails for AI-Accelerated Teams: Flaky Discipline, Anti-False-Green Checks, Semantic Merge Conflicts, Performance Contracts, and Safe Desktop Upgrades"
+dek: "深挖 Orca、Hermes Agent 与 Codex 固定提交源码和 17 枚已合 PR，拆解偶发失败留证、低成本防 AI 假绿灯边界、双绿合红可复算事故、性能契约与桌面端安全升级停发的真实能力边界。"
+summary: "穿透表面绿灯，逐行核查 Orca、Hermes Agent 与 Codex 的测试重试、静态守卫、双绿合红事故、性能基线、原生模块探针与发版豁免源码，给出面向桌面应用与轻量 CLI 单仓的分阶段防退化取舍表。"
+summaryEn: "A source-verified audit of flaky retries, static anti-false-green guard boundaries, a reproducible two-green-make-red merge incident, performance contracts, native-addon probes, and release-waiver mechanics across Orca, Hermes Agent, and Codex."
+date: "2026-12-25"
+updated: "2026-12-25"
+topic: "开源工程流水线工厂"
+status: "published"
+pinned: "stablyai/orca @ 4146957 · NousResearch/hermes-agent @ 4995029 · openai/codex @ f8cc658"
+tags:
+  - CI/CD
+  - Testing
+  - Engineering Pipeline
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigSemanticConflictTimeline from '../../components/FigSemanticConflictTimeline.astro';
+import FigReleaseKillSwitchStates from '../../components/FigReleaseKillSwitchStates.astro';
+
+**一句话结论**：流水线绿灯本身不等于安全，团队必须盯紧实际跑过的合成版本、被重试或豁免放行的失败，以及用户最终拿到的签名升级包，才能挡住 AI 产码期的隐性退化。
+
+前两篇已经分别搭完了工程流水线的[六大子系统地图](/notes/oss-engineering-factory-overview/)与[快回滚、4 层漏斗和分级信任治理](/notes/oss-engineering-factory-governance/)。当你真正把这套流水线跑起来之后，很快会撞见第三层、也是最隐蔽的一类故障：**CI 面板明明亮着绿灯，主干却红了、性能变慢了、原生模块炸了，甚至带着失败用例的候选包被推了出去。**
+
+这篇沿着红队视角，直接读 `stablyai/orca`（`4146957`）、`NousResearch/hermes-agent`（`4995029`）与 `openai/codex`（`f8cc658`）的固定提交源码、17 枚已合并 PR 以及公开 Actions 运行日志，拆穿五个最容易被神话掩盖的深水盲区。先声明核查边界：**本文结论全部基于固定提交源码、补丁与公开运行日志核对；未在本机执行外仓代码，未重跑远端 CI，也未实测安装升级、端到端基准、生产遥测或停发演练（`Not Run`）。**
+
+以下五个问题贯穿全文：
+
+1. 偶发失败（Flaky）重跑变绿时，怎样在“不拖垮研发效率”与“不把真实竞态洗成假绿灯”之间划清红线？
+2. 哪些 AI 常见低级错误能用低成本静态守卫挡住，哪些看似叫“静态检查”其实既慢又有盲区，又为什么隐私扫描绝不能只靠远端 CI？
+3. 两个各自 PR Checks 全绿的改动，为什么合入主干后会叠加变红？小团队何时只需“合入前组合复核”，何时才该启用 GitHub Merge Queue？
+4. 为什么性能测试任务跑完变绿仍可能没有判过快慢？桌面端与 CLI 项目分别该怎样把工作量断言、内存泄漏与崩溃日志做成长期约束？
+5. 原生依赖缓存命中为什么仍可能启动失败？桌面端发版、豁免和“停发坏包”在开源源码里的真实边界在哪里，为什么不该轻信“秒级全球撤回”？
+
+## 先改绿灯的定义：只问三个具体问题
+
+看任何一条 CI 或发版绿灯，只追问三个问题，就能把 90% 的虚假安全感剥掉：
+
+1. **哪个合成版本实际跑过？** 跑的是旧基线上的 PR `head`，还是最新 `main` 与待合代码叠加后的合成提交？
+2. **哪些失败被自动放行了？** 是靠整轮重试洗掉了首红，靠正则豁免绕过了失败断言，还是靠空任务集合蒙混过关？
+3. **用户最终拿到的是哪一个经验证的包？** 是跑在源码态的协议测试，还是经过签名校验、从上一稳定版真升级重启并读回旧数据的安装包？
+
+下面沿着这三把尺子，逐一拆解五个深水盲区。
+
+---
+
+## 一、Flaky 治理：把“已知缺陷豁免”与“偶发重试洗绿”彻底拆开
+
+偶发红灯是高并发流水线的头号信任杀手，但比红灯更危险的，是用“失败就自动重试直到绿”把真正的并发竞态彻底藏起来。
+
+先算一笔极简单的概率账：<Infer />以下为独立事件数学示例，真实资源争用往往相关，不可直接套作任何具体仓库的实测失败率——假设单个独立任务有 5% 误红率，20 个并行任务至少出现一次误红的概率高达 1 − 0.95<sup>20</sup> ≈ 64.2%，流水线几乎天天红；但反过来，如果一个真实竞态 Bug 只在 5% 的执行中暴露，而 CI 允许自动重跑 1 次且只看最终结果，**该测试的最终报错率会坍缩成 0.05<sup>2</sup> = 0.25%**（即 99.75% 的执行不会触发这次测试红灯——注意这只是单次测试未报警率，不能直接等同于缺陷最终合入或发布的概率，后者还受评审和其他检查影响）。
+
+### 1.1 Hermes 与 Orca 的源码拆解：怎么留证、何时绝不重试
+
+核查两仓固定提交，可以看到三条值得吸收的机制和两处必须看清的边界：
+
+1. **把“已知缺陷显式豁免”和“偶发重试”分开**：Hermes 在 [PR #121499](https://github.com/NousResearch/hermes-agent/pull/121499) 基础上实现了 `known_failure`（固定版见 `_pending_fixes.py`）——默认只捕获 `AssertionError` 并用 `re.search` 匹配报错文本，异常类型或消息不符仍会正常抛出，缺陷修好后用例自然变绿；通过 `HERMES_E2E_STRICT_ACCEPTANCE`（设为 `1` 或负责人前缀如 `upd-txn`）可一键切入严格验收 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="tests/e2e/core/_pending_fixes.py" l="27-63" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="23-28" />。**边界也必须诚实指出**：该实现未强制正则全串匹配，也没有自动到期机制，规则宽严完全取决于作者自律。
+2. **文件重跑留证 vs 安装重试窄匹配 vs 反向防抖压测**：
+   - Hermes 普通 E2E 与升级分片通过 `run_tests_parallel.py` 默认给 1 次文件级重试（首次退出码为负或超时 `124` 时禁重试），重跑通过后会同时保留两轮输出、打印 `FLAKY` 并发出 Actions warning，但并未把重试严格限制在基础设施故障上 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/run_tests_parallel.py" l="626-655" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/run_tests_parallel.py" l="1870-1878" />。
+   - 相比之下，安装更新链路的重试严格得多：Windows 与 macOS 的 `install-e2e-*-run.yml` 接入 `leg_retry.py`，只在控制台尾部命中瞬时网络故障签名且剩余预算足够再跑一轮时，才清理首轮状态重跑并归档首轮证据 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="tests/install/e2e-assets/leg_retry.py" l="454-475" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="tests/install/e2e-assets/leg_retry.py" l="505-538" />。
+   - 更有启发性的是**反向防抖**：当 PR 新增或修改桌面核心 E2E spec 时，`ci.yaml` 自动触发 `e2e-desktop-core.yml` 对受改 spec 执行 **5 轮连跑且 Playwright `retries=0`**，专门在合入前把带竞态的脆弱测试打出来 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/ci.yaml" l="296-306" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/e2e-desktop-core.yml" l="310-337" />。
+3. **静态拦截新增抖动写法，放宽超时绝不删工作量断言**：Orca 用 `ast-grep` 运行 `check-flaky-test-pattern-ratchet.mjs` 拦截新增固定等待等抖动写法，要求按条件等待或固定时钟，跳过用例必须标注 `quarantine`、关联 issue 与原因 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/static-analysis/ratchets/test-quality/check-flaky-test-pattern-ratchet.mjs" l="11-43" />；其性能契约配置明确写死 `retry: 0` <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/vitest.performance.config.ts" l="12-20" />。而在 [PR #54998](https://github.com/stablyai/orca/pull/54998) 中，Windows 同步 5,000 行夹具的单例超时被调大到 180 秒，却完整保留了 `rows`、`sends` 与抛错预期，避免“为图绿灯砍断言”。
+
+### 1.2 落地红线表：什么能重试，什么首红即挡
+
+| 故障类型 | 允许自动重试？ | 必备留证与处置 |
+| --- | --- | --- |
+| 可明确识别的下载/镜像/网络瞬断 | 仅允许 **1 次**限时重试（且剩余预算充足） | 清理首轮残留状态，归档首轮与终态日志，按周统计“首红转绿占比” |
+| 已知缺陷待修（非阻塞路径） | 不靠重试，改走显式 `known_failure` 窄匹配 | 强制登记 issue、责任人、精确异常类型与复查日；修复 PR 强制开严格验收 |
+| 数据丢失、重复写、OOM、签名/迁移失败、并发竞态 | **绝不重试（`retry: 0`）** | 首红即挡；修改高风险并发/E2E spec 时反向加 5 轮连跑压测 |
+
+---
+
+## 二、防 AI 假绿灯：低成本静态守卫能拦什么、拦不住什么
+
+AI 辅助产码高频制造一类极具迷惑性的“假绿灯”：PR 正文填满占位词、偷删既有测试断言、整文件无意义格式化掩盖真改动、凭空引入未登记依赖、加空 `catch` 吞掉异常，或者顺手把本地路径与 Agent 对话贴进 PR 描述。
+
+### 2.1 一手实测：脚本只要 254–285 ms，但隐私泄露靠 CI 拦已经太迟
+
+Orca 的 `pr-description.yml` 仅稀疏检出一份零依赖 Node 脚本 `check-pr-sections.mjs`，校验 `Problem` 与 `Performance` 段落非空并拒绝裸 `TODO`、`N/A` 和未填理由的 `None, because` <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/scripts/check-pr-sections.mjs" l="154-210" />。核对两次真实公开运行日志（均含步骤开销、不含 checkout 与排队）：
+
+- [orca#75458 job 156410511202](https://github.com/stablyai/orca/actions/runs/50688647819/job/156410511202)（L159–200）：`22:28:45.155Z → 45.441Z`，耗时 **约 285 ms**；
+- [orca#75576 job 156462579345](https://github.com/stablyai/orca/actions/runs/50705063018/job/156462579345)（L159–182）：`01:05:07.528Z → 07.782Z`，耗时 **约 254 ms**。
+
+但查看第二份公开日志 L162 起可以发现一个极容易被忽略的事实：**PR 正文在运行脚本前就已经写入 Actions 环境变量日志**。这意味着，如果指望远端 CI 去拦截私人路径、密钥或内部对话泄露，发现时早就已经公开落盘了——**隐私与敏感词扫描必须在本地外发前拦截，远端 CI 只能充当二次复核。**
+
+### 2.2 拆穿两类常见误判：名字误导与汇总门禁“空集合放行”
+
+在借鉴大仓脚本时，必须逐行看实现，切忌望文生义：
+
+1. **三类容易被名字误导的检查**：
+   - Orca 的 type-assertion 检查针对的是 TypeScript 类型强转（要求逐行补 `SAFETY` 理由），而不是防止删除测试断言 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/preflight/changed-checks/check-changed-code-quality.mjs" l="371-398" />；
+   - Orca 的 `main-blocking-work.yml` 需要安装依赖并做主事件循环可达静态分析，`journal-file-lock.yml` 更是三平台原生编译加 Vitest 真锁测试，二者都不是“3 秒纯静态 PR 检查” <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/main-blocking-work.yml" l="16-31" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/journal-file-lock.yml" l="59-82" />；
+   - Hermes 的 AST 废弃导入检查（`check_lazy_deps_imports.py`）和 Codex 的工作区配置/边界脚本（[PR #16353](https://github.com/openai/codex/pull/16353) `verify_cargo_workspace_manifests.py`、`verify_tui_core_boundary.py`）分别拦的是废弃导入、未继承工作区依赖与 TUI 越界导入，均不能单独证明新增任意外部包真实存在 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/ci/check_lazy_deps_imports.py" l="118-137" /> <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/scripts/verify_tui_core_boundary.py" l="44-83" />。
+2. **汇总门禁防假绿灯的底线**：Codex 的 `check_ci_results.py` 遍历收到的 JSON 键，如果传入空对象就会静默通过 <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/scripts/check_ci_results.py" l="14-30" />；更稳妥的做法是同时组合 Orca 的**双向对账**（选中必为 `success`、未选必为 `skipped`、选项缺失必失败）与 Hermes 的**空 `needs` 必报错** <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="1497-1543" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/ci/required_results.py" l="73-94" />。
+
+### 2.3 补齐开源缺口：面向 AI 产码的 6 条轻量首版守卫
+
+<Infer />所核三个公开仓库中均未发现一套现成脚本能同时覆盖以下全部风险，下表为针对缺口整理的增量设计建议：
+
+| AI 高频风险 | 首版轻量检查范围 | 处置原则与反例边界 |
+| --- | --- | --- |
+| 偷删既有测试断言 | 按测试名与语法树对比 `base..head`，定位新增 `.only`、无登记 `.skip`、空测试或删光断言 | `.only` 与无登记 `.skip` 直接阻断；抽取公共 helper 会减少局部断言数，改为提示补替代证据而非死卡数字 |
+| 整文件格式化噪音 | 改动行数大但去格式化后的语法树完全相同（排除生成物） | 提示拆分为独立格式化提交；注意有语义的注释与字符串不能靠简单去空白放行 |
+| 未登记依赖 | 仅核对新增静态 `import` 是否在所属包清单、内建模块、工作区别名与锁文件中声明 | 未声明直接拦截；最终以干净冻结安装加真实构建证明可解析 |
+| 私人路径与内部对话 | **推远端前在本地**扫描新增行与待发正文（主目录路径、会话导出结构、内部标记） | 高置信命中立刻阻止外发；告警日志只打印规则名、相对路径和行号，不打印敏感原文 |
+| 公开入口 `export *` 与死代码 | 仅拦截受管公开入口新增通配重导出；跨包死代码定期离线跑 | 动态插件发现或反射注册不能靠简单正则判死代码 |
+| 空 `catch` 吞错 | 仅盯持久化、更新、进程退出路径中新增空 `catch` 或捕获后固定返回成功 | 无处置空 `catch` 阻断；清理阶段的显式忽略必须带原因说明，打一行日志也不等于已处理错误 |
+
+---
+
+## 三、两个 PR 都绿，主干为何还是红？一次可复算的真实语义冲突
+
+在多 Agent 并行提交的仓库里，最让人措手不及的事故不是 Git 文本冲突，而是**两个 PR 各自绿灯、合入也没报 Git 冲突，叠加到 `main` 上却瞬间违反文件级约束或破坏类型契约**。
+
+### 3.1 `stablyai/orca` 可复算实录：`#75496` 绿 + `#75458` 绿 → 主干红
+
+<FigSemanticConflictTimeline />
+
+下面是一条完全可以通过公开提交与 Actions 日志逐行复算的真实事故链（焦点文件 `src/renderer/src/web/preload-api/git/web-git-api.ts`，文件级 lint 规则 `max-lines` 上限为 **300** 有效行）：
+
+| 时间节点（UTC） | 事件与真实证据 | 文件状态（独立计数：去空行与 `//` 注释） | 门禁结论 |
+| --- | --- | ---: | --- |
+| 共同起点 | 共同基线提交 `cacede930` <Src repo="stablyai/orca" rev="cacede9300f8d036a9a0063be4fb1ad15478c407" p="src/renderer/src/web/preload-api/git/web-git-api.ts" l="1-284" /> | 278 行 | 基线正常 |
+| `12-20` 合入前 | [orca#75458](https://github.com/stablyai/orca/pull/75458) 加入 `wakeWslDistro`（[run 50688647945](https://github.com/stablyai/orca/actions/runs/50688647945)，合成源 `8d1ca0c50`） | 刚好 **300 行** | PR Checks **绿** |
+| `12-20 23:20:24` | [orca#75496](https://github.com/stablyai/orca/pull/75496) 给 `syncFork` 加 `background` 参数先合入 `main`（[PR run 50692902101](https://github.com/stablyai/orca/actions/runs/50692902101)、[main run 50694000766](https://github.com/stablyai/orca/actions/runs/50694000766)） | 279 行 | PR 与 `main` 均 **绿** |
+| `12-21 01:00:55` | `#75458` 紧随合入 `main`（无文本冲突；仅两补丁最小叠加即达 **301 行**，连同中间增量实际合入提交 `9423bcf85` 为 311 物理行 / **303 有效行**） | **303 行（越过 300 线）** | `01:01:41` `main-push-lint` [job 156461154724](https://github.com/stablyai/orca/actions/runs/50704610878/job/156461154724) **报 `max-lines 303` 退出 1** |
+| `12-21 01:09:57` | [orca#75576](https://github.com/stablyai/orca/pull/75576) 将不可用接口拆入独立文件 `web-git-generation-unavailable-api.ts`（[run 50705546242](https://github.com/stablyai/orca/actions/runs/50705546242)） | 回落至限内 | 主干 lint 恢复 **绿**（两次日志相隔 **8 分 16 秒**） |
+
+这起实录直接点破了两个常见盲区：
+
+1. **单 PR 绿灯（以及 `reused_run_id`）只能担保“旧 base + 本 PR”**。Orca 的 `pr-ready-check-reuse.mjs` 只匹配相同 `headSha + sourceSha + workflowSha + unit full` 的历史运行，它压根不负责也不可能担保未来新 base 的组合结果 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/workflow/pr-admission/pr-ready-check-reuse.mjs" l="11-45" />。
+2. **主干逐次检测不可省**：Orca 的 `main-push-lint.yml` 特意关闭并发取消，每次 push 按 `before..HEAD` 逐次定位问题，才能在 1 分钟内精准报出“这次红灯来自 `#75458` 叠加后越线” <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/main-push-lint.yml" l="1-38" />。
+
+### 3.2 低并发团队别急着上 Merge Queue：两步渐进路线
+
+[GitHub Merge Queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) 的核心原理是构造“最新目标分支 + 前序排队 PR”的临时合成提交并触发 `merge_group` 事件——只有前序叠加全部通过才真正推进主干（注：固定版 Orca `pr.yml` 与 Hermes `ci.yaml` 的触发器均未直接订阅 `merge_group`，仅凭工作流文件无法断言仓库后台是否另开队列）。
+
+对于 2–5 人小团队，正确的演进节奏分两步：
+
+- **低并发阶段（现在必做）**：保留已有 PR 评审，合入热点文件或公共契约前，以当前最新 `main` 与待合分支生成**合成树**并**在合成树上实际跑完受影响的文件级 lint、契约检查与构建**（单跑 `git merge-tree` 只产出合并结果，无法发现本例中的行数超限），落地前再核对 `main` 未移动；同时保留主干逐 push 检测；
+- **高频冲突阶段（3 个月后复盘触发）**：当双绿合红反复出现时，再启用 Merge Queue，为 `merge_group` 配独立必过入口且**严格检出队列合成 SHA（严禁偷用 PR `head`）**，并用上面两枚补丁做三步验收夹具（单独各绿 → 合成必红 → 移走前项重验变绿）。
+
+---
+
+## 四、性能契约与崩溃防退化：别把“跑完任务”当成“判过快慢”
+
+很多团队做性能防退化的第一步是跑一个 E2E Benchmark，看到工作流变绿就放心了——这是最危险的幻觉之一。
+
+### 4.1 源码核查对照：三类性能检查的真实效力
+
+| 开源实现 | 实际校验了什么 | 没校验什么（真实边界） |
+| --- | --- | --- |
+| Orca `performance-contracts.yml` + `check-main-sync-spawn-ratchet.mjs` | 用 `retry: 0` 跑确定性工作量断言；同步子进程棘轮**同时拒绝新增违规和未下调的旧基线**，堵死“修掉一处腾出偷渡额度”的漏洞 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/static-analysis/process-boundaries/check-main-sync-spawn-ratchet.mjs" l="122-143" /> | 按文件计数仍可能漏掉“冷路径删 1 个、热路径加 1 个”；PR 上跳过了该工作流的 Ubuntu 契约步 |
+| Orca `computer-task-benchmark.yml` + `bench.py` | 固定基线与 Electron 版本，按 `n=3` 执行 `baseline / candidate / cua` 并校验执行数、准备与观测完整性 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/benchmarks/computer-use/bench.py" l="311-374" /> | **退出码既不要求候选耗时优于基线，也不要求全部 verdict 成功**——任务绿灯不等于性能没退化 |
+| Hermes `desktop-perf.yml` + `compare.mjs`（[PR #175439](https://github.com/NousResearch/hermes-agent/pull/175439)） | 同机三轮 **AB / BA / AB 交错**、配对差值中位数，配相对与绝对双阈值（如 scroll 帧 p99 同时超 `+20%` 且超 `15 ms`） <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="apps/desktop/scripts/perf/compare.mjs" l="77-119" /> | 刻意放在 `all-checks-pass` 之外且允许失败，只作发版前提示，不阻断合入 |
+
+同样需要区分的还有**构建成功、体积合格与崩溃可定位**：Orca [PR #80605](https://github.com/stablyai/orca/pull/80605) 与 [PR #68184](https://github.com/stablyai/orca/pull/68184) 验证了 main/preload 构建与 Zod 去重，却未在构建步设字节上限；其 `bun-aot-runtime-health.ts` 对运行异常做了按角色与模式的限流上报，因此**限流后的事件条数绝不能直接用来计算崩溃率** <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="src/main/runtime/bun-aot-runtime-health.ts" l="243-268" />。历史上 Orca [PR #23886](https://github.com/stablyai/orca/pull/23886) 针对 Windows 恢复后 5 分钟内重复 OOM 引入过系统剩余提交额度低于 512 MB 的特殊门控（注：测的是系统提交额度，不能等同于单进程 RSS，且该原路径在固定版已重构，仅作历史设计参考）。
+
+### 4.2 最小落地契约：先卡确定性工作量，再谈墙钟时间
+
+- **硬挡项（零机器噪声）**：桌面应用主进程热路径/IPC/窗口恢复禁止新增同步磁盘与同步派生进程；大列表按实际读取行数断言；反复开关同一大会话 20 次后，校验存活窗口/视图数、事件订阅数、缓存与遗留子进程全部归位（CLI 应用则校验长流峰值队列边界、取消后不再派生子进程）。
+- **告警与趋势项**：先跑同一版本的同机 A/A 实测摸清噪声，再对打包冷启动耗时、关键 bundle / asar 原始字节体积和进程 RSS 设“相对 + 绝对”双阈值；注意多进程应用**不能把各进程 RSS 直接相加**（会重复计算共享内存页）。
+
+---
+
+## 五、跨平台原生探针与桌面端安全升级：打破“秒级全球撤回”神话
+
+桌面端交付最痛的事故，往往不是单测挂了，而是“CI 全绿、缓存命中、用户点完更新却再也打不开软件”。
+
+### 5.1 跨平台与原生模块：缓存命中 ≠ 可用，协议兼容 ≠ 真升级
+
+1. **用故意写坏的样本校验编译器一致性**：Orca 的 `windows-typecheck-parity.yml` 在同一 Windows 环境下故意写入类型错误，核对原生 `tsc` 与 Bun 编译器是否给出相同诊断且 `--listFilesOnly` 标准化列表一致，防止两套工具链一起静默漏检 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/preflight/benchmarks/benchmark-preflight-compilers.mjs" l="201-294" />（注意它比的是同平台双编译器，不是跨 macOS/Windows）。
+2. **原生模块缓存命中后必须跑真实最小探针**：Orca 的 `ensure-native-runtime.mjs` 与 [PR #58300](https://github.com/stablyai/orca/pull/58300) 证明，单纯 `require` 不报错远远不够——Windows 上 `node-pty` 延迟加载，必须分别在 Node 与 `ELECTRON_RUN_AS_NODE` 进程中校验真二进制、ConPTY 配套文件与目标架构标记，探针失败自动重建复验，再败直接退出 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/native-build/node-addons/ensure-native-runtime.mjs" l="121-223" /> <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/native-build/windows/windows-registry-contract.cjs" l="21-73" />。
+3. **旧版协议测试不能替代真实签名包升级**：Orca 把固定旧版 `1.4.304`（含 SHA-512）用于建议性 E2E，另用 `cross-version-wire` 让历史读者读现版样本；而 Hermes 则把“源码测试、签名包真升级、应用内并发更新拒绝”拆成独立实测——Windows 与 macOS 打包升级工作流真实安装旧签名包并触发重启，其中 **Windows 路径**通过 [PR #161139](https://github.com/NousResearch/hermes-agent/pull/161139) 的 `windows-stale-processes.ps1` 等待旧进程默认 15 秒退出、残留即红 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/install-e2e-windows-bundled.yml" l="103-138" /> <Src repo="NousResearch/hermes-agent" rev="f3d03fed87ec38d15a1a713023c8272741c20a60" p="tests/install/e2e-assets/windows-stale-processes.ps1" l="30-73" />；Linux `e2e-desktop-update.yml` 专门断言并发更新遭拒后旧窗口仍存活、重开仍能看到历史记录 <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="apps/desktop/e2e/update/update-concurrency.spec.ts" l="97-162" />。
+
+### 5.2 发版、豁免与停发真相：三个动作缺一不可
+
+<FigReleaseKillSwitchStates />
+
+逐行核查 Orca 与 Hermes 的发版工作流，有三处极易被外界误传的真相必须挑明：
+
+1. **“依赖任务结束”不等于“依赖任务全绿”，稳定版豁免也有硬底线**：Hermes 每日定时 `canary-release.yml` 显式传 `--no-require-green` <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/canary-release.yml" l="49-72" />；稳定版 `stable-release.yml` 与 `waiver.py`（早期见 [PR #162768](https://github.com/NousResearch/hermes-agent/pull/162768)）虽允许对白名单内已执行测试的失败做自动豁免，但**规划器失败、未执行测试和受管平台全部更新路径失败严禁自动豁免**，且顺序发布器 `sequencer.py` 遇到未人工确认的豁免或待完成项会立刻停住，必须显式传 `--accept-waived` 或 `--accept-pending` <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/releases/waiver.py" l="238-264" /> <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/releases/sequencer.py" l="60-89" />。
+2. **先让“旧更新器能读到全部合法资产”，再翻公开；切勿照搬自动删 tag**：Orca 的 `release-cut.yml` 与 `verify-release-required-assets.mjs` 在把草稿翻成公开前，逐项核对 `latest-mac.yml` 的 `minimumSystemVersion`、拒绝缺失/空资产、校验 Windows 桥接清单与 ARM64 blockmap 及 SHA-512 <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/release/publication/verify-release-required-assets.mjs" l="159-245" />；至于事后纠偏脚本 `release-policy.yml` 会删除未授权 Release 与 tag，小团队切勿照搬自动删 tag，以免破坏下游版本可追溯性。另需注意，Orca [PR #76737](https://github.com/stablyai/orca/pull/76737) 的 Bun AOT 百分比策略控制的是客户端运行时开关，并非安装包用户灰度比例。
+3. **所核路径均未证实“桌面安装包秒级全球撤回”**：Hermes 的 `channels.py` 通过 ETag 条件写、拒绝旧序号与版本倒退，解决了“并发发布时迟到的旧作业不覆盖新版本” <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/releases/channels.py" l="373-460" />；但**服务端写成功绝不等于离线客户端同步停装**。<Infer />以下五态控制流程为基于上述源码边界的桌面端落地建议（实机停发演练属 `Not Run`）：真实桌面端止损建议诚实拆成五态——草稿核资产 → 小范围试用 → 暂停新增资格 → 已下载安装前二次核对策略与签名 → 已安装重复崩溃进安全模式并由更高版本前向修复，严禁盲降本地数据库。
+
+---
+
+## 六、按阶段取舍表：现在必做 / 3 个月后做 / 坚决不做
+
+<Infer />以下分阶段取舍基于前五节源码证据，针对中小型团队按“桌面 Electron 应用仓”与“轻量 CLI / SDK 单仓”两类形态做减法；3 个月是复盘检查点，仅在真实触发条件出现时才追加重设施：
+
+| 阶段 | 桌面 Electron 应用仓 | 轻量 CLI / SDK 单仓 | 对应依据 |
+| --- | --- | --- | --- |
+| **现在必做** | 1. 必过清单与实际结果双向对账（选中必绿、未选必跳、空集必红）；<br />2. 首红留证，仅瞬时网络故障 1 次重试，数据/OOM/签名首红即挡；<br />3. 本地推前扫隐私、未登记依赖、空 `catch` 与偷删断言；<br />4. 热点文件合入前在当前 `main` 做组合复核 + 主干逐 push 检测；<br />5. 主线程阻塞棘轮、工作量断言、原生模块真实探针，以及发版前“上一稳定签名包 → 候选包”真升级与旧数据回读 | 1. 固定必过清单与首红日志；<br />2. 冻结依赖安装、离线启动、长流内存与取消退出码基线；<br />3. 本地推前扫隐私与未登记依赖；<br />4. 串行复核与跨平台（含空格/非 ASCII 路径）安装冒烟、固定版本恢复命令 | 第 1–5 节 |
+| **3 个月后复盘再做** | 若双绿合红频发再启 Merge Queue；若同机 A/A 噪声可控再卡墙钟性能硬门；若升级样本足够再按稳定匿名分桶扩量 | 若并发合入事故频发再上队列；若体积或启动持续退化再升硬门；仅在引入原生依赖后再扩多平台编译矩阵 | 第 3–5 节 |
+| **坚决不做** | 无限重跑洗绿、自动豁免数据损坏、拿 PR `head` 冒充最新合成版本、带病全量推送、盲降用户数据库、靠自动删 tag 召回坏包 | 用重跑藏错、把纯格式化差异当质量门槛、照搬整套 Electron 签名升级矩阵、在没有客户端更新控制时承诺秒停 | 第 1–5 节 |
+
+---
+
+## 回看开篇的几个问题
+
+**1. 偶发失败（Flaky）重跑变绿时，怎样在“不拖垮研发效率”与“不把真实竞态洗成假绿灯”之间划清红线？**
+
+**把“显式已知缺陷豁免”和“瞬时网络单次重试”严格分开，并对数据损坏、OOM、签名与迁移错误执行 `retry: 0` 首红即挡**。保留首轮与终态日志按周追踪首红转绿占比，参考 Hermes `leg_retry.py` 把重试收窄到可识别的网络瞬断，参考 `e2e-desktop-core.yml` 对改动的脆弱 spec 反向加 5 轮连跑压测，并用 Orca 风格的 `ast-grep` 棘轮拦住新增固定等待写法。
+
+**2. 哪些 AI 常见低级错误能用低成本静态守卫挡住，哪些看似叫“静态检查”其实既慢又有盲区，又为什么隐私扫描绝不能只靠远端 CI？**
+
+**空段占位词、大小写冲突、CRLF、超限二进制、受管入口 `export *` 与空 `catch` 都能用轻量脚本快速拦住（如 Orca PR 段落检查实测仅 254–285 ms）；但主进程阻塞可达分析（`main-blocking-work.yml`）和原生文件锁验证（`journal-file-lock.yml`）绝不是 3 秒纯静态检查**。隐私与内部对话必须在本地推前拦截，因为一旦推上远端，正文在脚本运行前就已写入 Actions 环境变量日志。
+
+**3. 两个各自 PR Checks 全绿的改动，为什么合入主干后会叠加变红？小团队何时只需“合入前组合复核”，何时才该启用 GitHub Merge Queue？**
+
+**PR 绿灯（含 `reused_run_id`）只证明了“旧 base + 本 PR”成立，叠加后仍可能越过文件级行数上限或破坏类型契约**（实证见 Orca `#75496` 279 行与 `#75458` 300 行各自全绿，两补丁最小叠加即达 301 行，连同中间增量实际合入为 311 物理行 / 303 有效行打红 `main-push-lint`，首红至 `#75576` 转绿两条 lint 日志相隔 8 分 16 秒）。低并发小团队应在最新 `main` 与待合分支的合成树上实际跑受影响的 lint、契约与构建（落地前再核 base）并保留主干逐 push 检测，仅在双绿合红频发后才启用 Merge Queue 并严格检出 `merge_group` 合成 SHA。
+
+**4. 为什么性能测试任务跑完变绿仍可能没有判过快慢？桌面端与 CLI 项目分别该怎样把工作量断言、内存泄漏与崩溃日志做成长期约束？**
+
+**部分基准任务（如 Orca `computer-task-benchmark`）的退出码只校验样本和观测完整性，并不比较候选是否变慢，而 Hermes `desktop-perf.yml` 的 AB/BA/AB 交错对比虽有双阈值却设为非阻断提示**。小团队应先用零噪声的确定性工作量断言、同步阻塞棘轮（同步收紧旧基线）和反复开关会话的对象/子进程泄漏校验做硬门，墙钟耗时与限流遥测只看趋势，不把限流日志条数当崩溃率。
+
+**5. 原生依赖缓存命中为什么仍可能启动失败？桌面端发版、豁免和“停发坏包”在开源源码里的真实边界在哪里，为什么不该轻信“秒级全球撤回”？**
+
+**缓存命中可能携带错 ABI、缺失 ConPTY 配套文件或延迟加载失败的原生二进制，必须用目标运行时执行最小真实探针（如 Orca `ensure-native-runtime.mjs`）**。开源发版链条中，“依赖任务结束”不等同于全绿，稳定版豁免也严禁覆盖规划失败或全路径更新失败；且 ETag 条件写只能防旧发布作业覆盖新版本，无法秒停离线客户端——真实止损必须拆成“暂停新增资格、安装前二次核验、已安装安全模式与更高版本前向修复”，并坚决避免靠删 tag 召回或盲降数据库。
+
+<details>
+<summary>附录：一手公开源码与 PR 实证索引（及 Not Run 声明）</summary>
+<div class="d-body">
+
+- **Not Run 声明**：本文仅对固定提交 YAML、脚本、已合并 PR 补丁与公开 Actions 日志进行静态与交叉核查，未在本机执行外仓代码、重跑远端 CI、执行安装升级、跑端到端基准或演练生产停发。
+- **固定公开快照**：`stablyai/orca @ 4146957f2884875d9c3045ac6b73b9f2a10f5869`、`NousResearch/hermes-agent @ 4995029f53e5034b8df9698351072c63625011e5`、`openai/codex @ f8cc658d4616a071489aa0d2d67a04b57cb20412`。
+- **关键已合并 PR**：
+  - Flaky 与抖动：`hermes-agent#121499`、`orca#54998`
+  - 静态守卫与边界：`hermes-agent#163573`、`codex#16353`
+  - 双绿合红完整实录：`orca#75458` + `orca#75496` → `run 50704610878` 报 `max-lines 303` → `orca#75576` 修复；`hermes-agent#124955`
+  - 性能、构建与 OOM：`hermes-agent#175439`、`orca#80605`、`orca#68184`、`orca#23886`
+  - 原生探针与升级：`orca#58300`、`hermes-agent#161139`
+  - 发版、豁免与通道策略：`orca#68991`、`orca#76737`、`hermes-agent#162768`
+
+</div>
+</details>

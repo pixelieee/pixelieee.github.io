@@ -170,9 +170,10 @@ export const RESEARCH_TRACKS: ResearchTrackDef[] = [
     en: 'OSS Engineering Factory',
     summaryZh: '拆解高吞吐开源仓库的入口门禁、增量 CI、缓存治理、多角色盲审与受控发版流水线，服务真实团队的工程底座落地。',
     summaryEn: 'Source-backed studies of high-throughput open-source PR gates, incremental CI, cache governance, multi-role review protocols, and controlled release pipelines.',
-    notes: ['oss-engineering-factory-overview', 'oss-engineering-factory-governance'],
-    planned: [
-      { num: '03', zh: '防退化终极护栏：Flaky 首红留证、防 AI 假绿灯与安全发版', en: 'Regression Guardrails: First-Red Evidence, Anti-False-Green Boundaries, and Safe Releases' },
+    notes: [
+      'oss-engineering-factory-overview',
+      'oss-engineering-factory-governance',
+      'oss-engineering-factory-guardrails',
     ],
   },
 ];
