@@ -1,0 +1,144 @@
+---
+title: "Anti-Regression Guardrails for AI-Accelerated Teams: Flaky Discipline, Anti-False-Green Checks, Semantic Merge Conflicts, Performance Contracts, and Safe Desktop Upgrades"
+dek: "A source-verified audit across pinned commits and 17 merged PRs in Orca, Hermes Agent, and Codex covering flaky first-red evidence, static anti-false-green limits, a reproducible two-green-make-red merge failure, performance contracts, and desktop upgrade/halt realities."
+summary: "Looks past green checkmarks across Orca, Hermes Agent, and Codex to inspect test retries, static guard boundaries, a reproducible semantic merge conflict, performance benchmarks, native-addon probes, and release-waiver mechanics—ending with a phased adoption matrix."
+date: "2026-12-25"
+updated: "2026-12-25"
+topic: "OSS Engineering Factory"
+status: "published"
+pinned: "stablyai/orca @ 4146957 · NousResearch/hermes-agent @ 4995029 · openai/codex @ f8cc658"
+tags:
+  - CI/CD
+  - Testing
+  - Engineering Pipeline
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigSemanticConflictTimeline from '../../components/FigSemanticConflictTimeline.astro';
+import FigReleaseKillSwitchStates from '../../components/FigReleaseKillSwitchStates.astro';
+
+**Core takeaway:** A green CI badge does not prove shipping safety—teams must verify which combined commit actually ran, which failures were retried or waived, and whether users receive a verified signed upgrade package.
+
+Parts 1 and 2 mapped the [six engineering-factory subsystems](/notes/oss-engineering-factory-overview/) and the [fast-revert, four-layer CI, and tiered-trust governance model](/notes/oss-engineering-factory-governance/). Once a high-concurrency AI team turns that machinery on, a subtler failure mode surfaces: **checks stay green while `main` breaks after two clean merges, real race bugs vanish under automatic retries, benchmarks pass without asserting speed, or cached native addons crash in packaged builds.**
+
+This study audits pinned commits of `stablyai/orca` (`4146957`), `NousResearch/hermes-agent` (`4995029`), and `openai/codex` (`f8cc658`), alongside 17 merged PRs and public GitHub Actions logs. Scope note (**`Not Run`**): every fact comes from pinned YAML, scripts, patches, and public job logs; external code was not executed locally, CI was not re-triggered, and live installer upgrades, benchmarks, production telemetry, or release-halt drills were not run.
+
+Five questions guide this audit:
+
+1. How should teams preserve flaky failure evidence without letting automatic retries hide real concurrency regressions?
+2. Which AI-era mistakes can cheap static guards actually catch, where do misleadingly named checks break down, and why is remote CI too late for privacy/leak prevention?
+3. Why can two independently green PRs break `main` upon merge without a Git text conflict, and when should a small team move from pre-merge combined checks to GitHub Merge Queue?
+4. Why can a green performance job still fail to catch regressions, and how should desktop apps and CLIs turn workload assertions and memory checks into durable contracts?
+5. Why is a native-addon cache hit not proof of usability, and what are the real boundaries of release waivers, upgrades, and emergency halts in desktop distribution?
+
+## Redefining green: three questions first
+
+Before trusting any green status, ask three concrete questions: **which combined commit actually ran** (an older PR `head` or fresh `main + PR`), **which failures were silently bypassed** (via blind retries, broad waivers, or empty job sets), and **which artifact users will actually install** (source-level protocol tests or a signed upgrade from the previous stable release).
+
+---
+
+## 1. Flaky discipline: separate known-defect waivers from blind retries
+
+<Infer lang="en" />Mathematical illustration assuming independent trials—real CI contention is correlated and cannot be estimated directly from this formula: at a 5% per-job false-red rate, 20 parallel jobs fail at least once with probability 1 − 0.95<sup>20</sup> ≈ 64.2%. Conversely, if a real race condition reproduces in only 5% of runs, one automatic retry that only reports final status shrinks **that test's final failure rate** to 0.05<sup>2</sup> = 0.25% (99.75% non-alarm rate on that single test—which must not be equated with the probability of merging or shipping the defect, as code review and other checks still apply).
+
+- **Separate `known_failure` from retries (Hermes):** Building on [PR #121499](https://github.com/NousResearch/hermes-agent/pull/121499), `_pending_fixes.py` catches `AssertionError` only when `re.search` matches the message, passing naturally once fixed; `HERMES_E2E_STRICT_ACCEPTANCE=1` (or owner prefixes like `upd-txn`) tightens acceptance back to hard failure <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="tests/e2e/core/_pending_fixes.py" l="27-63" />. Limitation: it does not enforce full-string regexes or automatic expiration.
+- **Broad file rerun vs. narrow network retry vs. deflake stress:** Hermes `run_tests_parallel.py` defaults to 1 file retry (excluding negative exit codes and timeout `124`), saving both logs and emitting a `FLAKY` Actions warning <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/run_tests_parallel.py" l="626-655" />. By contrast, installer E2E (`leg_retry.py`) retries only when tail logs match transient network signatures and remaining time budget suffices <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="tests/install/e2e-assets/leg_retry.py" l="454-538" />. In the opposite direction, PRs touching desktop core specs run 5× with `retries=0` <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/e2e-desktop-core.yml" l="310-337" />.
+- **Ratchet flaky patterns & never drop workload assertions (Orca):** Orca uses `ast-grep` (`check-flaky-test-pattern-ratchet.mjs`) to block newly introduced sleeps/flaky constructs and mandates `quarantine + issue + reason` for skips <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/static-analysis/ratchets/test-quality/check-flaky-test-pattern-ratchet.mjs" l="11-43" />. Performance contracts enforce `retry: 0` <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/vitest.performance.config.ts" l="12-20" />, and [PR #54998](https://github.com/stablyai/orca/pull/54998) raised a Windows 5,000-row fixture timeout to 180s while keeping every row/send/error assertion intact.
+
+**Rule:** Allow at most 1 time-boxed retry solely for recognizable download/network blips (preserving first-red evidence and weekly first-red-to-green ratios). Data loss, duplicate writes, OOM, signing, and migration failures must block on first red (`retry: 0`).
+
+---
+
+## 2. Anti-false-green static guards: real speed and real blind spots
+
+- **Sub-second section checks, but CI is too late for leaks:** Orca's dependency-free `check-pr-sections.mjs` rejects empty `Problem`/`Performance` sections and bare `TODO`/`N/A` placeholders in **~285 ms** ([PR #75458 job 156410511202](https://github.com/stablyai/orca/actions/runs/50688647819/job/156410511202)) and **~254 ms** ([PR #75576 job 156462579345](https://github.com/stablyai/orca/actions/runs/50705063018/job/156462579345)) excluding checkout and queue time <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/scripts/check-pr-sections.mjs" l="154-210" />. Crucially, the second log prints the PR body environment variable before script completion—proving that **privacy, local-path, and internal-transcript scanning must block locally before push**, with CI serving only as a backstop.
+- **Read implementations, not job names:** Orca's type-assertion check enforces per-line `SAFETY` comments on TypeScript casts (not deleted test assertions) <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/preflight/changed-checks/check-changed-code-quality.mjs" l="371-398" />; `main-blocking-work.yml` installs dependencies for event-loop reachability scans, and `journal-file-lock.yml` runs three-OS native builds plus real file-lock tests—neither is a 3-second static check. Hermes's AST `lazy_deps` check and Codex's [PR #16353](https://github.com/openai/codex/pull/16353) workspace-manifest and TUI-core boundary scripts catch policy drift, not whether an arbitrary new package exists <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/scripts/verify_tui_core_boundary.py" l="44-83" />.
+- **Close empty-set aggregate loopholes:** Codex's `check_ci_results.py` loops over received JSON keys (letting an empty object pass) <Src repo="openai/codex" rev="f8cc658d4616a071489aa0d2d67a04b57cb20412" p=".github/scripts/check_ci_results.py" l="14-30" />. Combine Orca's bidirectional reconciliation (`selected → success`, `unselected → skipped`, missing flag → fail) <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/pr.yml" l="1497-1543" /> with Hermes's explicit error on empty `needs` <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/ci/required_results.py" l="73-94" />.
+- **Six lightweight guards to fill remaining gaps (<Infer lang="en" />not found as one off-the-shelf bundle in the audited repos):** base-vs-head AST detection of `.only`/unregistered `.skip`/empty tests; AST-identical formatting-only split hints; declared-dependency checks on added static imports; **pre-push local** scanning for private paths and agent transcripts; barrel `export *` guards on managed entrypoints; and empty-`catch` blocking on persistence/update/exit paths.
+
+---
+
+## 3. Two green PRs make a red trunk: a reproducible semantic conflict
+
+<FigSemanticConflictTimeline lang="en" />
+
+In `stablyai/orca`, `src/renderer/src/web/preload-api/git/web-git-api.ts` started at **278 non-blank, non-`//` lines** on `cacede930` (under an `oxlint` `max-lines` cap of 300):
+
+1. [PR #75458](https://github.com/stablyai/orca/pull/75458) ([run 50688647945](https://github.com/stablyai/orca/actions/runs/50688647945)) added `wakeWslDistro`, reaching exactly **300 lines** → **PR Checks green**.
+2. [PR #75496](https://github.com/stablyai/orca/pull/75496) ([run 50692902101](https://github.com/stablyai/orca/actions/runs/50692902101)) added `background` to `syncFork` (**279 lines**) → **PR Checks green** and merged first at `2026-12-20 23:20:24 UTC` (`main` lint green on [run 50694000766](https://github.com/stablyai/orca/actions/runs/50694000766)).
+3. At `2026-12-21 01:00:55 UTC`, `#75458` merged cleanly with zero Git text conflict—yet the combined file crossed **301 lines** on minimal two-patch replay and reached **311 physical / 303 counted lines** on `9423bcf85`. At `01:01:41 UTC`, `main-push-lint` ([job 156461154724](https://github.com/stablyai/orca/actions/runs/50704610878/job/156461154724)) failed with **`max-lines 303`**.
+4. **8 minutes 16 seconds later** (`01:09:57 UTC`), [PR #75576](https://github.com/stablyai/orca/pull/75576) extracted generation-unavailable helpers into `web-git-generation-unavailable-api.ts` and turned `main` green again ([run 50705546242](https://github.com/stablyai/orca/actions/runs/50705546242)).
+
+**Takeaway:** PR green runs (and `reused_run_id`) validate only `old_base + PR`. Low-concurrency teams do not need [GitHub Merge Queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) on day one: build a combined tree of current `main + PR` and actually run affected lint, contract checks, and builds on it (`git merge-tree` alone only produces a tree and cannot catch file-level limit violations), re-check that `main` did not move before landing, and keep non-coalescing per-push `main` lint (as in Orca's `main-push-lint.yml` <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p=".github/workflows/main-push-lint.yml" l="1-38" />). Enable `merge_group` queues only once combined-merge breaks recur, always checking out the queue's synthetic SHA rather than PR `head`.
+
+---
+
+## 4. Performance contracts & crash loops: workload assertions first
+
+- **Watch out for benchmarks that never fail on slowdowns:** Orca's `computer-task-benchmark.yml` + `bench.py` exits 0 once run counts, setup, and observation artifacts are complete—it neither requires candidate latency to beat baseline nor requires every task verdict to succeed <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/benchmarks/computer-use/bench.py" l="311-374" />.
+- **Tighten ratchets monotonically:** Orca's `check-main-sync-spawn-ratchet.mjs` fails both on newly added synchronous spawns *and* on un-lowered stale baselines so cleanup cannot create hidden headroom <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/static-analysis/process-boundaries/check-main-sync-spawn-ratchet.mjs" l="122-143" />.
+- **Interleaved A/B stays advisory until noise is bounded:** Hermes `desktop-perf.yml` ([PR #175439](https://github.com/NousResearch/hermes-agent/pull/175439)) runs same-host AB/BA/AB pairs with dual relative+absolute thresholds (e.g., scroll p99 > +20% AND > 15 ms), but keeps the job advisory outside `all-checks-pass` <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="apps/desktop/scripts/perf/compare.mjs" l="77-119" />.
+- **Rate-limited telemetry is not a crash rate:** Orca's `bun-aot-runtime-health.ts` throttles fallback events by role and mode, so raw event counts cannot compute crash rates <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="src/main/runtime/bun-aot-runtime-health.ts" l="243-268" />. Historical [PR #23886](https://github.com/stablyai/orca/pull/23886) gated repeated Windows OOM recovery on system free commit charge (&lt; 512 MB, distinct from process RSS).
+
+**Minimal contract:** Block deterministically on main-thread blocking calls, row-read work bounds, unfreed views/listeners/child processes across 20 open-close cycles, and queue caps. Track startup time, raw bundle/asar bytes, and per-process RSS (never naively summed across shared-memory processes) as trend alerts until same-host A/A noise is measured.
+
+---
+
+## 5. Native-addon probes, real upgrades, and the truth about emergency halts
+
+<FigReleaseKillSwitchStates lang="en" />
+
+1. **Inject bad samples to prove compiler parity:** Orca's `windows-typecheck-parity.yml` intentionally writes a type error on Windows and confirms both native `tsc` and Bun emit matching diagnostics and normalized `--listFilesOnly` sets <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/preflight/benchmarks/benchmark-preflight-compilers.mjs" l="201-294" />.
+2. **Cache hits still require live native probes:** Orca's `ensure-native-runtime.mjs` and [PR #58300](https://github.com/stablyai/orca/pull/58300) run minimal probes under Node and `ELECTRON_RUN_AS_NODE`, checking Windows `node-pty` ConPTY companions and binary architecture markers—rebuilding on probe failure rather than trusting `require()` <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/native-build/node-addons/ensure-native-runtime.mjs" l="121-223" />.
+3. **Wire tests ≠ real signed upgrades:** Hermes verifies real previous-stable signed upgrades on Windows and macOS (`install-e2e-*-bundled.yml`), enforcing a default 15-second stale-process exit check on the **Windows** path via [PR #161139](https://github.com/NousResearch/hermes-agent/pull/161139) <Src repo="NousResearch/hermes-agent" rev="f3d03fed87ec38d15a1a713023c8272741c20a60" p="tests/install/e2e-assets/windows-stale-processes.ps1" l="30-73" />, and verifying concurrent-update refusal without crashing live windows on Linux <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="apps/desktop/e2e/update/update-concurrency.spec.ts" l="97-162" />.
+4. **Release-waiver & halt reality:**
+   - Hermes nightly canary passes `--no-require-green` <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p=".github/workflows/canary-release.yml" l="49-72" />; stable `waiver.py` ([PR #162768](https://github.com/NousResearch/hermes-agent/pull/162768)) forbids auto-waiving planner failures, unexecuted tests, or total platform update failures, and `sequencer.py` halts until `--accept-waived`/`--accept-pending` is explicitly passed <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/releases/sequencer.py" l="60-89" />.
+   - Orca verifies every required asset, `latest-mac.yml` `minimumSystemVersion`, Windows bridge manifest, and ARM64 blockmap/SHA-512 before flipping a draft release public <Src repo="stablyai/orca" rev="4146957f2884875d9c3045ac6b73b9f2a10f5869" p="config/scripts/release/publication/verify-release-required-assets.mjs" l="159-245" />. Do **not** copy automated tag deletion (`release-policy.yml`) as a recall mechanism, and do not mistake Bun AOT runtime rollout percentages ([PR #76737](https://github.com/stablyai/orca/pull/76737)) for installer rollout coverage.
+   - **No audited path proves instant global desktop recall:** Hermes's ETag conditional writes (`channels.py`) prevent stale jobs from overwriting newer releases <Src repo="NousResearch/hermes-agent" rev="4995029f53e5034b8df9698351072c63625011e5" p="scripts/releases/channels.py" l="373-460" />, but stopping offline clients is a distinct problem. <Infer lang="en" />Recommended five-state model derived from these audited boundaries (live halt drills are `Not Run`): verified draft → small-cohort trial → pause new eligibility → pre-install policy/signature re-check for downloaded builds → safe-mode boot and forward-fix version (never blind DB downgrades) for already-installed clients.
+
+---
+
+## 6. Phased adoption matrix: now vs. in 3 months vs. never
+
+<Infer lang="en" />Tailored for small teams across desktop Electron apps and lightweight CLI/SDK monorepos; revisit at the 3-month checkpoint only when empirical triggers fire:
+
+| Phase | Desktop Electron Monorepo | Lightweight CLI / SDK Monorepo | Evidence |
+| --- | --- | --- | --- |
+| **Do now** | Bidirectional required-check reconciliation; first-red evidence (1 retry only on transient network blips); pre-push local privacy/dependency/empty-catch/assertion guards; pre-merge combined checks on `main` + per-push `main` lint; main-thread blocking ratchet, workload assertions, live native probes, and previous-stable signed upgrade verification | Fixed required list + first-red logs; frozen installs, offline startup, long-stream memory & cancel exit-code baselines; pre-push local privacy & dependency checks; serial merge checks + cross-OS path smoke & pinned-version recovery | §§1–5 |
+| **Revisit in 3 months** | Merge Queue if combined-merge failures recur; wall-clock perf gates once same-host A/A noise is bounded; bucketed gradual rollouts once upgrade telemetry volume suffices | Merge Queue on concurrent merge breaks; hard startup/size gates on sustained drift; OS build matrix only after adding native dependencies | §§3–5 |
+| **Never do** | Unlimited rerun-to-green; auto-waiving data corruption; passing PR `head` off as combined `main`; shipping known-broken full rollouts; blind DB downgrades; deleting Git tags as a recall tool | Hiding bugs with retries; treating formatting diffs as quality; copying full Electron signing matrices; promising instant recall without client update control | §§1–5 |
+
+---
+
+## Revisiting the Opening Questions
+
+**1. How should teams handle flaky tests without hiding real race bugs?**
+
+**Separate explicit `known_failure` waivers from 1-shot transient-network retries, and enforce `retry: 0` on data-loss, OOM, signing, and migration failures.** Keep first-red logs to track weekly first-red-to-green rates, run 5× zero-retry deflake checks on edited E2E specs, and ratchet out newly introduced sleep patterns statically.
+
+**2. What can cheap static guards catch, what do misleading names hide, and why is remote CI too late for leaks?**
+
+**Empty PR placeholders (~254–285 ms in Orca), case collisions, CRLF, oversized blobs, barrel `export *`, and empty `catch` blocks are cheap to block; reachability scans (`main-blocking-work.yml`) and native file-lock suites (`journal-file-lock.yml`) are not 3-second static checks.** Privacy and internal transcripts must be blocked locally before push because remote Actions logs already capture PR metadata before script exit.
+
+**3. Why do two green PRs break `main`, and when is Merge Queue warranted?**
+
+**PR checks (including `reused_run_id`) test `old_base + PR`, not the combined trunk**—as proven by Orca `#75496` (279 lines) + `#75458` (300 lines), whose minimal two-patch replay already reached 301 lines and whose actual trunk merge (including intermediate edits) hit 311 physical / 303 counted lines (`max-lines 303`), with 8m16s between the first-red lint log and `#75576`'s green lint log. Small teams should actually run affected lint, contract checks, and builds on a combined `main + PR` tree (re-checking base before landing) plus non-coalescing per-push `main` lint, adopting `merge_group` queues only once combined failures recur.
+
+**4. Why can a green benchmark miss slowdowns, and what should teams gate first?**
+
+**Benchmarks like Orca's `computer-task-benchmark` exit 0 on artifact completeness without asserting candidate speed, while Hermes's interleaved AB/BA/AB comparisons stay advisory.** Enforce zero-noise workload assertions, monotonically tightening blocking-work ratchets, and leak checks first; treat wall-clock latencies and rate-limited telemetry as trends rather than crash rates.
+
+**5. Why can a cached native addon still fail, and what are real desktop halt limits?**
+
+**Cached binaries can carry wrong ABIs or missing Windows ConPTY companions, requiring live runtime probes (`ELECTRON_RUN_AS_NODE`).** Release waivers never cover unexecuted tests or total update failures, and ETag channel writes prevent stale overwrites without offering instant offline recall—requiring separate controls for pausing new eligibility, pre-install policy checks on downloaded packages, and safe-mode forward fixes for installed clients.
+
+<details>
+<summary>Appendix: Primary public sources & Not Run disclosure</summary>
+<div class="d-body">
+
+- **Not Run:** Static audit of pinned commits, patches, and public Actions logs only; no local execution of external repositories, no CI reruns, no live upgrade/benchmark/halt drills.
+- **Pinned snapshots:** `stablyai/orca @ 4146957f2884875d9c3045ac6b73b9f2a10f5869`, `NousResearch/hermes-agent @ 4995029f53e5034b8df9698351072c63625011e5`, `openai/codex @ f8cc658d4616a071489aa0d2d67a04b57cb20412`.
+- **Audited merged PRs:** `hermes-agent#121499`, `orca#54998`, `hermes-agent#163573`, `codex#16353`, `orca#75458`, `orca#75496`, `orca#75576`, `hermes-agent#124955`, `hermes-agent#175439`, `orca#80605`, `orca#68184`, `orca#23886`, `orca#58300`, `hermes-agent#161139`, `orca#68991`, `orca#76737`, `hermes-agent#162768`.
+
+</div>
+</details>
