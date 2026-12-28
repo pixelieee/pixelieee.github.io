@@ -116,6 +116,7 @@ export const SERIES: SeriesDef[] = [
       'grok-build': 'grok-build-memory-skills',
       'mini-swe-agent': 'mini-swe-agent-memory-skills',
       'cline': 'cline-memory-skills',
+      'maka': 'maka-memory-skills',
     },
   },
   {

@@ -1,0 +1,462 @@
+---
+title: "Maka：双轨记忆、三文件规则与有界 Skill 治理"
+titleEn: "Maka: Dual-Track Memory, Three-File Instructions and Bounded Skill Governance"
+dek: "Maka 同时维护用户编辑的 MEMORY.md 与三阶段抽取的 memory.sqlite，但后者在 b2b1b27 尚未接入召回；规则三文件齐读、Skill 按 2% 预算与双工具披露，而内置子 Agent 收得到 Skill 清单却没有 Skill 工具。"
+summary: "依据 M4n5ter/maka-agent 固定提交 b2b1b27 的源码，核查 Maka 并行的双轨记忆体系（可读的 MEMORY.md 与未接跨会话召回的 memory.sqlite）、三类规则文件的 14,000 字符共享预算与截断边界、五层 Skill 发现/2% 预算/双工具渐进披露/锁文件治理，以及无用户钩子与子 Agent 作用域不对称。"
+summaryEn: "From the M4n5ter/maka-agent source at commit b2b1b27: Maka's dual-track memory (readable MEMORY.md vs memory.sqlite without cross-session recall), three-file workspace instructions under a shared 14,000-char budget, five-root skills with a 2% catalog budget, dual tools and lockfile governance, plus the absence of user hooks and subagent scope asymmetries."
+date: "2026-12-28"
+updated: "2026-12-28"
+topic: "Agent 工程"
+status: "published"
+pinned: "M4n5ter/maka-agent @ b2b1b27"
+tags:
+  - 记忆
+  - Skill
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigMakaMemorySkills from '../../components/FigMakaMemorySkills.astro';
+
+export const MAKA = { repo: 'M4n5ter/maka-agent', rev: 'b2b1b279e93d33776497def10e522665c05f0c66' };
+
+**一句话结论：** Maka 维护可读 `MEMORY.md` 与未接召回的 `memory.sqlite`，按轮注入规则与 2% Skill 清单，并隔离了子 Agent 记忆。
+
+本文依据 `M4n5ter/maka-agent` 固定提交 `b2b1b27`（2026-10-01）的源码，与同系列的[工具篇](/notes/maka-tools/)和[上下文篇](/notes/maka-context/)保持同一版本。Maka 是一个 Apache-2.0 许可的本地桌面与命令行 Agent，桌面端与 CLI 共用 `@maka/runtime-host` 服务进程来持有存储租约、组装提示词并执行工具。<Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="614-680" />
+
+进入源码前，先立住五个具体问题：
+
+1. Maka 源码里同时存在 `MEMORY.md` 和 `memory.sqlite` 两套长期记忆，它们分别负责什么？为什么模型调用 `memory_remember` 写入 `memory.sqlite` 后，下一轮并不会自动在上下文里看到？
+2. 自动记忆抽取（`memory_remember`、`memory_extract` 与自动压缩触发）怎样用零参数工具把证据收集收归运行时、分层隔离三阶段请求，又为什么在原生 OpenAI Responses、Plan 模式和子 Agent 中被整体关闭？
+3. 规则文件（`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`）按什么顺序共享 14,000 字符上限？符号链接指向同目录文件、或总预算超限时，会触发哪两个隐蔽截断边界？
+4. Skill 从五层发现、严格 YAML 校验、2% 预算筛选到 `SkillSearch` / `Skill` 按需加载与 `/skill:<name>` 显式调用，整条链路怎样把权限边界与长尾发现解耦？为什么符号链接目录里的用户 Skill 会静默消失？
+5. Maka 到底有没有用户可配的生命周期钩子（hooks）、插件系统或目录信任门禁？把任务委派给子 Agent（`agent_spawn`）和只读探索（`ExploreAgent`）时，记忆、规则与 Skill 的作用域会出现什么不对称？
+
+## 全景：双轨记忆平面、按轮组装与有界治理
+
+先建立顶层地图。在 `@maka/runtime-host` 中，长期状态与指令被切成四个明确边界：透明本地记忆 `MEMORY.md` 负责可读注入，原子长期记忆 `memory.sqlite` 负责受控抽取，三类规则文件按轮拼进系统提示词，Skill 则经五层扫描、2% 清单预算和双工具按需披露。
+
+| 机制 | 实际做法 | 关键数字与默认值 | 出处 |
+|---|---|---|---|
+| 透明本地记忆（`MEMORY.md`） | 用户通过设置页与 IPC 维护 `<workspaceRoot>/memory/MEMORY.md` 与 `PENDING.md`；满足策略时脱敏注入 `<local-memory>`，模型无写入工具 | `enabled: true`，**`agentReadEnabled: false`**；单文件上限 **128 KiB**；提示词截断 **12,000 字符**；保留 **5** 份恢复历史备份 | <Src {...MAKA} p="packages/core/src/local-memory.ts" l="229-239" /> <Src {...MAKA} p="packages/core/src/local-memory.ts" l="271-294" /> <Src {...MAKA} p="packages/storage/src/memory-bundle-io.ts" l="34-42" /> <Src {...MAKA} p="packages/storage/src/memory-bundle-io.ts" l="872-884" /> |
+| 原子长期记忆（`memory.sqlite`） | 独立 SQLite 库（schema v5，WAL + `synchronous=FULL`），由零参数工具 `memory_remember`、`memory_extract` 与自动压缩触发三阶段有界抽取 | 每个处理区间最多 **3** 次模型调用、单次超时 **60,000 ms**；证据 JSON 上限 **12,000 字符**；失败保留 **1** 次重试；**无跨会话召回链路** | <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-schema.ts" l="3-4" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="238" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="261-311" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="634-657" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="24-29" /> |
+| 规则文件与提示词组装 | `AGENTS.md`、`CLAUDE.md`、`GEMINI.md` 三者齐读，先 `~/.maka/` 再会话 `cwd`（不向上查父目录）；按 `(sessionId, turnId)` 缓存 | 单文件 **6,000 码位**，循环扣减 **14,000 字符**（未计块间拼接换行），剩余 ≤ **80 字符**停止；提示词缓存 **100** 项；易变环境放轮尾 | <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="20-23" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="56-76" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="182-294" /> |
+| Skill 发现、预算与治理 | 5 层路径先命中优先，仅扫描真实目录（跳过符号链接目录）；`skills-state.json` v2 存启停与置顶；`skill.lock.json` 做 SHA-256 校验 | 清单占窗口 **2%**（**4,000–8,000 token**，未知窗口 **18,000 字符**）；`SkillSearch` 返 **8** 条；`Skill` 正文超 **24,000 码位**留 **23,975** 并附截断标记 | <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="159-188" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="31-37" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="190-200" /> <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="16" /> |
+| 显式调用与压缩交互 | 支持 `/skill:<name>` 令牌与结构化 `skillIds`，送模型前全部剥离并注入 `<invoked-skill>`；`Skill` 工具结果无压缩豁免 | 单轮上限 **50** 个不同 Skill；满足归档条件且归档成功后，超 **2,048 估算 token** 的结果转 `maka://archive/...` 归档占位符，压缩后不自动重附 | <Src {...MAKA} p="packages/runtime/src/skill-invocation.ts" l="25" /> <Src {...MAKA} p="packages/runtime/src/skill-invocation.ts" l="242-305" /> <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="54" /> <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="307-353" /> |
+| 扩展与子 Agent 作用域 | **无用户文件钩子、无外部插件体系、无目录信任提示**；MCP 走代理工具并受网络沙箱门控；内置子 Agent 隔离记忆但仍收 Skill 清单 | 固定 **20** 条内置斜杠命令；`ExploreAgent` 非 LLM 扫描器（默认 **30** 文件 / **2 MiB**）；内置子 Agent 均未注册 `Skill` 工具 | <Src {...MAKA} p="packages/core/src/slash-command-catalog.ts" l="11-32" /> <Src {...MAKA} p="packages/runtime/src/explore-agent-tool.ts" l="9-17" /> <Src {...MAKA} p="packages/runtime/src/agent-catalog.ts" l="113-202" /> |
+
+<FigMakaMemorySkills />
+
+图中最值得先看清的是右下角那条**单向箭头**：规则文件和用户手写的 `MEMORY.md` 会进入系统提示词，但自动抽取写入的 `memory.sqlite` 只有下行写入、没有上行回流。下面按双轨记忆、规则文件、Skill 体系、扩展与子 Agent 边界四层逐一核对源码。
+
+## 双轨记忆：可读的 `MEMORY.md`，与未接跨会话召回的 `memory.sqlite`
+
+先用一个日常场景把两套记忆区分开。假设你在桌面端设置里往 `MEMORY.md` 写了一条「回复一律用中文」，并打开「模型上下文可读取」开关，那么下一轮请求里系统提示词立刻会出现 `<local-memory>`。反过来，如果你在对话里直接说「请记住这个项目统一用 pnpm」，模型调用 `memory_remember` 工具并收到 `status: 'remembered'` 回执——这条事实会被原子写进 `memory.sqlite`，但**在 `b2b1b27` 这一版本里，没有任何跨会话召回链路（系统提示词、检索工具或桌面 UI）把 `memory.sqlite` 里的条目读回后续对话**。
+
+`packages/core/src/long-term-memory.ts` 文件头部直接交代了双轨并存的原因：旧版 `MEMORY.md` 文件束作为独立的透明产品表面保留，而新的原子长期记忆生命周期正在分阶段引入。<Src {...MAKA} p="packages/core/src/long-term-memory.ts" l="1-7" /> 两者在磁盘位置、读写权限和数据契约上互不打通。
+
+### 第一轨：透明本地记忆束（`MEMORY.md` + `PENDING.md`）
+
+透明本地记忆束存放在应用数据根的 `memory/` 子目录下，默认数据根按操作系统分为 macOS 的 `~/Library/Application Support/Maka/workspaces/default`、Linux 的 `$XDG_CONFIG_HOME/Maka/workspaces/default`（未设则为 `~/.config/Maka/workspaces/default`）和 Windows 的 `%APPDATA%\Maka\workspaces\default`。<Src {...MAKA} p="packages/storage/src/workspace-root.ts" l="36-78" /> <Src {...MAKA} p="packages/storage/src/memory-bundle-io.ts" l="34-42" /> 目录内包含 `MEMORY.md`、`PENDING.md`（待审核提案文件）以及三类备份文件（`MEMORY.md.bak`、`MEMORY.md.reset.bak`、`MEMORY.md.restore.bak`，由 `rotateRestoreHistory` 轮转保留最多 **5** 份恢复历史）。<Src {...MAKA} p="packages/storage/src/memory-bundle-io.ts" l="872-884" />
+
+磁盘上的条目采用纯 Markdown 二级标题加 HTML 注释元数据的格式，方便用户直接用编辑器修改：
+
+```markdown title="<workspaceRoot>/memory/MEMORY.md 条目格式"
+# Maka Memory
+
+## 包管理器偏好
+<!-- maka-memory: id=mem-a1b2c3d4e5f60718 origin=manual createdAt=1780000000000 status=active scope=workspace tags=tooling -->
+前端仓库统一使用 pnpm，不要生成 package-lock.json。
+```
+
+这套透明平面在读写两端都设了保守护栏：
+
+- **默认不向模型开放读取。** `defaultLocalMemorySettings()` 与 `createDefaultRuntimePolicy()` 都把 `memory.enabled` 设为 `true`，但把 `memory.agentReadEnabled` 设为 **`false`**。<Src {...MAKA} p="packages/core/src/local-memory.ts" l="237-239" /> <Src {...MAKA} p="packages/core/src/runtime-policy.ts" l="178" /> `HostMemoryCoordinator.readPromptProjection` 仅在非隐身模式、记忆总开关开启且 `agentReadEnabled === true` 时才读取 `MEMORY.md`。<Src {...MAKA} p="packages/runtime-host/src/server/memory-coordinator.ts" l="143-173" />
+- **文件上限 128 KiB，超限或损坏即入安全模式。** 单文件字节数超过 `LOCAL_MEMORY_MAX_BYTES = 128 * 1024`（128 KiB）或 UTF-8 校验失败时，文档进入 `safe_mode` 并停止注入提示词。当仅 `MEMORY.md` 处于 `safe_mode` 时，常规条目编辑被拦截，但仍允许整文件上传替换、`restore_backup` 恢复备份与 `reset` 重置；若 `PENDING.md` 也出现 `safe_mode` 异常，则会连同 `replace_commit`、`restore_backup` 与 `reset` 一并阻断。<Src {...MAKA} p="packages/core/src/local-memory.ts" l="229" /> <Src {...MAKA} p="packages/core/src/local-memory.ts" l="621-631" /> <Src {...MAKA} p="packages/storage/src/memory-bundle-model.ts" l="169-192" /> <Src {...MAKA} p="packages/runtime-host/src/server/memory-coordinator.ts" l="336-349" />
+- **注入前按会话过滤、脱敏并在 12,000 字符处截断。** `buildLocalMemoryPromptBody` 只取 `status === 'active'` 的条目，过滤掉其他会话的 `scope=session` 条目，逐条过一遍 `redactSecrets`，合并后超过 `LOCAL_MEMORY_PROMPT_MAX_CHARS = 12_000` 字符就在代理对安全边界截断并附 `[本地记忆已按长度截断]`，最后包进 `<local-memory>` 并声明不可覆盖系统、安全或权限规则。<Src {...MAKA} p="packages/core/src/local-memory.ts" l="230-231" /> <Src {...MAKA} p="packages/core/src/local-memory.ts" l="271-294" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="701-708" />
+- **模型不能直接写 `MEMORY.md`，只能经用户确认改开关。** `HostMemoryCoordinator` 只通过内部协议暴露 `memory.query` 与 `memory.mutate`（含基于 SHA-256 `expectedRevision` 的乐观并发控制与分块上传），没有对应模型工具。<Src {...MAKA} p="packages/runtime-host/src/server/memory-coordinator.ts" l="79-83" /> <Src {...MAKA} p="packages/runtime-host/src/server/memory-coordinator.ts" l="245-394" /> 面向模型的设置工具共有两个——只读的 `MakaSettingsGet` 与修改用的 `MakaSettingsUpdate`；后者虽带有 `memory.enabled` 和 `memory.agentReadEnabled` 补丁字段，但每次有效修改都强制通过 `askUserQuestion` 向用户确认，无确认通道则直接拒绝。<Src {...MAKA} p="packages/runtime-host/src/server/agent-settings-tools.ts" l="15-17" /> <Src {...MAKA} p="packages/runtime-host/src/server/agent-settings-tools.ts" l="77-105" /> <Src {...MAKA} p="packages/runtime-host/src/server/agent-settings-tools.ts" l="153" />
+
+### 第二轨：原子长期记忆库（`memory.sqlite`）与三阶段有界抽取
+
+与 `MEMORY.md` 并行，Maka 在 `<workspaceRoot>/memory.sqlite` 维护了一套完整的原子长期记忆数据库（schema 版本 **5**，启用 WAL 日志、`PRAGMA synchronous = FULL`、`PRAGMA foreign_keys = ON` 与 5,000 ms 忙等待）。<Src {...MAKA} p="packages/storage/src/long-term-memory-store.ts" l="19" /> <Src {...MAKA} p="packages/storage/src/long-term-memory-store.ts" l="71" /> <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-schema.ts" l="3-5" /> <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-schema.ts" l="397-402" /> 库内建有 8 张表：`memory_items`（6 种类型：`preference`、`identity`、`context`、`knowledge`、`failure`、`note`；单条正文上限 **2,000 码位**）、`memory_item_keys`（规范化检索键）、`memory_item_sources`（精确到 `sessionId / runId / turnId / eventId` 的溯源）、`memory_write_operations`（幂等操作账本）、`memory_extraction_cursors`（会话已处理事件序号水位线）、`memory_extraction_receipts`、`memory_extraction_failures` 与 `memory_compaction_policy_denials`。<Src {...MAKA} p="packages/core/src/long-term-memory.ts" l="9-44" /> <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-schema.ts" l="19-204" />
+
+这套数据库的写入入口非常克制，只有**三种触发方式**，且模型侧工具全部是**零参数**：
+
+1. **前台显式工具 `memory_remember`**：参数校验为 `z.object({}).strict()`，执行语义为 `exclusive_step`。模型无法通过入参直接传入自由文本，而是把证据采集收归运行时——调用后由运行时按事件区间构建快照并同步执行抽取，返回确切入库的 `requestedItems`。<Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="261-293" />
+2. **后台顺带工具 `memory_extract`**：同样是零参数，调用后仅在当前轮状态中标记 `memoryExtractRequested = true` 并立即返回 `{ status: 'accepted' }`，等本轮写入完成事件后由 `ai-sdk-backend.ts` 触发，并在 `HostMemoryExtractionCoordinator` 里按会话串行队列（`MemoryExtractionSessionLane`）异步抽取。<Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="294-310" /> <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="1125-1131" /> <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="2921-2930" /> <Src {...MAKA} p="packages/runtime-host/src/server/memory-extraction-coordinator.ts" l="117-138" />
+3. **自动上下文压缩触发（`trigger: 'compaction'`）**：提交 `c012a69b4`（PR `#2597`）新增。每当自动压缩写出检查点后，后台按该检查点覆盖的持久化事件边界重建不含附件和工具输出的纯文本对话，把即将折叠掉的历史抢救一遍。策略拒绝分两层落账：派发前在 `ai-sdk-backend.ts` 被拦下时，只给检查点标上 `disposition: 'policy_denied'` 并跳过派发（不写拒绝表）；进入 `MemoryExtractionEngine` 派发后才被策略拒绝时，才会通过 `settleDeniedCompaction` 写入 `memory_compaction_policy_denials`，后续两者都会被 `isPolicyDeniedCheckpoint` 识别而不再补抽。<Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="1226-1295" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="190-236" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="332-361" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="1226-1247" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="1714-1721" />
+
+`MemoryExtractionEngine` 为**每个处理区间**（`processCoverage`）重置最多 **`MAX_MEMORY_EXTRACTION_MODEL_CALLS = 3`** 次辅助模型调用的预算（并非整次触发共享 3 次——失败重试区间、恢复的压缩检查点或二段切分后的前后两半各自拥有 3 次调用额度；单次超时 **60,000 ms**；输出上限先计算 `configured = Math.max(1, sourceMaxOutputTokens ?? 2048)`，上下文窗口未知时直接返回 `configured`——空快照下为 **2,048**，窗口已知时取 `Math.min(configured, Math.max(1, Math.floor(contextWindow / 6)))`），分成三个阶段：<Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="174-184" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="238" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="634-657" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="690" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="796" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="1147-1177" />
+
+- **阶段 1（`proposal` · 区间快照提议）**：运行时从事件日志只投影 **`role === 'user' && author === 'user'`** 的稳定文本构造证据索引（助手回复、工具调用与结果、思考过程、附件一律排除在证据域之外），经二分裁剪压进 `MAX_MEMORY_EVIDENCE_JSON_CHARS = 12_000` 字符，并用 `messagePositions` 指向区间消息位置避免重复传文本。注意即使是显式 `memory_remember` / `memory_extract`，`prepareRange` 仍会调用 `buildMemoryRangeSnapshot` 重建该区间的用户/助手文本消息，并过滤掉 `provider` 类型工具，而不是原样复用未加工的完整主对话前缀。<Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="220-231" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="738-745" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="1680-1704" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="24-29" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="76-158" />
+- **阶段 2（`localized` · 可选同会话定位）**：若用户说「记住上面那个方案」这类省略指代，阶段 1 可返回 `search_required` 附带最多 **8** 个查询词；运行时在同一会话历史中检索命中轮及其前后各 1 轮（最多 **7 轮**、**12,000 字符**，单事件上限 2,000 字符），包进 `<interpretation_context_only>` 再调一次模型解析指代，且只允许定位一次。<Src {...MAKA} p="packages/runtime/src/memory-extraction-proposal.ts" l="85" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="27-29" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="237-311" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-proposal.ts" l="247-279" />
+- **阶段 3（`canonicalize` · 脱离源对话的规范化）**：先由运行时逐条校验每个提议——必须引用存在的 `sourceRef`（`event:<id>`）且附带至少 **4 码位**的原文逐字引文，并通过 `deterministicMemoryPolicyRejection`（用 `redactSecrets` 拦截含疑似密钥的内容，若为用户显式请求则以 `noOpReason: 'sensitive_information'` 确定性结案）。随后把通过校验的用户引文送进不带源系统提示词与源消息数组的独立请求做规范化改写，再次复验后原子写入 SQLite 并推进 `memory_extraction_cursors`。需要看清两处边界：若阶段 2 运行过，阶段 3 仍会带上用于指代消解的 `interpretationContext`（内含检索邻域里的助手文本，仅标作只读解释上下文）；同时，引文校验只证明 `sourceRef` 与引文确实出自用户原文，不能从语义上保证规范化改写后的 `content` 绝无偏差。<Src {...MAKA} p="packages/runtime/src/memory-extraction-proposal.ts" l="182-203" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-proposal.ts" l="289-347" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="958-1117" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="243-250" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction-evidence.ts" l="291-310" />
+
+下面这段请求构造代码展示了阶段 1/2 携带区间快照与阶段 3 独立请求之间的差别：
+
+<CodeTr>
+
+```ts title="packages/runtime-host/src/server/execution-model-authority.ts · createHostMemoryExtractionModel · 156–179"
+          buildRequest: () =>
+            stage === 'canonicalize'
+              ? {
+                  prompt,
+                  maxOutputTokens,
+                  maxRetries: 0,
+                }
+              : snapshot.trigger === 'compaction'
+                ? {
+                    messages: [...snapshot.sourceMessages, { role: 'user', content: prompt }],
+                    maxOutputTokens,
+                    maxRetries: 0,
+                  }
+                : {
+                    ...(snapshot.sourceSystemPrompt ? { system: snapshot.sourceSystemPrompt } : {}),
+                    messages: [...snapshot.sourceMessages, { role: 'user', content: prompt }],
+                    tools: snapshot.sourceTools,
+                    activeTools: snapshot.sourceActiveTools,
+                    ...(snapshot.sourceProviderOptions
+                      ? { providerOptions: snapshot.sourceProviderOptions }
+                      : {}),
+                    maxOutputTokens,
+                  },
+```
+
+<div slot="tr">
+
+```ts title="packages/runtime-host/src/server/execution-model-authority.ts · createHostMemoryExtractionModel · 156–179"
+          buildRequest: () =>
+            stage === 'canonicalize'
+              // 阶段 3 隔离规范化：不带源系统提示词、源对话消息和工具列表，阻断历史中的提示注入
+              ? {
+                  prompt,
+                  maxOutputTokens,
+                  maxRetries: 0,
+                }
+              : snapshot.trigger === 'compaction'
+                // 自动压缩触发：仅带去除了工具输出与附件的纯文本对话
+                ? {
+                    messages: [...snapshot.sourceMessages, { role: 'user', content: prompt }],
+                    maxOutputTokens,
+                    maxRetries: 0,
+                  }
+                // memory_remember / memory_extract：带主系统提示词、过滤后的活跃工具与按区间重建的纯文本消息
+                : {
+                    ...(snapshot.sourceSystemPrompt ? { system: snapshot.sourceSystemPrompt } : {}),
+                    messages: [...snapshot.sourceMessages, { role: 'user', content: prompt }],
+                    tools: snapshot.sourceTools,
+                    activeTools: snapshot.sourceActiveTools,
+                    ...(snapshot.sourceProviderOptions
+                      ? { providerOptions: snapshot.sourceProviderOptions }
+                      : {}),
+                    maxOutputTokens,
+                  },
+```
+
+</div>
+</CodeTr>
+
+此外，失败区间不会无限死循环：若某段历史因供应商超时、格式错误或引文校验失败而未提交，该区间会被记录在 `memory_extraction_failures`，在下一轮触发时**只重试一次**；二次失败则写入 `status: 'discarded'` 回执并推进游标跳过，避免坏历史卡死整条抽取流水线。<Src {...MAKA} p="packages/core/src/long-term-memory.ts" l="167-212" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="402-461" /> 若未处理事件过长导致超出证据或请求预算，`processSplit` 还允许最多做一次二段切分（对 `remember` 触发会把请求所在轮保留在后半段）。<Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="595-689" />
+
+**四类显式关闭条件，以及 `b2b1b27` 最关键的边界现状：**
+
+1. **三类场景不挂载抽取能力**：`execution-model-composition.ts` 在构造后端时检查 `!context.tools && !header.subagentParent && collaborationMode !== 'plan'`，因此子 Agent、Plan 协作模式以及带固定工具集的运行都不会挂载 `memory_remember` / `memory_extract` 与自动压缩抽取。<Src {...MAKA} p="packages/runtime-host/src/server/execution-model-composition.ts" l="371-384" /> 隐身模式（`incognitoActive`）、已归档会话（`isArchived`）或关闭 `memory.enabled` 也会被 `HostMemoryExtractionCoordinator` 拦下。<Src {...MAKA} p="packages/runtime-host/src/server/memory-extraction-coordinator.ts" l="147-166" />
+2. **原生 OpenAI Responses 连接报 `provider_unsupported`（位于策略门控之后）**：`ai-sdk-backend.ts` 检测到 `modelUsesNativeOpenAiResponses`（`providerType === 'openai' && wire === 'openai-responses'`，因其连接内维护可变续传状态）时，自动压缩抽取直接跳过；在 `memory_remember` 与 `memory_extract` 工具内部，会先检查策略门控 `capabilities.gate()`（例如关闭记忆、隐身模式或服务排空时先返回 `{ status: 'unavailable' }`），策略通过后才会走到 `unsupportedReason` 返回 `reason: 'provider_unsupported'`。<Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="280-286" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="301-305" /> <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="1132-1134" /> <Src {...MAKA} p="packages/runtime/src/ai-sdk-backend.ts" l="1236-1279" /> <Src {...MAKA} p="packages/runtime/src/model-runtime.ts" l="110-119" />
+3. **关键事实：`memory.sqlite` 在 `b2b1b27` 尚未接入任何跨会话记忆条目召回链路。** `SqliteMemoryItemStore` 虽然完整实现了 `readItem(itemId)` 和 `searchByKeys(request)`（支持 `exact` / `prefix` 多词命中计数与 `global + workspace` 作用域过滤），`long-term-memory-store.ts` 也转发了这两个方法，但核查 `packages/` 与 `apps/` 全部非测试源码可以看到：`execution-composition.ts` 只把 `longTermMemoryStore` 交给了 `HostMemoryExtractionCoordinator`，抽取运行时仅读取抽取状态表——经 `readExtractionReceipt` 查询 `memory_extraction_receipts` 回执，并读取压缩策略拒绝记录（`readCompactionPolicyDenials`）、会话游标（`readCursor`）与可重试失败记录（`readPendingFailure`）——从不调用 `readItem` 或 `searchByKeys`，也**没有任何代码把 `memory_items` 跨会话召回进系统提示词、模型检索工具或桌面 UI**。<Src {...MAKA} p="packages/core/src/long-term-memory.ts" l="311-312" /> <Src {...MAKA} p="packages/storage/src/long-term-memory-store.ts" l="136-141" /> <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-store.ts" l="814-866" /> <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-store.ts" l="1130-1137" /> <Src {...MAKA} p="packages/runtime-host/src/server/memory-extraction-coordinator.ts" l="61-73" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="325-336" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="370-374" /> <Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="276" /> <Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="620-622" />
+
+**一句话总结：在 `b2b1b27` 上，`MEMORY.md` 是默认关读、无模型写工具的透明只读注入平面，而 `memory.sqlite` 是有严格引证校验与受控写入的持久化平面（运行时仅读取抽取状态表，尚未接入条目召回），两套平面尚未闭环连通。**
+
+## 规则文件与系统提示词组装：三文件齐读、预算挤压与按轮缓存
+
+先看规则文件在磁盘上的扫描范围。Maka 同时认 `AGENTS.md`、`CLAUDE.md` 和 `GEMINI.md` 三种文件名，顺序永远是**先全局 `~/.maka/`，再当前会话工作目录 `cwd`**，两者合计最多读 6 个文件；不向上查找 git 根或父目录，也不在读取子目录文件时按需加载。<Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="20" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="43-47" /> 规则开关由运行时策略 `workspaceInstructions.enabled` 控制，默认开启（`true`）。<Src {...MAKA} p="packages/core/src/runtime-policy.ts" l="179" />
+
+```text title="规则文件扫描顺序（三者齐读，先全局后项目，不向上遍历）"
+1. ~/.maka/AGENTS.md      (scope="global")   # 单文件截断 6,000 码位
+2. ~/.maka/CLAUDE.md      (scope="global")
+3. ~/.maka/GEMINI.md      (scope="global")
+4. <cwd>/AGENTS.md        (scope="project")  # 与全局共享 14,000 字符循环预算（未计拼接换行）
+5. <cwd>/CLAUDE.md        (scope="project")
+6. <cwd>/GEMINI.md        (scope="project")
+```
+
+### 系统提示词组装顺序与按轮缓存
+
+在 `createInteractiveRunComposer` 中，主会话系统提示词按固定顺序拼接，把动态易变的环境信息（工作目录、Git 分支、平台、当前日期、任务账本与计划进度）拆到 `turnTailPrompt` 附在当前用户消息末尾，以减少系统提示词抖动：<Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="224-238" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="267-294" />
+
+1. **静态身份行**：`assembleMainSessionSystemPrompt` 置顶固定一句话（Issue `#2352` / PR `#2460`，提交 `86143f40e`），避免随轮次变化破坏前缀哈希。<Src {...MAKA} p="packages/runtime/src/system-prompt/main-session-prompt.ts" l="16-25" />
+2. **个性化偏好**：用户称呼上限 **60 码位**、回复语气上限 **500 码位**；命中 `ignore previous`、`sudo` 或 `sk-` / `ghp_` 等模式时会附带安全警告，声明不得覆盖系统与权限规则。<Src {...MAKA} p="packages/runtime/src/system-prompt/personalization-prompt.ts" l="17-75" />
+3. **Skill 清单**：按窗口 2% 预算筛选出的 `<available-skill>` 块（下一节展开）。
+4. **规则文件**：`<workspace-instructions file="..." scope="...">` 块，前置不可信上下文声明。
+5. **透明本地记忆**：满足条件时追加 `<local-memory>` 块。
+6. **尾部模式约束**：按需追加 Plan 模式、Deep Research 或 Side Chat 隔离声明，放在末尾以免被前面的用户文本削弱。<Src {...MAKA} p="packages/runtime/src/system-prompt/main-session-prompt.ts" l="11-15" />
+
+系统提示词结果缓存在 `resolvedSystemPrompts` 表中，键为 `(sessionId, turnId)`、容量上限 **100** 项（FIFO 淘汰）。<Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="182-194" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="253-257" /> 这意味着同一轮多步工具调用期间提示词稳定不变，而下一轮开始时会重新读取规则文件、Skill 清单以及（在开启读取时）`MEMORY.md`；但**只有真正改变最终渲染出提示词文本的改动，才会使下一轮对应的前缀缓存失效**。例如：当 `agentReadEnabled` 为 `false`（或禁用记忆/隐身模式）时编辑 `MEMORY.md`<Src {...MAKA} p="packages/runtime-host/src/server/memory-coordinator.ts" l="148-158" />、仅修改 `SKILL.md` 正文（清单只渲染元数据）<Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="167-175" />，或只切换单个 Skill 的 `pinned` 却未改变最终渲染出的清单顺序与内容时<Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="258-264" />，下一轮系统提示词文本保持不变（细节另见[上下文篇](/notes/maka-context/)）。
+
+### 共享 14,000 字符上限里的三个真实陷阱
+
+把 `buildWorkspaceInstructionsPromptFragment` 与 `readWorkspaceInstructions` 放在一起读，可以看到三处容易踩中的边界行为：
+
+<CodeTr>
+
+```ts title="packages/runtime/src/system-prompt/workspace-instructions.ts · 58–74 & 91–110"
+  for (const instruction of instructions) {
+    const header = [
+      '',
+      `<workspace-instructions file="${instruction.file}" scope="${instruction.scope}">`,
+    ].join('\n');
+    const footer = [
+      instruction.truncated ? '\n[instructions truncated]' : '',
+      '</workspace-instructions>',
+    ].join('\n');
+    const remaining =
+      MAX_WORKSPACE_INSTRUCTIONS_PROMPT_CHARS - usedChars - header.length - footer.length;
+    if (remaining <= 80) break;
+    const text = truncateCodepoints(instruction.text, remaining);
+    const block = `${header}\n${text}${footer}`;
+    parts.push(block);
+    usedChars += block.length;
+  }
+// ... readWorkspaceInstructions 内（91–110 行）
+  for (const file of WORKSPACE_INSTRUCTION_FILES) {
+    const candidate = join(root, file);
+    const resolved = await realpath(candidate);
+    if (!isPathInside(root, resolved)) continue;
+    // ...
+    const chars = Array.from(cleaned).length;
+    out.push({
+      file, scope,
+      text: truncateCodepoints(cleaned, MAX_WORKSPACE_INSTRUCTION_FILE_CHARS),
+      truncated: chars > MAX_WORKSPACE_INSTRUCTION_FILE_CHARS,
+    });
+  }
+```
+
+<div slot="tr">
+
+```ts title="packages/runtime/src/system-prompt/workspace-instructions.ts · 58–74 & 91–110"
+  for (const instruction of instructions) {
+    const header = [
+      '',
+      `<workspace-instructions file="${instruction.file}" scope="${instruction.scope}">`,
+    ].join('\n');
+    // 注意：这里的 instruction.truncated 只反映是否超过了单文件 6,000 码位上限
+    const footer = [
+      instruction.truncated ? '\n[instructions truncated]' : '',
+      '</workspace-instructions>',
+    ].join('\n');
+    const remaining =
+      MAX_WORKSPACE_INSTRUCTIONS_PROMPT_CHARS - usedChars - header.length - footer.length;
+    if (remaining <= 80) break;
+    // 若此处因总预算 14,000 字符二次截断，footer 里不会补上 [instructions truncated]
+    const text = truncateCodepoints(instruction.text, remaining);
+    const block = `${header}\n${text}${footer}`;
+    parts.push(block);
+    usedChars += block.length;
+  }
+// ... readWorkspaceInstructions 内（91–110 行）
+  for (const file of WORKSPACE_INSTRUCTION_FILES) {
+    const candidate = join(root, file);
+    const resolved = await realpath(candidate);
+    // 只校验不逃逸当前目录，未按 resolved 真实路径去重
+    if (!isPathInside(root, resolved)) continue;
+    // ...
+    const chars = Array.from(cleaned).length;
+    out.push({
+      file, scope,
+      text: truncateCodepoints(cleaned, MAX_WORKSPACE_INSTRUCTION_FILE_CHARS),
+      truncated: chars > MAX_WORKSPACE_INSTRUCTION_FILE_CHARS,
+    });
+  }
+```
+
+</div>
+</CodeTr>
+
+1. **全局文件先消耗公共预算，可能把项目文件挤出（且拼接换行未计入预算）。** 每个文件上限 **6,000 码位**，循环里用 `usedChars` 扣减 **14,000 字符**总预算并在剩余 ≤ **80 字符**时 `break` 停止。但循环未把 `parts.join('\n')` 的块间换行符计入 `usedChars`，例如三份各 6,000 字符的 ASCII 文件最终会拼出 **14,004 字符**；同时若 `~/.maka/` 下放了较长的全局文件，排在后面的项目 `<cwd>/AGENTS.md` 仍会被大幅截短甚至完全跳过。<Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="22-23" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="56-76" />
+2. **同目录符号链接重复加载（无真实路径去重）。** `readWorkspaceInstructions` 用 `isPathInside(root, resolved)` 拦截指向目录外的符号链接，却没有记录已读取的 `resolved` 路径。仓库里常见的兼容写法 `CLAUDE.md -> AGENTS.md` 指向同一目录内，会通过 containment 检查并被读入两遍，单靠一份 6,000 码位的文件就吃掉 12,000 字符以上的公共预算（横向对比篇提及的 `#3577` 即源于此）。<Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="91-110" />
+3. **总预算触发二次截断时不附截断标记。** `footer` 判断的 `instruction.truncated` 只在单文件读取时对比 `6,000` 码位计算；当某份 ≤ 6,000 码位的文件在总循环里被 `truncateCodepoints(instruction.text, remaining)` 二次裁掉结尾时，代码直接拼出 `</workspace-instructions>` 而**不附加 `[instructions truncated]`**，模型无从得知尾部已被截去。<Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="63-71" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="104-110" />
+
+**一句话总结：Maka 对 `~/.maka/` 与 `cwd` 下的三类规则文件全量按轮读取并共享 14,000 字符预算，结构简单清晰，但存在全局挤占项目、同目录软链重复计费与总预算静默截断三处边界。**
+
+## Skill 体系：五层发现、2% 预算、双工具渐进披露与治理锁文件
+
+Maka 的 Skill 架构在同类项目中工程化程度很高：它把 Skill 拆成「发现与状态」「严格元数据校验」「有界清单投影」「双工具按需加载」「显式 `/skill:` 调用」和「锁文件治理」六块独立模块。<Src {...MAKA} p="packages/runtime/src/skills.ts" l="1-50" />
+
+### 五层发现顺序与符号链接目录盲区
+
+`resolveSkillDiscoveryPaths` 按从高到低的优先级扫描 5 个目录，以子目录名的小写 `id` 去重，**先命中者胜出**（`first-found wins`）；被覆盖的低优先级副本仍保留在完整 `inventory` 中并标出 `shadowedBy` 与 `duplicate_id` 警告，方便桌面端检查器展示。注意 Maka **不会自动扫描 `.claude/skills`**。<Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="159-188" /> <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="208-252" />
+
+```text title="Skill 五层扫描顺序（同小写 id 先命中优先，各层分配唯一 ref）"
+1. <cwd>/.maka/skills/<id>/SKILL.md          ref = project:maka:<id>       # 项目私有最高优先
+2. <cwd>/.agents/skills/<id>/SKILL.md        ref = project:agents:<id>     # 跨客户端项目约定
+3. <workspaceRoot>/skills/<id>/SKILL.md      ref = workspace:legacy:<id>   # 桌面端安装/内置/受管落盘目录
+4. ~/.maka/skills/<id>/SKILL.md              ref = user:maka:<id>          # 用户全局 Maka 目录
+5. ~/.agents/skills/<id>/SKILL.md            ref = user:agents:<id>        # 用户全局通用目录
+```
+
+这套扫描器在路径安全上执行严格限制，但也因此留下一个典型盲区：
+
+- **发现根目录不能是符号链接。** `scanSkillDir` 先用 `lstat(dir)` 校验 `!dirStat.isDirectory() || dirStat.isSymbolicLink()`，再用 `realpath` 检查不逃逸 `containmentRoot`；不合规的根目录会产出 `SkillDiscoveryDiagnostic`（`blocked_path`），不会静默变成空清单。<Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="376-394" />
+- **子目录符号链接会被静默跳过。** 遍历单个目录时，第 400 行直接写了 `if (!dirEntry.isDirectory()) continue;`。<Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="399-405" /> 在 Node.js 的 `readdir(..., { withFileTypes: true })` 中，符号链接目录的 `isDirectory()` 返回 **`false`**（只有 `isSymbolicLink()` 为 `true`），因此通过软链接装进 `~/.agents/skills/` 或 `~/.maka/skills/` 的用户 Skill 会被无声跳过（且 `SKILL.md` 本身也经 `readContainedRegularFile` 拒绝软链；横向对比篇记录的 `#4096` 即对应此处）。
+
+### 严格 YAML 校验，以及 `allowed-tools` 与 `required-tools` 的硬边界
+
+`validateSkillMetadata` 用 `yaml` 库的严格模式解析 frontmatter（`merge: false, strict: true, uniqueKeys: true`，且 `toJS({ maxAliasCount: 0 })` 阻断 YAML 别名炸弹），只支持 **9** 个白名单字段：`name`、`description`、`allowed-tools`、`required-tools`、`required-capabilities`、`license`、`compatibility`、`metadata` 与面向内置目录展示的 `category`。<Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="89-100" /> <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="314-322" />
+
+校验把问题明确分成**阻断加载的错误**与**照常加载的警告**：缺少或非法 frontmatter、`name`、`description` 会直接拒绝该 Skill；`required-tools` 与 `required-capabilities` 均属**可选字段**（省略时返回空数组），但一旦显式填写却格式不合法，同样会闭环拒绝。超出建议长度（`name` > 64、`description` > 1,024、`compatibility` > 500、正文 > 24,000 码位）或出现未知字段则只记 warning，兼容为其他 Agent 写的 Skill。<Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="113-257" /> <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="381-388" />
+
+源码对工具声明划出了一条极清晰的权限边界：<Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="61-70" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="163-164" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="204-222" />
+
+| Frontmatter 字段 | 语义角色 | 运行时执行效果 | 缺失时的后果 |
+|---|---|---|---|
+| `allowed-tools`（`declaredTools`） | **仅作信息提示** | 不授予、也不收敛任何工具权限；会话沙箱边界始终是唯一权威 | Skill 仍正常进入清单并可加载，仅记录 `missingDeclaredTools` |
+| `required-tools` / `required-capabilities` | **硬兼容性门控** | `gateSkillsByHostCapabilities` 逐项核对运行环境实际注册的工具与能力标签 | 缺失任一项即硬隐藏：不进系统提示词、不被 `SkillSearch` 命中、调用 `Skill` 返回 `host_incompatible` <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="477-484" /> |
+
+一个现成例子是 `b2b1b27` 仓库里唯一的内置 Skill——`computer-use`：它同时写了 `allowed-tools: [load_tools, maka_computer]` 和 `required-tools: [maka_computer]`，因此在不提供桌面操控能力的 CLI 或受限会话里会自动硬隐藏，而不会把无用的桌面操作说明塞进提示词。<Src {...MAKA} p="packages/runtime/src/bundled-skill-catalog.generated.ts" l="15-17" />
+
+### 2% 预算、常驻长尾提示与 `SkillSearch` / `Skill` 双工具
+
+系统提示词里只放元数据清单，绝不放 Skill 正文。清单预算由 `resolveSkillsPromptCharBudget` 决定：已知模型上下文窗口时取窗口的 **2%**，夹在 **4,000–8,000 token** 之间再按每 token 4 字符折算（即 **16,000–32,000 字符**）；窗口未知时回退到 `MAX_SKILLS_PROMPT_CHARS = 18,000` 字符。<Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="31-35" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="190-200" />
+
+候选筛选先将合格 Skill 按**用户置顶（`pinned`）→ 五层来源优先级（`project` → `workspace` → `user`）→ 显示名 → `ref`** 排序，再贪心装入 `advertised` / `omitted`；当合格 Skill 装不下时，`selectSkillsForContext` 会从 `advertised` 尾部弹出条目，直到为固定长度提示留出空间（`N additional enabled skill(s) were omitted... Use SkillSearch to find them`）；最后生成的 `decisions` 报告通过单次 `decisions.sort` 按 `rank`（未展示条目默认取 `Number.MAX_SAFE_INTEGER`）再按 `ref` 排序。<Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="178-182" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="258-306" />
+
+模型通过两个专用只读工具消费这套清单：
+
+- **`SkillSearch`（长尾检索）**：接收 `query`（工具入参上限 4,096 字符，评分前截到 **512 字符**）和 `limit`（上限 **8** 条）。打分纯靠确定性词法规则：名称/`id`/`ref` 精确匹配 +1,000、前缀 +240、子串 +160、简介命中 +80、分词词项（长度 > 1，最多 24 词）命中名称 +40 / 简介 +12、置顶 +4。<Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="36-37" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="510-599" /> 每次检索只返回元数据并把前 **20** 名候选记入 `SkillShadowSelectionTracker`（100 轮缓存），随后模型调用 `Skill` 加载时自动记下 `shadowRank` 和 Hit@1 / Hit@5 / Hit@20 诊断指标，且日志不存原始查询文本和正文。<Src {...MAKA} p="packages/runtime/src/skills-agent-tools.ts" l="35-90" /> <Src {...MAKA} p="packages/runtime/src/skills-agent-tools.ts" l="143-158" /> <Src {...MAKA} p="packages/runtime/src/skills-agent-tools.ts" l="212-229" />
+- **`Skill`（按需载入正文）**：按精确 `ref` → `id` → `name`（不区分大小写）查找，清洗控制字符后在超过 **`MAX_SKILL_TOOL_BODY_CHARS = 24,000` 码位**时保留前 **23,975 码位**（预留 25 字符）再追加 `\n[skill truncated]`，返回正文与相对路径，同时向 `AgentRun` 写入 `skill_loaded` / `skill_load_failed` 轨迹回执。<Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="16" /> <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="80-85" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="439-465" /> <Src {...MAKA} p="packages/runtime/src/skills-agent-tools.ts" l="133-167" />
+
+### 显式 `/skill:<name>`、压缩去留与锁文件治理
+
+用户也可以绕过模型自主选择，在 TUI 或桌面端输入 `/skill:<name>`（或提交结构化 `skillIds`）：
+
+- **统一语法与防仿冒剥离**：正则 `SKILL_INVOCATION_TOKEN_SOURCE` 只在行首或空白后匹配 `/skill:([A-Za-z0-9._-]+)`，避免误伤 URL 或路径；单轮去重后上限 **50** 个（超出直接 `blocked` 报 `too_many_requests`）。发送给供应商之前，**所有 `/skill:` 令牌（含加载失败的）都会从正文剥离**，加载成功的以 `<invoked-skill>` 块注入并告知模型不要重复调用 `Skill` 工具；若请求的所有 Skill 全部失败，则直接拦截本轮，不向模型发起请求。<Src {...MAKA} p="packages/core/src/skill-invocation-token.ts" l="11-19" /> <Src {...MAKA} p="packages/runtime/src/skill-invocation.ts" l="25" /> <Src {...MAKA} p="packages/runtime/src/skill-invocation.ts" l="170-198" /> <Src {...MAKA} p="packages/runtime/src/skill-invocation.ts" l="242-305" />
+- **压缩与归档交互**：`Skill` 工具返回结果没有任何压缩豁免——但并非一超过 **`2,048` 估算 token**（按字符/4 估算约 8,192 字符）就会无条件替换：历史裁剪路径会跳过受保护的最近轮次以及缺少匹配 `archiveRef` 的结果<Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="22-33" /> <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="54" /> <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="307-353" />，当前轮主动裁剪路径也要求位于 `eligibleToolCallIds` 内且归档写入成功<Src {...MAKA} p="packages/runtime/src/active-tool-result-prune.ts" l="272-319" />。满足条件并成功归档后，大结果会变成 `maka://archive/<id>/<sha256>/<bytes>` 占位符，由模型通过 `ArchiveRead` 分页取回；进入历史摘要压缩后也不会自动重附旧 Skill 正文。
+- **状态不改写 `SKILL.md`，锁文件管更新**：启停与置顶存在 `<workspaceRoot>/.maka/skills-state.json`（schema v2，按 `ref` 索引；从旧版 v1 裸 `id` 迁移时，若同一 `id` 跨多个作用域存在，则放进 `migration.needsReview` 等用户显式选择，绝不猜测）。<Src {...MAKA} p="packages/runtime/src/skills-state.ts" l="56-60" /> <Src {...MAKA} p="packages/runtime/src/skills-state.ts" l="219-237" /> 内置 Skill 与从本地受管库 `~/.maka/skill-sources/` 安装的 Skill 会写入 `skill.lock.json`（含 SHA-256，受管 Skill 还保存 `.maka/baseline/SKILL.md` 基线以检测 `local_modified` / `update_available`），且升级时从不静默覆盖或删除已安装的本地副本。<Src {...MAKA} p="packages/runtime/src/skills-governance.ts" l="26-57" /> <Src {...MAKA} p="packages/runtime/src/skills-governance.ts" l="182-225" /> <Src {...MAKA} p="packages/runtime/src/managed-skill-sources.ts" l="57-63" /> <Src {...MAKA} p="docs/skill-catalog-policy.md" l="74-81" /> 文档同时明确把「模型自写/自演化 Skill」划在当前治理范围之外。<Src {...MAKA} p="docs/skill-catalog-policy.md" l="138-141" />
+
+**一句话总结：Maka 用五层优先级、严格 YAML、`required-tools` 硬门控、2% 预算加 `SkillSearch`/`Skill` 双工具和 `skill.lock.json` 构成了闭环清晰的本地 Skill 治理体系，但符号链接目录盲区与超 2,048 token 归档需要注意。**
+
+## 扩展边界与子 Agent 作用域：无用户钩子，子 Agent 拿到 Skill 清单却没有 `Skill` 工具
+
+### 扩展机制负向核查：没有文件钩子、没有插件清单、没有目录信任门禁
+
+对照同类编码 Agent 常见的扩展通道，对 `b2b1b27` 的 `packages/` 与 `apps/` 做源码核查，边界非常干净：
+
+| 扩展通道 | `b2b1b27` 源码现状 | 具体机制或边界 | 出处 |
+|---|---|---|---|
+| 用户生命周期钩子（Hooks） | **无** | 源码中 0 处 `PreToolUse` / `PostToolUse` / `UserPromptSubmit` 用户脚本配置或执行器 | 全仓检索 `packages/`、`apps/` 为 0 |
+| 外部插件系统（Plugins） | **无** | 只有内置的延后工具组（`browser`、`computer_use`、`rive`、`agent` 经 `load_tools` 激活）与 MCP | <Src {...MAKA} p="packages/core/src/tool-catalog.ts" l="137-196" /> |
+| 目录信任门禁（Workspace Trust） | **无** | 读取项目 `AGENTS.md` 与 `.maka/skills/` 不弹信任确认；安全靠不可信声明、路径防逃逸与会话沙箱边界兜底 | <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="50-55" /> <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="376-386" /> |
+| 斜杠命令（Slash Commands） | **固定 20 条内置命令** | 无自定义 Markdown 命令目录；仅支持内置 `SLASH_COMMAND_CATALOG` 与 `/skill:<name>` 显式调用 | <Src {...MAKA} p="packages/core/src/slash-command-catalog.ts" l="11-32" /> |
+| MCP 服务器 | **完整支持，本地路径受沙箱网络门控** | 代理工具命名为 `mcp__<serverId>__<toolName>`（超 **64** 字符用 10 位 SHA-256 哈希截短），默认 `categoryHint: 'network_send'`，非 `remote` 执行且受管沙箱未开网络时须经 `requestSandboxBoundary` 审批；当 `executionLocation === 'remote'` 时跳过该本地网络门控（例如 `client-capability-coordinator.ts` 对受信客户端能力即传入 `executionLocation: 'remote'` 与 `categoryHint: 'custom_tool'`）；单次输出截断 **200,000 字符**、最多 **4** 张图 | <Src {...MAKA} p="packages/runtime/src/mcp-tools.ts" l="9-15" /> <Src {...MAKA} p="packages/runtime/src/mcp-tools.ts" l="52-115" /> <Src {...MAKA} p="packages/runtime-host/src/server/client-capability-coordinator.ts" l="497-502" /> |
+
+### 子 Agent 作用域：记忆严格隔离，但 Skill 清单与工具绑定出现断层
+
+Maka 区分两种「探索/委派」路径，二者在记忆、规则与 Skill 上的权限完全不同：
+
+| 执行体 | 本质 | 透明记忆 `<local-memory>` | 原子记忆抽取（`memory_*`） | 规则文件 `<workspace-instructions>` | Skill 清单与 `Skill` 工具 |
+|---|---|---|---|---|---|
+| 主会话（`agent` 模式） | 完整交互式会话 | 按策略注入（`agentReadEnabled` 默认关） | 启用（原生 OpenAI Responses 除外） | 启用（`~/.maka/` + `cwd`） | 注入清单 + 注册 `Skill` / `SkillSearch` |
+| 主会话（`plan` 模式） | 只读规划会话 | 按策略注入 | **关闭**（`collaborationMode !== 'plan'`） | 启用 | 注入清单 + 工具按规划模式筛选 |
+| `ExploreAgent` | **非 LLM 确定性本地文件扫描器** | 不适用 | 不适用 | 不适用（按文档权重扫描） | 不适用（默认最多读 **30** 文件 / 上限 **80**、**60** 命中 / 上限 **120**、**2 MiB**，自动跳过 `.env` 与私钥） <Src {...MAKA} p="packages/runtime/src/explore-agent-tool.ts" l="9-17" /> <Src {...MAKA} p="packages/runtime/src/explore-agent-tool.ts" l="112-127" /> <Src {...MAKA} p="packages/runtime/src/explore-agent-tool.ts" l="246-247" /> |
+| `agent_spawn` 子 Agent | 独立子会话（`local-read`、`web-research`、`implementation`） | **强制剥离**（`omitMemory = true`，同时剥离个性化） | **强制关闭**（`!subagentParent` 且 `ineligible`） | **继承** | **断层：仍按门控与 2% 预算注入 `skills.text` 清单，但三个内置定义均未注册 `Skill` / `SkillSearch`** |
+
+这处断层可以沿着四处源码直接印证：
+
+1. `interactive-run-composer.ts` 在 `childInstruction` 分支里，明确通过 `readPromptState(..., true)` 跳过 `<local-memory>`，并附带 `CHILD_INSTRUCTION_BOUNDARY` 声明子 Agent 不隐式继承本地记忆与个性化上下文；但同一处拼接了 **`joinFragments([skills.text, workspaceInstructions, CHILD_INSTRUCTION_BOUNDARY, childInstruction])`**。<Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="82-86" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="195-223" /> <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="683-690" />
+2. 与此同时，三个内置子 Agent（`local-read` 仅 `Read`/`Glob`/`Grep`，`web-research` 仅 `WebSearch`，`implementation` 仅文件读写与 Shell）通过 `child-agent-composition.ts` 和 `buildChildAgentTools` 构造固定 `boundTools`，**工具列表里都不含 `Skill` 和 `SkillSearch`**。<Src {...MAKA} p="packages/runtime/src/agent-catalog.ts" l="113-196" /> <Src {...MAKA} p="packages/runtime/src/subagent-tools.ts" l="59-70" /> <Src {...MAKA} p="packages/runtime-host/src/server/child-agent-composition.ts" l="42-60" />
+3. 而子 Agent 的 `skills.text` 仍会照常经过 `shadowed`、启停、`required-tools` / `required-capabilities` 兼容性与 2% 预算门控——仅当 `advertised` 与 `omitted` **两者均为 0** 时才会省略整段（若存在合格 Skill 但因超预算使 `advertised === 0` 且 `omitted > 0`，仍会输出介绍段与省略提示，只是不含 `<available-skill>` 块）——且 `gateSkillsByHostCapabilities` **从不检查运行环境是否注册了 `Skill` 工具本身**。<Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="204-222" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="242-257" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="270-291" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="374-382" /> 结果就是：只要本地存在启用且通过门控的普通 Skill，子 Agent 每次启动都会在系统提示词开头收到一份 `<available-skill>` 清单（或省略提示）以及「call the Skill tool ... to load its full instructions」的指令，却根本没有 `Skill` 工具可调（不仅白耗子 Agent 前缀 token，扇出多个子 Agent 时还会成倍放大）。
+
+## 设计评价与文档-实现不一致之处
+
+### 做得好的地方
+
+- **原子记忆抽取的抗提示注入边界设计严谨。** 零参数触发工具把证据收集收归运行时，证据域限定为 `user` 原文，阶段 1/2 仅送按区间重建的文本快照并过滤 `provider` 工具，阶段 3 脱离源消息数组仅对已验引文（及可选阶段 2 解释上下文）做规范化，失败区间只重试一次即丢弃推进游标，有效压低了坏历史或工具输出污染长期记忆的风险。<Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="261-311" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="738-745" /> <Src {...MAKA} p="packages/runtime-host/src/server/execution-model-authority.ts" l="156-179" />
+- **`allowed-tools` 与 `required-tools` 的解耦避免了权限越界。** Skill 里的 `allowed-tools` 绝不扩大权限，而 `required-tools` / `required-capabilities` 把不兼容 Skill 从提示词、检索和加载三处同时隐藏，配合 `computer-use` 等按端提供的工具组非常顺手。<Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="204-222" />
+- **Skill 清单严格有界且状态不污染用户文件。** 2% 窗口预算加固定长度长尾提示确保清单不越界；启停与置顶独立存在 `.maka/skills-state.json`（v2 按 `ref` 索引、歧义进 `needsReview`），`skill.lock.json` 让更新与本地改动可审计且不破坏用户文件。<Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="281-291" /> <Src {...MAKA} p="packages/runtime/src/skills-state.ts" l="219-237" />
+- **透明 `MEMORY.md` 坚持 opt-in 读取与脱敏边界。** 默认关闭 `agentReadEnabled`，写入与注入双向走 `redactSecrets`，超 128 KiB 自动切 `safe_mode` 并维护 5 份恢复备份。<Src {...MAKA} p="packages/core/src/local-memory.ts" l="229-239" /> <Src {...MAKA} p="packages/storage/src/memory-bundle-io.ts" l="38-42" />
+
+### 代价与风险
+
+<Infer />以下各条由源码实现直接推出，仓库文档未全部列为已知缺陷：
+
+- **双轨记忆尚未闭环，`memory_remember` 存在明显的预期落差。** 用户让 Agent「记住」某条偏好时，模型调用 `memory_remember` 会返回成功并写进 `memory.sqlite`，但后续新会话既不会把该条目召回进提示词，桌面端设置页也只展示 `MEMORY.md`，用户会误以为「记住了却没生效」。<Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="614-622" />
+- **每轮重读会放大前缀缓存失效面。** 会话中途对规则文件、Skill 清单或 `MEMORY.md` 的改动，只要改变了下一轮实际渲染出的系统提示词文本，就会使对应的前缀缓存失效（关闭读取时改 `MEMORY.md`、仅改 `SKILL.md` 正文，或切 `pinned` 未改变渲染清单顺序与内容时则不受影响）；同时子 Agent 仍接收无法调用的 Skill 清单，扇出时放大上下文开销。<Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="192-223" /> <Src {...MAKA} p="packages/runtime-host/src/server/memory-coordinator.ts" l="148-158" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="167-175" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="258-264" />
+- **两处软链与截断陷阱容易导致规则/Skill 静默失效。** `skills-discovery.ts` 静默跳过软链目录导致大量用符号链接管理的 Skill 不可见；`workspace-instructions.ts` 未按真实路径去重且在总预算二次截断时不补标记。<Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="400" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="63-110" />
+- **缺少目录信任门禁与 `Skill` 正文压缩重附。** 打开陌生仓库即自动读取 `<cwd>/{AGENTS,CLAUDE,GEMINI}.md` 以及平行的 `<cwd>/.maka/skills/` 和 `<cwd>/.agents/skills/` 两个目录（完全依赖不可信声明与沙箱）；满足归档资格且归档成功时，超过 2,048 估算 token 的 Skill 工具结果会被替换为归档占位符，压缩后也不再自动重附。<Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="165-172" /> <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="54" /> <Src {...MAKA} p="packages/runtime/src/tool-result-archive.ts" l="307-353" /> <Src {...MAKA} p="packages/runtime/src/active-tool-result-prune.ts" l="272-319" />
+
+### 文档与实现不一致之处
+
+| 主题 | 文档、注释或提示词原文 | 代码实际 |
+|---|---|---|
+| `memory.sqlite` 召回能力 | `MemoryItemStore` 接口完整声明 `readItem` 与 `searchByKeys`，`memory_remember` 描述称会保存长期信息 <Src {...MAKA} p="packages/core/src/long-term-memory.ts" l="311-312" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="274-275" /> | 除存储层转发外无代码调用 `readItem` 或 `searchByKeys`；抽取运行时仅读取抽取状态（经 `readExtractionReceipt` 读回执，以及拒绝记录、游标与可重试失败），系统提示词只读 `MEMORY.md` <Src {...MAKA} p="packages/storage/src/long-term-memory-store.ts" l="136-141" /> <Src {...MAKA} p="packages/runtime-host/src/server/memory-extraction-coordinator.ts" l="61-73" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="325-336" /> <Src {...MAKA} p="packages/runtime/src/memory-extraction.ts" l="370-374" /> <Src {...MAKA} p="packages/runtime-host/src/server/execution-composition.ts" l="614-622" /> |
+| 子 Agent 的 Skill 清单 | 子 Agent 系统提示词注入 `SKILLS_PROMPT_INTRO`，要求模型「call the Skill tool ... to load its full instructions」 <Src {...MAKA} p="packages/runtime-host/src/server/interactive-run-composer.ts" l="217-223" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="161" /> | 三个内置子 Agent（`local-read`、`web-research`、`implementation`）工具集均不含 `Skill` 或 `SkillSearch`，且门控函数未校验 `Skill` 工具是否存在 <Src {...MAKA} p="packages/runtime/src/agent-catalog.ts" l="113-196" /> <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="204-222" /> |
+| 规则文件总预算截断标记 | 代码准备了 `[instructions truncated]` 标记以提示规则被截断 <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="63-66" /> | `instruction.truncated` 仅检查单文件 6,000 码位上限；在 14,000 字符总预算循环里被二次截断时不会追加该标记 <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="67-71" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="104-110" /> |
+| 导出常量 `MAX_SKILL_BODY_CHARS` | `skills-metadata.ts` 与 `skills.ts` 导出 `MAX_SKILL_BODY_CHARS = 4000` <Src {...MAKA} p="packages/runtime/src/skills-metadata.ts" l="15" /> | 全仓生产代码中未被任何加载路径使用；实际正文截断统一采用 `MAX_SKILL_TOOL_BODY_CHARS = 24_000` 码位 <Src {...MAKA} p="packages/runtime/src/skills-context.ts" l="449" /> |
+
+## 回看开篇的几个问题
+
+**1. Maka 源码里同时存在 `MEMORY.md` 和 `memory.sqlite` 两套长期记忆，它们分别负责什么？为什么模型调用 `memory_remember` 写入 `memory.sqlite` 后，下一轮并不会自动在上下文里看到？**
+
+**两套记忆平面在 `b2b1b27` 相互独立：`MEMORY.md` 负责可读注入，`memory.sqlite` 尚未接入跨会话记忆条目召回。** `MEMORY.md`（上限 128 KiB）由用户手动编辑，默认关闭 `agentReadEnabled`，开启后脱敏并按 12,000 字符注入 `<local-memory>`，但没有模型写工具；`memory.sqlite`（schema v5）由 `memory_remember`、`memory_extract` 与自动压缩写入结构化 `memory_items`，运行时仅读取抽取状态表（经 `readExtractionReceipt` 读回执，以及压缩拒绝记录、游标与可重试失败），`readItem` 与 `searchByKeys` 除存储层转发外没有跨会话召回调用方。
+
+**2. 自动记忆抽取（`memory_remember`、`memory_extract` 与自动压缩触发）怎样用零参数工具把证据收集收归运行时、分层隔离三阶段请求，又为什么在原生 OpenAI Responses、Plan 模式和子 Agent 中被整体关闭？**
+
+**零参数工具把证据收集收归运行时，三阶段管线按处理区间限额并把提议与规范化拆开。** `memory_remember`（前台 `exclusive_step`）与 `memory_extract`（轮尾异步）都采用 `z.object({}).strict()`，由运行时从事件日志投影纯 `user` 原文证据（12,000 字符 JSON）并在每个处理区间内最多发起 3 次模型调用；即使在显式触发路径下，阶段 1/2 也是按区间重建纯文本消息并过滤 `provider` 工具，而非直接复用未加工的主对话前缀。阶段 3 `canonicalize` 脱离源消息数组，针对 ≥ 4 码位的已验原文引文（及可选阶段 2 解释上下文）做规范化并校验引文出处（不保证改写语义绝无偏差），失败区间最多重试 1 次。原生 OpenAI Responses 因内部维护可变续传状态在策略门控通过后报 `provider_unsupported`，Plan 模式与子 Agent（`subagentParent`）则在后端组装层直接跳过挂载。
+
+**3. 规则文件（`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`）按什么顺序共享 14,000 字符上限？符号链接指向同目录文件、或总预算超限时，会触发哪两个隐蔽截断边界？**
+
+**按先全局 `~/.maka/`、再会话 `cwd` 的顺序三者齐读（不向上查父目录），单文件限 6,000 码位、循环按 14,000 字符扣减（未计入块间拼接换行，三份 6,000 字符 ASCII 文件实得 14,004 字符；剩余 ≤ 80 字符停止），按 `(sessionId, turnId)` 缓存 100 项。** 两个隐蔽边界分别是：`readWorkspaceInstructions` 只校验符号链接不逃逸目录而不按 `realpath` 去重，导致 `CLAUDE.md -> AGENTS.md` 重复加载占用双倍预算；以及总预算二次截断时不更新 `instruction.truncated`，尾部被裁掉时不会附加 `[instructions truncated]`。
+
+**4. Skill 从五层发现、严格 YAML 校验、2% 预算筛选到 `SkillSearch` / `Skill` 按需加载与 `/skill:<name>` 显式调用，整条链路怎样把权限边界与长尾发现解耦？为什么符号链接目录里的用户 Skill 会静默消失？**
+
+**权限与兼容性彻底分轨：`allowed-tools` 只是信息提示、`required-tools` / `required-capabilities` 做硬隐藏，长尾由 2% 预算加 `SkillSearch`（返 8 条）与 `Skill`（截 24,000 码位）接管。** 显式 `/skill:<name>` 最多支持 50 个，发请求前剥离全部令牌并全失败时拦截整轮；状态存在 `.maka/skills-state.json` v2 而不改写 `SKILL.md`。符号链接目录消失的直接原因是 `skills-discovery.ts` 第 400 行使用 `if (!dirEntry.isDirectory()) continue;`，而 Node.js `readdir` 对符号链接目录返回 `isDirectory() === false`。
+
+**5. Maka 到底有没有用户可配的生命周期钩子（hooks）、插件系统或目录信任门禁？把任务委派给子 Agent（`agent_spawn`）和只读探索（`ExploreAgent`）时，记忆、规则与 Skill 的作用域会出现什么不对称？**
+
+**`b2b1b27` 没有用户文件钩子、没有外部插件系统、也没有目录信任门禁，扩展靠内置延后工具组与受网络沙箱约束的 MCP。** 委派路径上，`ExploreAgent` 是非 LLM 本地只读扫描器；`agent_spawn` 产生的子 Agent 严格隔离 `<local-memory>`、个性化和全部原子记忆抽取，但 `interactive-run-composer.ts` 仍把 `<workspace-instructions>` 和 `skills.text` 拼进子 Agent 系统提示词——而三个内置子 Agent 均未注册 `Skill` / `SkillSearch` 工具，形成「给了清单却无工具可调」的不对称。
+
+<details>
+<summary>附录：磁盘路径清单、SQLite 表结构与源码核验命令</summary>
+<div class="d-body">
+
+### 1. 关键持久化与发现路径汇总（`M4n5ter/maka-agent @ b2b1b27`）
+
+| 类别 | 磁盘路径 | 源码出处 |
+|---|---|---|
+| 应用默认工作区数据根 `<workspaceRoot>` | macOS：`~/Library/Application Support/Maka/workspaces/default`<br />Linux：`${XDG_CONFIG_HOME:-~/.config}/Maka/workspaces/default`<br />Windows：`%APPDATA%\Maka\workspaces\default` | <Src {...MAKA} p="packages/storage/src/workspace-root.ts" l="36-78" /> |
+| 透明本地记忆束 | `<workspaceRoot>/memory/MEMORY.md`、`PENDING.md`、`MEMORY.md.{bak,reset.bak,restore.bak}`（上限 128 KiB） | <Src {...MAKA} p="packages/storage/src/memory-bundle-io.ts" l="34-41" /> |
+| 原子长期记忆库 | `<workspaceRoot>/memory.sqlite`（schema v5，WAL，`synchronous=FULL`） | <Src {...MAKA} p="packages/storage/src/long-term-memory-store.ts" l="19" /> <Src {...MAKA} p="packages/storage/src/sqlite-long-term-memory-schema.ts" l="3" /> |
+| 规则文件 | `~/.maka/{AGENTS,CLAUDE,GEMINI}.md` → `<cwd>/{AGENTS,CLAUDE,GEMINI}.md` | <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="20" /> <Src {...MAKA} p="packages/runtime/src/system-prompt/workspace-instructions.ts" l="44-47" /> |
+| Skill 发现与治理 | `<cwd>/.maka/skills` → `<cwd>/.agents/skills` → `<workspaceRoot>/skills` → `~/.maka/skills` → `~/.agents/skills`；状态文件 `<workspaceRoot>/.maka/skills-state.json`；受管库 `~/.maka/skill-sources/`；锁文件 `skill.lock.json` 与基线 `.maka/baseline/SKILL.md` | <Src {...MAKA} p="packages/runtime/src/skills-discovery.ts" l="159-188" /> <Src {...MAKA} p="packages/runtime/src/skills-state.ts" l="64-66" /> <Src {...MAKA} p="packages/runtime/src/managed-skill-sources.ts" l="57-63" /> <Src {...MAKA} p="packages/runtime-host/src/server/skill-catalog-repository.ts" l="112-116" /> |
+
+### 2. `memory.sqlite` 的 8 张核心表（schema v5）
+
+| 表名 | 职责 |
+|---|---|
+| `memory_items` | 原子记忆条目（`version`、`kind`、`statement_type`、`temporal_type`、`scope_type`/`scope_key`、`lifecycle_state`、`origin`、`content_hash`） |
+| `memory_item_keys` | 规范化检索键（`exact` / `entity` / `concept` / `alias` / `code`） |
+| `memory_item_sources` | 溯源指针（`session_id`、`run_id`、`turn_id`、`event_id`） |
+| `memory_write_operations` | 按 `operation_id` 幂等落盘的写入操作账本 |
+| `memory_extraction_cursors` | 会话级已处理事件序号水位线（`processed_ordinal`） |
+| `memory_extraction_receipts` | 抽取回执（`remembered` / `not_applicable` / `extracted` / `discarded` / `skipped`） |
+| `memory_extraction_failures` | 失败区间单次重试队列（含 `first_trigger`、`compaction_checkpoint_id` 与失败分类） |
+| `memory_compaction_policy_denials` | 因关闭记忆或隐身模式而被策略拒绝的压缩检查点记录 |
+
+### 3. 负向核查命令（固定提交 `b2b1b27`）
+
+```bash
+# 核查 memory.sqlite 的 readItem / searchByKeys（除存储层定义与转发外无跨会话召回方；回执走 readExtractionReceipt）
+git -C /path/to/maka-agent grep -n "searchByKeys\|readItem" \
+  b2b1b279e93d33776497def10e522665c05f0c66 -- packages/ apps/ ':!*__tests__*' ':!*.test.*' ':!packages/storage/*' ':!packages/core/src/long-term-memory.ts'
+
+# 核查是否存在用户文件钩子、插件清单或目录信任门禁
+git -C /path/to/maka-agent grep -n -i "PreToolUse\|PostToolUse\|trustedWorkspace\|workspaceTrust\|pluginManifest" \
+  b2b1b279e93d33776497def10e522665c05f0c66 -- packages/ apps/
+
+# 核查内置子 Agent 定义是否包含 Skill / SkillSearch 工具
+git -C /path/to/maka-agent grep -n "Skill\|SkillSearch" \
+  b2b1b279e93d33776497def10e522665c05f0c66 -- packages/runtime/src/agent-catalog.ts packages/runtime/src/subagent-tools.ts
+```
+
+</div>
+</details>
