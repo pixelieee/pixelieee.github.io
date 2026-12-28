@@ -115,6 +115,7 @@ export const SERIES: SeriesDef[] = [
       'kimi-code': 'kimi-code-memory-skills',
       'grok-build': 'grok-build-memory-skills',
       'mini-swe-agent': 'mini-swe-agent-memory-skills',
+      'cline': 'cline-memory-skills',
     },
   },
   {
