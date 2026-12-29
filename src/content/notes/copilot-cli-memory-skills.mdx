@@ -1,0 +1,475 @@
+---
+title: "Copilot CLI：云端引用校验记忆、合并式规则与分层 Skill"
+titleEn: "Copilot CLI: Citation-Verified Cloud Memory, Merged Instructions and Tiered Skills"
+dek: "Copilot CLI 将长期记忆做成跨端共享、带代码引用即时校验与自动投票的云端记忆，把九类自定义指令无优先级全量合并去重，以 11 级发现与默认 15,000 字符清单预算治理 Skill，并对子 Agent 在记忆写入、仓库规则与 Skill 继承上实施三重隔离。"
+summary: "依据 GitHub Copilot CLI 1.0.129 官方文档（2026-12-29 抓取）、github/copilot-cli 固定提交 49a60cb 更新日志与开源 github/copilot-sdk 固定提交 97b469c 源码，拆解 Copilot CLI 的云端引用校验记忆与 Dreaming、九类指令合并与 applyTo 路由、11 级 Skill 发现与 15,000 字符清单预算、本地会话工作区与 session-store.db 分工，以及扩展、插件与子 Agent 的三重边界。"
+summaryEn: "From the official GitHub Copilot CLI 1.0.129 docs (fetched 2026-12-29), the github/copilot-cli changelog at commit 49a60cb, and the open-source github/copilot-sdk at commit 97b469c: citation-verified cloud memory and Copilot Dreaming, nine-source merged custom instructions with applyTo routing, 11-tier skill discovery with the 15,000-character catalog budget and SkillProvider, local session workspace versus session-store.db, and subagent isolation boundaries."
+date: "2026-12-29"
+updated: "2026-12-29"
+topic: "Agent 工程"
+status: "published"
+pinned: "GitHub Copilot CLI 1.0.129 (closed-source) · docs fetched 2026-12-29 · github/copilot-sdk @ 97b469c · github/copilot-cli @ 49a60cb"
+tags:
+  - 记忆
+  - Skill
+  - 闭源
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigCopilotCliMemorySkills from '../../components/FigCopilotCliMemorySkills.astro';
+
+export const SDK = { repo: 'github/copilot-sdk', rev: '97b469c975836d0ee510b1f40a41ae3f4c5c303c' };
+export const CPL = { repo: 'github/copilot-cli', rev: '49a60cb4d6059c23a7b1d78e3a436dda4abc21b3' };
+
+**一句话结论：** Copilot CLI 用云端引用校验与自动投票治理跨会话记忆，全量合并九类规则文件，以 15,000 字符预算与可插拔 Provider 编排 Skill，并对子 Agent 实施三重读写隔离。
+
+研究对象是闭源产品 GitHub Copilot CLI 1.0.129（npm `@github/copilot` 只负责启动原生二进制，源码不可见）。所有结论均锚定三类可公开核验的一手信源：官方文档（2026-12-29 抓取）、公开更新日志 `github/copilot-cli` 固定提交 `49a60cb`（截至 1.0.129），以及驱动同一运行时的开源 `github/copilot-sdk` 固定提交 `97b469c`。上下文压缩与内置工具细节已分别在[上下文篇](/notes/copilot-cli-context/)和[工具篇](/notes/copilot-cli-tools/)展开，本文聚焦长期记忆、自定义指令、Skill 与子 Agent 隔离边界；凡闭源二进制未公开的内部实现，均如实注明。
+
+进入拆解前，先立住五个具体问题：
+
+1. Copilot CLI 的长期记忆为什么不是本地 Markdown 或 SQLite 文件，而是云端跨端共享服务？它怎样通过代码引用即时校验、自动投票、90 天滑动过期与 Copilot Dreaming 防止过期事实污染后续会话，又为何在非交互 `-p` 模式下默认关闭？
+2. 九类自定义指令文件（`.github/copilot-instructions.md`、`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`*.instructions.md`、`.claude/rules/` 等）怎样合并与去重？`applyTo`/`paths` 路径规则如何按需送达，官方两份文档在 `@path` 绝对路径导入上又存在哪处直接矛盾？
+3. Agent Skills（`SKILL.md`）按怎样的 11 级来源发现与处理冲突？`SKILL_CHAR_BUDGET` 默认 **15,000 字符**的清单预算怎样截断与告警，SDK 的 `SkillProvider` 与 Agent Plugins 1.1 又怎样把 Skill 从磁盘扩展到数据库与团队插件包？
+4. 本地会话目录 `~/.copilot/session-state/<id>/`（含 `events.jsonl`、`checkpoints/`、`plan.md`、`files/`）和跨会话索引库 `session-store.db`（`/chronicle`）各自负责什么，与云端 Copilot Memory 的职责边界在哪里？
+5. 当主 Agent 派生子 Agent、加载插件或接入 Hooks 与 SDK 自定义 `storeMemory` 时，记忆读写、仓库指令与 Skill 继承分别有哪些不对称隔离，以及哪些环节能改、哪些改不了？
+
+## 全景：云端引用记忆、本地会话态、合并规则与分层 Skill
+
+先建立全局地图。Copilot CLI 没有把所有长期信息塞进同一套本地文件，而是把跨会话知识按「谁维护、存哪里、何时进上下文」拆成四条独立通道：云端 **Copilot Memory** 由模型自己读写并用代码引用校验；**自定义指令**由开发者维护并无优先级全量合并；**Agent Skills** 按 11 级优先级发现并在 15,000 字符清单预算下渐进披露；**本地会话态与 Chronicle 索引**保存在 `~/.copilot/` 下，只记录当前与历史会话轨迹，不充当共享知识库。
+
+| 通道 | 实际做法 | 关键数字与默认值 | 一手出处 |
+|---|---|---|---|
+| 云端长期记忆（Copilot Memory） | 分仓库级事实与用户级偏好两类，跨 CLI、云端 Agent、Code Review 与 IDE 共享；通过 `store_memory`、`vote_memory`、`read_memories` 运行；SDK 可接管 `storeMemory` | 默认 **90 天**滑动过期（组织/企业可配仓库事实 **7–180 天**）；交互模式本地默认开、`-p` 非交互默认关；SDK 回调超时 **60 秒** | [Copilot Memory 概念](https://docs.github.com/en/copilot/concepts/prompting-and-context/copilot-memory#retention-and-expiry) <Src {...SDK} p="nodejs/src/types.ts" l="2803-2856" /> |
+| 自定义指令（Custom Instructions） | 九类来源全部合并并去掉内容完全相同的副本，无通用优先级；`*.instructions.md` 与 `.claude/rules/**/*.md` 按 `applyTo`/`paths` 列表按需生效 | 组织级网页指令不支持本地 CLI（SDK 可传 `organizationText`）；`@path` 仅限三类主文件；无公开总字符上限 | [添加自定义指令](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#types-of-custom-instructions) [命令参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#custom-instructions-locations) |
+| Agent Skills（`SKILL.md`） | 11 级目录按顺序发现（先找到者占裸名，同名插件 Skill 共存为 `/plugin/skill`）；先暴露元数据清单，命中再读正文与附带资源；支持 SDK `SkillProvider` | 清单预算 `SKILL_CHAR_BUDGET` 默认 **15,000 字符**；`name` 上限 **64 字符**、`description` **1,024 字符**；Provider 上限 **1,024** 个 / **1 MiB** 元数据 / **30 秒**超时 | [Skill 位置](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#skill-locations) <Src {...SDK} p="nodejs/src/generated/session-events.ts" l="15717-15732" /> <Src {...SDK} p="docs/features/skills.md" l="762-769" /> |
+| 本地会话态与 Chronicle 索引 | `~/.copilot/session-state/<id>/` 存 `events.jsonl`、`checkpoints/`、`plan.md`、`files/`；`~/.copilot/session-store.db`（SQLite）支撑 `/chronicle` 全文检索与复盘 | 默认开启云端历史同步 `remoteExport: true`；`/session` 管单会话，`/chronicle` 跨会话检索与建议改写指令 | [配置目录参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#session-state) [Chronicle 文档](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/chronicle#using-the-chronicle-slash-command) |
+| Hooks、插件与子 Agent 边界 | Agent Plugins 1.1 打包 Skill/Agent/规则/Hook/MCP；子 Agent 仅能 `read_memories` 不能写/投票，默认不继承仓库指令与父 Skill | Hook 累计 `additionalContext` 上限 **10 MiB**；子 Agent 默认嵌套深度 **6** 层（上限 **256**）、并发按套餐 **2–32** 个 | [Hooks 参考](https://docs.github.com/en/copilot/reference/hooks-reference#sessionstart--sessionstart) [自定义 Agent 参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#custom-agents-reference) |
+
+<FigCopilotCliMemorySkills />
+
+图中把 Copilot CLI 的状态边界划得很清楚：左侧三条通道决定「模型这一轮看到什么知识」，其中只有自定义指令是每次会话确定性注入的硬规范；云端 Copilot Memory 是模型自主校验与投票的软事实；Skill 则在 15,000 字符清单预算与按需加载之间平衡上下文开销；右侧子 Agent 通道对三类能力分别加锁。
+
+## 云端长期记忆：双作用域、引用即时校验与自动投票淘汰
+
+先看一个跨端协作场景。假设 Copilot Code Review 在审查一条 PR 时，发现仓库里 `src/client/sdk/constants.ts:12`、`server/routes/api.go:8` 和 `docs/api-reference.md:37` 三处必须保持同一个 `API_VERSION`。它调用 `store_memory` 存下这条仓库事实并附上三处代码引用。两天后你在本地终端用 Copilot CLI 升级接口版本，CLI 启动会话时拉回这条记忆；模型不会盲信，而是先读取被引用的文件核对当前分支是否依然成立——核对通过就顺手投赞成票刷新过期倒计时，若分支里已删掉对应文件则投反对票并存下修正后的事实（[GitHub 工程博客](https://blog.github.com/ai-and-ml/github-copilot/building-an-agentic-memory-system-for-github-copilot/)）。
+
+### 双作用域存储与计费主体归属
+
+Copilot Memory 运行在 GitHub 云端，面向所有付费 Copilot 套餐开放，并在 Copilot CLI、Copilot 云端 Agent、Copilot Code Review、VS Code、GitHub Copilot 应用、Slack 与 Teams 等 10 个端之间互通（[Copilot Memory 概念](https://docs.github.com/en/copilot/concepts/prompting-and-context/copilot-memory#where-copilot-memory-is-available)）。它把记忆严格分成两类，存储位置、权限和归属完全不同：
+
+| 维度 | 仓库级事实（Repository-level facts） | 用户级偏好（User-level preferences） |
+|---|---|---|
+| 记录内容 | 代码库约定、架构决策、构建与测试命令、跨文件同步约束 | 个人工作流、回复格式偏好、需要确认的操作习惯 |
+| 谁能读 / 谁能写 | 有仓库读权限且策略允许的协作者可读；**仅对仓库有写/推送权限者可创建** | 仅本人可见（共享会话中出现时观看者可见；Business/Enterprise 管理员可查看、导出与删除）；仅本人交互可创建 |
+| 跨仓与 Fork 边界 | **仅限当前仓库**；不会在组织内跨仓汇聚，**Fork 仓库不会复制已有记忆** | 随用户跨所有仓库生效，但 Code Review 与 Agentic Autofix 永不使用用户级偏好 |
+| 归属与计费主体 | 绑定所属仓库；不随用户切换许可证而失效 | 在 Business/Enterprise 套餐下归属**创建时的计费主体（组织或企业）**；切换许可证后旧主体下的偏好不再被检索；多许可证用户必须先选定默认计费主体才能新建任何记忆 |
+| 引用格式 | 指向支撑事实的具体代码文件与行号（`type: "file"`） | 可直接引用用户原话（`type: "text"`） |
+| 默认开关与有效期 | 各套餐默认允许（受企业/组织/仓库策略约束）；默认 **90 天**，组织/企业可配 **7–180 天** | Pro/Pro+/Max 默认开，Business/Enterprise 默认关需管理员开启；**固定 90 天**，不受仓库自定义天数影响 |
+
+来源：[Copilot Memory 概念](https://docs.github.com/en/copilot/concepts/prompting-and-context/copilot-memory#types-of-memories)、[个人账号记忆管理](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/copilot-memory/manage-for-yourself#selecting-a-default-billing-entity)。
+
+### 即时引用校验、自动投票与 90 天滑动过期
+
+大多数开源 Agent 靠离线向量库或定时压缩管线维护长期记忆，但 GitHub 在工程博客中明确指出：在分支众多、PR 经常废弃未合并的代码仓库规模下，做离线去重与分支追踪的工程和模型成本太高，读出时仍然要和当前分支对账。因此 Copilot Memory 选择了「**不建离线整理服务，改为读写分离 + 引用即时校验（just-in-time verification）**」路线（[GitHub 工程博客](https://blog.github.com/ai-and-ml/github-copilot/building-an-agentic-memory-system-for-github-copilot/)）。
+
+整套生命周期围绕三个内置工具 `store_memory`、`vote_memory` 与 `read_memories` 运转（[命令参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#built-in-agents)）：
+
+1. **写入数据结构与安全护栏。** 每条记忆在云端保存 10 项字段：网页端可见的 5 项是记忆文本、主题领域、来源 Agent、模型与计费主体；仅内部使用的 5 项是引用列表、存储理由、事实/偏好分类、投票数据与过期时间（[每条记忆存储的数据](https://docs.github.com/en/copilot/concepts/prompting-and-context/copilot-memory#data-stored-for-each-memory)）。写入前系统会强制执行两道拦截：**密钥扫描**检出 token、密钥或凭证直接拒存；**提示注入拦截**拒绝包含已识别模型控制标记的文本（[Copilot 不存储的内容](https://docs.github.com/en/copilot/concepts/prompting-and-context/copilot-memory#what-copilot-does-not-store)）。交互式 CLI 下，写入和投票还受 `memory` 权限类别约束，默认会弹窗展示记忆正文和作用域请用户确认（云端 Agent 与 Code Review 则无弹窗）（[手动创建记忆](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/copilot-memory/create-memories#approving-memory-updates-in-copilot-cli)）。
+2. **检索、核对与自动投票。** 并非所有存储的记忆都会塞进每次提示词，系统会优先发送获赞更多的条目。模型使用记忆前被要求先核对代码引用；校验通过后调用 `vote_memory` 投赞成票，发现过时或矛盾则投反对票（1.0.55 起单次回复与单次交互对 `vote_memory` 实施节流，防止投票风暴 <Src {...CPL} p="changelog.md" l="4756" label="更新日志 1.0.55" />）。反对票超过内部阈值后，该记忆不再被注入并从设置页列表隐藏，等待自然过期删除（[记忆强化与淘汰](https://docs.github.com/en/copilot/concepts/prompting-and-context/copilot-memory#how-memories-are-reinforced-and-retired)）。GitHub 在恶意投毒压测中故意注入指向不存在文件的虚假记忆，模型均在引用核对后发现了矛盾并覆写纠正；线上 A/B 实验显示，启用记忆后 Copilot Coding Agent 的 PR 合并率从 83% 提升至 90%（+7%），Copilot Code Review 评论好评率从 75% 提升至 77%（+2%，p < 0.00001）（[GitHub 工程博客](https://blog.github.com/ai-and-ml/github-copilot/building-an-agentic-memory-system-for-github-copilot/)）。
+3. **90 天滑动过期与删除边界。** 过期计时从创建起算，默认 **90 天**（组织与企业可分别为仓库事实设为 **7–180 天**，两者同时配置时取**较小值**）。关键细节在于：**只有模型投赞成票才会重置倒计时，单纯检索读取不会续期；投反对票也不会缩短剩余过期时间**；且模型本身**无法**响应「忘掉这条记忆」来直接删除记录，最多只能投反对票，立即删除必须前往 GitHub.com 个人或仓库设置页操作（[保留与过期](https://docs.github.com/en/copilot/concepts/prompting-and-context/copilot-memory#retention-and-expiry)，[删除记忆](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/copilot-memory/create-memories#deleting-a-memory)）。
+
+### CLI 开关、批量导入、Copilot Dreaming 与 SDK 自定义存储
+
+在 Copilot CLI 端，记忆有清晰的本地覆盖与批量运维入口：
+
+- **交互与非交互开关不对称。** 交互式会话本地默认开启（跟随 GitHub 网页端策略），可用 `/memory on|off|show` 切换或查看（自 1.0.49 引入 <Src {...CPL} p="changelog.md" l="4848" label="更新日志 1.0.49" />），或在 `~/.copilot/settings.json` 中写 `"memory": false`；关闭只阻止后续读写，已注入当前会话上下文的记忆需新开会话才消失。**非交互式运行（如 `copilot -p "..."`）默认关闭记忆**，即使交互模式已开启也一样，必须显式传 `--enable-memory` 才对当次生效（[CLI 中的 Copilot Memory](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/copilot-memory/manage-for-yourself#copilot-memory-in-github-copilot-cli)，<Src {...CPL} p="changelog.md" l="2210" label="更新日志 1.0.107" />）。
+- **JSONL 批量导入。** 网页端不能直接新建或编辑单条记忆，但 CLI 提供了 `copilot memories import <file.jsonl>`（支持 `--dry-run` 离线校验 schema、`--on-conflict skip|error`、`--output json`）。每行须含 `type`、`version`、`scope`、`subject`、`fact`、`reason`、`citations` 七个必填字段；执行导入即视为批准提交，但仍会经过认证、权限、作用域与密钥扫描；若某行 schema 失败整批拒交，通过后逐条提交（[批量导入记忆](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/copilot-memory/create-memories#importing-memories-with-copilot-cli)）。
+- **Copilot Dreaming（后台整理，公测）。** 虽然记忆主干强调即时校验，GitHub 仍额外推出了后台定时整理的公测能力 Copilot Dreaming：它在后台读取已同步的会话、仓库代码与合并 PR 的评审反馈，**自动增删改云端记忆（无逐条确认）**，并对 `.github/copilot-instructions.md`、`.github/instructions/**`、`AGENTS.md`、`CLAUDE.md`、`.github/skills/**` 等已入库文件**提 PR 建议修改**。该功能默认关闭，依赖会话云端同步（`remoteExport: true`）与 GPT-6.1 Sol 权限，不支持 Copilot Pro 与数据驻留版企业云，且每次运行（即便仓库不活跃或无产出）都消耗 AI 额度（[Copilot Dreaming](https://docs.github.com/en/copilot/concepts/prompting-and-context/copilot-dreaming#how-changes-are-applied)）。
+- **SDK 接管记忆存储与注入位置。** 开源 `copilot-sdk` 暴露了 `state.memory`（`MemoryConfiguration`），揭示了两个运行时关键机制：第一，默认 `mode: "system-prompt"` 把记忆放进系统提示词的 `runtime_instructions` 段落，实验项 `mode: "user-prompt"` 则改为放进生成的用户角色消息；第二，多租户或私有应用可传入实验回调 `storeMemory` 接管 `store_memory` 工具落地。
+
+<CodeTr>
+
+```ts title="nodejs/src/types.ts · MemoryConfiguration & StoredMemory · 2803–2856"
+export interface MemoryConfiguration {
+    enabled: boolean;
+    /**
+     * "system-prompt" (default) places memories in the system prompt.
+     * "user-prompt" places memories in generated user-role messages.
+     */
+    mode?: "system-prompt" | "user-prompt";
+    /**
+     * Stores memories in the app instead of the built-in memory backends.
+     *
+     * The runtime validates the memory, filters secrets and requests approval,
+     * then calls this callback. `store_memory` succeeds only after the returned
+     * promise resolves; a rejection fails the tool call with a generic message
+     * and nothing is stored elsewhere. `options.signal` aborts when the runtime
+     * stops waiting, for example after its 60-second timeout. While set, the
+     * runtime retrieves no memories and `vote_memory` is unavailable, so supply
+     * recall yourself, for example through `systemMessage`.
+     */
+    storeMemory?: (memory: StoredMemory, options: MemoryStoreCallOptions) => Promise<void>;
+}
+
+export interface StoredMemory {
+    sessionId: string;
+    subject: string;
+    fact: string;
+    citations: string;
+    reason: string;
+}
+```
+
+<div slot="tr">
+
+```ts title="nodejs/src/types.ts · MemoryConfiguration 与 StoredMemory · 2803–2856"
+export interface MemoryConfiguration {
+    enabled: boolean;
+    /**
+     * "system-prompt"（默认）把记忆放进系统提示词。
+     * "user-prompt" 把记忆放进运行时生成的用户角色消息。
+     */
+    mode?: "system-prompt" | "user-prompt";
+    /**
+     * 把记忆存入应用自身存储，而非内置记忆后端。
+     *
+     * 运行时会先校验记忆、过滤密钥并请求权限批准，再调用此回调。
+     * 仅当返回 Promise 成功时 `store_memory` 才算成功；失败会向模型返回
+     * 通用错误且不会写入他处。超时（60 秒）或断开时触发 `options.signal`。
+     * 一旦设置此回调，运行时不再自动检索任何内置记忆，且 `vote_memory` 不可用，
+     * 召回需由应用通过 `systemMessage` 等方式自行注入。
+     */
+    storeMemory?: (memory: StoredMemory, options: MemoryStoreCallOptions) => Promise<void>;
+}
+
+export interface StoredMemory {
+    sessionId: string;
+    subject: string;
+    fact: string;
+    citations: string;
+    reason: string;
+}
+```
+
+</div>
+</CodeTr>
+<Src {...SDK} p="nodejs/src/types.ts" l="2803-2856" />
+
+这段类型定义和对应的多租户文档还给出了四条硬约束：`storeMemory` 必须配合 `enabled: true` 使用、不支持云端会话、**不会持久化到会话状态**（每次 `resumeSession` 都必须重新传入，漏传会静默退回内置云端后端），且 `store_memory` 在该模式下不传 `scope` 字段，租户隔离与过期策略全由应用方自理。<Src {...SDK} p="docs/setup/multi-tenancy.md" l="595-598" /> <Src {...SDK} p="nodejs/src/types.ts" l="1545-1548" />
+
+**一句话总结：Copilot CLI 把长期记忆做成云端双作用域服务，用「代码引用即时校验 + 自动投票 + 90 天滑动过期」规避离线索引漂移，交互式默认开启、非交互 `-p` 默认关闭，并允许 SDK 通过 `storeMemory` 回调在保留校验与脱敏的前提下接管存储。**
+
+## 自定义指令层级：九类来源全量合并、`applyTo` 路由与 `@path` 导入边界
+
+先把自定义指令放进真实 Monorepo 里看一眼。假设你在 `repo/services/billing` 下启动 Copilot CLI，编辑 `src/pay.ts`：
+
+```text title="Monorepo 自定义指令发现示例"
+~/.copilot/
+  copilot-instructions.md             # 用户级常驻（受 COPILOT_HOME 覆盖）
+  instructions/ts.instructions.md     # 用户级模块化规则（按 applyTo 触发）
+repo/
+  .github/
+    copilot-instructions.md           # 仓库根常驻 → 与下层合并
+    instructions/api.instructions.md  # 仓库根路径规则（按 applyTo 列表按需加载）
+  AGENTS.md                           # 仓库根 Agent 指令 → 与同内容文件去重后合并
+  .claude/
+    CLAUDE.md                         # 1.0.115 起支持 → 与其余文件合并
+    rules/billing.md                  # Claude 规则文件（支持 paths / applyTo）
+  services/billing/
+    AGENTS.md                         # 当前目录常驻 → 与仓库根合并
+    src/AGENTS.md                     # 工作文件嵌套路径上的规则 → 随文件发现
+```
+
+### 九类来源、全量合并与内容去重
+
+在 0.0.385 之前，Copilot CLI 对多份指令文件采用按优先级回退的策略；0.0.385 起改为**九类来源全部合并**（<Src {...CPL} p="changelog.md" l="6234" label="更新日志 0.0.385" />），并在 1.0.26 加入**完全相同内容的去重**，避免团队把同一份规范同时放进 `.github/copilot-instructions.md` 和 `CLAUDE.md` 时每轮双倍耗费 token（<Src {...CPL} p="changelog.md" l="5198" label="更新日志 1.0.26" />）。
+
+官方文档明确列出九类来源（[添加自定义指令](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#types-of-custom-instructions)，[命令参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#custom-instructions-locations)）：
+
+1. **仓库常驻类（四类）**：`.github/copilot-instructions.md`、`AGENTS.md`、`CLAUDE.md`（1.0.115 起含 `.claude/CLAUDE.md` <Src {...CPL} p="changelog.md" l="963" label="更新日志 1.0.115" />）、`GEMINI.md`。发现范围覆盖仓库根、当前工作目录、两者之间的中间目录，以及正在操作文件所在路径的嵌套目录。
+2. **仓库路径规则类（两类）**：`.github/instructions/**/*.instructions.md` 与 `.claude/rules/**/*.md`。初始发现检查仓库根与当前目录（不扫中间目录），处理具体文件时沿该文件路径向上扫到仓库根。
+3. **用户级类（两类）**：`~/.copilot/copilot-instructions.md` 与 `~/.copilot/instructions/**/*.instructions.md`（设置 `COPILOT_HOME` 时替换 `~/.copilot`）。
+4. **外部目录类（一类）**：环境变量 `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`（逗号分隔，加载其中的 `AGENTS.md` 与 `*.instructions.md`；1.0.107 起支持 `~/` 展开 <Src {...CPL} p="changelog.md" l="2071" label="更新日志 1.0.107" />）。此外，仓库 `.github/copilot/settings.json` 中的 `instructionDirectories`（受信任检出目录内限制）只递归发现 `*.instructions.md`，不会导入第三方包的 `AGENTS.md` 或 `.claude/rules`。<Src {...SDK} p="docs/features/customization-locations.md" l="9-56" />
+
+关于合并与生效边界，有四条直接影响工程落地的硬规则：
+
+- **没有通用冲突优先级。** 与 GitHub.com 网页端 Copilot Chat 定义的「个人 > 路径规则 > 仓库全局 > 组织」层级不同，Copilot CLI **不定义通用优先级**，把所有适用文件拼接合并并去掉完全重复副本；规则冲突时完全由模型自行取舍（[自定义指令概念](https://docs.github.com/en/copilot/concepts/prompting-and-context/custom-instructions#precedence-of-custom-instructions)）。
+- **网页端组织级指令不自动到达本地 CLI。** 官方文档明确指出，GitHub.com 上配置的组织级自定义指令仅支持云端会话和 Copilot Code Review，**不支持本地客户端会话**；仅在 SDK 中可通过 `instructions.organizationText` 由调用方显式注入（[自定义指令概念](https://docs.github.com/en/copilot/concepts/prompting-and-context/custom-instructions#about-organization-custom-instructions)，<Src {...SDK} p="nodejs/src/types.ts" l="4824-4829" />）。
+- **额外目录默认不扫规则。** 在 SDK 中，`instructions.includeAdditionalDirectories` 默认为 `false`；打开后才会读取 `filesystem.additionalDirectories` 中各目录根下的五类常驻指令文件（不向上爬祖先目录，按工作目录优先去重，且不支持 `sessionFs`）。<Src {...SDK} p="docs/features/customization-locations.md" l="42" />
+- **会话中途编辑不会自动热生效。** 交互式 CLI 需退出恢复或 `/new` 才会重新加载修改后的指令文件（可用 `/instructions` 开关单个文件，或 `copilot instruction list --json` 离线查看）；SDK 则提供 `session.rpc.instructions.reload()`（下一轮生效）与建会话时的 `refreshCustomInstructions: true`（清空进程级发现缓存，不影响已在跑的旧会话）。（[指令生效时机](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#custom-instructions-in-use)，<Src {...SDK} p="nodejs/src/generated/rpc.ts" l="68217-68223" /> <Src {...SDK} p="nodejs/src/types.ts" l="5140-5152" />）
+
+### `applyTo` / `paths` 按需路由与 `@path` 导入矛盾
+
+为了不让几十份子模块规范把每轮提示词撑爆，1.0.26 起带有特定 `applyTo` 模式的指令文件不再内联全文，而是浓缩为一张索引表放入上下文（<Src {...CPL} p="changelog.md" l="5206" label="更新日志 1.0.26" />）；1.0.100 起，当 Agent 读取或编辑匹配的文件时自动送达对应规范（<Src {...CPL} p="changelog.md" l="3246" label="更新日志 1.0.100" />）。`.claude/rules/**/*.md` 同等支持 `paths` 或 `applyTo` frontmatter，而带 `excludeAgent: "cloud-agent"` 的文件**也会被 Copilot CLI 忽略**（[添加自定义指令](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#creating-path-specific-custom-instructions)）。1.0.107 还加固了容错：即便 YAML frontmatter 语法损坏，CLI 仍尽量保留 `applyTo`/`paths` 列表与 `excludeAgent`，避免退化成对所有文件生效（<Src {...CPL} p="changelog.md" l="2091" label="更新日志 1.0.107" />）。
+
+此外，`.github/copilot-instructions.md`、`AGENTS.md` 与 `CLAUDE.md` 支持 `@path` 递归导入（`GEMINI.md` 与 `*.instructions.md` 不展开），1.0.107 起遵循 Markdown 代码围栏规则以避免误展开代码示例里的 `@path`（<Src {...CPL} p="changelog.md" l="2308" label="更新日志 1.0.107" />），并内置深度、循环与大小三项守卫（具体上限数值未公开）。但核对两份同一天抓取的官方文档，这里存在一处**直接矛盾**：[添加自定义指令](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#referencing-other-files)明确写明「引用文件必须留在仓库或自定义指令目录内，**绝不加载绝对路径和 `~/` 路径**」，而[命令参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#custom-instructions-imports)却写着「路径可相对于指令文件目录，**或使用绝对路径**」。由于 CLI 本体闭源，外部无法直接核实哪一份文档与 1.0.129 二进制一致，工程上应统一只写仓库内相对路径。
+
+**一句话总结：Copilot CLI 放弃了复杂的规则优先级表，靠「九类来源全量合并 + 同内容去重 + `applyTo` 按需投递」降低配置门槛，但也因此没有冲突裁决机制、不支持网页端组织级指令自动下发，且两份官方文档在 `@path` 绝对路径规则上口径打架。**
+
+## Agent Skills：11 级发现、15,000 字符清单预算与可插拔 Provider
+
+先看一个典型的磁盘 Skill 包。假设你在仓库里放了一个带脚本的发布说明 Skill：
+
+```text title="项目 Skill 目录结构示例"
+.github/skills/release-notes/
+├── SKILL.md                  # 必须含 YAML frontmatter（--- 块缺省则整份跳过）
+├── scripts/gather-prs.py     # 激活后随 Base directory 与关联文件清单提供给模型
+└── templates/notes.md        # 仅在激活后按相对路径读取，启动时不进上下文
+```
+
+### 11 级发现优先级、冲突规则与禁用机制
+
+官方命令参考列出了 Skill 的优先级顺序（同名时先发现者胜出），加上 1.0.129 更新日志新增的项目级 `.copilot/skills/`，形成 11 级发现层次（[Skill 位置](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#skill-locations)，<Src {...CPL} p="changelog.md" l="4" label="更新日志 1.0.129" />）：
+
+| 优先级 | 位置 / 来源 | 作用域 | 冲突与发现细则 |
+|---|---|---|---|
+| 1 | `.github/skills/`、`.agents/skills/`、`.claude/skills/`（1.0.129 受信任工作区增 `.copilot/skills/`） | 项目级 | 最高优先级；按递归查找每条路径**最顶层**的 `SKILL.md`，进入已含 `SKILL.md` 的目录后停止下钻，跳过 `.` 开头子目录 <Src {...SDK} p="docs/features/skills.md" l="348" /> |
+| 2 | 祖先目录 `.github/skills/` | 继承级 | 面向 Monorepo 父目录共享 |
+| 3 | `~/.copilot/skills/`、`~/.agents/skills/` | 个人级 | 跨项目个人复用（受 `COPILOT_HOME` 影响） |
+| 4 | 已安装插件目录与 `--plugin-dir` / `plugins.directories` | 插件级 | 两插件提供同名 Skill 时**共存**为 `/plugin-a/name` 与 `/plugin-b/name`，裸名路由给高优先级插件 |
+| 5 | `COPILOT_SKILLS_DIRS`、`settings.json` 的 `skillDirectories`、SDK `skills.directories` | 自定义 | 逗号分隔或数组，1.0.107 起支持 `~/` 展开；SDK `SkillProvider` 同名时**替换**文件 Skill 并报警告 <Src {...SDK} p="docs/features/skills.md" l="790" /> |
+| 6 | `--add-dir <path>` / `/add-dir` / SDK `additionalDirectories` 下的 `.github/skills/`、`.agents/skills/`、`.claude/skills/` | 附加根 | 视为显式信任决策，按项目级同等信任运行 <Src {...CPL} p="changelog.md" l="2268" label="更新日志 1.0.107" /> |
+| 7 | CLI 内置随包 Skill | 内置级 | 最低优先级，可被任意上述来源覆盖；SDK `mode: "empty"` 默认全排除内置 Skill <Src {...SDK} p="docs/setup/multi-tenancy.md" l="628" /> |
+| 平行投影 | 组织 / 企业远端 Skill（经 AHP relay 投影） | 远端级 | 与本地 Skill 并排投影，同名按同一套优先级裁决，正文在调用时按需拉取 |
+
+此外还有四条实用治理细则：
+- **简化命令回退**：`.claude/commands/*.md` 作为替代格式加载（无需 `name` 字段，用文件名作命令名），同名时优先级低于标准 Skill（[Commands 格式](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#commands-alternative-skill-format)）。
+- **根目录误放告警**：如果直接在 `skills/` 根目录放 `SKILL.md`，1.0.107 起 `/skills` 会告警提示子目录将被当作该 Skill 的资源而非独立 Skill（<Src {...CPL} p="changelog.md" l="1962" label="更新日志 1.0.107" />）。
+- **禁用与排除**：`disabledSkills` 在仓库 `.github/copilot/settings.json` 中采用 **并集**（只增不减）合并策略，1.0.108 起大小写不敏感（[仓库设置](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#repository-settings-githubcopilotsettingsjson)，<Src {...CPL} p="changelog.md" l="1789" label="更新日志 1.0.108" />）；`ignoredSkillsLocations` 可整树屏蔽指定目录。
+- **实时增删重载**：支持交互式 `/skills list|get|add|remove|reload`、无头命令行 `copilot skill list|add|remove|enable|disable`，以及 SDK `session.rpc.skills.reload()`；卸载自定义 Skill 后会清除其旧的禁用记录，避免重装同名 Skill 默认被禁（<Src {...CPL} p="changelog.md" l="1923" label="更新日志 1.0.107" />）。
+
+### 渐进式披露、`SKILL_CHAR_BUDGET = 15,000` 与语义检索
+
+Copilot CLI 严格采用两阶段渐进式披露：会话启动时仅把各 Skill 的元数据（`name` 上限 **64 字符**、`description` 上限 **1,024 字符**、`argument-hint`、`user-invocable` 默认 `true`、`disable-model-invocation` 默认 `false`）装配进提示词清单；只有当用户用 `/skill-name` 显式调用或模型调用 `skill` 工具时，运行时才注入 `SKILL.md` 正文、目录路径与关联文件列表，并触发 `skill.invoked` 事件（区分 `user-invoked`、`agent-invoked`、`context-load` 三种来源）。<Src {...SDK} p="nodejs/src/generated/session-events.ts" l="1308-1315" />
+
+但当仓库叠加大量插件与 Skill 时，清单本身会挤占上下文。命令参考的环境变量表漏掉了预算变量，但在 `copilot-cli` 更新日志 1.0.123（<Src {...CPL} p="changelog.md" l="262" label="更新日志 1.0.123" />）与开源 `copilot-sdk` 的事件类型定义中，我们直接挖出了确切的硬预算——**`SKILL_CHAR_BUDGET` 默认 15,000 个 UTF-16 字符**：
+
+<CodeTr>
+
+```ts title="nodejs/src/generated/session-events.ts · SkillsTruncation · 15717–15732"
+/**
+ * Prompt-budget truncation summary when active model-invocable skills exceed `SKILL_CHAR_BUDGET`.
+ */
+export interface SkillsTruncation {
+  /**
+   * Active skill prompt character budget (`SKILL_CHAR_BUDGET`, default 15,000)
+   */
+  charBudget: number;
+  /**
+   * Total UTF-16 character length of all active model-invocable skill entries before truncation
+   */
+  totalChars: number;
+  /**
+   * Number of active model-invocable skills whose descriptions or entries were redacted to fit the budget
+   */
+  truncatedCount: number;
+}
+```
+
+<div slot="tr">
+
+```ts title="nodejs/src/generated/session-events.ts · SkillsTruncation · 15717–15732"
+/**
+ * 当启用的模型可调用 Skill 超出 `SKILL_CHAR_BUDGET` 时的提示词预算截断摘要。
+ */
+export interface SkillsTruncation {
+  /**
+   * 当前生效的 Skill 提示词字符预算（`SKILL_CHAR_BUDGET`，默认 15,000）
+   */
+  charBudget: number;
+  /**
+   * 截断前所有启用的模型可调用 Skill 条目的 UTF-16 总字符数
+   */
+  totalChars: number;
+  /**
+   * 为适配预算而被缩短描述或省略条目的模型可调用 Skill 数量
+   */
+  truncatedCount: number;
+}
+```
+
+</div>
+</CodeTr>
+<Src {...SDK} p="nodejs/src/generated/session-events.ts" l="15717-15732" />
+
+这段 schema 暴露了三个关键事实：第一，预算只计入「启用且允许模型调用」的 Skill，1.0.123 起 `disabledSkills` 中的条目不再触发预算告警（<Src {...CPL} p="changelog.md" l="311" label="更新日志 1.0.123" />）；第二，超预算时运行时会发出告警并指向 `SKILL_CHAR_BUDGET`，被缩短或省略描述的条目在 `session.skills_loaded` 中标 `truncated: true`，但仍可按名显式调用；第三，针对海量 Skill，CLI 从 1.0.66 起提供基于嵌入向量的动态检索开关 `dynamicRetrieval: { skills?: boolean }`（`--dynamic-retrieval skills=on|off` <Src {...CPL} p="changelog.md" l="4286" label="更新日志 1.0.66" />），多租户 SDK 场景则可通过 `state.skipEmbeddingRetrieval: true` 或 `embeddingCacheStorage: "in-memory"` 防止跨会话共享磁盘嵌入缓存导致信息泄露。<Src {...SDK} p="nodejs/src/types.ts" l="5085-5096" />
+
+另外须特别留意 **`allowed-tools` 的安全陷阱**：在 Copilot CLI 中，如果某工具未列在 Skill 的 `allowed-tools` 里，**并不保证一定会弹出确认**（已有权限设置或审批仍可放行）；而在 SDK 会话里，恰恰相反——`allowed-tools` **绝不自动授予权限**，只随 `skill.invoked.allowedTools` 透出，最终仍由调用方的 `permissions.onRequest` 裁决（[添加 CLI Skill](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-skills#enabling-a-skill-to-run-a-script)，<Src {...SDK} p="docs/features/skills.md" l="758" />）。
+
+### SDK `SkillProvider` 与 Agent Plugins 1.1 生态
+
+在开源 `copilot-sdk` 中，Skill 已被抽象成可插拔的运行时接口 `SkillProvider`（实验），允许应用直接从数据库而非本地磁盘下发 Skill（`listSkills` + `readSkill`）。其工程护栏非常具体：<Src {...SDK} p="docs/features/skills.md" l="727-793" />
+
+- **硬配额与超时**：单会话清单上限 **1,024 个** Skill、元数据上限 **1 MiB**、每条描述与参数提示上限 **1,024 字符**、每份 Markdown 正文上限 **1 MiB UTF-8**、名称匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`（不区分大小写唯一）、单次调用超时 **30 秒**；Provider 抛出的错误文本绝不透传给模型，重载失败保留上一版有效清单。
+- **附带资源目录与压缩丢失差异**：Provider Skill 可附带绝对路径 `directory` 暴露脚本和参考文件，激活时列出文件列表（15 秒超时，隐藏 `node_modules`/`bin`/`obj`/`dist`，超过 50 项目录摘要显示，跳过超过 10 层深的嵌套，最多展示 100 个文件）。但文档点破了一处与本地文件 Skill 的不对称：**对话压缩（compaction）后，Provider Skill 只保留指令文本而丢失其 `directory` 路径（须再次激活才恢复），而本地文件 Skill 会保留目录路径**。<Src {...SDK} p="docs/features/skills.md" l="744-745" />
+- **Agent Plugins 1.1 与确定性隔离**：CLI 1.0.128 起支持 Agent Plugins 1.1 规范（<Src {...CPL} p="changelog.md" l="51" label="更新日志 1.0.128" />），以根目录 `plugin.json`（声明 canonical `$schema`）打包可移植的 `skills/*/SKILL.md`、`mcp.json`、`hooks.json`，并将 Copilot 专有组件放进 `com.github.copilot/{agents,commands,rules,hooks,extensions}`；无 `$schema` 的旧包走传统兼容路径。插件规则若带 `alwaysApply: false`，1.0.107 起保持不注入直至在 `/instructions` 手动启用（<Src {...CPL} p="changelog.md" l="1917" label="更新日志 1.0.107" />）。在 CI 或受控部署中，设置 `COPILOT_PLUGIN_DIR_ONLY=true` 可彻底屏蔽机器上的环境/市场插件，只加载显式 `--plugin-dir` 或 `plugins.directories`。<Src {...SDK} p="docs/features/plugin-directories.md" l="420" />
+
+**一句话总结：Copilot CLI 用 11 级发现、插件命名空间共存与 15,000 字符清单预算把 Skill 做成了可控的按需能力包，再借 SDK `SkillProvider` 与 Agent Plugins 1.1 贯通本地文件、多租户数据库与团队插件分发，但须留意 `allowed-tools` 在 CLI 与 SDK 下的权限语义相反以及 Provider Skill 压缩后丢路径的边界。**
+
+## 本地会话状态、Chronicle 索引与云端记忆的分工边界
+
+初次接触 Copilot CLI 时，最容易把 `~/.copilot/session-state/`、检查点、`plan.md`、`session-store.db` 与云端 Copilot Memory 混为一谈。把它们放在同一张决策表里，职责边界立刻分明：
+
+| 机制 | 存储位置与形态 | 生命周期与共享范围 | 谁写入 | 什么时候用 |
+|---|---|---|---|---|
+| **云端 Copilot Memory** | GitHub 云端服务（按仓库/用户/计费主体隔离） | 默认 **90 天**滑动过期；跨 CLI / IDE / Code Review / 云端 Agent 共享 | 模型自主 `store_memory`、用户口头要求、`copilot memories import`、Dreaming | 沉淀团队会随代码演进的隐性事实，或个人跨仓协作习惯 |
+| **自定义指令** | 仓库与 `~/.copilot/` 下的 Markdown 文件 | 随 Git 仓库或本机配置长期存在；每次会话确定性合并注入 | 开发者手写、`/init`、`/chronicle improve`、Dreaming PR | 强制执行的硬规范、构建测试命令、按路径 `applyTo` 生效的模块规范 |
+| **Agent Skills** | 11 级目录中的 `SKILL.md` 文件夹 / 插件 / Provider | 长期复用；启动仅露清单（15,000 字符预算），命中再载正文与脚本 | 开发者编写、插件/市场安装、SDK Provider | 带步骤、模板或脚本的专项工作流，不想污染每一轮提示词 |
+| **会话工作区（Session Workspace）** | `~/.copilot/session-state/<id>/`（含 `events.jsonl`、`workspace.yaml`、`checkpoints/`、`plan.md`、`files/`） | 单会话持久化（支持 `--resume`、`/fork`、`/rewind`）；默认同步到个人 GitHub 账号（`remoteExport: true`） | 运行时自动记录事件、压缩写检查点、Plan 模式写 `plan.md` | 延续未完成的长任务、跨压缩回退、查看上次压缩摘要或会话中间产物 |
+| **本地跨会话索引（`session-store.db`）** | `~/.copilot/session-store.db`（本机 SQLite） | 跨本地历史会话长期累积；供 `/chronicle` 与自然语言回溯使用 | 运行时增量写入，`/chronicle reindex` 从 `session-state/` 重建 | 写站会日报（`standup`）、搜历史会话（`search`）、复盘高频纠错并反哺指令（`improve`） |
+
+磁盘上的单个会话目录结构在 SDK 文档中完全透明：<Src {...SDK} p="docs/features/session-persistence.md" l="621-636" />
+
+```text title="~/.copilot/session-state/<sessionId>/ 目录布局"
+~/.copilot/session-state/user-123-task-456/
+├── events.jsonl          # 完整会话事件日志（支持 COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES 轮换）
+├── workspace.yaml        # 会话元数据
+├── checkpoints/          # 每次上下文压缩生成的编号摘要（/session checkpoints）
+│   ├── index.md
+│   └── 001-<title>.md
+├── plan.md               # Plan 模式的计划与进度状态（/session plan，压缩后保留当前状态）
+└── files/                # 会话工作文档（/session files，不污染项目代码树）
+```
+
+这里有三条容易踩坑的边界值得记牢：第一，**会话工作区不是跨会话知识库**——A 会话里的 `plan.md`、`checkpoints/` 和 `files/` 不会自动注入 B 会话，只有当你主动询问历史会话或执行 `/chronicle` 时，运行时才会查询 `session-store.db`（在 SDK 多租户部署中可设 `state.enableCrossSessionStore: false` 彻底关闭跨会话库读写 <Src {...SDK} p="nodejs/src/types.ts" l="5097-5102" />）；第二，**手动删目录不会清理索引**——直接删除 `~/.copilot/session-state/<id>/` 后，该会话仍留在 `session-store.db` 中且 `/chronicle reindex` 也不会把它移除，必须使用 `/session delete`、`/session delete-all` 或 `/session prune`（[删除会话数据](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/chronicle#deleting-session-data-manually)）；第三，**`/chronicle improve` 是把历史经验沉淀为规则的官方闭环**——它只扫描当前仓库的历史会话，揪出反复失败的测试命令与用户纠错记录，给出 3–5 条建议并经用户确认后直接写回 `.github/copilot-instructions.md`（[Chronicle Improve](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/chronicle#chronicle-improve)）。
+
+**一句话总结：Session Workspace 与 `session-store.db` 管的是「做过什么事」，自定义指令和 Skill 管的是「应该怎么做」，云端 Copilot Memory 管的是「跨端验证过的经验事实」，三条线互不替代。**
+
+## 扩展、Hooks、插件与子 Agent 的作用域隔离边界
+
+### Hooks 与 SDK 扩展的能 / 不能边界
+
+Copilot CLI 把可编程拦截分为两层：声明式/回调式 **Hooks**（支持命令、HTTP、Prompt 与 SDK 编程回调，命名同时兼容 camelCase 与 VS Code / Claude 的 PascalCase）与 JavaScript **Extensions**（实验功能，默认需逐个授权批准，且 `-p` 模式下默认关闭除非设 `GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS=true`）。围绕记忆、规则与 Skill 的改动权限，官方文档与 SDK 划出了明确的边界：
+
+| 接口 / 事件 | 能做什么 | 不能做什么（规范与 SDK 边界） | 一手出处 |
+|---|---|---|---|
+| `sessionStart` / `subagentStart` | 返回 `additionalContext` 拼进会话或前置到子 Agent 首条用户消息；多钩子按序以 `"\n\n"` 合并，累计上限 **10 MiB** | `subagentStart` 不能阻止子 Agent 创建；内置 **`general-purpose` 子 Agent 不触发 `subagentStart`/`subagentStop`**；`sessionStart` 注入内容在上下文压缩后可能丢失（[#5225](https://github.com/github/copilot-cli/issues/5225)） | [Hooks 参考](https://docs.github.com/en/copilot/reference/hooks-reference#sessionstart--sessionstart) [subagentStart](https://docs.github.com/en/copilot/reference/hooks-reference#subagentstart) |
+| `userPromptSubmitted` / `userPromptTransformed` | `userPromptTransformed` 可经 `modifiedTransformedPrompt` 改写发给模型且落盘历史的正文（不影响界面时间线显示） | `userPromptSubmitted` 的 `modifiedPrompt` **仅对 SDK 编程钩子生效**，命令/HTTP 文件钩子输出会被直接丢弃；两者均不能拦截系统通知 | [Hooks 参考](https://docs.github.com/en/copilot/reference/hooks-reference#userpromptsubmitted--userpromptsubmit) |
+| `preToolUse` / `postToolUse` / `preCompact` | `preToolUse` 可允许、拒绝或改写工具参数；`postToolUse` 可改写结果或附带 `additionalContext` | **`preCompact` 仅作只读通知**，无法取消或替换内置压缩；命令型 `preToolUse` 报错为 fail-closed，但**超时一律 fail-open（放行进入常规审批）**，HTTP 钩子全量 fail-open | [Hooks 参考](https://docs.github.com/en/copilot/reference/hooks-reference#pretooluse--pretooluse) |
+| `systemMessage`（SDK） | 对 `custom_instructions`、`runtime_instructions` 等 12 个命名段落执行 `replace`、`append`、`remove` 或回调变换 | CLI 配置文件仅支持静态定制；动态回调仅限 SDK 会话 | <Src {...SDK} p="nodejs/src/types.ts" l="1516-1565" /> |
+| `MemoryConfiguration.storeMemory` / `SkillProvider` | 分别接管 `store_memory` 落盘与 Skill 清单/正文供应，并共享给子 Agent（SkillProvider） | 均**不支持云端会话**，且**不持久化**（每次 `resumeSession` 须重传）；接管 `storeMemory` 后内置检索与 `vote_memory` 自动禁用 | <Src {...SDK} p="docs/setup/multi-tenancy.md" l="595-598" /> <Src {...SDK} p="docs/features/skills.md" l="786-793" /> |
+
+### 子 Agent 的三重不对称隔离
+
+Copilot CLI 把自定义 Agent（定义在 `~/.copilot/agents/`、`.github/agents/`、`.claude/agents/`、附加目录、插件与远端，按此 6 级优先级按路径派生的 ID 去重）区分成两种运行形态：**主会话选中（`--agent` / `/agent`）** 与 **作为子 Agent 派生（`task` 工具 / `session.startSubagent`）**。一旦作为子 Agent 运行，记忆、仓库指令与 Skill 呈现清晰的三重不对称隔离：
+
+| 执行体 | 云端 Copilot Memory 权限 | 仓库自定义指令继承 | Skill 继承与加载方式 |
+|---|---|---|---|
+| **主会话 Agent**（默认或 `--agent` 选中） | 读写全开：可调用 `store_memory`、`vote_memory`、`read_memories` | **全部继承**（除非传 `--no-custom-instructions`） | 11 级发现 + 15,000 字符渐进清单 + `skill` 工具按需读 |
+| **内置 `general-purpose` 子 Agent** | **只读**：仅可 `read_memories`，不能写或投票 | **默认继承**仓库指令 | 仅在显式配置时预加载（不触发 `subagentStart`/`subagentStop` 钩子） |
+| **内置 `explore`、`task`、`code-review` 等子 Agent** | **只读**：仅可 `read_memories`，不能写或投票 | **默认不继承**仓库指令 | 不继承父会话 Skill |
+| **自定义子 Agent**（`.agent.md` / SDK `agents.definitions`） | **只读**：仅可 `read_memories`，不能写或投票（接管 SDK `storeMemory` 时也不召回内置记忆） | **默认不继承**；须在 frontmatter 写 `include-custom-instructions: true` 才读仓库指令，且**仍不继承 `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`**；`--no-custom-instructions` 始终优先 | **默认零 Skill，不继承父会话 Skill**；声明 `skills: [...]` 后，运行时在启动时**把所列 Skill 的完整正文直接预注入上下文**（绕过渐进式披露），名称从会话 Skill 目录或父会话 `SkillProvider` 解析 |
+
+来源：[Copilot Memory 概念](https://docs.github.com/en/copilot/concepts/prompting-and-context/copilot-memory#settings-for-each-surface)、[子 Agent 仓库指令](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#repository-custom-instructions-for-subagents)、[Hooks 参考](https://docs.github.com/en/copilot/reference/hooks-reference#subagentstart)、<Src {...SDK} p="docs/features/custom-agents.md" l="329-360" />、<Src {...SDK} p="nodejs/src/types.ts" l="2730-2736" />。
+
+此外，子 Agent 受两项硬防失控上限约束：默认最大嵌套深度 **6 层**（上限 **256 层**），默认最大并发按套餐分级（Free/Education **2**、Pro/Pro+ **4**、Max **8**、Business **16**、Enterprise 与按量计费 **32**；仅按量计费用户可通过 `subagents.maxConcurrency` / `subagents.maxDepth` 调整），并且子 Agent 即使在 `tools` 里写了 `ask_user` 也无法向用户弹窗提问（[子 Agent 限制](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#subagent-limits)，[创建自定义 Agent](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/create-custom-agents-for-cli#creating-a-custom-agent)）。
+
+**一句话总结：Copilot CLI 靠「子 Agent 禁写记忆、默认不带仓库指令、Skill 零继承改为显式预加载全文」控制子任务噪声与污染，代价是编写审查或修改代码的自定义子 Agent 时，极易因漏配 `include-custom-instructions: true` 或 `skills` 而脱离项目规范。**
+
+## 设计评价、文档差异与闭源未公开项
+
+### 做得好的地方
+
+- **引用即时校验化解了记忆陈旧与投毒难题。** 不依赖重型离线向量管线，而是让每条仓库记忆强制携带代码位置引用，用便宜的文件读取验证真伪并借赞成/反对投票驱动 90 天滑动续期，工程复杂度低且抗废弃分支噪声能力经过大规模 A/B 实证（[GitHub 工程博客](https://blog.github.com/ai-and-ml/github-copilot/building-an-agentic-memory-system-for-github-copilot/)）。
+- **四层状态各司其职，且为多租户留出完整逃生口。** 云端记忆、本地会话工作区、Chronicle SQLite 索引、声明式规则与渐进式 Skill 边界清晰；SDK 进一步提供 `mode: "empty"`、`storeMemory`、`SkillProvider`、`skipEmbeddingRetrieval` 与 `enableCrossSessionStore: false`，让企业应用可以在同一运行时上实现严格租户隔离。<Src {...SDK} p="docs/setup/multi-tenancy.md" l="595-630" />
+- **Skill 清单有明确的字符预算与去噪治理。** `SKILL_CHAR_BUDGET` 默认 **15,000 字符**防止插件装多后静默撑爆系统提示词，1.0.123 将 `disabledSkills` 移出预算统计，插件同名 Skill 用 `/plugin/skill` 共存不丢弃，且仓库级 `disabledSkills` 坚持只增不减的安全合并方向。<Src {...SDK} p="nodejs/src/generated/session-events.ts" l="15717-15732" />
+
+### 代价与风险
+
+<Infer />以下风险由公开规范与 SDK 契约直接推出：
+
+- **云端记忆具有非确定性且缺乏本地直接增改删接口。** 网页端和 CLI/SDK 均不能直接编辑单条记忆，模型也无法按指令「立刻忘掉」某条记录（只能投反对票等过期）；如果团队把必须严格遵守的红线放进 Memory 而不是 Custom Instructions，容易出现时灵时不灵的漂移（[手动创建记忆](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/copilot-memory/create-memories#deleting-a-memory)）。
+- **九类指令无优先级裁决，且 `allowed-tools` 在 CLI 下不构成硬防线。** 多来源指令全量合并时一旦出现冲突全靠模型猜；在 CLI 中，未列入 `allowed-tools` 的工具仍可能被既有权限配置静默放行，不能把 Skill frontmatter 当作沙箱边界（[添加 CLI Skill](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-skills#enabling-a-skill-to-run-a-script)）。
+- **钩子超时与压缩期存在边界缺口。** 命令型 `preToolUse` 超时默认 fail-open，`preCompact` 无法拦截或接管压缩，`sessionStart` 注入的上下文在压缩后可能丢失，而自定义子 Agent 预加载 `skills` 时直接灌入全文可能迅速挤占子窗口。
+
+### 文档与实现不一致之处
+
+在 2026-12-29 交叉核对官方文档、1.0.129 更新日志与 `copilot-sdk @ 97b469c` 时，发现四处确凿口径差异：
+
+| 主题 | 一处公开说法 | 另一处公开证据 |
+|---|---|---|
+| `@path` 指令导入能否用绝对路径 | [添加自定义指令](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions#referencing-other-files)：「Absolute paths and paths beginning with `~/` are not loaded.」 | [命令参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#custom-instructions-imports)：「Paths can be relative to the instruction file's directory or absolute.」 |
+| 项目级 `.copilot/skills/` 位置 | [命令参考 Skill 位置](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#skill-locations)与[添加 CLI Skill](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-skills#creating-and-adding-a-skill)仅列 `.github/skills/`、`.agents/skills/`、`.claude/skills/` | `github/copilot-cli` 1.0.129 更新日志（2026-12-18）新增：受信任工作区同时从 `.copilot/skills/` 加载项目 Skill <Src {...CPL} p="changelog.md" l="4" label="更新日志 1.0.129" /> |
+| 仓库 `.github/copilot/settings.json` 自定义发现目录 | [配置目录参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#repository-settings-githubcopilotsettingsjson)仓库支持键表中未列目录发现键，并称其余键静默忽略 | `copilot-sdk` 专门文档写明 `.github/copilot/settings.json` 支持 `skillDirectories`、`agentDirectories`、`instructionDirectories`、`hookDirectories` <Src {...SDK} p="docs/features/customization-locations.md" l="9-18" /> |
+| `SKILL_CHAR_BUDGET` 环境变量与默认值 | [命令参考环境变量表](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#environment-variables)未收录 `SKILL_CHAR_BUDGET` | 更新日志 1.0.123 指向 `SKILL_CHAR_BUDGET` 调限，且 SDK `SkillsTruncation` schema 写明默认值 **15,000** 字符 <Src {...CPL} p="changelog.md" l="262" label="更新日志 1.0.123" /> <Src {...SDK} p="nodejs/src/generated/session-events.ts" l="15721" /> |
+
+### 闭源未公开项（源码不可见）
+
+由于 GitHub Copilot CLI 以原生二进制发布，以下细节无法从公开仓库、SDK 或文档核实：
+
+1. **云端记忆的检索排序与投票隐藏阈值。** 官方只说明赞成票提高入选概率、反对票超过阈值后停止注入并隐藏，未公开具体评分公式、单次注入条数或 token 上限。
+2. **记忆与 Skill 的内置系统提示词原文。** 引导模型调用 `store_memory`、`vote_memory`、`read_memories` 与 `skill` 的具体提示词模板未公开。
+3. **`SKILL_CHAR_BUDGET` 超限后的具体裁切算法。** 已知默认 15,000 UTF-16 字符及会缩短描述或省略条目，但按优先级截断还是按长度截断的精确规则未公开。
+4. **`@path` 导入的精确守卫上限与自定义指令总长度上限。** 文档仅确认存在递归深度、循环与大小三项守卫，未给出具体数字。
+5. **`dynamicRetrieval.skills` 的嵌入模型与召回阈值。** 仅公开开关与 SDK 缓存隔离选项，内部检索模型和相似度门槛未公开。
+
+## 回看开篇的几个问题
+
+**1. Copilot CLI 的长期记忆为什么不是本地 Markdown 或 SQLite 文件，而是云端跨端共享服务？它怎样通过代码引用即时校验、自动投票、90 天滑动过期与 Copilot Dreaming 防止过期事实污染后续会话，又为何在非交互 `-p` 模式下默认关闭？**
+
+**核心原因是要在 CLI、Code Review、云端 Agent 与 IDE 等 10 个端之间共享仓库事实与个人偏好，同时避开在海量分支下维护离线索引的高成本。** Copilot Memory 在写入时执行密钥扫描与提示注入过滤，在读取时由模型用文件读取即时核对代码引用：核对有效后调用 `vote_memory` 投赞成票重置 **90 天**过期倒计时（组织/企业可配仓库事实 **7–180 天**，单纯检索不续期），核对失效则投反对票直至跨过阈值被停止注入并隐藏；公测中的 Copilot Dreaming 则补充了后台定期整理记忆和提 PR 更新规则文件的能力。非交互 `-p` 模式常用于脚本与 CI 自动化，为避免无人值守场景受到不可预测的个人/历史软记忆干扰或静默写入，CLI 默认将其关闭，需显式传入 `--enable-memory` 才启用。
+
+**2. 九类自定义指令文件（`.github/copilot-instructions.md`、`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`*.instructions.md`、`.claude/rules/` 等）怎样合并与去重？`applyTo`/`paths` 路径规则如何按需送达，官方两份文档在 `@path` 绝对路径导入上又存在哪处直接矛盾？**
+
+**九类来源无通用优先级、全部合并，并对内容完全相同的用户级 `copilot-instructions.md`、仓库全局与 Agent 指令自动去重（网页端组织级指令不支持本地 CLI）。** 带有 `applyTo` 或 `paths` 的 `.github/instructions/**/*.instructions.md` 与 `.claude/rules/**/*.md` 自 1.0.26 起浓缩为索引表而非全文内联，自 1.0.100 起在 Agent 读写匹配文件时自动生效（`excludeAgent: "cloud-agent"` 同样被 CLI 忽略）。`@path` 导入仅在 `AGENTS.md`、`CLAUDE.md` 与 `.github/copilot-instructions.md` 中递归展开（不作用于 `GEMINI.md` 和 `*.instructions.md`），但两份官方文档直接矛盾：「添加自定义指令」明确禁止绝对路径与 `~/`，而「命令参考」却写明支持相对路径或绝对路径。
+
+**3. Agent Skills（`SKILL.md`）按怎样的 11 级来源发现与处理冲突？`SKILL_CHAR_BUDGET` 默认 15,000 字符的清单预算怎样截断与告警，SDK 的 `SkillProvider` 与 Agent Plugins 1.1 又怎样把 Skill 从磁盘扩展到数据库与团队插件包？**
+
+**Skill 按「项目级（含 1.0.129 新增 `.copilot/skills/`）→ 祖先 `.github/skills/` → 个人级 → 插件级 → 自定义目录 → `--add-dir` → 内置级（平行叠加远端组织/企业 Skill）」11 级发现；同名时先发现者胜出，唯独两个插件同名 Skill 共存为 `/plugin/skill`（裸名归高优先级），而 SDK `SkillProvider` 同名时替换本地文件 Skill。** 启动仅注入元数据清单，当启用的模型可调用 Skill 超过 `SKILL_CHAR_BUDGET`（SDK schema 确认默认 **15,000 UTF-16 字符**）时，运行时缩短或省略部分条目并发出预算告警（`disabledSkills` 不计入），被截断项仍可按名调用。SDK `SkillProvider` 允许调用方按 `listSkills`/`readSkill`（上限 1,024 个、1 MiB 元数据、30 秒超时）从数据库供应 Skill 与附带目录（但压缩后会丢失目录路径），Agent Plugins 1.1 则用 `plugin.json` 把可移植 `skills/*/SKILL.md` 与 `com.github.copilot/` 专有组件打包分发。
+
+**4. 本地会话目录 `~/.copilot/session-state/<id>/`（含 `events.jsonl`、`checkpoints/`、`plan.md`、`files/`）和跨会话索引库 `session-store.db`（`/chronicle`）各自负责什么，与云端 Copilot Memory 的职责边界在哪里？**
+
+**`session-state/<id>/` 管单会话续跑与回退，`session-store.db` 管本机历史会话全文检索与复盘，两者都不等同于跨端验证过的云端 Copilot Memory。** 单会话目录持久化 `events.jsonl`、编号压缩摘要 `checkpoints/`、计划状态 `plan.md` 与临时工作文件 `files/`，不会自动灌进别的会话；`session-store.db` 支撑 `/chronicle standup|tips|cost-tips|search|improve|reindex`（可反向提炼建议写入 `.github/copilot-instructions.md`），但须注意手动删 `session-state/` 目录不会把记录从 `session-store.db` 清除，必须用 `/session delete` 或 `/session prune`。
+
+**5. 当主 Agent 派生子 Agent、加载插件或接入 Hooks 与 SDK 自定义 `storeMemory` 时，记忆读写、仓库指令与 Skill 继承分别有哪些不对称隔离，以及哪些环节能改、哪些改不了？**
+
+**子 Agent 在三条通道上实施了三重隔离：记忆仅能 `read_memories` 不能调 `store_memory`/`vote_memory`；仓库指令仅 `general-purpose` 默认继承，其余内置和自定义子 Agent 默认不继承（自定义子 Agent 需设 `include-custom-instructions: true` 且仍不继承 `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`）；Skill 零继承，必须在定义中显式声明 `skills: [...]` 并于启动时全量预注入上下文。** 在拦截能力上，`sessionStart`/`subagentStart` 可拼入上限 10 MiB 的 `additionalContext`（但 `general-purpose` 不触发 `subagentStart`），`userPromptTransformed` 可改写发给模型且落盘的正文，SDK 可借 `systemMessage` 分段变换、借 `storeMemory` 接管记忆写入（60 秒超时，同时关闭内置检索与 `vote_memory`）；但 `preCompact` 只是只读通知不能接管压缩，命令型 `preToolUse` 超时 fail-open，且 `storeMemory` 与 `SkillProvider` 均不支持云端会话、恢复时也不会自动持久化。
+
+<details>
+<summary>附录：磁盘路径清单、核心配置默认值与一手核验命令</summary>
+<div class="d-body">
+
+### 1. 本地与仓库磁盘路径清单
+
+| 类别 | 路径 | 说明与出处 |
+|---|---|---|
+| 用户配置根目录 | `~/.copilot/`（`COPILOT_HOME` 覆盖） | 存放 `settings.json`、`config.json`、`copilot-instructions.md`、`instructions/`、`skills/`、`agents/`、`hooks/`、`extensions/`、`installed-plugins/`、`plugin-data/`（[配置目录参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#directory-overview)） |
+| 单会话持久态 | `~/.copilot/session-state/<sessionId>/` | 含 `events.jsonl`、`workspace.yaml`、`checkpoints/{index.md, 001-<title>.md}`、`plan.md`、`files/` <Src {...SDK} p="docs/features/session-persistence.md" l="621-636" /> |
+| 本机跨会话索引 | `~/.copilot/session-store.db` | SQLite 索引库，支撑 `/chronicle` 检索与检查点索引（[session-store.db](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#session-storedb)） |
+| 仓库指令位置 | `.github/copilot-instructions.md`、`.github/instructions/**/*.instructions.md`、`.claude/rules/**/*.md`、`AGENTS.md`、`CLAUDE.md`、`.claude/CLAUDE.md`、`GEMINI.md` | 九类合并来源中的仓库侧路径（[命令参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#custom-instructions-locations)） |
+| 仓库 Skill 与配置 | `.github/skills/`、`.agents/skills/`、`.claude/skills/`、`.copilot/skills/`（1.0.129）、`.github/copilot/settings.json`、`.github/copilot/settings.local.json` | 受信任工作区加载；支持 `disabledSkills`（只增不减）与目录发现键 <Src {...CPL} p="changelog.md" l="4" label="更新日志 1.0.129" /> <Src {...SDK} p="docs/features/customization-locations.md" l="9-26" /> |
+
+### 2. 核心配置、环境变量与 SDK 选项速查
+
+| 名称 | 默认值 | 作用与出处 |
+|---|---|---|
+| `memory`（`settings.json`） / `--enable-memory` | 交互开、`-p` 关 | 控制 CLI 本地 Copilot Memory 开关（[CLI 记忆设置](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/copilot-memory/manage-for-yourself#copilot-memory-in-github-copilot-cli)） |
+| `SKILL_CHAR_BUDGET`（环境变量） | `15000`（UTF-16 字符） | 启用的模型可调用 Skill 清单字符上限 <Src {...SDK} p="nodejs/src/generated/session-events.ts" l="15721" /> |
+| `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` / `COPILOT_SKILLS_DIRS` | 未设 | 逗号分隔的额外指令目录 / 额外 Skill 目录（[环境变量](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#environment-variables)） |
+| `disabledSkills` / `ignoredSkillsLocations` | `[]` / `[]` | 禁用指定 Skill 名（不区分大小写，仓库并集合并）/ 屏蔽整棵目录树（[用户设置](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#user-settings-copilotsettingsjson)） |
+| `dynamicRetrieval.skills` | 未设 | 是否启用基于嵌入向量的 Skill 动态检索（[用户设置](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#user-settings-copilotsettingsjson)） |
+| `COPILOT_PLUGIN_DIR_ONLY` | 未设 | 设为 `true` 禁用机器环境/市场插件，仅加载显式插件目录 <Src {...SDK} p="docs/features/plugin-directories.md" l="420" /> |
+| `state.memory` / `state.skipEmbeddingRetrieval` / `state.enableCrossSessionStore` | 运行时默认 | SDK 会话级记忆模式/自定义 `storeMemory` 回调、嵌入缓存隔离与跨会话索引开关 <Src {...SDK} p="nodejs/src/types.ts" l="2803-2827" /> <Src {...SDK} p="nodejs/src/types.ts" l="5072-5102" /> |
+| `subagents.maxDepth` / `subagents.maxConcurrency` | `6`（上限 `256`）/ 套餐 `2`–`32` | 子 Agent 嵌套深度与总并发限制（[子 Agent 限制](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#subagent-limits)） |
+
+### 3. 一手核验命令（固定提交 `97b469c` 与 `49a60cb`）
+
+```bash
+# 1. 核查 SDK MemoryConfiguration 与 StoredMemory（60 秒超时、关闭 vote_memory）
+git -C /path/to/copilot-sdk show 97b469c975836d0ee510b1f40a41ae3f4c5c303c:nodejs/src/types.ts | sed -n '2800,2856p'
+
+# 2. 核查 SKILL_CHAR_BUDGET 默认 15,000 字符的 schema 定义
+git -C /path/to/copilot-sdk show 97b469c975836d0ee510b1f40a41ae3f4c5c303c:nodejs/src/generated/session-events.ts | sed -n '15717,15732p'
+
+# 3. 核查自定义 Agent 默认不继承父 Skill 且显式列表为启动全量预注入
+git -C /path/to/copilot-sdk show 97b469c975836d0ee510b1f40a41ae3f4c5c303c:docs/features/custom-agents.md | sed -n '329,361p'
+
+# 4. 核查 Copilot CLI 1.0.129 更新日志关键条目（.copilot/skills/、SKILL_CHAR_BUDGET、-p 默认关闭记忆）
+git -C /path/to/copilot-cli show 49a60cb4d6059c23a7b1d78e3a436dda4abc21b3:changelog.md | sed -n '1,10p;260,265p;310,315p;2208,2212p'
+```
+
+官方文档抓取日期均为 **2026-12-29**，核心引用页：`docs.github.com/en/copilot/concepts/prompting-and-context/copilot-memory`、`.../copilot-dreaming`、`.../how-tos/use-copilot-agents/copilot-memory/{manage-for-yourself,create-memories}`、`.../how-tos/copilot-cli/customize-copilot/{add-custom-instructions,add-skills,create-custom-agents-for-cli}`、`.../how-tos/copilot-cli/use-copilot-cli/chronicle`、`.../reference/copilot-cli-reference/{cli-command-reference,cli-config-dir-reference}`、`.../reference/hooks-reference`，以及 GitHub Engineering Blog（2026-01-15 发布、2026-11-12 更新）。
+
+</div>
+</details>

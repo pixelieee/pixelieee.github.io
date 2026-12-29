@@ -118,6 +118,7 @@ export const SERIES: SeriesDef[] = [
       'cline': 'cline-memory-skills',
       'maka': 'maka-memory-skills',
       'oh-my-pi': 'oh-my-pi-memory-skills',
+      'copilot-cli': 'copilot-cli-memory-skills',
     },
   },
   {
