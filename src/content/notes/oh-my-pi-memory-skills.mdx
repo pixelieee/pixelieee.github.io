@@ -1,0 +1,355 @@
+---
+title: "oh-my-pi：五后端记忆、三桶规则与无截断 Skill 治理"
+titleEn: "oh-my-pi: Five Memory Backends, Three-Bucket Rules and Untruncated Skill Governance"
+dek: "oh-my-pi 在上游 Pi 零记忆库的基础上扩展出五种可插拔记忆后端与 autolearn 托管 Skill，在 17 个能力发现提供方中分出 6 个上下文文件来源（按深度去重入 <repo-rules>）与 5 个规则来源（按名去重后分流三桶），取消了项目信任门禁并保留全量 Skill 描述，而子 Agent 强制剔除 AGENTS.md 却保留 RULES.md 并别名共享父记忆库。"
+summary: "依据 can1357/oh-my-pi 固定提交 b03a51c 的源码，核查 oh-my-pi 的五种长期记忆后端与 5,000 token 共享预算边界、6 个上下文文件来源按深度去重入 <repo-rules> 与 5 个规则来源按名去重并分流三桶（TTSR/粘性 RULES.md/按需规则）、三轮 Skill 发现与 skill:// 协议治理，以及统一扩展总线与子 Agent 作用域不对称。"
+summaryEn: "From the can1357/oh-my-pi source at commit b03a51c: five pluggable memory backends and the 5,000-token budget crowd-out, 6 context-file providers (depth-deduped into <repo-rules>) and 5 rule providers (name-deduped into three buckets: TTSR/sticky RULES.md/domain rules), three-pass skill discovery with untruncated descriptions and skill:// resolution, plus the unified extension bus and subagent scope boundaries."
+date: "2026-12-29"
+updated: "2026-12-29"
+topic: "Agent 工程"
+status: "published"
+pinned: "can1357/oh-my-pi @ b03a51c"
+tags:
+  - 记忆
+  - Skill
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigOhMyPiMemorySkills from '../../components/FigOhMyPiMemorySkills.astro';
+
+export const OMP = { repo: 'can1357/oh-my-pi', rev: 'b03a51ce36681edb96f6c5913f11e88fdffc965a' };
+export const PI = { repo: 'earendil-works/pi', rev: 'f0f9478a204cfa8bca49945e9c2b04922e29f7ca' };
+
+**一句话结论：** oh-my-pi 以五种记忆后端与三桶规则扩展上游 Pi，用会话快照保住提示缓存，以无截断清单治理 Skill，并对子 Agent 做不对称隔离。
+
+本文依据 `can1357/oh-my-pi` 固定提交 `b03a51c`（2026-12-09）的源码，与同系列的[工具篇](/notes/oh-my-pi-tools/)和[上下文篇](/notes/oh-my-pi-context/)保持同一提交，并在关键分叉处对照上游 [Pi 记忆与 Skill 篇](/notes/pi-memory-skills/)（`f0f9478`）。上游 Pi 刻意不建记忆库，把跨会话知识全部交给 `AGENTS.md`、会话树和 Skill；oh-my-pi 则沿用会话树底座，同时构建了完整的长期记忆、规则分流、托管 Skill 与统一扩展总线。
+
+进入源码前，先立住五个具体问题：
+
+1. oh-my-pi 的五种长期记忆后端（`off`、`local`、`mnemopi`、`hindsight`、`sharpshooter`）分别把数据存在哪里、何时抽取和遗忘？为什么 `local` 后端的 5,000 token 共享预算会在摘要满额时静默挤掉人工采集的 `learned.md`？
+2. 在 17 个注册的能力发现提供方中，6 个上下文文件来源怎样按优先级和每层深度去重进入 `<repo-rules>`，又与 5 个按名去重并分流三桶的规则来源有何区别？为什么 `.omp/` 遇到首个非空目录就停步，而独立 `AGENTS.md` 却会穿出仓库根继续向上扫，文档里关于 `@path` 重复引用的说法又和源码差在哪里？
+3. Skill 经过哪三轮合并与命名空间消歧才进入系统提示词？与按窗口 2% 截断清单的方案不同，oh-my-pi 为什么刻意不裁剪 Skill 描述，又如何通过 `skill://`、2 秒动态重发现与 MCP 回退按需加载正文？
+4. 统一扩展总线吸收 Hooks 后，扩展脚本到底能改写记忆、规则和 Skill 的哪些环节、改不了哪些环节？为什么上游 Pi 的项目信任确认在 oh-my-pi 里消失了？
+5. 主会话通过 `task` 派生子 Agent 时，为什么所有 `AGENTS.md` 会被剔除而 `RULES.md`、去重后存活的 `CLAUDE.md` 与 `@` 导入文本仍能穿透，记忆后端和 Skill 白名单又呈现出怎样的作用域不对称？
+
+## 全景：五后端记忆、三桶规则与三轮 Skill 管线
+
+先建立顶层地图。在 `packages/coding-agent` 中，跨会话知识被拆成三条相互配合的通道：17 个注册的能力发现提供方按能力分拆为三条独立管道——6 个上下文文件来源按用户级与项目深度去重后进 `<repo-rules>`，5 个规则来源按 `rule.name` 去重后仅由规则经 `bucketRules` 分流三桶，10 个 Skill 提供方（其中 9 个非托管 + `omp-managed`）经三轮加载管线合并、消歧后以无截断清单挂入块 0，正文走 `skill://` 或 `/skill:` 读盘；长期记忆默认关闭，开启后通过统一 `MemoryBackend` 接口接入后端存储，并把首次注入内容钉进会话树以维持前缀缓存稳定。
+
+| 机制 | 实际做法 | 关键数字与默认值 | 出处 |
+|---|---|---|---|
+| 长期记忆后端 | `memory.backend` 在 `off` / `local` / `mnemopi` / `hindsight` / `sharpshooter` 间单点切换；`autolearn` 独立控制 `learn` 与 `manage_skill` | 默认 **`off`**；`local` 共享预算 **5,000 token**；`mnemopi` 24 小时工作记忆 / 12 小时提升 / 30–180 天衰减；`sharpshooter` **15,000 token** | <Src {...OMP} p="packages/coding-agent/src/memory-backend/settings.ts" l="12-40" /> <Src {...OMP} p="packages/coding-agent/src/memories/settings.ts" l="89-93" /> <Src {...OMP} p="packages/mnemopi/src/core/beam/consolidate.ts" l="60-63" /> <Src {...OMP} p="packages/coding-agent/src/sharpshooter/settings.ts" l="31-35" /> |
+| 规则与上下文文件 | 两条独立管道（属 17 个注册发现提供方）：6 个上下文文件来源按优先级排序，用户级留 1 份、项目级每深度留 1 份（`contextFiles.extra` 按路径叠加）并进入 `<repo-rules>`；5 个规则来源按 `rule.name` 去重，且仅由规则经 `bucketRules` 分流至 TTSR、粘性 `<generic-rules>` 与按需 `<domain-rules>` | `native=100` 至 `builtin-defaults=1`；不单扫外部工具用户根；`@path` 深 **5** 层、成功展开上限 **256** 次；`buildSystemPrompt` 内兜底超时 **5,000 ms** | <Src {...OMP} p="packages/coding-agent/src/capability/context-file.ts" l="41-46" /> <Src {...OMP} p="packages/coding-agent/src/prompts/system/project-prompt.md" l="9-17" /> <Src {...OMP} p="packages/coding-agent/src/capability/rule.ts" l="438-443" /> <Src {...OMP} p="packages/coding-agent/src/capability/rule-buckets.ts" l="54-91" /> <Src {...OMP} p="packages/coding-agent/src/discovery/at-imports.ts" l="38-41" /> <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="241" /> |
+| Skill 发现与清单 | 3 轮合并（9 个非托管提供方 → `customDirectories` 覆写 → `omp-managed` 垫底）；接受软链并按 `realpath` 去重；冲突重命名为 `<ns>/<name>` | 清单**不做字符裁切或摘要压缩**；托管 Skill 上限 **64,000 字节**；未知 `skill://` 每 **2,000 ms** 重发现一次；MCP 回退等 **5,000 ms** | <Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="192-251" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/skill-descriptions.ts" l="548-555" /> <Src {...OMP} p="packages/coding-agent/src/autolearn/managed-skills.ts" l="20" /> <Src {...OMP} p="packages/coding-agent/src/session/session-tools.ts" l="344" /> |
+| 提示词布局与缓存 | 块 0 放静态指令、`<skills>`、粘性/域规则；末尾 `<project-context>` 放 `<repo-rules>`、目录指针与记忆/autolearn；首轮动态召回追加 `<memories>` | Anthropic 缓存断点钉在 `<project-context>` 或 `<memories>` 之前；`local` 写 `memory-snapshot`，`mnemopi`/`hindsight` 写 `memory_recall` | <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="1200-1217" /> <Src {...OMP} p="packages/coding-agent/src/memory-backend/recall-entry.ts" l="15-22" /> <Src {...OMP} p="packages/ai/src/providers/anthropic.ts" l="3548-3573" /> |
+| 扩展与子 Agent 边界 | Hooks 合并进 `ExtensionRunner`；无项目信任门禁（`isProjectTrusted()` 恒真）；子 Agent 按文件名剔除 `AGENTS.md`，跳过本地/sharpshooter 管线，别名共享 `mnemopi`/`hindsight` | 通用回调超时 **30,000 ms**（`session_shutdown` 为 **2,000 ms**）；`ctx.skills` 返回冻结副本；`AutoLearnController` 仅挂 `taskDepth === 0`（默认 `minToolCalls=5`、`maxTurns=10`） | <Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/runner.ts" l="170" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/runner.ts" l="194-205" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/runner.ts" l="2191" /> <Src {...OMP} p="packages/coding-agent/src/task/executor.ts" l="6017-6036" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="6857-6870" /> |
+
+<FigOhMyPiMemorySkills />
+
+图中最核心的设计主线是**前缀缓存约束贯穿了三条通道**：静态指令、无截断 Skill 清单和粘性规则留在块 0；随工作目录变化的 `<repo-rules>` 和记忆追加说明压在末尾 `<project-context>`；而动态抽取与首轮召回则靠会话树里的快照条目冻结，避免后续轮次把已经命中的缓存前缀打碎。
+
+## 长期记忆：五种可插拔后端、5,000 token 挤占陷阱与提示缓存冻结
+
+先用一个日常场景把五种后端拉开。假设你在一个代码仓库里连续开发三天：不配任何开关时，oh-my-pi 和上游 Pi 一样完全不启用长期记忆；把 `memory.backend` 设为 `local` 后，系统只在下次启动时悄悄复盘 12 小时前闲置下来的旧会话，合成 `memory_summary.md`；换成 `mnemopi` 后，每 4 轮对话会自动写进本地 SQLite 并随时间衰减分层，下次首轮自动召回 8 条放进 `<memories>`；换成 `sharpshooter` 后，系统不再抽聊天记录，而是每当你发一条不少于 16 个字符的非斜杠提示（且当前无在途抽取）时，就尝试触发抽取模型判断是否存在值得记录的决策增量，通过校验的增量再排队合并回三份项目决策文件。<Src {...OMP} p="packages/coding-agent/src/sharpshooter/extract.ts" l="209-220" /> <Src {...OMP} p="packages/coding-agent/src/sharpshooter/extract.ts" l="287-291" />
+
+单点路由位于 `memory-backend/resolve.ts`，所有运行时消费方都通过 `cfgMemoryBackend`（默认值 `"off"`，且 RPC/ACP 协议客户端默认也保持关闭）选取唯一后端，旧版 `memories.enabled` 仅作配置迁移输入。<Src {...OMP} p="packages/coding-agent/src/memory-backend/settings.ts" l="12-40" /> <Src {...OMP} p="packages/coding-agent/src/memory-backend/resolve.ts" l="22-29" /> 下表归纳五种后端的存储格式、写入/整合时机、暴露工具与适用场景：
+
+| `memory.backend` | 存储格式与磁盘位置 | 抽取、整合与遗忘机制 | 注入上限与触发时机 | 暴露模型工具 | 什么时候用 |
+|---|---|---|---|---|---|
+| `off`（默认） | 无 | 无 | 不注入 | 无 | 希望完全零后台模型调用，仅靠规则文件与 Skill 工作 |
+| `local` | `<agentDir>/agent.db`（SQLite 任务队列）+ `<agentDir>/memories/--<cwd>--/{MEMORY.md,memory_summary.md,learned.md,skills/}` | 启动时后台跑两阶段管线（Phase 1 并发 8 路抽取 30 天内、空闲满 12 小时旧会话 → Phase 2 用 `smol` 角色合并最多 200 条） | 摘要与 `learned.md` 共享 **5,000 token**；启动注入并在首消息发出前可热刷一次 | `read memory://root/...`；开 `autolearn` 后增加 `learn` | 想要纯本地、可读 Markdown 产物且不依赖向量检索 |
+| `mnemopi` | `<agentDir>/memories/mnemopi/mnemopi.db`（共享默认库）与 `banks/<bank>/mnemopi.db`（项目库，默认 `per-project`） | 每 **4** 轮自动留存；工作记忆 TTL **24 小时**，满 **12 小时**经 `sleep` 升入情景记忆；情景记忆 **30 天**降 Tier 2、**180 天**降 Tier 3（裁至 300 字符） | 首轮自动召回最多 **8** 条，注入上限 **5,000 token**；支持压缩前 `preCompactionContext` | `recall`、`retain`、`reflect`、`memory_edit`、`read memory://<id>` | 需要本地 SQLite 混合检索（FTS + 可选本地/远端向量）与细粒度遗忘编辑 |
+| `hindsight` | 远端 Hindsight 服务（默认 `http://localhost:8888`，默认 `per-project-tagged`）+ 本地 `<agentDir>/hindsight-outbox/` 离线发件箱 | 每 3 轮自动留存；工具写操作先落发件箱重试，7 天未送达进隔离区、30 天后清除 | 首轮自动召回 + 远端 mental models；支持 `preCompactionContext` | `recall`、`retain`、`reflect`（无 `memory_edit`） | 已部署团队或个人 Hindsight 远端服务，需要跨设备与多项目共享银行 |
+| `sharpshooter` | `<agentDir>/memories/sharpshooter/<bank>/{architecture.md,product.md,style.md}` 与每会话增量队列 | 监听每条 `message_start`（跳过子 Agent、斜杠命令与短于 **16 字符**提示），无在途任务时尝试触发抽取，经 `admitDelta` 接收后才入队；调度器每分钟检查，满 **5 分钟**合并写回三文件 | 三文件合并注入上限 **15,000 token**；修改预算设置时实时重建提示词 | 无专用记忆工具（不支持 `learn`） | 只想沉淀架构、产品、风格三类高信噪比决策，不愿存冗长流水账 |
+
+### `local` 后端：两阶段启动管线、5,000 token 挤占陷阱与 `learned.md` 双重防注入
+
+`local` 后端把元数据与产出分成两处：所有项目共用的 `<agentDir>/agent.db`（WAL 模式，`PRAGMA busy_timeout = 5000`）维护 `threads`、`stage1_outputs` 和 `jobs` 三张表，带 `ownership_token` 租约与默认 `3` 次重试计数；每个项目的 Markdown 产物落在 `<agentDir>/memories/--<encoded-cwd>--/`。<Src {...OMP} p="packages/coding-agent/src/memories/storage.ts" l="36-116" /> <Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="1521-1523" /> 源码里有一处针对 Windows 的实证修复（#12596）：`normalizeScopeCwd` 在 `win32` 上将工作目录路径折叠为小写，避免 NTFS 不区分大小写而 SQLite 默认 `BINARY` 排序区分大小写，导致同一项目的 Phase 2 误判输出为空并清空共享的 `MEMORY.md`。<Src {...OMP} p="packages/coding-agent/src/memories/storage.ts" l="40-58" />
+
+启动管线只对持久化主会话生效——`taskDepth > 0` 的子 Agent 和无落盘文件的内存会话直接返回。<Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="143-155" /> Phase 1 用 `default` 角色模型扫描最近 300 条会话，筛选 30 天内、已空闲至少 12 小时、非当前会话的记录；尽管配置项 `maxRolloutsPerStartup` 默认为 `64`，但 `runPhase1` 每次启动只调用一次 `claimStage1Jobs`，而 `claimStage1Jobs` 内部在循环中同步受 `runningCount >= runningConcurrencyCap`（即 `stage1Concurrency`，默认 **8**）截断，因此默认每次启动实际至多认领 **8** 条会话（单次输入上限 4,000 token，租约 120 秒）。<Src {...OMP} p="packages/coding-agent/src/memories/settings.ts" l="17-88" /> <Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="449-490" /> <Src {...OMP} p="packages/coding-agent/src/memories/storage.ts" l="211-229" /> <Src {...OMP} p="packages/coding-agent/src/memories/storage.ts" l="284" /> Phase 2 用 `smol` 角色模型（租约 180 秒，每 30 秒续租心跳）合并最多 200 条 Stage 1 输出，脱敏密钥后写出 `MEMORY.md`、`memory_summary.md` 与生成式 `skills/`，且绝不覆盖单独维护的 `learned.md`。<Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="588-650" />
+
+但进入系统提示词的注入代码里，藏着一个文档没有点破的**预算挤占陷阱**：
+
+<CodeTr>
+
+```ts title="packages/coding-agent/src/memories/index.ts · renderMemoryToolDeveloperInstructionsSnapshot · 267–285"
+	const summaryOut = snapshot.summary
+		? truncateByApproxTokens(snapshot.summary, cfg.summaryInjectionTokenLimit).trim()
+		: "";
+	// Lessons share ONE injection budget with the summary so the combined block
+	// stays within `summaryInjectionTokenLimit` (~4 chars/token, matching
+	// truncateByApproxTokens). With no summary, lessons get the whole budget.
+	// Clamp to 0: truncateByApproxTokens appends a marker, so a truncated summary
+	// can exceed `limit * 4` chars and drive the remainder negative — when the
+	// summary already fills the budget, lessons are simply dropped.
+	const learnedBudget = Math.max(0, cfg.summaryInjectionTokenLimit - Math.ceil(summaryOut.length / 4));
+	const learnedOut =
+		snapshot.learned && learnedBudget > 0 ? truncateByApproxTokens(snapshot.learned, learnedBudget).trim() : "";
+	if (!summaryOut && !learnedOut) return undefined;
+
+	return prompt.render(readPathTemplate, {
+		memory_summary: summaryOut,
+		learned: learnedOut,
+	});
+```
+
+<div slot="tr">
+
+```ts title="packages/coding-agent/src/memories/index.ts · renderMemoryToolDeveloperInstructionsSnapshot · 267–285"
+	const summaryOut = snapshot.summary
+		? truncateByApproxTokens(snapshot.summary, cfg.summaryInjectionTokenLimit).trim()
+		: "";
+	// 经验条目与摘要共享同一个注入预算，使合并块控制在 `summaryInjectionTokenLimit`
+	// 内（按约 4 字符/token 估算，与 truncateByApproxTokens 一致）。没有摘要时，经验独占全部预算。
+	// 钳制到 0：truncateByApproxTokens 会附加截断标记，被截断的摘要长度可能超过
+	// `limit * 4` 字符并让余量变负——一旦摘要占满预算，learned.md 经验会被直接丢弃。
+	const learnedBudget = Math.max(0, cfg.summaryInjectionTokenLimit - Math.ceil(summaryOut.length / 4));
+	const learnedOut =
+		snapshot.learned && learnedBudget > 0 ? truncateByApproxTokens(snapshot.learned, learnedBudget).trim() : "";
+	if (!summaryOut && !learnedOut) return undefined;
+
+	return prompt.render(readPathTemplate, {
+		memory_summary: summaryOut,
+		learned: learnedOut,
+	});
+```
+
+</div>
+</CodeTr>
+
+这段代码把两项细节钉死了：第一，上下文篇提到的 `5,000 token` 上限不是用本地分词器算的，而是 `truncateByApproxTokens` 按 `tokenLimit * 4` 字符（即 20,000 字符）估算，超限时保留前 60% 与后 40% 并在中间插入 `...[truncated]...`；<Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="1461-1468" /> 第二，`memory_summary.md` 先扣额度，`learned.md` 只能吃余量——只要摘要本身达到或超过 20,000 字符，所有人工或 `learn` 工具记录的经验都会静默消失。
+
+同时，`local` 后端非常重视缓存与提示注入防护：
+- **会话树快照冻结**：首次构建提示词时，运行时把 `{ root, summary, learned }` 写成 `customType: "memory-snapshot"` 节点追加进会话树；只要首条消息尚未发出（`messages.length === 0`），后台启动整合完成后会调用 `readMemoryToolDeveloperInstructionsSnapshot` 重新读盘，但只采纳新 `summary`、刻意丢弃新读出的 `learned.md` 而保留初始快照里的 `learned`，使并发 `learn` 留到下个会话生效；一旦发出首条消息，整个会话及后续恢复都复用该快照，不破坏签名思考块与提示前缀缓存。<Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="183-238" /> <Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="249-255" /> <Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="310-337" />
+- **`learned.md` 读写双向净化**：单项目上限 100 条（最新插在首个列表项前、去重、淘汰最旧项，保留手工标题与注释），单条正文限 2,000 字符、上下文限 400 字符；写入与读取时都会**先剥离控制字符、`<` `>` 反引号与 `~~~` 围栏，再执行密钥脱敏**，防止攻击者先拆分密钥绕过脱敏再借定界符剥离拼接还原。<Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="1533-1661" />
+
+### `mnemopi` 与 `hindsight`：衰减分层、首轮召回冻结与 `reflect` 差异
+
+`mnemopi` 是仓库内自研包 `@oh-my-pi/pi-mnemopi` 驱动的本地 SQLite 双层（Beam）记忆引擎，共享默认库建在 `<agentDir>/memories/mnemopi/mnemopi.db`，非默认的项目独立库按 `BankManager.getBankDbPath` 落在 `<agentDir>/memories/mnemopi/banks/<bank>/mnemopi.db`，支持 `per-project`（默认，按目录基名加路径哈希分库）、`per-project-tagged`（写入项目库、召回合并项目库与全局库）和 `global` 三种作用域。<Src {...OMP} p="packages/coding-agent/src/mnemopi/settings.ts" l="35-65" /> <Src {...OMP} p="packages/coding-agent/src/mnemopi/state.ts" l="1345-1349" /> <Src {...OMP} p="packages/mnemopi/src/core/banks.ts" l="64-68" /> 它的生命周期明确实现了整合与遗忘衰减：
+
+1. **工作记忆 24 小时 TTL 与 12 小时提升门限**：每 4 轮自动留存进入工作记忆表，默认 `workingMemoryTtlHours = 24`；每次写入触发 `trimWorkingMemory` 清理超过 24 小时且未整合的行，而 `sleep` / `sleepAllSessions` 只把超过 `Math.floor(ttl / 2)`（12 小时）的未整合行提升为情景记忆。<Src {...OMP} p="packages/mnemopi/src/core/beam/index.ts" l="70" /> <Src {...OMP} p="packages/mnemopi/src/core/beam/consolidate.ts" l="1190-1200" /> 为修复长期未手动执行 `/memory enqueue` 导致超过 24 小时后新写入把旧行静默清掉的缺陷（#10770），主会话启动打开库后会先运行 `promoteEligibleWorkingMemory` 抢先提升合格行。<Src {...OMP} p="packages/coding-agent/src/mnemopi/backend.ts" l="114-116" /> <Src {...OMP} p="packages/coding-agent/src/mnemopi/state.ts" l="1017-1045" />
+2. **情景记忆三级衰减与可信度加权**：情景记忆满 **30 天**（`MNEMOPI_TIER2_DAYS`）降为 Tier 2（默认权重 `0.85`），满 **180 天**（`MNEMOPI_TIER3_DAYS`）降为 Tier 3（默认权重 `0.7`，文本裁至 **300 字符**）；召回得分再乘以来源可信度权重——显式扩展保存的 `stated` 为 `1.0`，自动留存的 `unknown` 为 `0.8`，推断 `inferred` 为 `0.7`，导入 `imported` 为 `0.6`，模型工具 `retain`/`learn` 写入的 `tool` 仅占 `0.5`，标记为 `false` 直接归零。<Src {...OMP} p="packages/mnemopi/src/core/beam/consolidate.ts" l="42-63" /> <Src {...OMP} p="packages/mnemopi/src/core/beam/recall.ts" l="90-104" />
+3. **首轮召回冻结与恢复时变更补发**：`mnemopi` 与 `hindsight` 都在首轮 `beforeAgentStartPrompt` 时把召回结果包成 `<memories>` 块追加进系统提示词数组并写为会话树 `memory_recall` 条目。<Src {...OMP} p="packages/coding-agent/src/session/session-tools.ts" l="3135-3182" /> <Src {...OMP} p="packages/coding-agent/src/memory-backend/recall-entry.ts" l="15-22" /> 只有在恢复或切换分支且满足**同 `scope`、其后没有 `reset_boundary`、且至少跟着一条 `message` 轮次**时，`findPersistedRecall` 才会复用旧块以保提示缓存；在 `mnemopi` 的这条恢复复用路径上（即 `hasRecalledForFirstTurn` 置真前的首次准备阶段），`#recallChanges` 会比对原召回条目是否被删除、作废、过期或预览变更，不改写原系统提示词，而是追加一条一次性隐藏 `memory-recall-changes` 自定义消息告知模型变化。<Src {...OMP} p="packages/coding-agent/src/memory-backend/recall-entry.ts" l="116-135" /> <Src {...OMP} p="packages/coding-agent/src/mnemopi/state.ts" l="793-811" /> <Src {...OMP} p="packages/coding-agent/src/mnemopi/state.ts" l="839" /> <Src {...OMP} p="packages/coding-agent/src/session/agent-session.ts" l="11051-11061" />
+4. **工具面与两处易忽略边界**：召回结果默认按 **500 字符**截断预览（`RECALL_CONTENT_PREVIEW_CHARS`），需要修改时须先 `read memory://<id>` 取完整行再调 `memory_edit`；`recall`、`retain`、`reflect`、`memory_edit` 均注册为 `discoverable` 工具（默认在 `tools.commands` 开启时挂进 `bash` 命令）。<Src {...OMP} p="packages/mnemopi/src/core/beam/recall.ts" l="113" /> <Src {...OMP} p="packages/coding-agent/src/tools/memory-recall.ts" l="25" /> <Src {...OMP} p="packages/coding-agent/src/tools/memory-edit.ts" l="28-35" /> 值得注意的是，`reflect` 工具在 `hindsight` 下会调用远端综合接口，在 `mnemopi` 下却只是复用 `recallResultsScoped` 加 `formatContextScoped` 拼接返回，并没有发起额外的模型综合推理。<Src {...OMP} p="packages/coding-agent/src/tools/memory-reflect.ts" l="45-65" /> 而在 `hindsight` 下尝试 `read memory://<id>` 时，`memory-protocol.ts` 专门返回一段纠错提示（#7587）把模型拉回 `recall`/`reflect`。<Src {...OMP} p="packages/coding-agent/src/internal-urls/memory-protocol.ts" l="32-40" /> 两者也都实现了 `preCompactionContext`，在压缩前把相关长期记忆作为补充上下文喂给摘要流程。<Src {...OMP} p="packages/coding-agent/src/session/session-maintenance.ts" l="2695-2705" />
+
+### `autolearn` 实验线与系统提示词注入位置
+
+`autolearn` 是一条独立于记忆后端的实验开关：`autolearn.enabled` 与 `autolearn.autoContinue` 默认均为 `false`。<Src {...OMP} p="packages/coding-agent/src/autolearn/settings.ts" l="10-40" /> 开启 `autolearn.enabled` 后，`manage_skill`（直接增删改 `~/.omp/agent/managed-skills`）立即注册为顶层 `essential` 工具，而 `learn` 工具则额外要求后端为 `local`、`mnemopi` 或 `hindsight`（`sharpshooter` 与 `off` 下不注册 `learn`）。<Src {...OMP} p="packages/coding-agent/src/tools/manage-skill.ts" l="40-48" /> <Src {...OMP} p="packages/coding-agent/src/tools/learn.ts" l="78-87" />
+
+`AutoLearnController` 只挂在 `taskDepth === 0` 的主会话上，并且做了一个极克制的缓存取舍：被动模式（`autoContinue: false`）**不再在下一轮对话中插入隐藏提醒消息**，完全依赖系统提示词中的常驻指导，防止破坏 Anthropic 前缀缓存；只有显式打开 `autoContinue: true`，且本轮非中止、非 Plan 模式、非 Goal 模式且工具调用数达到 `autolearn.minToolCalls`（默认 `5`）时，才在 `agent_end` 触发一轮独立私有捕获（上限 `autolearn.maxTurns = 10`）。<Src {...OMP} p="packages/coding-agent/src/autolearn/controller.ts" l="90-153" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="6857-6870" />
+
+所有静态记忆与自动学习说明（`memoryInstructions` + `autoLearnInstructions`）经 `composeAppendPrompt` 合并进末尾 `<project-context>` 块的 `append` 槽位（若有生成块且同时存在用户 `APPEND_SYSTEM.md`，会给用户文本单独加 `## User Instructions` 标题，避免混入前置的 `## MCP Server Instructions`），而首轮动态召回的 `<memories>` 块追加为系统提示词数组最后一个元素；Anthropic 适配器则把头部缓存断点精准放在首个 `<project-context>` 或 `<memories>` 块之前，使跨目录与动态召回都不污染前半段静态前缀。<Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="4803-4852" /> <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="717-724" /> <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="1206-1217" /> <Src {...OMP} p="packages/ai/src/providers/anthropic.ts" l="3548-3573" />
+
+**一句话总结：oh-my-pi 的长期记忆默认关闭、按五后端单点切换，其工程重心不是堆砌自动写入，而是用会话树快照（`memory-snapshot` / `memory_recall`）与末尾块缓存锚点保住前缀缓存，同时须留意 `local` 后端 5,000 token 预算下摘要挤掉 `learned.md` 的硬边界。**
+
+## 规则与项目上下文：6 上下文 / 5 规则提供方、最近非空 `.omp/` 与三桶分流
+
+先看一个 Monorepo 场景。假设你在 `repo/packages/api` 下启动 oh-my-pi，目录树如下：
+
+```text title="Monorepo 规则文件布局示例"
+repo/
+  AGENTS.md                  # 深度 2（agents-md，优先级 10）→ 保留
+  .omp/
+    AGENTS.md                # 被下方更近的非空 .omp/ 阻断，不读取
+    RULES.md                 # 同上，因最近非空 .omp/ 缺 RULES.md 也不再往上找
+  packages/api/
+    .omp/
+      AGENTS.md              # 深度 0（native，优先级 100）→ 胜出，压过同层 .claude/CLAUDE.md 与 AGENTS.md
+    .claude/CLAUDE.md        # 深度 0（claude，优先级 80）→ 被 native 遮蔽
+    AGENTS.md                # 深度 0（agents-md，优先级 10）→ 被 native 遮蔽
+    AGENTS.local.md          # 若配置 contextFiles.extra → 叠加加载，不占槽位
+```
+
+### 提供方优先级、遍历边界与去重策略
+
+oh-my-pi 通过 `discovery/index.ts` 注册了 17 个能力发现提供方（按能力分拆为 6 个上下文文件提供方、5 个规则提供方、10 个 Skill 提供方，其中 Skill 为 9 个非托管 + `omp-managed`；注：`docs/context-files.md` 优先级表只列了 15 个，未列出 `skillshare` 与 `omp-managed`）。贡献上下文文件的 6 个提供方按优先级依次为 `native`（`100`）、`claude`（`80`）、`agents`（`70`）、`agents-md`（`10`）、`claude-md`（`10`）与 `custom-context`（`9`）。用户级上下文默认只认 `<agentDir>/AGENTS.md`（默认 `~/.omp/agent/AGENTS.md`，跟随 profile）与 `~/.agent/`、`~/.agents/`（另可通过 `contextFiles.extra` 在 `<agentDir>` 下追加用户自定义上下文文件），**不会单独把 `~/.claude`、`~/.codex`、`~/.config/opencode` 作为用户级配置根扫描**；但需留意两个边界：当会话直接启动在 `$HOME` 目录时，`claude` 提供方的 `loadContextFiles` 仍会按项目路径去读 `<cwd>/.claude/CLAUDE.md`（即 `~/.claude/CLAUDE.md`），且上下文文件中的 `@path` 语法允许显式 `~/` 路径导入。<Src {...OMP} p="packages/coding-agent/src/discovery/index.ts" l="22-37" /> <Src {...OMP} p="docs/context-files.md" l="100-115" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="45-48" /> <Src {...OMP} p="packages/coding-agent/src/discovery/claude.ts" l="74-88" /> <Src {...OMP} p="packages/coding-agent/src/discovery/agents-md.ts" l="24-29" /> <Src {...OMP} p="packages/coding-agent/src/discovery/custom-context-files.ts" l="94-107" /> <Src {...OMP} p="packages/coding-agent/src/discovery/at-imports.ts" l="190-202" />
+
+不同提供方的目录向上遍历规则刻意区分，切忌混为一谈：
+
+- **原生 `.omp/` 遇到首个非空目录即停步。** `findNearestProjectConfigDir` 从 `cwd` 向 `repoRoot` 向上走（并跳过家目录与临时目录天花板），找到第一个**非空** `.omp/` 目录就立刻返回；如果该目录里只有 `config.yml` 而没有 `AGENTS.md` 或 `RULES.md`，discovery **不会**继续往上层寻找更远的 `.omp/AGENTS.md` 或 `.omp/RULES.md`。<Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="84-125" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="435-440" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="860-874" />
+- **`.claude/CLAUDE.md` 仅查当前 `cwd`，不做祖先遍历；`.agent(s)/AGENTS.md` 从 `cwd` 向上走到仓库根。**<Src {...OMP} p="docs/context-files.md" l="62-63" />
+- **独立 `AGENTS.md` / `CLAUDE.md` 会穿出嵌套仓库根。** `loadStandaloneContextFiles` 在仓库位于家目录下时，不仅走到 `repoRoot`，还会继续向上穿越外层工作区目录直到家目录（不含家目录本身）；若无仓库根且 `cwd` 在家目录下，则扫到并包含家目录本身；同时跳过任何以 `.` 开头的隐藏父目录（仓库根自身或无仓库时的 `cwd` 例外），空文件不占槽位。<Src {...OMP} p="packages/coding-agent/src/discovery/helpers.ts" l="753-803" />
+- **`contextFiles.extra` 走叠加槽位且防项目配置越权。** `contextFileCapability` 的去重键规定「全局用户级只留 1 份，项目级每个目录深度只留 1 份」，但 `custom-context` 给额外文件名打上 `additive: true` 并用完整路径建键，从而与同层 `AGENTS.md` 共存，且在链接 worktree 下额外读取主检出根的同名文件；若该列表由项目 `.omp/config.yml` 定义，源码强制 `includeAgentDir = false`，防止恶意仓库借 `contextFiles.extra: [config.yml]` 偷读用户 `~/.omp/agent/` 下的私密配置。<Src {...OMP} p="packages/coding-agent/src/capability/context-file.ts" l="41-46" /> <Src {...OMP} p="packages/coding-agent/src/discovery/custom-context-files.ts" l="22-46" /> <Src {...OMP} p="packages/coding-agent/src/discovery/custom-context-files.ts" l="74-85" />
+
+### 注入方式、无硬截断边界与 `@path` 展开实证差异
+
+与 Maka 给规则文件设 6,000 码位/文件和 14,000 字符总上限不同，oh-my-pi **不对上下文文件做字符或 token 硬截断**。它在 `loadProjectContextFiles` 中按以下流水线处理后，全部装入末尾 `<project-context>` 内的 `<repo-rules>` 块（更深层子目录未自动加载的 `AGENTS.md` 则在 `includeWorkspaceTree` 开启时以路径指针列表出现在 `<dir-context>`，上限 `AGENTS_MD_LIMIT`）：<Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="386-420" /> <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="986-988" /> <Src {...OMP} p="packages/coding-agent/src/prompts/system/project-prompt.md" l="9-28" />
+
+1. **展开 `@path` 导入（含一处文档与源码不一致）。** `expandAtImports` 跳过围栏代码块与行内代码，相对于当前文件目录解析 `@path`（最多递归 `MAX_AT_IMPORT_DEPTH = 5` 层，单文档成功展开上限 `MAX_AT_IMPORT_EXPANSIONS = 256` 次，缺失文件保留原文）。但核对源码可见：`docs/context-files.md` 声称「已在其他分支展开过的文件再次 `@` 引用会被跳过并保持原文」，而 `at-imports.ts` 实际只检查当前递归调用链 `chain.includes(resolved)`（防环不防菱形重复），同一文件从不同分支引用会被多次展开，直到触及 256 次成功展开上限。<Src {...OMP} p="docs/context-files.md" l="187-189" /> <Src {...OMP} p="packages/coding-agent/src/discovery/at-imports.ts" l="20-26" /> <Src {...OMP} p="packages/coding-agent/src/discovery/at-imports.ts" l="38-41" /> <Src {...OMP} p="packages/coding-agent/src/discovery/at-imports.ts" l="178-198" />
+2. **深度降序排列与段落包含折叠。** `dedupeContainedContextFiles` 把用户级（深度视为正无穷）与较远祖先排在前、离 `cwd` 最近的文件排在后；随后按非代码围栏的空行段落切块，若较近文件完整连续地包含了较远文件的所有段落，则折叠掉较远的那份（避免重复副本占 token），最后对每份文件执行 `prompt.closeCodeFence` 补全未闭合代码块。<Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="158-200" /> <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="355-374" /> <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="1105-1108" />
+3. **局部 5,000 ms 准备兜底超时。** `buildSystemPrompt` 内部对由它自己触发的加载步骤施加 `SYSTEM_PROMPT_PREP_TIMEOUT_MS = 5000` 毫秒截止线，超时即降级为空回退值并在后台继续预热；但在常规 CLI/SDK 会话创建路径中，`sdk.ts` 会先独立 `await` 等待 Skill、规则与上下文文件发现完成（同时对 `workspaceTreePromise` 以及默认开启 `git.childRepoDiscovery` 的 `resolveActiveRepoContext` 做启动截止时间竞速）再作为预加载参数传入，因此 5,000 ms 并非覆盖整个会话发现流程的全局硬上限。<Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="241" /> <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="858-887" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="2297-2302" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="2710" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="2723" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="2744-2751" /> <Src {...OMP} p="packages/coding-agent/src/modes/settings.ts" l="58-61" />
+
+### 三桶规则分流：TTSR、粘性 `RULES.md` 与按需 Rulebook
+
+除普通上下文文件管道外，oh-my-pi 在上游 Pi 之上新增了一套独立的结构化规则管道（由 5 个规则提供方发现 `.omp/rules/*.{md,mdc}`、内置 `builtin-defaults` 规则以及顶层 `RULES.md`）：`sdk.ts` 单独通过 `loadCapability(ruleCapability.id)` 拉取并按 **`rule.name`** 去重（不按目录深度去重），随后**只有这些规则对象**交给 `bucketRules` 过滤（剔除 `disabledRules`、可选剔除内置规则、按 `agents` glob 过滤当前 Agent 名称）并分流进三个桶：<Src {...OMP} p="packages/coding-agent/src/capability/rule.ts" l="438-443" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="2339-2349" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="2723-2727" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="4757-4789" /> <Src {...OMP} p="packages/coding-agent/src/capability/rule-buckets.ts" l="54-91" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="410-460" />
+
+- **TTSR 桶（实时流监控规则）**：凡带有 `condition`、`astCondition` 或 `question` 的规则交给 `TtsrManager` 托管，不在静态系统提示词里占篇幅，而是在模型生成或调用工具时实时触发检查。
+- **粘性常驻桶（`<generic-rules>`）**：`alwaysApply: true` 的规则全文直接注入块 0 的 `<generic-rules>`。顶层 `~/.omp/agent/RULES.md`（命名 `RULES`）与最近非空项目 `.omp/RULES.md`（命名 `RULES@project`）被代码强制设为 `alwaysApply: true`（frontmatter 无法关闭粘性），且在注入前经 `dedupeAlwaysApplyRules` 检查，若段落已存在于自定义提示词或 `<repo-rules>` 中则去重不重复发送。<Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="449-460" /> <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="206-215" /> <Src {...OMP} p="packages/coding-agent/src/prompts/system/system-prompt.md" l="51-57" />
+- **按需规则桶（`<domain-rules>`）**：仅带 `description`（及可选 `globs`）的规则以单行索引进入块 0 的 `<domain-rules>`，正文按需通过 `rule://` 读取。<Src {...OMP} p="packages/coding-agent/src/prompts/system/system-prompt.md" l="59-65" />
+
+**一句话总结：oh-my-pi 用「每深度 1 份 + 段落包含折叠」治理上下文文件，用「最近非空 `.omp/` 截断」与「三桶规则分流」平衡长会话约束力与上下文体积，但没有任何字符级硬截断保护，且 `@path` 菱形重复引用实测会按调用链重复展开直至 256 次上限。**
+
+## Skill 发现、加载与治理：三轮合并、无截断清单与 `skill://` 协议
+
+先用一个日常场景理清 Skill 的加载与调用。假设你同时在 `.omp/skills/deploy/SKILL.md` 写了项目部署流程、在 `skills.customDirectories` 配了团队共享仓库的 `deploy` Skill、又开启 `autolearn` 让模型在 `~/.omp/agent/managed-skills/deploy/SKILL.md` 生成过一份托管 Skill。在 oh-my-pi 里，三份同名 Skill 的命运完全不同：`customDirectories` 的版本抢到裸名 `deploy`，项目 `.omp/skills/deploy` 不会被丢弃——因为 `.omp` 以 `.` 开头，命名空间回退到提供方 ID `native`，所以它自动改名为 `native/deploy` 继续可用，而 `omp-managed` 托管版本则因垫底规则静默退让，不会遮蔽任何人工编写的 Skill。<Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="126-138" />
+
+### 三轮合并、软链去重与命名空间消歧
+
+`loadSkills()` 在 `extensibility/skills.ts` 中分三轮组装有效清单（`skills.enabled === false` 时直接返回空集）：<Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="368-388" />
+
+1. **第一轮（最多 9 个非托管能力提供方）**：从预去重全集 `result.all`（排除 `omp-managed`，其余最多 9 个非托管 Skill 提供方参与——受全局 `disabledProviders` 与来源开关过滤）按优先级高到低拉取：`native`（`100`，沿 `cwd` 向上扫祖先 `.omp/skills/` 及 `<agentDir>/skills/`）> `skillshare`（`95`，锁文件安装）> `omp-plugins`（`90`）> `claude`（`80`，沿 `cwd` 向上扫 `.claude/skills/` 至仓库根并跳过 `$HOME`）> `agent-plugins`（`75`）> `claude-plugins` / `agents` / `codex`（`70`）> `opencode`（`55`）。使用预去重全集的原因很实在：如果高优先级提供方被来源开关（如 `enableClaudeProject: false`）关闭，低优先级同名 Skill 仍能顺利浮出，不会被提前遮死。<Src {...OMP} p="packages/coding-agent/src/capability/index.ts" l="343-347" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="431-443" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="320-345" /> <Src {...OMP} p="packages/coding-agent/src/discovery/claude.ts" l="97-116" />
+2. **第二轮（`skills.customDirectories` 强覆写）**：逐一单层扫描自定义目录（`*/SKILL.md`，非递归）。在 `resolveCollision` 里，自定义目录 Skill 优先级高于常规提供方（#7190），人工编写 Skill 高于 `skillshare` 安装包；同一物理文件经 `fs.realpath` 静默去重，正文与 parsed frontmatter 深度相等的副本也静默折叠，而**内容不同的同名冲突绝不静默丢弃——胜出者占裸名，落败者改名 `<namespace>/<name>`（再冲突追加 `~2`、`~3`）并发出告警**。任何原始 frontmatter `name` 含 `/` 或 `\` 都会被当场拒绝，确保命名空间地址不可伪造。<Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="171-251" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="464-501" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="539-603" />
+3. **第三轮（`omp-managed` 托管 Skill 垫底）**：优先级 `5`，位置固定在 `~/.omp/agent/managed-skills`。无论来源开关怎么配，它都无条件参与发现，但只要同名 authored Skill 存在（包括 `customDirectories`），托管版本一律跳过；且 `manage_skill` 与 `learn` 在 `create` 时就调用 `isNameClaimedByAuthoredSkill` 直接报错拒写，避免写出永远无法浮现的死文件。<Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="612-664" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="347-375" /> <Src {...OMP} p="packages/coding-agent/src/tools/manage-skill.ts" l="64-76" /> 托管 Skill 受四重安全护栏约束：单文件上限 **64,000 字节**，名称严格校验 `^[a-z0-9][a-z0-9-]{0,63}$`，描述读写双向清除 `<>` 与反引号防系统提示词逃逸，并在 frontmatter 写入 `x-omp-provenance`（记录生成工具、时间与最近最多 **20** 个会话和项目）。<Src {...OMP} p="packages/coding-agent/src/autolearn/managed-skills.ts" l="20-80" />
+
+此外，与 Maka 因 `dirEntry.isDirectory()` 静默丢掉软链 Skill 目录不同，oh-my-pi 的 `scanSkillsFromDir` 显式允许符号链接目录（`!entry.isDirectory() && !entry.isSymbolicLink()`），再配合 `fs.realpath` 去重；校验也按提供方分层：`native`、`omp-plugins`、`customDirectories` 与 `omp-managed` 强制要求 `description` 非空，而 `claude`/`codex`/`agents`/`opencode` 允许缺省描述，`enabled: false` 在扫描阶段即跳过。<Src {...OMP} p="packages/coding-agent/src/discovery/helpers.ts" l="466-508" />
+
+### 无截断清单预算、`skill://` 协议与显式 `/skill:` 调用
+
+核查 `system-prompt.ts` 与 `skill-descriptions.ts` 时，会发现一个与多数竞品截然相反的工程决策：
+
+- **清单不做预算截断，也不做模型摘要压缩。** 尽管源码中存在名为 `skill-descriptions.ts` 的文件（内含 SQLite 缓存 `SkillDescriptionStore` 与 `RoutingHintCatalog`，实际只供 MCP eval 命名空间路由提示使用），但真正给 `<skills>` 清单格式化描述的 `renderSkillDescriptions` 只有一行——把空白合并为单行，**明确注释不裁剪、不让小模型浓缩，确保触发关键词完整送达模型**。<Src {...OMP} p="packages/coding-agent/src/extensibility/skill-descriptions.ts" l="444-450" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/skill-descriptions.ts" l="548-555" />
+- **按能力门控暴露，提供三层隐藏开关。** 只有当活跃工具或挂载命令中至少有一个声明了 `readsSkillUris: true`（默认 `read`）时，块 0 才会渲染 `<skills>`（并提示 `Matching skill -> MUST read skill://<name> first.`）。<Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="1069-1089" /> <Src {...OMP} p="packages/coding-agent/src/prompts/system/system-prompt.md" l="42-49" /> 想保留调用能力但移出清单，有三种途径：frontmatter 写 `hide: true` 或 `disable-model-invocation: true`、在配置写 `skills.manualSkills` glob 模式（同时匹配原始名和冲突命名空间名，免改第三方文件），或由扩展在会话内调用 `ctx.hideSkill(name)`。<Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="77-79" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="667-675" />
+- **`skill://` 协议的防逃逸、动态重发现与 MCP 回退。** `skill://<name>` 读取 `SKILL.md`，`skill://<name>/<rel>` 读取目录内脚本或参考文档，拒绝绝对路径和 `..` 穿越，对 Agent Plugins 与 Skillshare 额外做插件根 `realpath` 逃逸校验。<Src {...OMP} p="packages/coding-agent/src/internal-urls/skill-protocol.ts" l="71-146" /> 更精细的是三项运行时容错：① 当读到列表里没有的名字时，主会话会触发一次**每 2,000 ms 至多一次**的节流重发现（`UNKNOWN_SKILL_REDISCOVERY_INTERVAL_MS`），使会话中途新建或安装的 Skill 无需重启即可解析；② 插件升级导致旧缓存路径失效时，`findStaleSkillStandIn` 自动重指向同插件的新路径；③ 若本地仍无命中，则最多等待 **5,000 ms**（`UNKNOWN_SKILL_MCP_WAIT_MS`）回退读取 MCP 服务器以相同 `skill://` URI 广播的资源。<Src {...OMP} p="packages/coding-agent/src/internal-urls/skill-protocol.ts" l="56" /> <Src {...OMP} p="packages/coding-agent/src/internal-urls/skill-protocol.ts" l="193-260" /> <Src {...OMP} p="packages/coding-agent/src/session/session-tools.ts" l="344" /> <Src {...OMP} p="packages/coding-agent/src/session/session-tools.ts" l="859-865" />
+- **显式 `/skill:<name>` 支持行首与句中嵌入。** 与上游 Pi 仅识别行首不同，oh-my-pi 通过 `SKILL_TOKEN_RE` 同时支持行首和普通对话句中的 `/skill:<name>` 或 `/skill:<ns>/<name>`（句中至多允许一个 `/`，遇到其他斜杠命令或 `!`/`$` 本地执行前缀则放行），剥离令牌后把周围文字作为参数拼进 `user-invocation.md` 模板；流式输出期间按 **Enter** 走 `steer` 队列，按 **Ctrl+Q / Ctrl+Enter** 走 `followUp` 队列。<Src {...OMP} p="packages/coding-agent/src/extensibility/skill-tokens.ts" l="8-34" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="882-897" /> <Src {...OMP} p="docs/skills.md" l="175-192" />
+
+### 与上游 Pi（`f0f9478`）的核心分叉对照
+
+| 维度 | 上游 Pi（`earendil-works/pi @ f0f9478`） | oh-my-pi（`can1357/oh-my-pi @ b03a51c`） |
+|---|---|---|
+| 长期记忆 | 无内置记忆库；默认系统提示词仅组装 `tools`/`rules`/`project_context`/`skills` 等段落，跨会话靠上下文文件与会话树 <Src {...PI} p="packages/coding-agent/src/core/system-prompt.ts" l="150-192" /> | 5 种可插拔后端（默认 `off`）+ `autolearn` + `memory://` 协议 <Src {...OMP} p="packages/coding-agent/src/memory-backend/settings.ts" l="12-40" /> |
+| 规则文件体系 | 同目录首选 `AGENTS.override.md`（依次回退 `AGENTS.md`/`AGENTS.MD`/`CLAUDE.md`/`CLAUDE.MD`），向上扫到 `/` <Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="214-233" /> <Src {...PI} p="packages/coding-agent/src/core/resource-loader.ts" l="262-304" /> | 6 上下文 / 5 规则提供方（17 个注册发现提供方分拆）+ 粘性 `RULES.md` + 三桶规则（含 TTSR）+ `@path` 展开 + 段落包含折叠 <Src {...OMP} p="packages/coding-agent/src/discovery/index.ts" l="22-37" /> <Src {...OMP} p="packages/coding-agent/src/capability/rule-buckets.ts" l="54-91" /> |
+| Skill 加载与冲突 | 裸绝对路径交给 `read`；同名直接保留先扫到者、丢弃后者 <Src {...PI} p="packages/coding-agent/src/core/skills.ts" l="347-455" /> | `skill://` 协议 + 三轮合并 + 冲突重命名 `<ns>/<name>` 不丢弃 + 2 秒动态重发现 + MCP 回退 <Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="192-251" /> |
+| 项目信任门禁 | 项目 Skill/扩展受 `defaultProjectTrust: "ask"` 弹窗保护 <Src {...PI} p="packages/coding-agent/src/core/project-trust.ts" l="47-96" /> | **移除信任门禁**，项目规则/Skill/扩展无条件加载，`isProjectTrusted()` 恒返回 `true` <Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/runner.ts" l="2191" /> |
+| 规则重载机制 | `/reload` 先刷新内存资源，待下次请求由 `_preparePromptAndToolLoadout` 比对出差异后才追加 `system` 消息 <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="3831-3873" /> <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="1843-1847" /> <Src {...PI} p="packages/coding-agent/src/core/agent-session.ts" l="2058-2060" /> | `rebuildSystemPrompt` 在 `/clear`、`/new` 等会话级重建时重新发现磁盘上下文文件与规则，仅对规则重新分桶，另配 `skill://` 2 秒动态重发现 <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="4743-4798" /> |
+
+**一句话总结：oh-my-pi 用三轮合并、命名空间保全、无截断描述和带动态重发现的 `skill://` 协议把 Skill 做成了高容错能力包，但完全不做清单长度裁切，意味着装入大量冗长描述的 Skill 会直接膨胀块 0 前缀。**
+
+## 扩展总线与子 Agent 作用域：能改什么、隔离什么
+
+### 统一扩展总线与 Hooks 决策边界
+
+oh-my-pi 曾保留独立的 `hooks/` 子系统，但在 `b03a51c` 的默认运行时中，Hooks 已整体并入 `ExtensionRunner`：`--hook` 是 `--extension` 的别名，原生目录仅扫描 `<cwd>/.omp/hooks/{pre,post}/*.{ts,js}` 与 `<agentDir>/hooks/{pre,post}/*.{ts,js}`（支持符号链接，但**直接放在 `hooks/` 根目录下的文件不会被自动发现**），加载后作为扩展模块绑定到同一条事件总线；通用事件回调受 `EXTENSION_HANDLER_TIMEOUT_MS = 30,000` 毫秒超时约束，而 `session_shutdown` 单独收紧到 `SESSION_SHUTDOWN_HANDLER_TIMEOUT_MS = 2,000` 毫秒（防止退出卡死，#2600）。<Src {...OMP} p="docs/hooks.md" l="7-22" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="646-697" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/runner.ts" l="170" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/runner.ts" l="185-204" />
+
+围绕记忆、规则与 Skill 的拦截能力，源码划出了清晰的「能做 / 不能做」边界：
+
+| 接口 / 事件 | 能做什么 | 不能做什么（源码边界） | 出处 |
+|---|---|---|---|
+| `before_agent_start` | 按扩展注册顺序链式接收并整体替换 `systemPrompt: string[]`，同时附加 `custom_message`；若期间底盘提示词变动会自动重试对齐 | 它是整数组替换而非细粒度段落补丁；无法阻止在它之前已执行完的 `beforeAgentStartPrompt` 记忆召回调用本身（只能在返回数组里删改） | <Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/types.ts" l="2042-2046" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/runner.ts" l="3109-3155" /> <Src {...OMP} p="packages/coding-agent/src/session/agent-session.ts" l="11026-11050" /> |
+| `context` / `session_before_compact` / `session.compacting` | `context` 在单次请求前改写 `messages`；`session_before_compact` 可取消或直接返回完整 `compaction` 接管压缩；未被接管时 `session.compacting` 可补充 `context`/`prompt`/`preserveData` | `context` 只影响当次发包不持久化进会话树；`session.compacting` 不能接管或取消压缩；三者均无法直接改写后端 SQLite 记忆库表 | <Src {...OMP} p="docs/hooks.md" l="120-137" /> <Src {...OMP} p="packages/coding-agent/src/session/session-maintenance.ts" l="1968-1985" /> <Src {...OMP} p="packages/coding-agent/src/session/session-maintenance.ts" l="4778-4789" /> |
+| `tool_call` / `tool_result` | 阻断工具、替换原始执行参数 `input`、修改返回内容/详情/错误态，并附带独立于工具输出的高优先级 `additionalContext` | `eval` prelude 里的浏览器/桌面底层桥接调用不走 AgentTool 链路，**不触发** `tool_call` 或 `tool_result`；原生 `computer` 工具不应用替换 `input` | <Src {...OMP} p="docs/hooks.md" l="152-170" /> |
+| `ctx.skills` 与 `ctx.hideSkill` / `unhideSkill` | 读取实时 Skill 列表；在会话内临时隐藏或恢复某 Skill 在 `<skills>` 清单中的展示（首消息后保持提示词稳定、待下次重建生效，且子 Agent 继承隐藏态） | `ctx.skills` 由 `readonlySkillCopy` 深度冻结，不能原地篡改路径或注入伪 Skill；隐藏后 `/skill:<name>` 与 `skill://<name>` 仍可调用 | <Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="99-102" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/types.ts" l="1087-1100" /> |
+| `ctx.memory`（`MemoryRuntimeContext`） | 调用当前激活后端的 `status()`、`search(query)`、`save(input)`（`mnemopi` 下 `save` 记为最高权重 `veracity: stated`） | 受当前后端能力限制：`off` 全空、`local` 无 `search()`、`sharpshooter` 无 `save()`；无法绕过 `memory.backend` 跨后端直连 | <Src {...OMP} p="packages/coding-agent/src/memory-backend/runtime.ts" l="10-66" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="4221" /> |
+| `ctx.isProjectTrusted()` | 向兼容上游 Pi 的扩展暴露同名方法 | **无任何目录信任弹窗或拦截逻辑**，源码硬编码 `() => true`，陌生仓库的规则、Skill 与本地扩展都会无条件加载 | <Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/types.ts" l="1077-1083" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/runner.ts" l="2191" /> <Src {...OMP} p="packages/coding-agent/src/session/agent-session.ts" l="11521" /> |
+
+### 子 Agent（`task`）与 Advisor 作用域边界
+
+当主会话通过 `task` 派生子 Agent，或由 Advisor/Watchdog 介入复核时，记忆、规则与 Skill 的继承并非一刀切，而是刻意按通道做了不对称隔离：
+
+| 执行体 | `AGENTS.md` 规则 | `RULES.md` 与 `CLAUDE.md` | 长期记忆与 `autolearn` | Skill 清单与 `skill://` |
+|---|---|---|---|---|
+| **主会话（`taskDepth === 0`）** | 全部按提供方与深度发现加载 | 全部加载；带 `APPEND_SYSTEM.md` 与配置人格 | 拥有完整后台抽取/整合生命周期，挂载 `AutoLearnController` | 全量发现；未知 `skill://` 支持 2 秒节流动态重发现 |
+| **`task` 子 Agent（`taskDepth > 0`）** | **强制剔除全部 `AGENTS.md`**（含用户级 `~/.omp/agent/AGENTS.md` 与额外工作区根发现项），仅按文件名过滤 | **`RULES.md`、去重后存活的 `CLAUDE.md`（同目录若已有非空 `AGENTS.md` 胜出，先淘汰 `CLAUDE.md` 再剔除 `AGENTS.md`，最终两者均不注入）、`contextFiles.extra` 及其他文件 `@` 导入的 `AGENTS.md` 文本均保留**；不带 `APPEND_SYSTEM.md`，人格固定 `none` | `local` 与 `sharpshooter` 跳过启动，`AutoLearnController` 不挂载；`mnemopi` 与 `hindsight` **别名共享父状态**（关闭自动召回/留存，保留显式工具读写）；`restrictToolNames` 下记忆与自动学习整体置空 | 继承父列表并按 agent `skills` 白名单（`Bun.Glob`）过滤；白名单外的 `autoloadSkills` 作为 `hide: true` 附带并通过 `autoload.md` 预注入；**关闭未知名称动态重发现** |
+| **Advisor / Watchdog** | 继承（经 `advisorContextPrompt`） | 继承上下文文件（如 `CLAUDE.md`）与 `WATCHDOG.md`（含 `@path` 展开）；**不直接继承 `RULES` 常驻规则桶** | 经 `advisorMemoryPrompt` 接收主会话记忆指令文本；**未显式限定工具时默认附带 `recall`**（在 `mnemopi`/`hindsight` 下读取主会话同 bank）；无 MCP 工具 | 独立提示词路径，人格为 `none` |
+
+这组边界有四处直接落地在源码里的关键机制值得留意：
+
+1. **`AGENTS.md` 剔除只看文件名，且发生在深度去重之后。** `task/executor.ts` 在构造子 Agent 时固定传入 `excludeAgentsMd: true`，由 `sdk.ts` 在 `discoverContextFiles` 完成深度去重后调用 `withoutAgentsMd` 按 `path.basename(file.path).toLowerCase() !== "agents.md"` 过滤。<Src {...OMP} p="packages/coding-agent/src/task/executor.ts" l="6017-6018" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="2238-2248" /> <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="376-379" /> 因此子 Agent **仅保留去重后存活的 `CLAUDE.md`**：哪怕同目录 `AGENTS.md` 与 `CLAUDE.md` 同属优先级 10，只要非空 `AGENTS.md` 在去重阶段先胜出，`CLAUDE.md` 就会先被淘汰，随后 `AGENTS.md` 又被 `withoutAgentsMd` 剔除，最终两份均不注入；<Src {...OMP} p="packages/coding-agent/test/discovery/claude-md.test.ts" l="67-70" /> 想让硬约束稳定管住主 Agent 和所有子 Agent，必须把约束写进 `.omp/RULES.md`（而对 Advisor 来说，其专用提示词仅拼入 `advisorContextPrompt`、`advisorMemoryPrompt`、`advisorWatchdogPrompt` 与指令段，不直接带 `RULES` 桶，默认工具集则包含 `recall`）。<Src {...OMP} p="packages/coding-agent/src/session/session-advisors.ts" l="1443-1456" />
+2. **`mnemopi` / `hindsight` 子 Agent 采用父状态别名，避免重复召回与句柄竞争。** `task/executor.ts` 把 `parentHindsightSessionState` 与 `parentMnemopiSessionState` 传给子会话；后端 `start()` 检测到 `taskDepth > 0` 时，创建一个 `aliasOf: parent` 且 `hasRecalledForFirstTurn: true` 的轻量别名——子 Agent 不会跑自己的自动召回或后台留存，也不会在结束时误关父会话的 SQLite 句柄，却能调用 `recall`/`retain`/`reflect` 读写同一个项目 bank。<Src {...OMP} p="packages/coding-agent/src/task/executor.ts" l="6035-6036" /> <Src {...OMP} p="packages/coding-agent/src/mnemopi/backend.ts" l="133-148" /> <Src {...OMP} p="packages/coding-agent/src/hindsight/backend.ts" l="39-69" />
+3. **受限子 Agent 彻底切断记忆与自动学习。** Plan 模式子任务或受限工具集会话（`restrictToolNames: true`）在 `sdk.ts` 中直接把 `memoryBackend` 和 `autoLearnInstructions` 置为 `undefined`，并跳过 `startMemoryStartupTask` 与 `AutoLearnController` 安装。<Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="4803-4849" /> <Src {...OMP} p="packages/coding-agent/src/sdk.ts" l="6857-6870" />
+4. **子 Agent 的 `autoloadSkills` 与 `skills` 白名单解耦。** `subagentSkills()` 先按 `agent.skills` 白名单过滤父 Skill 列表，再把 `autoloadSkills` 中不在白名单里的 Skill 标上 `hide: true` 附回集合，确保 `sendCustomMessage` 预注入的 `autoload.md` 正文里若引用了 `skill://<name>/scripts/...` 仍能正常解析；但 `agent-session.ts` 把不可重载子会话的 `rediscoverForUnknownName` 设为 `undefined`，防止子 Agent 越过固定快照去拉取盘上新出现的 Skill。<Src {...OMP} p="packages/coding-agent/src/task/executor.ts" l="5375-5383" /> <Src {...OMP} p="packages/coding-agent/src/task/executor.ts" l="6318-6332" /> <Src {...OMP} p="packages/coding-agent/src/session/agent-session.ts" l="8978" />
+
+**一句话总结：oh-my-pi 用统一扩展总线提供了很强的提示词与上下文改写自由度，但放弃了上游 Pi 的项目信任门禁；对子 Agent 则通过「去 `AGENTS.md` 留 `RULES.md` + 记忆别名共享 + 固定 Skill 快照」实现了高并发下的低污染隔离。**
+
+## 设计评价与文档-实现不一致之处
+
+### 做得好的地方
+
+- **把提示缓存稳定性做成全链路的一等约束。** 无论是把变化内容压到末尾 `<project-context>` 与 `<memories>`、在会话树冻结 `memory-snapshot` / `memory_recall` 并用独立隐藏消息报告变更，还是让 `autolearn` 被动模式取消轮间插入、让 `ctx.hideSkill` 在首消息后延迟生效，每一步都显式回避了缓存前缀抖动。<Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="205-238" /> <Src {...OMP} p="packages/coding-agent/src/memory-backend/recall-entry.ts" l="1-22" /> <Src {...OMP} p="packages/coding-agent/src/autolearn/controller.ts" l="125-131" />
+- **Skill 冲突保全与托管隔离设计扎实。** 命名空间 `<namespace>/<name>` 机制让多来源同名 Skill 无需二选一丢弃；`omp-managed` 垫底、64,000 字节上限、读写双向反注入清洗与 `x-omp-provenance` 溯源，有效避免自动学习污染人工维护的 Skill 库。<Src {...OMP} p="packages/coding-agent/src/extensibility/skills.ts" l="192-251" /> <Src {...OMP} p="packages/coding-agent/src/autolearn/managed-skills.ts" l="16-80" />
+- **子 Agent 记忆别名化兼顾了共享与稳定。** `mnemopi` 与 `hindsight` 让子 Agent 共享父 bank 进行显式读写，同时关闭子 Agent 自身的自动召回/留存与句柄关闭权，既避免了探索垃圾污染记忆库，也消除了多子 Agent 并发关闭 SQLite 的竞态。<Src {...OMP} p="packages/coding-agent/src/mnemopi/backend.ts" l="133-148" /> <Src {...OMP} p="packages/coding-agent/src/hindsight/backend.ts" l="39-69" />
+
+### 代价与风险
+
+<Infer />以下各条由源码实现直接推出，仓库文档未全部列为已知风险：
+
+- **移除项目信任门禁扩大了陌生仓库的自动加载面。** `isProjectTrusted()` 恒返回 `true`，在不可信仓库启动即自动加载项目 `.omp/AGENTS.md`、`.omp/RULES.md`、`.omp/skills/`、`.omp/hooks/{pre,post}/*.{ts,js}` 与 `.omp/extensions/`；虽然 `contextFiles.extra` 拦截了项目配置反读 `~/.omp/agent/`，但整体防护更依赖用户手动配置的 `disabledProviders` / `disabledExtensions`。<Src {...OMP} p="packages/coding-agent/src/extensibility/extensions/runner.ts" l="2191" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="646-697" />
+- **上下文文件与 `<skills>` 清单均无硬预算上限。** 规则文件不做字符截断、Skill 清单不做 2% 预算或描述裁切，当大型 Monorepo 叠加多层 `AGENTS.md`、多跳 `@path` 菱形展开（最多 256 次）以及数十个长描述 Skill 时，块 0 与 `<project-context>` 可能悄然吃掉大量上下文窗口。<Src {...OMP} p="packages/coding-agent/src/discovery/at-imports.ts" l="41" /> <Src {...OMP} p="packages/coding-agent/src/extensibility/skill-descriptions.ts" l="548-555" />
+- **`local` 后端摘要与 `learned.md` 预算分配不对称。** `memory_summary.md` 优先消费全部 5,000 token（约 20,000 字符），一旦摘要达到上限，用户借 `learn` 明确记录的经验会被整批归零丢弃且无界面告警。<Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="267-279" />
+- **五种后端与规则遍历差异增加了排障心智负担。** 例如 `learn` 工具在 `sharpshooter` 下不可用、最近非空 `.omp/` 会静默阻断父目录 `.omp/RULES.md`、子 Agent 剔除 `AGENTS.md` 却仅保留去重后存活的 `CLAUDE.md`（同层非空 `AGENTS.md` 先胜出又被删时两份皆无），团队混用多种约定文件时容易出现「主会话遵守、子 Agent 违背」的现象。<Src {...OMP} p="packages/coding-agent/src/tools/learn.ts" l="83-87" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="119-125" /> <Src {...OMP} p="packages/coding-agent/src/system-prompt.ts" l="376-379" /> <Src {...OMP} p="packages/coding-agent/test/discovery/claude-md.test.ts" l="67-70" />
+
+### 文档与实现不一致之处
+
+| 主题 | 文档原文 | 代码实际 |
+|---|---|---|
+| `@path` 跨分支重复导入 | `docs/context-files.md`：「Repeated imports and cycles are skipped. A file already pulled into the current expansion tree is not re-expanded, even from another branch; its later `@token` remains literal.」 <Src {...OMP} p="docs/context-files.md" l="188" /> | `at-imports.ts` 仅检查当前递归调用链 `chain.includes(resolved)`（防环不防跨分支重复），同一文件在不同分支出现会被重复展开，由总量上限 `MAX_AT_IMPORT_EXPANSIONS = 256` 兜底 <Src {...OMP} p="packages/coding-agent/src/discovery/at-imports.ts" l="21-26" /> <Src {...OMP} p="packages/coding-agent/src/discovery/at-imports.ts" l="178-198" /> |
+| `mnemopi` 下 `reflect` 工具行为 | `docs/mnemosyne-memory-backend.md`：「`reflect` — synthesize an answer across recalled memories.」 <Src {...OMP} p="docs/mnemosyne-memory-backend.md" l="37" /> | 仅 `hindsight` 调用远端 `client.reflect` 综合接口；`mnemopi` 下 `MemoryReflectTool` 直接调 `recallResultsScoped` + `formatContextScoped` 拼装文本返回，不发起额外模型综合调用 <Src {...OMP} p="packages/coding-agent/src/tools/memory-reflect.ts" l="45-65" /> |
+| `local` 后端 5,000 token 共享方式 | `docs/memory.md`：「The summary and lessons share `memories.summaryInjectionTokenLimit`.」 <Src {...OMP} p="docs/memory.md" l="24" /> | 并非按比例共享，而是 `memory_summary.md` 先独占扣除，余量 `Math.max(0, limit - Math.ceil(summaryOut.length / 4))` 才给 `learned.md`；摘要截断附标记后余量归零，经验被整批静默丢弃 <Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="267-279" /> |
+
+## 回看开篇的几个问题
+
+**1. oh-my-pi 的五种长期记忆后端（`off`、`local`、`mnemopi`、`hindsight`、`sharpshooter`）分别把数据存在哪里、何时抽取和遗忘？为什么 `local` 后端的 5,000 token 共享预算会在摘要满额时静默挤掉人工采集的 `learned.md`？**
+
+**五种后端默认选 `off`，开启后按需在本地摘要文件、本地双层 SQLite、远端服务和三份决策文件间单点切换。** `local` 把任务队列表存在 `<agentDir>/agent.db`、产物存在 `<agentDir>/memories/--<cwd>--/`，启动时异步抽取 30 天内空闲满 12 小时的旧会话；`mnemopi` 存本地 SQLite（工作记忆 24 小时 TTL、12 小时 `sleep` 提升、情景记忆 30/180 天衰减加可信度加权），每 4 轮自动留存；`hindsight` 走远端服务加本地发件箱；`sharpshooter` 在 `<agentDir>/memories/sharpshooter/<bank>/` 维护三份决策文件（每 5 分钟整合，上限 15,000 token）。`local` 挤掉 `learned.md` 的直接原因是 `renderMemoryToolDeveloperInstructionsSnapshot` 先用 `truncateByApproxTokens` 把 `memory_summary.md` 截到 5,000 token（约 20,000 字符并附截断标记），再按 `Math.max(0, limit - Math.ceil(summaryOut.length / 4))` 计算余量——摘要满额时余量归零，`learned.md` 不再渲染。
+
+**2. 在 17 个注册的能力发现提供方中，6 个上下文文件来源怎样按优先级和每层深度去重进入 `<repo-rules>`，又与 5 个按名去重并分流三桶的规则来源有何区别？为什么 `.omp/` 遇到首个非空目录就停步，而独立 `AGENTS.md` 却会穿出仓库根继续向上扫，文档里关于 `@path` 重复引用的说法又和源码差在哪里？**
+
+**上下文文件与结构化规则是两条独立管道：6 个上下文文件来源按 `native=100` 到 `custom-context=9` 排序，用户级默认留 1 份、项目级每深度留 1 份（`contextFiles.extra` 按路径叠加且支持在 `<agentDir>` 追加用户自定义文件）后进入 `<repo-rules>`；5 个规则来源则按 `rule.name` 去重（至 `builtin-defaults=1`），且只有规则交给 `bucketRules` 分流到 TTSR、粘性 `<generic-rules>` 与按需 `<domain-rules>`。** 上下文发现不单独扫描 `~/.claude` 等外部工具用户根（但 `cwd === $HOME` 时仍会读 `<cwd>/.claude/CLAUDE.md`，且 `@path` 允许显式 `~/` 导入）；`findNearestProjectConfigDir` 为原生 `.omp/` 设定了「遇到最近一个非空 `.omp/` 即停止」的规则，即使该目录缺 `AGENTS.md` 或 `RULES.md` 也不再回退祖先；而独立 `AGENTS.md`/`CLAUDE.md`（`loadStandaloneContextFiles`）在仓库位于家目录下时会继续向上穿过仓库根直到家目录（不含家目录本身）。至于 `@path` 展开，`docs/context-files.md` 写跨分支重复引用会跳过并保持字面量，但 `at-imports.ts` 实际只对当前调用链 `chain` 防环，允许不同分支重复展开直至 256 次成功展开上限（递归深度上限 5 层）。
+
+**3. Skill 经过哪三轮合并与命名空间消歧才进入系统提示词？与按窗口 2% 截断清单的方案不同，oh-my-pi 为什么刻意不裁剪 Skill 描述，又如何通过 `skill://`、2 秒动态重发现与 MCP 回退按需加载正文？**
+
+**`loadSkills()` 按「最多 9 个非托管提供方预去重全集 → `skills.customDirectories` 强覆写 → `omp-managed` 托管 Skill 垫底」三轮合并，接受软链并按 `realpath` 去重，内容不同的同名冲突不会丢弃，而是把落败者改名为 `<namespace>/<name>`（再冲突加 `~2`）。** `renderSkillDescriptions` 刻意只做单行空白折叠而不做字符裁切或模型浓缩，以保证触发词完整送达模型；正文仅在存在 `readsSkillUris: true` 工具时通过 `skill://<name>[/<rel>]` 按需读盘（含插件根防逃逸校验、每 2,000 ms 节流一次的未知名称动态重发现、插件升级过期重指向与 5,000 ms 超时的 MCP 广播回退），也支持行首或句中的 `/skill:<name>` 显式展开。
+
+**4. 统一扩展总线吸收 Hooks 后，扩展脚本到底能改写记忆、规则和 Skill 的哪些环节、改不了哪些环节？为什么上游 Pi 的项目信任确认在 oh-my-pi 里消失了？**
+
+**扩展可通过 `before_agent_start` 链式替换整个 `systemPrompt: string[]`，通过 `context` 改写单次请求消息，通过 `session_before_compact` 取消或接管压缩（未被接管时再由 `session.compacting` 补充上下文与提示词），通过 `tool_call`/`tool_result` 附带 `additionalContext`，通过 `ctx.hideSkill` 临时隐藏清单项，并通过 `ctx.memory` 调用当前后端读写接口。** 但扩展拿到的 `ctx.skills` 是冻结副本，无法原地篡改 `skill://` 解析表，也拦截不到 `eval` prelude 的浏览器/桌面底层桥接调用，且受 30,000 ms 通用回调超时（`session_shutdown` 为 2,000 ms）约束。上游 Pi 的项目信任弹窗被彻底移除，`runner.ts` 与 `agent-session.ts` 将 `isProjectTrusted()` 硬编码为 `() => true` 仅作上游扩展 API 兼容，项目级规则、Skill 与本地扩展都会无条件加载。
+
+**5. 主会话通过 `task` 派生子 Agent 时，为什么所有 `AGENTS.md` 会被剔除而 `RULES.md`、去重后存活的 `CLAUDE.md` 与 `@` 导入文本仍能穿透，记忆后端和 Skill 白名单又呈现出怎样的作用域不对称？**
+
+**子 Agent 隔离按通道分治：规则按文件名剔除 `AGENTS.md`，记忆按后端类型区分跳过或别名共享，Skill 锁定为过滤后的静态快照。** `task/executor.ts` 传入 `excludeAgentsMd: true`，`withoutAgentsMd` 在深度去重之后只按文件名小写匹配 `agents.md` 过滤，因此 `RULES.md`（常驻规则）、仅去重后存活的 `CLAUDE.md`（同目录同优先级下若非空 `AGENTS.md` 先胜出又被子任务剔除，最终两份均不注入）、`contextFiles.extra` 及其他文件 `@` 导入的文本全部保留；记忆方面，`local`/`sharpshooter` 跳过启动且不挂 `AutoLearnController`，`mnemopi`/`hindsight` 创建 `aliasOf: parent` 别名共享同一 bank（关掉自动召回/留存，保留显式工具读写），受限模式（`restrictToolNames`）则彻底置空记忆；Skill 方面按 agent `skills` 白名单过滤并将白名单外的 `autoloadSkills` 隐藏附带以保证 `skill://` 解析，但关闭未知名称的动态重发现。
+
+<details>
+<summary>附录：磁盘路径清单、核心配置默认值与源码核验命令</summary>
+<div class="d-body">
+
+### 1. 关键磁盘路径清单（`can1357/oh-my-pi @ b03a51c`）
+
+| 类别 | 磁盘路径 | 源码出处 |
+|---|---|---|
+| 原生配置目录 `<agentDir>` | 默认 `~/.omp/agent`（支持 `PI_CODING_AGENT_DIR`；命名 profile 为 `~/.omp/profiles/<name>/agent`） | <Src {...OMP} p="docs/context-files.md" l="34" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="72-78" /> |
+| `local` 记忆后端 | 任务与抽取状态库 `<agentDir>/agent.db`；项目产物 `<agentDir>/memories/--<encoded-cwd>--/{MEMORY.md,memory_summary.md,learned.md,skills/}` | <Src {...OMP} p="packages/coding-agent/src/memories/storage.ts" l="68-116" /> <Src {...OMP} p="packages/coding-agent/src/memories/index.ts" l="1521-1533" /> |
+| `mnemopi` 记忆后端 | `<agentDir>/memories/mnemopi/mnemopi.db`（共享默认库）与 `<agentDir>/memories/mnemopi/banks/<bank>/mnemopi.db`（项目库）；本地嵌入服务 IPC 位于 `~/.omp/run/mnemopi/` | <Src {...OMP} p="packages/coding-agent/src/mnemopi/state.ts" l="1345-1349" /> <Src {...OMP} p="packages/mnemopi/src/core/banks.ts" l="64-68" /> <Src {...OMP} p="docs/mnemosyne-memory-backend.md" l="226-233" /> |
+| `hindsight` / `sharpshooter` | 离线发件箱 `<agentDir>/hindsight-outbox/`（含 `quarantine/`）；决策文件 `<agentDir>/memories/sharpshooter/<bank>/{architecture,product,style}.md` | <Src {...OMP} p="docs/memory.md" l="156-164" /> <Src {...OMP} p="packages/coding-agent/src/sharpshooter/backend.ts" l="52-71" /> |
+| 规则与上下文文件 | `<agentDir>/{AGENTS.md,RULES.md}`、最近非空 `.omp/{AGENTS.md,RULES.md}`、`<cwd>/.claude/CLAUDE.md`、`.agent(s)/AGENTS.md`、向上遍历的 `AGENTS.md`/`CLAUDE.md`、`.omp/rules/*.{md,mdc}` | <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="410-460" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="845-876" /> <Src {...OMP} p="packages/coding-agent/src/discovery/helpers.ts" l="753-803" /> |
+| Skill 与 Hooks | 祖先 `.omp/skills/`、`<agentDir>/skills/`、`skills.customDirectories`、托管目录 `~/.omp/agent/managed-skills/`、原生钩子 `{<cwd>/.omp,<agentDir>}/hooks/{pre,post}/*.{ts,js}` | <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="320-375" /> <Src {...OMP} p="packages/coding-agent/src/discovery/builtin.ts" l="646-697" /> <Src {...OMP} p="packages/coding-agent/src/autolearn/managed-skills.ts" l="25-27" /> |
+
+### 2. 核心配置默认值速查
+
+| 配置键 | 默认值 | 说明 | 源码出处 |
+|---|---|---|---|
+| `memory.backend` | `"off"` | 五种可选：`off` / `local` / `hindsight` / `mnemopi` / `sharpshooter` | <Src {...OMP} p="packages/coding-agent/src/memory-backend/settings.ts" l="12-17" /> |
+| `memories.summaryInjectionTokenLimit` | `5000` | `local` 摘要与 `learned.md` 共享的估算 token 上限（约 4 字符/token） | <Src {...OMP} p="packages/coding-agent/src/memories/settings.ts" l="89-93" /> |
+| `memories.maxRolloutAgeDays` / `minRolloutIdleHours` | `30` / `12` | `local` Phase 1 扫描会话的年龄上限（天）与最小闲置时长（小时） | <Src {...OMP} p="packages/coding-agent/src/memories/settings.ts" l="23-29" /> |
+| `mnemopi.scoping` / `retainEveryNTurns` / `recallLimit` | `"per-project"` / `4` / `8` | `mnemopi` 默认项目隔离、每 4 轮留存、首轮召回 8 条（上限 `5000` token） | <Src {...OMP} p="packages/coding-agent/src/mnemopi/settings.ts" l="35-39" /> <Src {...OMP} p="packages/coding-agent/src/mnemopi/settings.ts" l="341-357" /> |
+| `sharpshooter.minPromptLength` / `intervalMinutes` / `injectionTokenLimit` | `16` / `5` / `15000` | 触发抽取最短字符数、整合间隔分钟数、注入预算 token | <Src {...OMP} p="packages/coding-agent/src/sharpshooter/settings.ts" l="19-35" /> |
+| `autolearn.enabled` / `autoContinue` / `minToolCalls` / `maxTurns` | `false` / `false` / `5` / `10` | 自动学习主开关、停顿自动捕获开关、工具调用门槛与单次捕获轮数上限 | <Src {...OMP} p="packages/coding-agent/src/autolearn/settings.ts" l="10-40" /> |
+
+### 3. 源码核验命令（固定提交 `b03a51c`）
+
+```bash
+# 1. 核查 memory.backend 五后端路由与默认值
+git -C /path/to/oh-my-pi show b03a51ce36681edb96f6c5913f11e88fdffc965a:packages/coding-agent/src/memory-backend/resolve.ts
+
+# 2. 核查 local 后端 5,000 token 预算下 summary 挤掉 learned.md 的逻辑
+git -C /path/to/oh-my-pi show b03a51ce36681edb96f6c5913f11e88fdffc965a:packages/coding-agent/src/memories/index.ts | sed -n '260,286p'
+
+# 3. 核查 @path 仅对当前调用链防环（与 docs/context-files.md 第 188 行差异）
+git -C /path/to/oh-my-pi show b03a51ce36681edb96f6c5913f11e88fdffc965a:packages/coding-agent/src/discovery/at-imports.ts | sed -n '172,199p'
+
+# 4. 核查 Skill 清单刻意不做截断与压缩、以及 isProjectTrusted 硬编码返回 true
+git -C /path/to/oh-my-pi show b03a51ce36681edb96f6c5913f11e88fdffc965a:packages/coding-agent/src/extensibility/skill-descriptions.ts | sed -n '548,556p'
+git -C /path/to/oh-my-pi grep -n "isProjectTrusted:" b03a51ce36681edb96f6c5913f11e88fdffc965a -- packages/coding-agent/src/
+```
+
+</div>
+</details>
