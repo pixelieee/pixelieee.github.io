@@ -117,6 +117,7 @@ export const SERIES: SeriesDef[] = [
       'mini-swe-agent': 'mini-swe-agent-memory-skills',
       'cline': 'cline-memory-skills',
       'maka': 'maka-memory-skills',
+      'oh-my-pi': 'oh-my-pi-memory-skills',
     },
   },
   {
