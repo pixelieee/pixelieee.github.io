@@ -119,6 +119,7 @@ export const SERIES: SeriesDef[] = [
       'maka': 'maka-memory-skills',
       'oh-my-pi': 'oh-my-pi-memory-skills',
       'copilot-cli': 'copilot-cli-memory-skills',
+      'minimax-code': 'minimax-code-memory-skills',
     },
   },
   {
