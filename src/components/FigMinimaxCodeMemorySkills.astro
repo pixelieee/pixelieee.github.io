@@ -1,0 +1,336 @@
+---
+// MiniMax Code 双阶段后台记忆、规则文件、冻结窗口 Skill 与子 Agent 隔离架构图。
+// 事实依据 MiniMax-AI/minimax-code 固定提交 83d6ef829e74471eef2ab0adfac9fad361c71967。
+const { lang = 'zh' } = Astro.props;
+const en = lang === 'en';
+const T = {
+  zh: {
+    aria: 'MiniMax Code 记忆、规则与 Skill 架构：上排展示全局与项目规则文件（32 KiB 预算，项目截断而全局超限静默丢弃）以及 V1 遗留层与 Bunny 独立记忆；中排展示 6 级 Skill 发现与冻结窗口清单（min(窗口 2%, 5,000 token) 描述预算、30 天半衰期排序、增量通知与 SKILL_REQUIRED 工具门禁）；底排展示 Memory V2 双阶段后台管线（SQLite 事实层与磁盘镜像、Stage 1 抽取、Stage 2 整理 Agent 与确定性原话核对门禁）；右侧展示系统提示词槽位、冻结提醒、Hooks 与子 Agent 隔离边界',
+    tAuto: '全链路',
+    tMemory: 'V2 双阶段记忆',
+    tRules: '规则与隔离',
+    tSkills: '冻结窗口 Skill',
+    r1: '规则文件 · 32 KiB 上限',
+    r1a: '全局 AGENTS.md 超限整份静默丢弃',
+    r1b: '项目 CLAUDE/AGENTS 逐层读、超限截断',
+    r2: 'V1 兼容层与 Bunny 记忆',
+    r2a: 'V1: 16 KiB 共享预算 · 退场迁移中',
+    r2b: 'Bunny: 5,000 token 主记忆 + remember',
+    s1: '6 级 Skill 发现与安全边界',
+    s1a: 'project > workspace > agent > global > user',
+    s1b: '禁 SKILL.md 软链 · 插件名 plugin:skill',
+    s2: '冻结窗口清单与工具门禁',
+    s2a: '描述预算 min(2%, 5,000 token) · 30 天衰减',
+    s2b: '增删走用户消息通知 · SKILL_REQUIRED 解锁',
+    q0: '提示词组装与执行体边界',
+    q1: 'System Prompt: 规则 + 冻结 Skill 清单',
+    q2: '隐藏提醒: 冻结 <memory-v2-summary>',
+    q3: 'Hooks: 11 事件 / 256 KiB · 不改压缩',
+    q4: '子 Agent: 禁 V2 读写 · 禁 V1 写指引',
+    q5: 'Bunny 协调者: 跳过项目规则与平台记忆',
+    a1: '独立并行',
+    a2: '入槽冻结',
+    a3: '优先级去重',
+    a4: '按需解锁',
+    a5: '窗口冻结 / 标记续期',
+    hkL: 'Memory V2 双阶段管线',
+    hkR1: 'Stage 1 抽取：空闲 >= 6h / 30 天内根会话 · 64,000 token 输入 · 64 KiB 信封校验 · 先写 SQLite 再物化镜像',
+    hkR2: 'Stage 2 整理：窗口 >= 250K · <= 256 会话 / 128 请求 · 产 MEMORY.md (2 MiB) 与摘要 (2,500 token)',
+    hkR3: '门禁与治理：全局偏好原话逐字核对 · 20% 额度保护 · 无向量库（NFKC 线性扫）· 90 天留存 + 遗忘规则',
+    notes: {
+      auto: 'MiniMax Code 把跨会话知识拆成清晰的分层：规则文件按 32 KiB 注入系统提示词；Memory V2 以 SQLite 为事实源跑双阶段后台抽取与整理，并把摘要冻结在隐藏提醒里保住提示缓存；Skill 在 6 级发现与 30 天用量衰减预算下冻结清单，变更经用户消息通知补齐；右侧对 Hooks、任务子 Agent 与 Bunny 协调者施加严格隔离。',
+      memory: 'Memory V2 放弃实时追加和向量库：普通根会话 Turn 唤醒 Reconciler，对空闲满 6 小时的旧会话执行 Stage 1 抽取（64,000 token 输入、64 KiB 文档上限），再由 Stage 2 整理 Agent（模型窗口须 >= 250,000，最多 128 次请求）产出 MEMORY.md（上限 2 MiB）与 memory_summary.md（上限 2,500 o200k_base token），发布前由程序逐字核对全局偏好的用户原话，无原话依据即删行；召回摘要在压缩前原样冻结，模型答复末尾带 <memory-used> 刷新 90 天留存。',
+      rules: '规则与隔离：项目规则从项目根到工作目录逐层读取（每层优先 CLAUDE.md 再 AGENTS.md，超 32 KiB 按行截断），全局 <dataDir>/AGENTS.md 超 32 KiB 则整份丢弃；任务子 Agent（task-child）保留项目/全局规则与 Skill，但因非根会话被彻底隔绝于 Memory V2 读写与抽取，V1 也不注入写指引；Bunny 协调者跳过项目规则与平台全局记忆，仅使用自己的 5,000 token <bunny-memory> 与 remember 工具。',
+      skills: 'Skill 管线：SkillRegistry 按 project > workspace > agent > global > user > builtin 6 级排序（层级优先于数字优先级，拒绝 SKILL.md 软链），插件 Skill 命名为 plugin:skill；<available_skills> 按 min(窗口 2%, 5,000 token) 仅裁剪非保护描述（所有名称永不丢弃），按 30 天半衰期用量分与 7 天新 Skill 保护排序；默认冻结整段窗口清单，变更通过 <skill-availability-update> 通知送达，按需命名空间工具须先调 skill 拿回执解锁。',
+    },
+    cap: 'MiniMax-AI/minimax-code（固定提交 83d6ef8）的 Memory V2 双阶段管线、32 KiB 规则文件、冻结窗口 Skill 与执行体隔离架构。',
+  },
+  en: {
+    aria: 'MiniMax Code memory, instructions and skills architecture: top row shows global and project instruction files (32 KiB cap, truncated for project vs silently dropped for global) alongside legacy V1 and isolated Bunny memory; middle row shows 6-tier skill discovery and the frozen skill catalog window (min(2%, 5,000 token) description budget, 30-day usage decay, delta reminders and SKILL_REQUIRED tool gating); bottom row shows the two-stage background Memory V2 pipeline (SQLite source of truth, Stage 1 capture, Stage 2 consolidation agent and deterministic quote-provenance gate); right column enforces prompt slots, frozen reminders, hooks and subagent isolation',
+    tAuto: 'Overview',
+    tMemory: 'Memory V2 Pipeline',
+    tRules: 'Rules & Isolation',
+    tSkills: 'Frozen Skills',
+    r1: 'Instructions · 32 KiB Cap',
+    r1a: 'Global AGENTS.md: >32 KiB dropped',
+    r1b: 'Project CLAUDE/AGENTS: layered, cut',
+    r2: 'Legacy V1 & Bunny Memory',
+    r2a: 'V1: 16 KiB shared cap · retiring',
+    r2b: 'Bunny: 5,000-tok main + remember',
+    s1: '6-Tier Skills & Security',
+    s1a: 'project > workspace > agent > global > user',
+    s1b: 'No SKILL.md symlink · plugin:skill',
+    s2: 'Frozen Catalog & Tool Gate',
+    s2a: 'Desc budget min(2%, 5,000 tok) · 30d',
+    s2b: 'Delta notice in user msg · SKILL_REQ',
+    q0: 'Prompt Slots & Actor Bounds',
+    q1: 'System prompt: rules + frozen skills',
+    q2: 'Hidden reminder: frozen v2 summary',
+    q3: 'Hooks: 11 events / 256 KiB · no cmp',
+    q4: 'Subagent: no V2 R/W · no V1 writes',
+    q5: 'Bunny coord: skips repo rules & V2',
+    a1: 'isolated',
+    a2: 'frozen slot',
+    a3: 'tier rank',
+    a4: 'receipt gate',
+    a5: 'frozen / usage tag',
+    hkL: 'Memory V2 Two-Stage',
+    hkR1: 'Stage 1 Capture: idle >= 6h / <= 30d root sessions · 64,000-tok input · 64 KiB doc check · SQLite first, then disk mirror',
+    hkR2: 'Stage 2 Consolidate: ctx >= 250K · <= 256 sessions / 128 reqs · MEMORY.md (2 MiB) & summary (2,500 tok)',
+    hkR3: 'Gates & governance: verbatim quote check for global prefs · 20% quota guard · linear NFKC search · 90d TTL + rules',
+    notes: {
+      auto: 'MiniMax Code separates durable state into clean layers: 32 KiB instruction files sit in the system prompt; Memory V2 runs a two-stage background capture and consolidation pipeline backed by SQLite and injects a frozen summary reminder to preserve prompt cache; skills resolve across 6 tiers into a frozen, usage-ranked catalog with delta updates; and hooks, task subagents and the Bunny coordinator face strict isolation.',
+      memory: 'Memory V2 avoids synchronous writes and vector databases: ordinary root turns wake the Reconciler to run Stage 1 capture on sessions idle for 6h+ (64,000-token input, 64 KiB envelope), then Stage 2 consolidation runs an in-place editing agent (requiring >= 250,000 context window, max 128 requests) producing MEMORY.md (2 MiB cap) and memory_summary.md (2,500 o200k_base tokens). A deterministic gate strips unverified global preferences lacking verbatim source quotes; summaries stay byte-frozen until compaction while <memory-used> tags refresh 90-day retention.',
+      rules: 'Rules & isolation: project rules walk from project root down to cwd (CLAUDE.md before AGENTS.md per folder, cleanly truncated at 32 KiB), whereas global <dataDir>/AGENTS.md over 32 KiB is silently dropped. Task subagents (task-child) keep project/global rules and skills, but are locked out of Memory V2 recall/capture/notes as non-root sessions and lose V1 write guidance; Bunny coordinator skips project rules and platform memory to run its own 5,000-token <bunny-memory>.',
+      skills: 'Skills pipeline: SkillRegistry ranks 6 tiers (project > workspace > agent > global > user > builtin; tier beats priority, SKILL.md symlinks rejected) and namespaces plugins as plugin:skill. The catalog budgets descriptions only at min(2% of window, 5,000 tokens)—never dropping names—ranking by 30-day half-life usage and 7-day new-skill protection. The catalog stays frozen per context window while mid-window diffs arrive via <skill-availability-update>, and on-demand namespaced tools require a skill receipt (SKILL_REQUIRED).',
+    },
+    cap: 'Memory V2 two-stage pipeline, 32 KiB instructions, frozen-window skills and actor isolation in MiniMax-AI/minimax-code (commit 83d6ef8).',
+  },
+}[en ? 'en' : 'zh'];
+---
+<figure class="fig mmx-ms-arch" data-mode="auto" data-visible="1" lang={en ? 'en' : 'zh-CN'}>
+  <div class="arch-bar" role="tablist" aria-label={en ? 'Architecture view' : '切换架构视图'}>
+    <button type="button" role="tab" aria-selected="true" class="arch-tab on" data-set="auto">{T.tAuto}</button>
+    <button type="button" role="tab" aria-selected="false" class="arch-tab" data-set="memory">{T.tMemory}</button>
+    <button type="button" role="tab" aria-selected="false" class="arch-tab" data-set="rules">{T.tRules}</button>
+    <button type="button" role="tab" aria-selected="false" class="arch-tab" data-set="skills">{T.tSkills}</button>
+  </div>
+
+  <div class="fig-scroll">
+    <svg viewBox="0 0 860 288" role="img" aria-label={T.aria}>
+      <defs>
+        <marker id={`mmx-ah-${lang}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0 0L10 5L0 10z" fill="var(--mute)" />
+        </marker>
+        <marker id={`mmx-ag-${lang}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0 0L10 5L0 10z" fill="var(--plat)" />
+        </marker>
+      </defs>
+
+      <!-- Row 1: Instructions & Legacy V1 / Bunny -->
+      <g class="zone z-r1" data-focus="rules">
+        <rect x="10" y="12" width="236" height="66" rx="9" class="box b1" />
+        <text x="22" y="34" class="h">{T.r1}</text>
+        <text x="22" y="51" class="m">{T.r1a}</text>
+        <text x="22" y="67" class="m">{T.r1b}</text>
+      </g>
+
+      <g class="zone z-r2" data-focus="rules">
+        <rect x="314" y="12" width="228" height="66" rx="9" class="box b2" />
+        <text x="326" y="34" class="h">{T.r2}</text>
+        <text x="326" y="51" class="m">{T.r2a}</text>
+        <text x="326" y="67" class="m">{T.r2b}</text>
+      </g>
+
+      <!-- Row 2: 6-Tier Skills & Frozen Catalog Window -->
+      <g class="zone z-s1" data-focus="skills">
+        <rect x="10" y="94" width="236" height="66" rx="9" class="box b3" />
+        <text x="22" y="116" class="h">{T.s1}</text>
+        <text x="22" y="133" class="m">{T.s1a}</text>
+        <text x="22" y="149" class="m">{T.s1b}</text>
+      </g>
+
+      <g class="zone z-s2" data-focus="skills">
+        <rect x="314" y="94" width="228" height="66" rx="9" class="box b4" />
+        <text x="326" y="116" class="h">{T.s2}</text>
+        <text x="326" y="133" class="m">{T.s2a}</text>
+        <text x="326" y="149" class="m">{T.s2b}</text>
+      </g>
+
+      <!-- Right Column: Prompt Slots, Hooks & Actor Isolation -->
+      <g class="zone z-req" data-focus="rules">
+        <rect x="614" y="12" width="236" height="148" rx="10" class="box req b5" />
+        <text x="626" y="34" class="h">{T.q0}</text>
+        <text x="626" y="56" class="m">{T.q1}</text>
+        <text x="626" y="76" class="m">{T.q2}</text>
+        <text x="626" y="96" class="m">{T.q3}</text>
+        <text x="626" y="118" class="m">{T.q4}</text>
+        <text x="626" y="142" class="g-inline">{T.q5}</text>
+      </g>
+
+      <!-- Connectors -->
+      <g class="ln">
+        <path d="M246 45 H314" marker-end={`url(#mmx-ah-${lang})`} class="l1" />
+        <path d="M542 45 H614" marker-end={`url(#mmx-ag-${lang})`} class="gd l2" />
+        <path d="M246 127 H314" marker-end={`url(#mmx-ah-${lang})`} class="l3" />
+        <path d="M542 127 H614" marker-end={`url(#mmx-ag-${lang})`} class="gd l4" />
+        <path d="M732 162 V194" marker-start={`url(#mmx-ag-${lang})`} marker-end={`url(#mmx-ag-${lang})`} class="gd l5" />
+      </g>
+
+      <!-- Animated Signals -->
+      <g class="signals" aria-hidden="true">
+        <path d="M246 45 H310" pathLength="1" class="sig sig1" />
+        <path d="M542 45 H610" pathLength="1" class="sig sig2" />
+        <path d="M246 127 H310" pathLength="1" class="sig sig3" />
+        <path d="M542 127 H610" pathLength="1" class="sig sig4" />
+        <path d="M732 192 V164" pathLength="1" class="sig sig5" />
+      </g>
+
+      <!-- Arrow Labels -->
+      <g class="t" text-anchor="middle">
+        <text x="280" y="37" class="s">{T.a1}</text>
+        <text x="578" y="37" class="g">{T.a2}</text>
+        <text x="280" y="119" class="s">{T.a3}</text>
+        <text x="578" y="119" class="g">{T.a4}</text>
+      </g>
+      <text x="720" y="182" text-anchor="end" class="g">{T.a5}</text>
+
+      <!-- Bottom Track: Memory V2 Two-Stage Pipeline -->
+      <g class="zone z-mem" data-focus="memory">
+        <rect x="10" y="196" width="840" height="80" rx="8" class="hk-box b6" />
+        <text x="22" y="239" class="hk-l">{T.hkL}</text>
+        <text x={en ? 166 : 168} y="218" class="m">{T.hkR1}</text>
+        <text x={en ? 166 : 168} y="239" class="m">{T.hkR2}</text>
+        <text x={en ? 166 : 168} y="260" class="g-inline">{T.hkR3}</text>
+      </g>
+    </svg>
+  </div>
+
+  <div class="arch-live" aria-live="polite">
+    <p data-note="auto">{T.notes.auto}</p>
+    <p data-note="memory">{T.notes.memory}</p>
+    <p data-note="rules">{T.notes.rules}</p>
+    <p data-note="skills">{T.notes.skills}</p>
+  </div>
+  <figcaption>{T.cap}</figcaption>
+</figure>
+
+<script is:inline>
+  if (!window.__mmxMsArchBound) {
+    window.__mmxMsArchBound = true;
+    const init = () => {
+      document.querySelectorAll('.mmx-ms-arch').forEach((fig) => {
+        if (fig.dataset.inited) return;
+        fig.dataset.inited = '1';
+        let locked = 'auto';
+        const setActive = (stage) => {
+          fig.dataset.mode = stage;
+          fig.querySelectorAll('.arch-tab').forEach((b) => {
+            const on = b.dataset.set === stage;
+            b.classList.toggle('on', on);
+            b.setAttribute('aria-selected', on ? 'true' : 'false');
+          });
+        };
+        fig.querySelectorAll('.arch-tab').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            locked = btn.dataset.set;
+            setActive(locked);
+          });
+          btn.addEventListener('pointerenter', (ev) => {
+            if (ev.pointerType === 'touch') return;
+            locked = btn.dataset.set;
+            setActive(locked);
+          });
+        });
+        fig.querySelectorAll('[data-focus]').forEach((zone) => {
+          const target = zone.getAttribute('data-focus');
+          zone.addEventListener('pointerenter', (ev) => {
+            if (ev.pointerType === 'touch') return;
+            setActive(target);
+          });
+          zone.addEventListener('pointerleave', (ev) => {
+            if (ev.pointerType === 'touch') return;
+            setActive(locked);
+          });
+          zone.addEventListener('click', () => {
+            locked = locked === target ? 'auto' : target;
+            setActive(locked);
+          });
+        });
+        if ('IntersectionObserver' in window) {
+          const io = new IntersectionObserver((entries) => {
+            entries.forEach((e) => {
+              fig.dataset.visible = e.isIntersecting ? '1' : '0';
+            });
+          }, { threshold: 0.2 });
+          io.observe(fig);
+        }
+      });
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+    else init();
+  }
+</script>
+
+<style>
+  .mmx-ms-arch { margin: 1.8em 0; }
+  .arch-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 0 22px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+  .arch-tab { position: relative; cursor: pointer; padding: 8px 2px 9px; border: 0; background: transparent; color: var(--mute); font: 400 13.5px/1.4 var(--sans); transition: color .18s ease; }
+  .arch-tab::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--plat); transform: scaleX(0); transform-origin: center; transition: transform .22s cubic-bezier(.2,.8,.2,1); }
+  .arch-tab:hover { color: var(--fg-2); }
+  .arch-tab.on { color: var(--fg); font-weight: 500; }
+  .arch-tab.on::after { transform: scaleX(1); }
+
+  .mmx-ms-arch svg { width: 100%; height: auto; display: block; }
+  .mmx-ms-arch .zone { cursor: pointer; transition: opacity .22s ease; }
+  .mmx-ms-arch .box { fill: var(--card); stroke: var(--line); stroke-width: 1; transition: stroke .22s, filter .22s; }
+  .mmx-ms-arch .box.req { stroke: var(--plat); stroke-width: 1.3; }
+  .mmx-ms-arch .hk-box { fill: var(--code); stroke: var(--line); stroke-dasharray: 4 3; transition: stroke .22s, filter .22s; }
+  .mmx-ms-arch .zone:hover .box,
+  .mmx-ms-arch .zone:hover .hk-box { stroke: var(--plat); }
+  .mmx-ms-arch text { fill: var(--fg); font-family: var(--sans); pointer-events: none; }
+  .mmx-ms-arch .h { font-weight: 600; font-size: 12px; }
+  .mmx-ms-arch .m { fill: var(--mute); font-size: 9.3px; }
+  .mmx-ms-arch .s { fill: var(--mute); font-size: 9.1px; }
+  .mmx-ms-arch .g { fill: var(--plat-ink); font-size: 9.1px; font-family: var(--mono); }
+  .mmx-ms-arch .g-inline { fill: var(--plat-ink); font-size: 9.3px; font-family: var(--mono); }
+  .mmx-ms-arch .hk-l { font-weight: 600; font-size: 11.2px; fill: var(--fg-2); }
+  .mmx-ms-arch .ln path { fill: none; stroke: var(--mute); stroke-width: 1.2; }
+  .mmx-ms-arch .ln .gd { stroke: var(--plat); stroke-width: 1.5; }
+
+  .arch-live { margin-top: 8px; padding: 8px 12px; border: 1px solid var(--line); border-left: 2.5px solid var(--plat); border-radius: 6px; background: var(--card); font-size: 13.5px; line-height: 1.65; color: var(--fg-2); }
+  .arch-live p { margin: 0 !important; display: none; }
+  .mmx-ms-arch[data-mode="auto"]   .arch-live [data-note="auto"],
+  .mmx-ms-arch[data-mode="memory"] .arch-live [data-note="memory"],
+  .mmx-ms-arch[data-mode="rules"]  .arch-live [data-note="rules"],
+  .mmx-ms-arch[data-mode="skills"] .arch-live [data-note="skills"] { display: block; }
+  .mmx-ms-arch figcaption { margin-top: 8px; }
+
+  .mmx-ms-arch .sig { fill: none; stroke: var(--plat); stroke-width: 2.4; stroke-linecap: round; stroke-dasharray: 0.36 1; stroke-dashoffset: 0.38; opacity: 0; }
+
+  .mmx-ms-arch[data-mode="auto"][data-visible="1"] .b1   { animation: mmx-p 8s ease-in-out infinite 0s; }
+  .mmx-ms-arch[data-mode="auto"][data-visible="1"] .sig1 { animation: mmx-s 8s ease-in-out infinite 0s; }
+  .mmx-ms-arch[data-mode="auto"][data-visible="1"] .b2   { animation: mmx-p 8s ease-in-out infinite 1.2s; }
+  .mmx-ms-arch[data-mode="auto"][data-visible="1"] .sig2 { animation: mmx-s 8s ease-in-out infinite 1.2s; }
+  .mmx-ms-arch[data-mode="auto"][data-visible="1"] .b3   { animation: mmx-p 8s ease-in-out infinite 2.8s; }
+  .mmx-ms-arch[data-mode="auto"][data-visible="1"] .sig3 { animation: mmx-s 8s ease-in-out infinite 2.8s; }
+  .mmx-ms-arch[data-mode="auto"][data-visible="1"] .b4   { animation: mmx-p 8s ease-in-out infinite 4.0s; }
+  .mmx-ms-arch[data-mode="auto"][data-visible="1"] .sig4 { animation: mmx-s 8s ease-in-out infinite 4.0s; }
+  .mmx-ms-arch[data-mode="auto"][data-visible="1"] .b6   { animation: mmx-p 8s ease-in-out infinite 5.6s; }
+  .mmx-ms-arch[data-mode="auto"][data-visible="1"] .sig5 { animation: mmx-s 8s ease-in-out infinite 5.6s; }
+
+  .mmx-ms-arch[data-mode="memory"] .z-s1,
+  .mmx-ms-arch[data-mode="memory"] .z-s2,
+  .mmx-ms-arch[data-mode="memory"] .z-r1,
+  .mmx-ms-arch[data-mode="memory"] .z-r2 { opacity: 0.32; }
+  .mmx-ms-arch[data-mode="memory"] .b5,
+  .mmx-ms-arch[data-mode="memory"] .b6 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 5px 14px var(--plat-soft)); }
+  .mmx-ms-arch[data-mode="memory"][data-visible="1"] .sig5 { animation: mmx-run 1.3s linear infinite; }
+
+  .mmx-ms-arch[data-mode="rules"] .z-s1,
+  .mmx-ms-arch[data-mode="rules"] .z-s2,
+  .mmx-ms-arch[data-mode="rules"] .z-mem { opacity: 0.32; }
+  .mmx-ms-arch[data-mode="rules"] .b1,
+  .mmx-ms-arch[data-mode="rules"] .b2,
+  .mmx-ms-arch[data-mode="rules"] .b5 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 5px 14px var(--plat-soft)); }
+  .mmx-ms-arch[data-mode="rules"][data-visible="1"] .sig1,
+  .mmx-ms-arch[data-mode="rules"][data-visible="1"] .sig2 { animation: mmx-run 1.3s linear infinite; }
+
+  .mmx-ms-arch[data-mode="skills"] .z-r1,
+  .mmx-ms-arch[data-mode="skills"] .z-r2,
+  .mmx-ms-arch[data-mode="skills"] .z-mem { opacity: 0.32; }
+  .mmx-ms-arch[data-mode="skills"] .b3,
+  .mmx-ms-arch[data-mode="skills"] .b4,
+  .mmx-ms-arch[data-mode="skills"] .b5 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 5px 14px var(--plat-soft)); }
+  .mmx-ms-arch[data-mode="skills"][data-visible="1"] .sig3,
+  .mmx-ms-arch[data-mode="skills"][data-visible="1"] .sig4 { animation: mmx-run 1.3s linear infinite; }
+
+  @keyframes mmx-run { 0%{stroke-dashoffset:.38;opacity:0} 15%{opacity:1} 85%{opacity:1} 100%{stroke-dashoffset:-.8;opacity:0} }
+  @keyframes mmx-p   { 0%,28%,100%{stroke:var(--line);filter:none} 8%,20%{stroke:var(--plat);filter:drop-shadow(0 4px 12px var(--plat-soft))} }
+  @keyframes mmx-s   { 0%,6%{stroke-dashoffset:.38;opacity:0} 10%{opacity:1} 22%{stroke-dashoffset:-.76;opacity:1} 26%,100%{stroke-dashoffset:-.8;opacity:0} }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mmx-ms-arch svg * { animation: none !important; }
+    .mmx-ms-arch .signals { display: none; }
+  }
+</style>

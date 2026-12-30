@@ -1,0 +1,351 @@
+---
+title: "MiniMax Code: Two-Stage Background Memory, Quote-Verified Gates and Frozen-Window Skills"
+dek: "MiniMax Code runs a vector-free two-stage background memory pipeline backed by SQLite and disk mirrors, enforces a deterministic verbatim-quote gate on global preferences, freezes both memory summaries and skill catalogs per context window to preserve prompt cache, and gates on-demand namespaced tools behind SKILL_REQUIRED receipts."
+summary: "From MiniMax-AI/minimax-code at commit 83d6ef8: the SQLite-backed two-stage Memory V2 capture and consolidation pipeline with verbatim quote-verification gates, legacy V1 and isolated Bunny coordinator memory, the 32 KiB instruction truncation asymmetry, 6-tier skill discovery with 30-day usage decay and frozen-window delta notices, SKILL_REQUIRED tool gating, plus hook and subagent isolation boundaries."
+date: "2026-12-30"
+updated: "2026-12-30"
+topic: "Agent engineering"
+status: "published"
+pinned: "MiniMax-AI/minimax-code @ 83d6ef8"
+tags:
+  - Memory
+  - Skills
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigMinimaxCodeMemorySkills from '../../components/FigMinimaxCodeMemorySkills.astro';
+
+export const MMX = { repo: 'MiniMax-AI/minimax-code', rev: '83d6ef829e74471eef2ab0adfac9fad361c71967' };
+
+**One-line takeaway:** MiniMax Code pairs a vector-free two-stage background memory pipeline and verbatim quote gates with frozen prompt windows and receipt-gated skills.
+
+This study audits open-source `MiniMax-AI/minimax-code` at pinned commit `83d6ef8` (fetched 2026-12-30, newer than commit `8928e54` used in [MiniMax Code: Context](/notes/minimax-code-context/)), spanning `local-runtime-v2`, `harness`, `agent-tools`, `agent-modules`, and `config`. Compaction and built-in tools are covered in [MiniMax Code: Context](/notes/minimax-code-context/) and [MiniMax Code: Tools](/notes/minimax-code-tools/); this note focuses on long-term memory, instruction files, skills, hooks, and subagent isolation. Two absences are worth stating upfront: MiniMax Code uses **no** vector database, embeddings, or SQLite FTS5 for memory or skill retrieval—searches run linear bounded substring scans—and although `config` defines a `skillEvolve` schema, neither `local-runtime-v2` nor `harness` wires it at runtime.
+
+Five concrete questions guide the audit:
+
+1. Why does Memory V2 avoid vector stores and hot-path Markdown appends in favor of a two-stage background pipeline (Stage 1 session capture + Stage 2 workdir consolidation agent)—and how does its deterministic quote-verification gate stop hallucinated global preferences?
+2. How do the three coexisting memory implementations (Memory V2, retiring Memory V1, and Bunny coordinator memory) divide storage, budgets, and triggers—and why do `memory-config.ts` comments disagree with `config.ts` on Memory V2's default switch?
+3. Why do global `<dataDir>/AGENTS.md` and layered project `CLAUDE.md`/`AGENTS.md` share a 32 KiB limit yet behave asymmetrically on overflow (graceful truncation for project vs. silent drop for global), and which rule features are absent?
+4. How do skills resolve across 6 source tiers, reject `SKILL.md` symlinks, rank descriptions under `min(2% of window, 5,000 tokens)` with 30-day usage decay, freeze catalogs per context window, and unlock on-demand namespaced tools via `SKILL_REQUIRED` receipts?
+5. What hard isolation rules govern plugin hooks, task subagents (`task-child`), and the Bunny coordinator across memory, instructions, and skill preloading?
+
+## Overview: three memory systems, two instruction layers, and frozen-window skills
+
+Start with the top-level map. `local-runtime-v2` separates durable knowledge into five tracks that converge in the system prompt and hidden reminders: primary **Memory V2** treats SQLite as the single source of truth with `<dataDir>/memories/scopes/global/` as a rebuildable disk mirror, running two-stage background capture and consolidation and injecting a frozen `<memory-v2-summary>` reminder; retiring **Memory V1** maintains per-agent `MEMORY.md`, topics, and daily notes; the **Bunny coordinator** bypasses platform memory to run its own 5,000-token memory; **instruction files** layer global and project rules into the system prompt; and **skills** resolve across 6 tiers into a token-budgeted, window-frozen `<available_skills>` catalog.
+
+| Channel | Implementation | Key numbers & defaults | Source |
+|---|---|---|---|
+| Memory V2 (primary) | 4 SQLite tables as source of truth + disk mirrors; ordinary root turns wake Reconciler for Stage 1 capture, then Stage 2 consolidation agent writes `MEMORY.md` & `memory_summary.md` | Capture idle **6 h** / age **30 d** / input **64,000 tok** / doc **64 KiB**; consolidation ctx **≥ 250,000** / max **256** sessions / **128** reqs / index **2 MiB** / summary **2,500 tok**; retention **90 d**; quota guard **20%** | <Src {...MMX} p="packages/config/src/memory-config.ts" l="112-138" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/consolidation-service.ts" l="58-71" /> |
+| Memory V1 (retiring) | Per-agent `MEMORY.md` + `memory/<topic>.md` + `daily/<date>.md` + shared `user.md` via native `memory` tool; migrated to V2 as `legacy-*` docs | `MEMORY.md` soft **15 KiB** / cleanup **18 KiB** / hard **20 KiB**; shared auto-inject cap **16 KiB (16,384 chars)**; max **10** topics × **30 KiB**; daily TTL **60 d** | <Src {...MMX} p="packages/shared/src/memory-limits.ts" l="10-58" /> <Src {...MMX} p="packages/harness/src/agent-host/preparation/system-prompt/memory-blocks.ts" l="27-39" /> |
+| Bunny coordinator memory | Isolated `memory.md`, `forgotten.md`, `daily/YYYY/MM/DD.md`; foreground `remember` tool + 30-min idle capture & once-daily lint (≥ 20 h interval) | Main cap **5,000 tokens** (oldest evicted to `archived.md`); background loop max **32** turns; daily logs kept **180 d**; off by default (`bunny.memory.enabled: true`) | <Src {...MMX} p="packages/local-runtime-v2/src/service/bunny/memory/format.ts" l="22-23" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/bunny/memory/triggers.ts" l="6-7" /> <Src {...MMX} p="packages/config/src/bunny-config.ts" l="487-493" /> |
+| Instruction files | Global `<dataDir>/AGENTS.md` + per-folder `CLAUDE.md` (first) or `AGENTS.md` from `projectRoot` down to cwd; no `@path` import or glob routing | **32 KiB (32,768 UTF-8 bytes)** each; project truncates cleanly at line boundary, **global silently drops the whole file** | <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="11-13" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/persistence/global-instructions.ts" l="47-56" /> |
+| Skills pipeline | `SkillRegistry` 6-tier discovery + `plugin:skill` projection; frozen `<available_skills>` window + `<skill-availability-update>` deltas; `SKILL_REQUIRED` gate for namespaced tools | Description budget **`min(2% of window, 5,000 tokens)`** (names never dropped); non-protected desc cap **1,024 code points**; **30-day** half-life + **7-day** new-skill protection; `freezeCatalog` default **`true`** | <Src {...MMX} p="packages/agent-modules/skills/src/registry.ts" l="81-88" /> <Src {...MMX} p="packages/agent-modules/context-manager/src/skill-catalog.ts" l="13-25" /> <Src {...MMX} p="packages/config/src/skills-config.ts" l="71-86" /> |
+| Hooks & subagents | 11 command-hook events across `MINIMAX` / `CLAUDE` / `CODEX` formats; task subagents isolated by `rootConversation` and `surface === 'task-child'` | `hooks.json` cap **256 KiB**; Codex `additionalContext` default **2,500 tokens**; default subagent concurrency **4** per parent session | <Src {...MMX} p="packages/agent-modules/plugin-hooks/src/contracts.ts" l="2-18" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/hook-config/hook-config-files.ts" l="98-105" /> <Src {...MMX} p="packages/config/src/subagent-config.ts" l="6-8" /> |
+
+<FigMinimaxCodeMemorySkills lang="en" />
+
+`composeSystemPromptSections` fixes system-prompt layer order: identity and runtime rules -> append override -> global and project instructions -> `# Environment` -> `# Session Context` (non-interactive) -> V1 memory blocks -> skills catalog -> subagent catalog -> coordinator memory. <Src {...MMX} p="packages/harness/src/agent-host/preparation/system-prompt/compose-system-prompt.ts" l="28-67" /> Crucially, primary **Memory V2 summaries stay out of the system prompt** and arrive instead as a hidden `<system-reminder>` message near conversation start, keeping the system-prompt prefix decoupled from evolving memory. <Src {...MMX} p="packages/harness/src/agent-host/runner/reminder/memory-summary-reminder.ts" l="16-30" />
+
+## Long-term memory: two-stage Memory V2, quote-verified gates, and three-system split
+
+Ground Memory V2 in an everyday scenario. On Monday, while working in `api-server`, you tell the agent: "Always commit and push together from now on." Nothing writes to memory during that turn. Six hours later, you open a fresh session in another repo; that ordinary root turn wakes `MemoryReconciler`. Stage 1 spots Monday's session (now idle ≥ 6 hours), redacts and trims its transcript, and distills a session memory document tagged as a global preference with your verbatim quote. Stage 2 then spins up an in-place consolidation agent inside a temporary directory to update `MEMORY.md` and `memory_summary.md`; before publishing, deterministic TypeScript code verifies that your quote exists verbatim in the source session document. On Tuesday, your next session opens with the frozen `<memory-v2-summary>` reminder already in context.
+
+### SQLite source of truth and disk mirror layout
+
+Memory V2 follows one rule: **SQLite holds the authoritative state; disk files are rebuildable projections**. Four tables back the pipeline: `local_runtime_v2_memory_scopes` (scope key, `reset_epoch`, `governance_revision`), `local_runtime_v2_memory_session_states` (captured Markdown body, forget rules, metadata annotations, `last_used_at_ms`), `local_runtime_v2_memory_capture_attempts` (persisted per-revision retry counter and backoff timestamp), and `local_runtime_v2_memory_baseline_files` (last published artifacts and inputs for incremental diffing and manual-edit preservation). <Src {...MMX} p="packages/local-runtime-v2/src/infra/db/schema/memory-v2.ts" l="4-103" />
+
+`accessPolicy.resolve` maps every session to a single **`global`** scope (`GLOBAL_SCOPE_KEY`), keeping the `scope_key` column only for future partitioning; project name, workspace path, and agent name travel as frontmatter annotations so models judge relevance at recall time. <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/policies/access-policy.ts" l="9-23" /> <Src {...MMX} p="packages/local-runtime-v2/src/infra/db/schema/memory-v2.ts" l="7-8" /> Disk mirrors live under `<dataDir>/memories/`, where `assertSafePath` checks every path component with `lstat` and rejects symlinks and Windows junctions: <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/file-store.ts" l="18-28" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/file-store.ts" l="565-581" />
+
+```text title="<dataDir>/memories/ disk layout (Memory V2)"
+<dataDir>/memories/
+├── scopes/global/
+│   ├── MEMORY.md                        # Full topic index (<= 2 MiB, linear search ceiling)
+│   ├── memory_summary.md                # First line literal `v2`, nav summary (<= 2,500 tokens)
+│   ├── sessions/<sessionId>.md          # Stage 1 session mirror (rematerialized from DB if lost)
+│   ├── sessions/<sessionId>.rules.md    # Per-session forget rules (blocks regeneration)
+│   └── extensions/ad_hoc/notes/note-<sha256>.md  # Explicit user memory change requests
+├── pending/global/                      # Resumable Stage 2 checkpoint after provider failures
+└── tmp/global-<uuid>/                   # Isolated Stage 2 consolidation workdir
+```
+
+### Stage 1: event-driven idle capture and redaction
+
+`MemoryReconciler` creates **no background polling timers**; it wakes only when an ordinary root-conversation turn starts (`MemoryTurnObserverAdapter`, deduplicated by `sessionId + turnId` with a **512-entry** cap). <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/reconciler.ts" l="105-137" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/turn-observer.ts" l="10-81" />
+
+Each capture candidate passes five gates:
+
+- **Eligibility and idle window:** visible, non-archived, top-level `conversation` sessions only (excluding child sessions, cron runs, and unpromoted hidden SideChats), created before the triggering turn, idle for at least **6 hours** (`eligibleSessionIdleMs`) and updated within **30 days** (`eligibleSessionMaxAgeDays`). <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/session-source.production.ts" l="128-138" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/session-source.production.ts" l="195-213" />
+- **Minimum signal and tool trimming:** the session must contain at least one completed Q&A turn and **≥ 100 effective tokens**; after secret redaction, tool outputs keep only the first **1,200 chars** and last **400 chars** so long logs do not crowd out conversation text. <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/capture-history.ts" l="36-38" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/capture-history.ts" l="182-191" />
+- **Budgeting and redaction:** Stage 1 budgets **64,000 input tokens** (`maxCaptureInputTokens`), subtracting existing doc and forget-rule tokens before trimming history newest-first by complete turn groups; `redactMemorySecrets` replaces `sk-`/`ak-` keys, `Bearer` tokens, and `api_key`/`access_token`/`password` assignments with `[REDACTED]`. <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/capture-service.ts" l="150-160" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/secret-redactor.ts" l="1-26" />
+- **Throttling and retry accounting:** each wake runs at most **6 model captures** (`maxCaptureSessionsPerWake`) at concurrency **2** (`maxCaptureConcurrency`); `unchanged` hits do not consume budget. Content/model failures retry up to **3 times** per source revision (`maxCaptureAttemptsPerRevision`) with **1-hour** backoff (`captureFailureBackoffMs`), whereas environment failures (rate limit/network) never burn content retries and trigger a 60-second in-process cooldown. <Src {...MMX} p="packages/config/src/memory-config.ts" l="124-128" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/reconciler.ts" l="527-545" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/reconciler.ts" l="718-726" />
+- **Strict envelope check and SQLite-first commit:** the extraction model submits via `submit_memory_extraction` (default reasoning effort `low`); documents over **64 KiB** (`maxSessionDocBytes`) or missing at least one of the three fixed section headings are rejected rather than truncated. Under the scope mutex, the service rechecks revision and reset epoch, commits SQLite transactionally first, and materializes the disk mirror best-effort (Reconciler heals missing mirrors without re-calling the LLM). <Src {...MMX} p="packages/local-runtime-v2/assets/agents/memory-v2-extraction.md" l="14-44" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/session-doc.ts" l="9-55" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/capture-service.ts" l="209-265" />
+
+### Stage 2: consolidation agent and deterministic quote-provenance gate
+
+`MemoryConsolidationService` runs an **in-place file-editing agent inside an isolated temporary directory** to produce `MEMORY.md` and `memory_summary.md`:
+
+- **Window gate and selection budget:** consolidation requires a model context window of at least **250,000 tokens** (`MIN_CONSOLIDATION_CONTEXT_WINDOW`), skipping smaller models (`model-context-too-small`) so half-written edits never happen. <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/consolidation-service.ts" l="52-58" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/consolidation-service.ts" l="164-170" /> Up to **256** recent sessions (`maxSelectedSessions`) enter the **256,000-token** input budget (`ceil(UTF-8 bytes / 4)`). <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/consolidation/plan.ts" l="10-28" />
+- **Limits, cooldown, and resumable checkpoints:** one run allows up to **128 physical model requests** (`maxConsolidationAgentTurns`) and a **1-hour** timeout (`CONSOLIDATION_RUN_TIMEOUT_MS`) at `medium` reasoning effort; routine rebuilds honor a **6-hour** cooldown (`publicationCooldownMs`, bypassed by governance changes and first publication) plus an optional local 5-field `consolidationCron` window. Provider/timeout failures freeze the draft into `<dataDir>/memories/pending/global/` for up to **5** progressing resumes over **7 days** (invalidated immediately by resets, forget events, or external artifact edits). <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/consolidation-service.ts" l="70-71" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/consolidation/checkpoint.ts" l="28-45" />
+- **Quota guard and rollout tiering:** both stages skip background work if either the 5-hour or weekly MiniMax subscription quota drops below **20%** (`minModelQuotaRemainingPercent`). During rollout, `MemoryRolloutGate` performs a one-time disable for lowest-tier accounts (M Plan Go or legacy Token Plan Starter combo IDs `310001`/`311001`) and silently pins upgraded managed-model users to `MiniMax-M3.1-Flash` (low reasoning effort). <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/reconciler.ts" l="257-284" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/rollout.ts" l="37-75" />
+
+Before publishing, `finalizeArtifacts` normalizes dates, re-redacts secrets, enforces `MEMORY.md` ≤ **2 MiB** and `memory_summary.md` starting with literal `v2` at ≤ **2,500 `o200k_base` tokens**, and executes **`pruneUnverifiedSummaryPreferences`**—a deterministic TypeScript gate that deletes any line under the summary's global preferences section (excluding user-edited protected lines) unless every `[搜:...]` key uniquely matches an active global-scope entry in `MEMORY.md` whose quoted user statement appears verbatim in the source session's preference items or a `note-*` file (`legacy-*` migrations excluded):
+
+```ts title="packages/local-runtime-v2/src/service/memory-system/orchestration/artifact-edit.ts · pruneUnverifiedSummaryPreferences · 249–280"
+function isVerified(
+  line: string,
+  entries: readonly ArtifactEntry[],
+  evidence: PreferenceEvidence,
+): boolean {
+  const keys = [...line.matchAll(SEARCH_KEY_RE)].map((match) => match[1]!);
+  if (keys.length === 0) return false;
+  return keys.every((key) => {
+    const matched = entries.filter((entry) => entry.lines.some((text) => text.includes(key)));
+    return matched.length === 1 && isSourcedGlobalPreference(matched[0]!, evidence);
+  });
+}
+
+function isSourcedGlobalPreference(entry: ArtifactEntry, evidence: PreferenceEvidence): boolean {
+  const text = entry.lines.join('\n');
+  if (!GLOBAL_SCOPE_RE.test(text)) return false;
+  const quotes = extractQuotes(text);
+  return entry.sourceSessionIds.some((id) => {
+    const passages = evidencePassages(id, evidence);
+    return quotes.some((quote) => passages.some((passage) => passage.includes(quote)));
+  });
+}
+
+function evidencePassages(sourceId: string, evidence: PreferenceEvidence): readonly string[] {
+  if (sourceId.startsWith(LEGACY_SOURCE_PREFIX)) return [];
+  const note = evidence.noteDocs.get(sourceId);
+  if (note !== undefined) return [normalize(note.replace(/^>\s?/gmu, ''))];
+  const doc = evidence.sessionDocs.get(sourceId);
+  return doc === undefined ? [] : preferenceItems(doc);
+}
+```
+<Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/artifact-edit.ts" l="249-280" />
+
+Even if the consolidation LLM over-generalizes an assistant habit or one-off repo tweak into global preferences, this code strips the unverified line before it can ever enter future prompts. <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/consolidation/artifacts.ts" l="484-498" />
+
+### Frozen recall, usage-driven retention, and anti-regeneration forget rules
+
+1. **Window-frozen summary reminder:** `createMemorySummaryReminder` HTML-escapes `<` and `>` (preventing forged `</system-reminder>` tags) and freezes the injected summary byte-for-byte for the entire context window even if consolidation or edits change disk files—refreshing only after compaction rebuilds the prefix. Only losing recall access (toggle off or post-creation reset) withdraws the copy from provider requests without altering durable history. <Src {...MMX} p="packages/harness/src/agent-host/runner/reminder/memory-summary-reminder.ts" l="16-46" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/agent-contribution.ts" l="95-104" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/agent-contribution.ts" l="157-163" />
+2. **Three tools and linear NFKC search:** sessions expose `memories_search`, `memories_read`, and `memories_add_ad_hoc_note` (when recall is off but V2 is active, only `memories_add_ad_hoc_note` stays available). `memories_search` runs a **linear NFKC-normalized case-insensitive substring scan** across the virtual catalog (DB docs + published `MEMORY.md`/`memory_summary.md`), returning up to **200 matches** (`MAX_MATCHES`) and **20,000 tokens** (`MAX_OUTPUT_TOKENS`) with ±2 lines of context; `memories_read` paginates **200 lines** (`MAX_READ_LINES`) at a time. <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/agent-contribution.ts" l="35-84" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/memory-files.ts" l="14-16" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/memory-files.ts" l="130-185" />
+3. **Explicit usage marker for 90-day retention:** models append `<memory-used sources="sessionId,..."/>` only when remembered content genuinely informs an answer (searching/reading alone does not count). The runtime strips the marker and updates `last_used_at_ms`; **90-day** retention (`retentionDays`) prunes unused sessions while **exempting `note-*` change requests** (cleared only by Reset). <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/agent-contribution.ts" l="9-19" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/agent-contribution.ts" l="138-155" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/governance-service.ts" l="641-648" />
+4. **Immediate notes and anti-regeneration forget rules:** `memories_add_ad_hoc_note` persists `note-<sha256>.md` and—when four preconditions hold (user-authored root turn, recall & write enabled, consolidation window ≥ 250,000, published summary exists)—inserts a request line directly into `memory_summary.md` and its baseline so newly opened sessions see it immediately before consolidation runs. <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/governance-service.ts" l="210-291" /> `forgetContent` and `forgetSession` strip matching lines immediately and transactionally record `.rules.md` (plus `exclusionReason = 'user-forgotten'` for whole sessions) so future captures cannot regenerate deleted facts. <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/governance-service.ts" l="335-488" />
+
+### How Memory V1 and Bunny coordinator memory divide duties
+
+| System | Scope & storage | Writers & maintenance | Prompt injection & budgets | Retention & lifecycle |
+|---|---|---|---|---|
+| **Memory V2** | All ordinary root conversations; 4 SQLite tables + `<dataDir>/memories/scopes/global/` | Background Stage 1 capture + Stage 2 consolidation agent + `memories_add_ad_hoc_note` | Frozen `<memory-v2-summary>` hidden reminder (**2,500-tok** write cap, injected whole) + `memories_search`/`read` | **90-day** retention (refreshed by `<memory-used>`; `note-*` exempt); full `resetEpoch` reset |
+| **Memory V1 (retiring)** | Primary agent family (`mavis`/`main`); `<dataDir>/memory/user.md` + `<dataDir>/agents/<name>/memory/` | Direct native `memory` tool (15 `user/main/topic/summary` ops, **16 KiB** per tool response) | System-prompt `<user_profile>`, `<agent_memory_summary>` (**4 KiB**), `<agent_memory_tail>` (**10 KiB**), topics & 8-day daily digest sharing **16 KiB (16,384 chars)** | Migrated in **24 KiB** chunks to `legacy-*` docs by `MemoryLegacyMigrationService`, then legacy recall disabled; `user.md` stays read-only |
+| **Bunny coordinator memory** | Bunny main session only (`bunny.memory.enabled: true`); `memory/{memory.md, forgotten.md, archived.md, daily/YYYY/MM/DD.md}` | Foreground `remember` tool (`add/update/forget`) + **30-min** idle capture & once-daily lint (≥ **20 h** gap) | Appended as `<bunny-memory>` at end of Bunny's system prompt; never reads platform global memory | **5,000-token** main cap (oldest evicted to `archived.md`); daily logs kept **180 days**; `forgotten.md` blocks re-capture |
+
+Sources: <Src {...MMX} p="packages/shared/src/memory-limits.ts" l="29-58" /> <Src {...MMX} p="packages/local-runtime/src/memory/local-memory-tool.ts" l="9-25" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/legacy-migration-service.ts" l="41-51" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/bunny/memory/disk-layout.ts" l="1-20" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/bunny/memory/remember.tool.ts" l="16-34" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/bunny/memory/memory.service.ts" l="82-100" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/bunny/memory/memory.service.ts" l="336-347" />
+
+**Takeaway:** MiniMax Code replaces hot-path appends and vector indices with a SQLite-backed two-stage background pipeline, a deterministic verbatim-quote gate for global preferences, and frozen recall reminders—while isolating legacy V1 and Bunny coordinator memory on separate tracks.
+
+## Instruction files: layered walk and the 32 KiB overflow asymmetry
+
+Picture opening a session inside `repo/packages/billing` under registered project root `repo/`:
+
+```text title="Instruction file loading order"
+<dataDir>/AGENTS.md                  # Global rules: precedes project rules; >32 KiB silently dropped
+repo/CLAUDE.md                       # Project root: CLAUDE.md wins over sibling AGENTS.md if non-empty
+repo/packages/AGENTS.md              # Intermediate dir: falls back to AGENTS.md
+repo/packages/billing/AGENTS.md      # Working dir: deeper dir wins conflicts; >32 KiB cleanly truncated
+```
+
+Four rules govern `createLocalStaticPromptReader` and `GlobalInstructions`:
+
+1. **Root-bounded downward walk:** `projectInstructionsRoot` picks the task worktree root first, then `projectWorkspaceDir`, else only `workspaceDir`. <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="138-166" /> Both paths resolve through `realpath` so symlinked folders cannot pull ancestors above `projectRoot`. Each directory picks its first non-empty file in order `CLAUDE.md` (hex-escaped as `'\x43\x4c\x41\x55\x44\x45.md'` in `LEGACY_AGENT_INSTRUCTIONS_FILE`) then `AGENTS.md`; multi-layer outputs prepend a conflict rule stating the deeper directory wins. <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="11" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="98-108" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="183-193" />
+2. **Asymmetric 32 KiB overflow handling:** both project and global instructions enforce **32 KiB (32,768 UTF-8 bytes)**, but project files go through `truncateProjectInstructions` (UTF-8 safe cut, snapped back to a complete line if ≥ 80% of prefix, plus a notice telling the model to read the full file), whereas global `<dataDir>/AGENTS.md` goes through `GlobalInstructions.readForPrompt` / `readBoundedTextOrEmpty` and is **silently dropped in full** whenever file size or UTF-8 bytes exceed 32,768 bytes (UI saves reject oversized writes with `GLOBAL_INSTRUCTIONS_TOO_LARGE`, so manual disk edits hit this silent cliff). <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="240-310" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/persistence/global-instructions.ts" l="47-61" />
+3. **Explicit absences:** there is **no** `@path` recursive file import, **no** `.claude/rules/` or `applyTo` path-glob delivery, and **no** auto-loading of subdirectory or additional-root rules (environment prompts simply instruct the model to read local rules when working in extra directories). <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/environment-prompt-facts.ts" l="89-101" />
+4. **Lightweight mode and overrides:** `--mode lightweight` strips instructions, memory, skills, and MCP; interactive layer switches (`layers.instructions: false`) work only for interactive root agents, never task subagents or coordinators. <Src {...MMX} p="README.md" l="257" /> <Src {...MMX} p="packages/harness/src/agent-host/preparation/system-prompt/compose-system-prompt.ts" l="75-89" />
+
+**Takeaway:** MiniMax Code keeps instruction loading intentionally minimal (root-to-cwd `CLAUDE.md`/`AGENTS.md` with no `@path` or glob routing), but hand-editing `<dataDir>/AGENTS.md` past 32 KiB triggers a silent full-file drop.
+
+## Skills: 6-tier discovery, 30-day decay budgeting, frozen windows, and tool gating
+
+Picture a workspace combining native, compatibility, and personal skills:
+
+```text title="MiniMax Code skill discovery hierarchy"
+workspace/
+  .minimax/skills/deploy-check/SKILL.md   # workspace tier (default priority 65)
+  .claude/skills/deploy-check/SKILL.md    # workspace tier (default priority 60, shadowed)
+  .agents/skills/lint-fix/SKILL.md        # workspace tier (default priority 55)
+<dataDir>/
+  agents/mavis/skills/custom-op/SKILL.md  # agent tier (rank 2)
+  skills/team-style/SKILL.md              # global tier (rank 3, always outranks ~/.claude etc.)
+  .builtin-skills/init/SKILL.md           # builtin tier (rank 5, lowest)
+~/.claude/skills/team-style/SKILL.md      # user external tier (rank 4, cannot shadow global)
+```
+
+### 6-tier precedence, plugin namespacing, and symlink defense
+
+`local-runtime-v2` delegates standalone root collection to `readConfiguredSkillRoots` and scanning/deduplication to `SkillRegistry`: <Src {...MMX} p="packages/local-runtime-v2/src/services.ts" l="1740" /> <Src {...MMX} p="packages/local-runtime/src/skills/roots.ts" l="22-69" />
+
+- **Tier always beats numeric priority:** `SOURCE_RANK` enforces `project (0) > workspace (1) > agent (2) > global (3) > user (4) > builtin (5)` before comparing `priority`, guaranteeing external home directories (`~/.claude/skills` 40, `~/.codex/skills` 35, `~/.agents/skills` 30) can never shadow `<dataDir>/skills` (`global`) regardless of user config. <Src {...MMX} p="packages/agent-modules/skills/src/registry.ts" l="72-88" /> <Src {...MMX} p="packages/config/src/skills-config.ts" l="71-84" />
+- **Walk-up to `.git/`:** with `skills.external.walkUp: true` (default), workspace scanning walks upward until `.git` (stopping at `workspaceDir` alone if no `.git` exists), awarding a `(rootCount - index) / 1000` proximity bonus so nearer directories win alongside `.minimax/skills` (65) > `.claude/skills` (60) > `.agents/skills` (55). <Src {...MMX} p="packages/local-runtime/src/skills/roots.ts" l="71-108" /> <Src {...MMX} p="packages/local-runtime/src/skills/roots.ts" l="141-156" />
+- **Plugin skill namespacing and strict YAML parsing:** plugin skills project as `<pluginName>:<skillName>` (`buildPluginSkillRuntimeName`), avoiding collisions across plugins while standalone skills win exact runtime-name ties. <Src {...MMX} p="packages/shared/src/plugin-skill-name.ts" l="9-11" /> <Src {...MMX} p="packages/local-runtime-v2/src/application/session/runtime-skill-application.ts" l="154-179" /> `readPluginSkill` rejects UTF-8 BOMs, requires closed YAML frontmatter with `uniqueKeys: true` and `maxAliasCount: 20` (stopping alias bombs), and under `agentSkills` mode validates `compatibility` (1–500 chars) and string-to-string `metadata`. <Src {...MMX} p="packages/local-runtime-v2/src/service/plugin-system/skill/reader.ts" l="9-63" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/plugin-system/skill/frontmatter.ts" l="32-49" />
+- **Symlink & TOCTOU hardening:** `SKILL.md` symlinks are **always rejected** via `lstat`, `O_RDONLY | O_NOFOLLOW`, and before/after `dev/ino/size/mtimeMs` verification, while directory symlinks outside root are allowed for `agent`/`global`/`user`/`builtin` and external compatibility roots. Content expands `{{DATA_DIR}}` and hot-reloads via a 200 ms debounce / 1,000 ms max-wait watcher. <Src {...MMX} p="packages/agent-modules/skills/src/registry.ts" l="64-70" /> <Src {...MMX} p="packages/agent-modules/skills/src/registry.ts" l="92-95" /> <Src {...MMX} p="packages/agent-modules/skills/src/registry.ts" l="540-656" /> <Src {...MMX} p="packages/agent-modules/skills/src/registry.ts" l="750-785" />
+
+### `min(2%, 5,000 tokens)` description budget and 30-day usage decay
+
+To stop large skill libraries from bloating system prompts, `@mavis/context-manager` implements a **name-preserving, usage-ranked description budget**:
+
+```ts title="packages/agent-modules/context-manager/src/skill-catalog.ts · resolveSkillCatalogBudgetTokens & usageScore · 89–99, 251–285"
+export function resolveSkillCatalogBudgetTokens(contextWindowTokens?: number): number {
+  if (
+    typeof contextWindowTokens !== 'number' ||
+    !Number.isFinite(contextWindowTokens) ||
+    contextWindowTokens <= 0
+  ) {
+    return LOCAL_SKILL_CATALOG_MAX_BUDGET_TOKENS;
+  }
+  return Math.min(Math.floor(contextWindowTokens * 0.02), LOCAL_SKILL_CATALOG_MAX_BUDGET_TOKENS);
+}
+
+/** useCount × 0.5^(days since last use / 30). */
+function usageScore(useCount: number, lastUsedAtMs: number | undefined, nowMs: number | undefined) {
+  if (useCount === 0) return 0;
+  if (nowMs === undefined || lastUsedAtMs === undefined || !Number.isFinite(lastUsedAtMs)) {
+    return useCount;
+  }
+  return useCount * 0.5 ** (Math.max(0, nowMs - lastUsedAtMs) / USAGE_HALF_LIFE_MS);
+}
+```
+<Src {...MMX} p="packages/agent-modules/context-manager/src/skill-catalog.ts" l="89-99" /> <Src {...MMX} p="packages/agent-modules/context-manager/src/skill-catalog.ts" l="251-285" />
+
+Key rules: budget `B` constrains **descriptions only**—every skill name is always listed, with overflow skills falling back to name-only lines plus `SKILL_NAME_ONLY_NOTICE`; non-protected descriptions cap at **1,024 Unicode code points**; `mcode-tools-master` and `minimax-code-product` are protected and never clipped; four official Office plugin skills (`excel:xlsx`, `pdf:pdf`, `ppt:pptx`, `word:docx`) keep `builtin` tier rank; SQLite table `local_runtime_skill_usage` drives **30-day half-life** scoring with a **7-day protection window** for never-used newly added skills; and a final whole-catalog check pops trailing descriptions if non-additive BPE token merges push total descriptions past `B`. <Src {...MMX} p="packages/agent-modules/context-manager/src/skill-catalog.ts" l="13-25" /> <Src {...MMX} p="packages/agent-modules/context-manager/src/skill-catalog.ts" l="151-205" /> <Src {...MMX} p="packages/local-runtime-v2/src/infra/db/schema/skill-usage.ts" l="9-18" />
+
+### Frozen catalog windows and `SKILL_REQUIRED` tool gating
+
+1. **Frozen `<available_skills>` windows (`skills.freezeCatalog: true`):** `planSkillCatalogWindow` freezes the catalog text per context window (restarting only on first turn, compaction, budget change, or upstream system-prompt SHA-256 change) and commits the freeze only after `createSkillCatalogResponseHook` observes a provider response (confirming prompt cache write). Mid-window additions, removals, or description edits stay out of the system prompt and instead travel in a `<system-reminder><skill-availability-update>` appended to the current user message—stating the **complete current deviation**, quoting strings against tag injection, and respecting budget `B`. Calling a skill removed mid-window yields an explicit unavailable message from `LocalSkillTool`. <Src {...MMX} p="packages/agent-tools/src/skill-catalog-window/plan.ts" l="131-156" /> <Src {...MMX} p="packages/agent-tools/src/skill-catalog-window/hooks.ts" l="60-78" /> <Src {...MMX} p="packages/agent-tools/src/skill-catalog-window/notice.ts" l="33-105" /> <Src {...MMX} p="packages/agent-tools/src/desktop/local-skill.ts" l="26-32" />
+2. **`SKILL_REQUIRED` receipt gating and preloading:** `withManagedSkillTools` wraps every on-demand namespaced builtin tool (`namespace !== undefined && loading === 'on_demand'`), rejecting calls with `SKILL_REQUIRED` until the session's `ManagedSkillReceipts` records a successful read of the unlocking skill (or a `sharedReads` sibling). Reading the skill records the receipt and appends `## Tools unlocked by this Skill` (JSON schemas plus PTC / `mcp_invoke` syntax; plugin host capabilities similarly append `## Host tool contracts`). Agent `skills` lists preload on turn 1 via `<preloaded-skill>` with immediate receipts; after compaction drops receipts no longer in history, trusted coordinators automatically re-preload missing namespace skills (`trigger: 'receipt_missing'`). <Src {...MMX} p="packages/harness/src/agent-host/assembly/local-turn-tool-managed-skills.ts" l="118-248" /> <Src {...MMX} p="packages/harness/src/agent-host/assembly/host-capability/skill-disclosure.ts" l="6-67" /> <Src {...MMX} p="packages/harness/src/agent-host/tools/agent-skill-preload.ts" l="55-120" /> <Src {...MMX} p="packages/harness/src/agent-host/tools/agent-skill-preload.ts" l="267-313" />
+
+**Takeaway:** MiniMax Code turns skills into cache-stable, security-checked capability gates: 6-tier precedence, name-preserving `min(2%, 5,000 token)` decay budgeting, frozen windows with delta notices, and `SKILL_REQUIRED` receipts unlocking on-demand namespaced tools.
+
+## Hooks, plugins, and actor isolation boundaries
+
+### Plugin hook mutation boundaries
+
+MiniMax Code runs synchronous command hooks across **11 events** (`SessionStart` through `PostCompact`) in **`MINIMAX`, `CLAUDE`, and `CODEX`** formats from `<dataDir>/hooks.json` (user) and `<workspace>/.minimax/hooks.json` (project), capped at **256 KiB** per file with symlink containment checks (config handlers run before plugin handlers). <Src {...MMX} p="packages/agent-modules/plugin-hooks/src/contracts.ts" l="2-46" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/hook-config/hook-config-files.ts" l="40-105" />
+
+| Event / surface | Can do | Cannot do (source boundary) | Source |
+|---|---|---|---|
+| `SessionStart` / `UserPromptSubmit` / `SubagentStart` | Inject `additionalContext`, display TUI `systemMessage`, or halt runs with `continue: false` | `systemMessage` is **excluded** from canonical model history, compaction input, `/copy`, and `/export`; Codex adapter defaults `additionalContext` to **2,500 tokens** | <Src {...MMX} p="docs/hooks.md" l="35-54" /> <Src {...MMX} p="packages/agent-modules/plugin-hooks/src/output-artifacts.ts" l="13" /> |
+| `PreToolUse` / `PermissionRequest` / `PostToolUse` | `allow/deny/ask/defer` or edit `updatedInput`; apply atomic `updatedPermissions`; replace model-visible result via `updatedResult` | Persistence/audit still keeps original tool output; invalid hook inputs or failures warn and leave execution untouched | <Src {...MMX} p="packages/agent-modules/plugin-hooks/src/contracts.ts" l="175-229" /> <Src {...MMX} p="packages/harness/src/agent-host/assembly/local-turn-plugin-hooks.ts" l="192-200" /> |
+| `PreCompact` / `PostCompact` / `SessionEnd` | Observe compaction triggers and session shutdown; auto `PostCompact` emits TUI notices | `PreCompact` **cannot veto or replace** built-in compaction and (with manual `PostCompact`) emits no TUI notice; Claude adapter drops `systemMessage` on all three; `SessionEnd` drain budget is **5 s** | <Src {...MMX} p="docs/hooks.md" l="66-71" /> <Src {...MMX} p="packages/harness/src/agent-host/assembly/local-turn-plugin-hooks.ts" l="37-39" /> |
+
+### Actor isolation matrix
+
+Main sessions, task subagents (`task-child`, default concurrency **4** per parent <Src {...MMX} p="packages/config/src/subagent-config.ts" l="6-8" />), and the Bunny coordinator face sharp channel splits:
+
+| Actor | Memory V2 | Memory V1 | Instructions | Skills & tools |
+|---|---|---|---|---|
+| **Main session agent** (top-level visible `conversation`) | **Full R/W:** frozen `<memory-v2-summary>`, 3 tools, capture & consolidation | Primary family (`mavis`/`main`) reads `memoryReadAgentNames`; disabled once V2 activates | **All loaded:** global `<dataDir>/AGENTS.md` + layered project `CLAUDE.md`/`AGENTS.md`; honors interactive layer overrides | Full 6-tier + enabled plugin skills; preloads own `skills` on turn 1 |
+| **Task subagent** (`task-child`, has `parentSessionId`) | **Locked out (zero R/W):** fails `isUserConversation`, so no summary, no `memories_*` tools, no Reconciler wakes, no capture | No V1 write guidance (`surface !== 'task-child'`); non-primary agents get empty `memoryReadAgentNames` (read-only `user.md` only) | **All loaded:** keeps global & project rules, but **ignores** interactive layer switches and raw overrides | Filtered by `capabilityCeiling` (built-in subagents force `mavis: false` and `delegation: false`); no coordinator post-compaction re-preload |
+| **Bunny coordinator** (`coordinator`) | **Bypassed:** `usesCoordinatorMemoryPipeline` skips platform memory | **Bypassed:** no V1 blocks or `user.md` | **Global only:** `isCoordinatorProfile` skips project rules, keeping `<dataDir>/AGENTS.md` | Coordinator allowlist only (`blockOperatorTools` hides Computer Use skills); auto re-preloads namespace skills via `receipt_missing` after compaction |
+
+Sources: <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/session-source.production.ts" l="195-205" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/policies/access-policy.ts" l="43-53" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/local-agent-config-builder.ts" l="784-797" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/local-agent-config-builder.ts" l="1032-1054" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/agent/application/agent-profile.ts" l="144-147" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/agent/domain/validation.ts" l="138-157" /> <Src {...MMX} p="packages/harness/src/agent-host/preparation/system-prompt/compose-system-prompt.ts" l="70-97" />
+
+**Takeaway:** MiniMax Code enforces clean actor lines: task subagents inherit repo rules while staying completely locked out of Memory V2, Bunny skips repo rules and platform memory for its own 5,000-token loop, and hooks cannot mutate canonical history via `systemMessage` or hijack compaction.
+
+## Assessment and source-vs-comment discrepancies
+
+### What works well
+
+- **Deterministic guardrails over LLM freedom:** Stage 2 edits freely in a temp workdir, yet `pruneUnverifiedSummaryPreferences` enforces verbatim quote provenance, `.rules.md` and `resetEpoch` prevent deleted-fact regeneration, and SQLite-first commits let Reconciler heal disk mirrors cleanly. <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/artifact-edit.ts" l="249-280" /> <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/capture-service.ts" l="236-265" />
+- **Prompt-cache discipline across both memory and skills:** freezing `<memory-v2-summary>` and `<available_skills>` per context window keeps prefixes stable until compaction while delivering mid-window changes through delta notices or tools. <Src {...MMX} p="packages/harness/src/agent-host/runner/reminder/memory-summary-reminder.ts" l="19-26" /> <Src {...MMX} p="packages/agent-tools/src/skill-catalog-window/plan.ts" l="132-138" />
+- **Security-hardened, capability-gated skills:** `O_NOFOLLOW` + double `stat` symlink defense, name-preserving 30-day decay budgeting, and `SKILL_REQUIRED` receipts make skills a real runtime boundary rather than passive Markdown. <Src {...MMX} p="packages/agent-modules/skills/src/registry.ts" l="542-656" /> <Src {...MMX} p="packages/harness/src/agent-host/assembly/local-turn-tool-managed-skills.ts" l="148-175" />
+
+### Tradeoffs and risks
+
+<Infer lang="en" />Derived directly from the verified mechanisms above:
+
+- **High consolidation window bar and exact-substring recall limits:** requiring ≥ 250,000 context window for Stage 2 prevents smaller BYOK models from publishing summaries, and linear NFKC substring search misses synonyms if Stage 1 omits literal `keywords:`. <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/orchestration/consolidation-service.ts" l="58" /> <Src {...MMX} p="packages/local-runtime-v2/assets/agents/memory-v2-extraction.md" l="47" />
+- **Single global memory pool:** pooling every repository under `scopes/global/` relies on metadata annotations and model judgment to prevent cross-project bleed. <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/policies/access-policy.ts" l="14-23" />
+- **Silent global-rule drop and multi-generation surface area:** hand-editing `<dataDir>/AGENTS.md` past 32 KiB drops it silently, and maintaining three memory systems plus two skill renderers complicates debugging. <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/persistence/global-instructions.ts" l="47-56" />
+
+### Verified code-vs-comment and legacy discrepancies (`83d6ef8`)
+
+| Topic | Comment or legacy definition | Actual runtime code at `83d6ef8` |
+|---|---|---|
+| Memory V2 default (`DEFAULTS.memory`) | `memory-config.ts` comments claim `config.ts`'s `DEFAULTS.memory` defaults all channels to V2 with generation and recall enabled <Src {...MMX} p="packages/config/src/memory-config.ts" l="109-111" /> | `config.ts` sets `enabled: false` and spreads `MEMORY_V2_DEFAULTS` (`writeEnabled: false`, `recallEnabled: false`) without `v2_enabled: true`, so an empty config resolves with V2 off <Src {...MMX} p="packages/config/src/config.ts" l="1822-1829" /> <Src {...MMX} p="packages/config/src/memory-config.ts" l="112-116" /> |
+| Skill catalog renderer | `packages/agent-modules/skills/src/registry.ts` ships `renderAvailableSkillsCatalog` with a **20,000-char** cap and **120-char** external description truncation <Src {...MMX} p="packages/agent-modules/skills/src/registry.ts" l="90-91" /> <Src {...MMX} p="packages/agent-modules/skills/src/registry.ts" l="363-407" /> | `local-runtime-v2` actually renders prompts via `@mavis/context-manager`'s `renderLocalSkillsCatalogResult` using **`min(2%, 5,000 tokens)`**, **1,024 code points**, 30-day decay, and never dropping names <Src {...MMX} p="packages/agent-tools/src/skill-catalog-window/plan.ts" l="308-315" /> <Src {...MMX} p="packages/agent-modules/context-manager/src/skill-catalog.ts" l="13-25" /> |
+| `skillEvolve` pipeline | `packages/config/src/skill-evolve-config.ts` defines 20-turn scans, 15d/30d lifecycle thresholds, and `disableModelPrefixes: ['MiniMax-M2']`, plus legacy `evolve-api.ts` <Src {...MMX} p="packages/config/src/skill-evolve-config.ts" l="151-171" /> <Src {...MMX} p="packages/local-runtime/src/skills/evolve-api.ts" l="155-206" /> | Neither `local-runtime-v2` nor `harness` consumes `skillEvolve` at runtime, and `data-minimal.yaml` explicitly disables it <Src {...MMX} p="packages/tui/configs/data-minimal.yaml" l="27-33" /> |
+
+## Revisiting the opening questions
+
+**1. Why does Memory V2 avoid vector stores and hot-path Markdown appends in favor of a two-stage background pipeline (Stage 1 session capture + Stage 2 workdir consolidation agent)—and how does its deterministic quote-verification gate stop hallucinated global preferences?**
+
+**To remove memory work from foreground turn latency, avoid offline vector-index maintenance, and keep LLM consolidation bounded by SQLite transactions and deterministic code checks.** Ordinary root turns wake `MemoryReconciler` to run Stage 1 capture on sessions idle ≥ **6 hours** and ≤ **30 days** old (**64,000-token** input, **64 KiB** doc envelope, `[REDACTED]` secret stripping), followed by Stage 2 consolidation (requiring **≥ 250,000** context window, max **128** requests) producing `MEMORY.md` (**≤ 2 MiB**) and `memory_summary.md` (**≤ 2,500 tokens**). Before publishing, `pruneUnverifiedSummaryPreferences` deletes any global-preference line in the summary (except user-edited protected lines) unless every `[搜:...]` key uniquely hits an active global entry in `MEMORY.md` whose user quote matches verbatim inside the source session's preference items or `note-*` (`legacy-*` excluded).
+
+**2. How do the three coexisting memory implementations (Memory V2, retiring Memory V1, and Bunny coordinator memory) divide storage, budgets, and triggers—and why do `memory-config.ts` comments disagree with `config.ts` on Memory V2's default switch?**
+
+**They are split by generation and actor role: V2 is the primary global pipeline, V1 is the retiring per-agent store, and Bunny runs an isolated coordinator loop.** V2 uses 4 SQLite tables + `<dataDir>/memories/scopes/global/` with 90-day retention; V1 writes `<dataDir>/agents/<name>/memory/` via the native `memory` tool under a **16 KiB** shared system-prompt cap and migrates in **24 KiB** chunks to `legacy-*` docs; Bunny activates only with `bunny.memory.enabled: true`, capping `memory.md` at **5,000 tokens** (evicting oldest to `archived.md`) with 30-min idle capture, once-daily lint, and **180-day** daily logs. On defaults, `memory-config.ts` comments claim `DEFAULTS.memory` enables V2 across channels, yet `config.ts` spreads `MEMORY_V2_DEFAULTS` (`writeEnabled`/`recallEnabled: false`) without `v2_enabled: true`, leaving empty configs with V2 off.
+
+**3. Why do global `<dataDir>/AGENTS.md` and layered project `CLAUDE.md`/`AGENTS.md` share a 32 KiB limit yet behave asymmetrically on overflow (graceful truncation for project vs. silent drop for global), and which rule features are absent?**
+
+**Project instructions pass through `truncateProjectInstructions` (UTF-8 and 80%-line-boundary truncation with a read-source notice), whereas global `<dataDir>/AGENTS.md` passes through `GlobalInstructions.readForPrompt` / `readBoundedTextOrEmpty`, which returns empty whenever the file exceeds 32,768 UTF-8 bytes.** Project discovery walks downward from `projectRoot` to `workspaceDir` (`realpath`-checked, `CLAUDE.md` before `AGENTS.md` per folder), while `@path` recursive imports, `.claude/rules/`, and `applyTo` path-glob rules do not exist in the codebase.
+
+**4. How do skills resolve across 6 source tiers, reject `SKILL.md` symlinks, rank descriptions under `min(2% of window, 5,000 tokens)` with 30-day usage decay, freeze catalogs per context window, and unlock on-demand namespaced tools via `SKILL_REQUIRED` receipts?**
+
+**`SkillRegistry` ranks `project > workspace > agent > global > user > builtin` (tier beats numeric priority so external home dirs never shadow `<dataDir>/skills`), blocks `SKILL.md` symlinks with `O_NOFOLLOW` + double `stat`, and namespaces plugin skills as `pluginName:skillName`.** Catalog rendering budgets descriptions only at `min(2% of window, 5,000 tokens)` (1,024-code-point cap per non-protected skill; names never dropped), ranking by `useCount × 0.5^(days/30)`, 7-day new-skill protection, builtin tier, and name. Default `freezeCatalog: true` keeps `<available_skills>` byte-identical per context window while mid-window diffs arrive via `<skill-availability-update>`, and `withManagedSkillTools` blocks on-demand namespaced tools with `SKILL_REQUIRED` until reading the unlocking skill records a receipt and appends its tool schemas.
+
+**5. What hard isolation rules govern plugin hooks, task subagents (`task-child`), and the Bunny coordinator across memory, instructions, and skill preloading?**
+
+**Task subagents keep project/global rules and capability-capped skills but are completely locked out of Memory V2 (non-root) and V1 write guidance; Bunny skips project rules and platform memory for its own 5,000-token `<bunny-memory>` and auto re-preloads namespace skills (`receipt_missing`) after compaction.** Plugin hooks support 11 events in 3 formats up to 256 KiB per file and can intercept/rewrite tool inputs or model-visible results, but `systemMessage` never enters canonical history or compaction, `PreCompact` cannot veto or replace compaction, and `SessionEnd` drains within 5 seconds.
+
+<details>
+<summary>Appendix: disk paths, default settings, and primary-source verification commands</summary>
+<div class="d-body">
+
+### 1. Local and workspace disk paths
+
+| Category | Path | Notes & source |
+|---|---|---|
+| Memory V2 global store | `<dataDir>/memories/scopes/global/{MEMORY.md, memory_summary.md, sessions/<id>.md, sessions/<id>.rules.md, extensions/ad_hoc/notes/note-<hash>.md}` | SQLite projections; rejects symlinks and Windows junctions at every level <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/file-store.ts" l="18-145" /> |
+| Memory V2 checkpoints & tmp | `<dataDir>/memories/pending/global/`, `<dataDir>/memories/tmp/global-<uuid>/` | Stage 2 isolated workdir and resumable checkpoints (max 5 resumes / 7 days) <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/file-store.ts" l="212-335" /> |
+| Memory V1 legacy store | `<dataDir>/memory/user.md`, `<dataDir>/agents/<name>/memory/{MEMORY.md, .summary.md, topics/, daily/}` | Per-agent legacy layout; `user.md` remains read-only profile <Src {...MMX} p="packages/local-runtime-v2/src/service/memory-system/adapters/file-store.ts" l="345-429" /> |
+| Bunny coordinator memory | `<bunnyHome>/memory/{memory.md, forgotten.md, archived.md, daily/YYYY/MM/DD.md}` | Logical `MEMORY.md` maps to `memory.md`; `archived.md` holds evicted entries <Src {...MMX} p="packages/local-runtime-v2/src/service/bunny/memory/disk-layout.ts" l="1-39" /> |
+| Instruction files | `<dataDir>/AGENTS.md` (global); `<projectRoot>..=<workspaceDir>/{CLAUDE.md, AGENTS.md}` (project) | First non-empty file per layer; 32 KiB cap each <Src {...MMX} p="packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts" l="11-114" /> |
+| Skill roots | `<workspace>/{.minimax,.claude,.agents}/skills/`, `<dataDir>/agents/<name>/skills/`, `<dataDir>/skills/`, `~/{.claude,.codex,.agents}/skills/`, `<dataDir>/.builtin-skills/` | 6-tier precedence; workspace walks up to `.git/` by default <Src {...MMX} p="packages/local-runtime/src/skills/roots.ts" l="22-120" /> |
+| Hook configs | `<dataDir>/hooks.json` (user), `<workspace>/.minimax/hooks.json` (project) | 256 KiB cap; symlink containment enforced <Src {...MMX} p="packages/local-runtime-v2/src/service/hook-config/hook-config-files.ts" l="40-105" /> |
+
+### 2. Core configuration defaults (`83d6ef8`)
+
+| Setting | Default | Role & source |
+|---|---|---|
+| `memory.v2.eligibleSessionIdleMs` / `eligibleSessionMaxAgeDays` | `6 h` / `30 d` | Stage 1 idle gate and max candidate age <Src {...MMX} p="packages/config/src/memory-config.ts" l="117-126" /> |
+| `memory.v2.maxCaptureInputTokens` / `maxSessionDocBytes` | `64,000 tok` / `64 KiB` | Stage 1 input budget and hard session-doc cap <Src {...MMX} p="packages/config/src/memory-config.ts" l="118-119" /> |
+| `memory.v2.maxSelectedSessions` / `maxConsolidationInputTokens` | `256 sessions` / `256,000 tok` | Stage 2 session selection cap and input budget <Src {...MMX} p="packages/config/src/memory-config.ts" l="120-121" /> |
+| `memory.v2.maxMemoryMarkdownBytes` / `maxSummaryInjectionTokens` | `2 MiB` / `2,500 tok` | `MEMORY.md` size cap and `memory_summary.md` `o200k_base` token cap <Src {...MMX} p="packages/config/src/memory-config.ts" l="122-123" /> |
+| `memory.v2.maxConsolidationAgentTurns` / `publicationCooldownMs` | `128 reqs` / `6 h` | Stage 2 request ceiling and routine publish cooldown <Src {...MMX} p="packages/config/src/memory-config.ts" l="129-131" /> |
+| `memory.v2.minModelQuotaRemainingPercent` / `retentionDays` | `20%` / `90 d` | Subscription quota guard and session-memory retention window <Src {...MMX} p="packages/config/src/memory-config.ts" l="132-137" /> |
+| `skills.freezeCatalog` / `skills.external.walkUp` | `true` / `true` | Freeze `<available_skills>` per context window / walk up to `.git/` <Src {...MMX} p="packages/config/src/skills-config.ts" l="71-86" /> |
+| `subagent.maxConcurrentPerSession` | `4` | Concurrent `task-child` subagents per parent session <Src {...MMX} p="packages/config/src/subagent-config.ts" l="6-8" /> |
+
+### 3. Primary-source verification commands (`83d6ef8`)
+
+```bash
+# 1. Verify Memory V2 defaults vs. DEFAULTS.memory discrepancy
+git -C /path/to/minimax-code show 83d6ef829e74471eef2ab0adfac9fad361c71967:packages/config/src/memory-config.ts | sed -n '107,138p'
+git -C /path/to/minimax-code show 83d6ef829e74471eef2ab0adfac9fad361c71967:packages/config/src/config.ts | sed -n '1822,1830p'
+
+# 2. Verify Stage 2 250K context-window gate & verbatim quote-provenance gate
+git -C /path/to/minimax-code show 83d6ef829e74471eef2ab0adfac9fad361c71967:packages/local-runtime-v2/src/service/memory-system/orchestration/consolidation-service.ts | sed -n '52,72p;163,171p'
+git -C /path/to/minimax-code show 83d6ef829e74471eef2ab0adfac9fad361c71967:packages/local-runtime-v2/src/service/memory-system/orchestration/artifact-edit.ts | sed -n '249,280p'
+
+# 3. Verify 6-tier skill ranking, min(2%, 5,000 token) budget & 30-day decay
+git -C /path/to/minimax-code show 83d6ef829e74471eef2ab0adfac9fad361c71967:packages/agent-modules/skills/src/registry.ts | sed -n '72,96p'
+git -C /path/to/minimax-code show 83d6ef829e74471eef2ab0adfac9fad361c71967:packages/agent-modules/context-manager/src/skill-catalog.ts | sed -n '13,26p;89,99p;251,286p'
+
+# 4. Verify 32 KiB instruction truncation asymmetry & SKILL_REQUIRED tool gate
+git -C /path/to/minimax-code show 83d6ef829e74471eef2ab0adfac9fad361c71967:packages/local-runtime-v2/src/service/turn-system/agent-host/preparation/static-prompt-reader.ts | sed -n '240,310p'
+git -C /path/to/minimax-code show 83d6ef829e74471eef2ab0adfac9fad361c71967:packages/harness/src/agent-host/assembly/local-turn-tool-managed-skills.ts | sed -n '131,175p'
+```
+
+</div>
+</details>
