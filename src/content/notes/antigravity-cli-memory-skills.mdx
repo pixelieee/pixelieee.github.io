@@ -1,0 +1,410 @@
+---
+title: "Antigravity CLI：显式蒸馏学习、双 20K 预算与多级 Skill"
+titleEn: "Antigravity CLI: Explicit /learn Distillation, Dual 20K Budgets and Tiered Skills"
+dek: "Antigravity CLI 刻意不建后台自动记忆库，而是用审批式 /learn 把会话教训沉淀为规则或 Skill，用两份独立的 20,000 token 预算分别约束规则与定制项（1.6.4 改为同作用域先淘汰摘要再动 MCP），并在压缩后列出已读 Skill 提醒重读。"
+summary: "依据 Google Antigravity CLI 1.6.6 更新日志（antigravity-cli @ 2ed6354）、官方文档（2026-12-30 抓取）与开源 Python SDK（antigravity-sdk-python @ 97c5c53），拆解 Antigravity CLI 为何放弃隐式自动记忆而采用审批式 /learn、规则文件的累积发现与双硬限、Skill 的多级优先级与 1.6.4 定制预算淘汰改序、压缩后 Skill 重读提醒、会话持久态与跨端检索差异，以及插件、Hooks、信任边界与子 Agent 隔离。"
+summaryEn: "From Google Antigravity CLI 1.6.6 changelog (antigravity-cli @ 2ed6354), official docs (fetched 2026-12-30), and the open-source Python SDK (antigravity-sdk-python @ 97c5c53): why Antigravity CLI omits implicit auto-memory in favor of approval-gated /learn proposals, cumulative rule discovery and dual hard limits, tiered skill discovery with 1.6.4 budget eviction order and 1.6.2 post-compaction skill reminders, session persistence versus search gaps, and plugin, hook, trust, and subagent isolation boundaries."
+date: "2026-12-30"
+updated: "2026-12-30"
+topic: "Agent 工程"
+status: "published"
+pinned: "Google Antigravity CLI 1.6.6 (closed-source) · google-antigravity/antigravity-cli @ 2ed6354 · antigravity-sdk-python @ 97c5c53 · docs fetched 2026-12-30"
+tags:
+  - 记忆
+  - Skill
+  - 闭源
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigAntigravityCliMemorySkills from '../../components/FigAntigravityCliMemorySkills.astro';
+
+export const AGY = { repo: 'google-antigravity/antigravity-cli', rev: '2ed63548a25f7dccbb18892f7d706f0979e116de' };
+export const SDK = { repo: 'google-antigravity/antigravity-sdk-python', rev: '97c5c53d0741c601ea8c2401497cad3b5ee8dc98' };
+
+**一句话结论：** Antigravity CLI 未内置自动记忆库，靠审批式 `/learn` 将教训写入规则或 Skill，并以双 20,000 token 预算与多级发现治理上下文。
+
+研究对象是闭源二进制产品 Google Antigravity CLI（命令 `agy`，公开更新日志截至 **1.6.6** <Src {...AGY} p="CHANGELOG.md" l="7" />；注：本专栏早期工具篇与上下文篇锚定在 1.5.27，而 1.5.28–1.6.6 恰好补齐了规则越界隔离、定制预算淘汰改序、压缩后 Skill 重读提醒与 Agent Plugins 1.1.0 支持）。所有事实结论均锚定三类可公开核验的一手信源：`google-antigravity/antigravity-cli` 固定提交 `2ed6354` 的更新日志与公开 issue、官方在线文档 Markdown 镜像（2026-12-30 抓取），以及面向本地 Go `localharness` 引擎的开源 `google-antigravity/antigravity-sdk-python` 固定提交 `97c5c53`（SDK 仅证明 Python 适配器与 `localharness` 的协议契约，不能直接等同于闭源 CLI 1.6.6 二进制内部实现）。内置工具与上下文压缩机制已分别在[工具篇](/notes/antigravity-cli-tools/)与[上下文篇](/notes/antigravity-cli-context/)展开，本文聚焦长期知识演进、规则、Skill、会话持久态与隔离边界；凡闭源引擎未公开之处，均如实注明。
+
+动身前，先立住五个具体问题：
+
+1. 为什么 Antigravity CLI 没有内置类似 Claude Code Auto Memory 或 Copilot Memory 的后台自动记忆库？审批式 `/learn` 怎样把单会话教训沉淀成规则或 Skill，又怎样防止 `AGENTS.md` / `GEMINI.md` 反复追加后被静默截尾？
+2. 规则文件（`AGENTS.md`、`GEMINI.md`、`.agents/rules/*.md` 与 `rules.json`）怎样沿当前目录向上累积、处理 4 类触发模式与两种 `@` 引用语法？单文件 24,000 字节与总计 20,000 token 规则预算如何降级，工作区 `@[label](path)` 的安全收紧又在哪里与在线文档口径打架？
+3. Agent Skills（`SKILL.md`）按怎样的多级优先级发现（含 CLI 独有目录、`personal_customization_dir` 与 SemVer 版本包）并接替已弃用的 Markdown Workflows？共享 20,000 token 定制预算在 1.6.4 改了什么淘汰顺序，压缩后已读 Skill 又如何提醒重读？
+4. 单会话 SQLite 数据库、`transcript.jsonl`、`brain/<conversation-id>/` 产物目录与 `agy conversations` / `agy agentview` 检索各自承担什么职责？不同鉴权与会话模式（常规本地、Gemini API Key、`--remote-agent`、无头 `-p`）下的 `/resume` 与 `@conversation:` 又存在哪些边界差异？
+5. 当自定义 Agent 配置 `inheritCustomizations` / `excludeDefaultComponents`、插件接入原生与 Agent Plugins 1.1.0 `hooks.json`，以及开源 Python SDK 使用 `InlineSkill` 与 `SubagentSkillsConfig` 时，各自有哪些硬隔离与能/不能边界？
+
+## 全景：无自动记忆库、双 20K 预算与四条持久通道
+
+先建立全局地图。与 Hermes（自维护 `MEMORY.md`）或 Copilot CLI（云端引用记忆）不同，Antigravity CLI 在架构上**没有内置隐式长期记忆存储**——官方 `/learn` 文档开篇直接写明「Agents don't remember conversations」([/learn 文档](https://antigravity.google/docs/commands/learn))。它把跨会话持久信息清晰切分成四条显式通道：人审提案回写的 **`/learn` 蒸馏**（用户亦可直接手改磁盘文件）、累积拼接的 **规则体系**、渐进披露的 **Skill 体系**（接替已弃用的旧版 Markdown Workflows），以及严格按会话隔离、绝不自动注入新对话的 **会话 SQLite、日志与产物目录**。
+
+| 通道 | 实际做法 | 关键数字与默认值 | 一手出处 |
+|---|---|---|---|
+| 显式学习（`/learn`） | 无后台自动记忆库；人工触发 `/learn` 分析纠错，产出 `learning_proposal.md` 产物请求审核，获批后优先更新旧规则或旧 Skill | 1.5.8 起写前先检体积上限，临近或超限时提议浓缩、拆分作用域或转成 Skill | [/learn 文档](https://antigravity.google/docs/commands/learn) <Src {...AGY} p="CHANGELOG.md" l="1099" label="更新日志 1.5.8" /> |
+| 规则体系（Rules） | 从起始目录向上累积至 `.git` / 非共置 `.jj` 仓库根，不覆盖、不按需读子目录；支持 4 类触发器与 `rules.json` 清单 | 单文件展开 `@[label](path)` 后上限 **24,000 字节**；常开与全局规则独立 **20,000 token** 预算，超限按全局先于工作区降为 `- <path>: <description>` 指针 | [Rules 文档](https://antigravity.google/docs/rules) <Src {...AGY} p="CHANGELOG.md" l="1639" label="更新日志 1.2.7" /> <Src {...AGY} p="CHANGELOG.md" l="744" label="更新日志 1.5.24" /> |
+| Agent Skills（`SKILL.md`） | 平扫 1 层目录（支持 SemVer 版本包取 `stable` 或最高版）与 `skills.json`；模型每轮先看名称与描述（预算同时计入路径），命中后用 `read_file` 按需读正文 | 与工作流、子 Agent、MCP 共享第二份 **20,000 token** 预算（内置 Skill 自 1.5.30 起豁免；1.6.4 同作用域先汰摘要再动 MCP）；按需单次读限 **800 行 / 46,080 字节**，预载正文截尾 **24,000 字节**；1.6.2 压缩后列已读清单提醒重读 | [Skills 文档](https://antigravity.google/docs/skills) <Src {...AGY} p="CHANGELOG.md" l="134" label="更新日志 1.6.4" /> <Src {...AGY} p="CHANGELOG.md" l="229" label="更新日志 1.6.2" /> |
+| 会话持久态与产物 | 每会话独立 SQLite 数据库 + `transcript.jsonl` / `transcript_full.jsonl` + `<appDataDir>/brain/<id>/` 产物；不自动跨会话注入 | `agy conversations compact` 默认挑 **≥ 10 MB**、空闲 **≥ 10 分钟**且无既有备份的会话，用压缩副本替换原库并将原库移入 `conversations_precompact/` 备份；`agy agentview`（v1.6.0+）提供全文检索，API Key 与 `--remote-agent` 另支持 `@conversation:` | [Conversations 文档](https://antigravity.google/docs/cli/conversations) [Search 文档](https://antigravity.google/docs/search) <Src {...AGY} p="CHANGELOG.md" l="869" label="更新日志 1.5.19" /> |
+| 插件、Hooks 与子 Agent | 原生 `hooks.json`（6 事件 camelCase，用户/工作区 `PreToolUse` 自 1.5.25 起报错 fail-open）+ 1.6.1 便携 1.1.0 `hooks.json`（5 事件含 `UserPromptSubmit`）；自定义 Agent 支持 `inheritCustomizations` 与 SDK 三模式 | 原生 Hook 默认超时 **30 秒**；子 Agent 嵌套文档写 **10 层**（1.6.4 本地会话默认改为 **5 层**）；SDK Python 适配层拒接同时设 `InlineSkill` 与 `skills_paths`，本地 `SubagentOverrideSkillsConfig` 拒接 `inline_skills` | [Hooks 文档](https://antigravity.google/docs/hooks) <Src {...AGY} p="CHANGELOG.md" l="311" label="更新日志 1.6.1" /> <Src {...AGY} p="CHANGELOG.md" l="130" label="更新日志 1.6.4" /> <Src {...SDK} p="google/antigravity/types.py" l="319-412" /> |
+
+<FigAntigravityCliMemorySkills />
+
+图中的两条主干道决定了上下文怎么不被撑爆：规则与定制项分别拥有独立的 **20,000 token** 预算，且在 1.1.6 起按确定性顺序排序以维持服务端前缀缓存（<Src {...AGY} p="CHANGELOG.md" l="2077" label="更新日志 1.1.6" />）；下方通道则不提供静默后台记忆写入——由 `/learn` 发起的沉淀必须经产物审批后才落入磁盘文件（开发者也可以随时手工编辑规则与 Skill 文件）。
+
+## 长期记忆的克制路线：无隐式记忆库，靠审批式 `/learn` 显式沉淀
+
+先看一个真实开发场景。你在终端里花了二十分钟才排查出：这个仓库跑 `vitest` 必须加 `--pool=forks`，否则子进程会随机卡死。如果对话就此结束，下一次打开 `agy`，模型仍然不知道这个参数——官方文档直言「Agents don't remember conversations」，除非把这条知识落成规则或 Skill，否则会话结束即归零（[/learn 文档](https://antigravity.google/docs/commands/learn)）。
+
+Antigravity CLI 刻意把「会话内沉淀为长期定制」收敛成一条显式、需审阅的命令 `/learn`（支持裸跑 `/learn` 自动复盘最近对话，或带指令 `/learn always run vitest with --pool=forks` 跳过发现阶段直接定型；开发者当然也可以直接手工编辑磁盘上的规则或 Skill 文件）。`/learn` 本身遵循四道强制步骤（[/learn 文档](https://antigravity.google/docs/commands/learn)）：
+
+1. **提取与去重优先**：分析近期对话里的显式纠错（「no」「instead」「that failed」），对比失败尝试与最终修复定位根因；如果已有规则或 Skill 漏掉了边界条件，优先更新旧文件而不是另建重复文件；若本轮没有可复用教训则直接退出不提案。
+2. **二分归类**：按「是否长期生效的约束」做分流——短小红线与约定（例如必须用 `zod` 校验入参、禁止跨包导入 `internal/`）归为 **规则**；多步骤排障流程、命令组合或速查手册归为 **Skill**。
+3. **写前体积检查与产物提案**：先核对现有目录与 schema 约定，再在会话产物目录生成 `learning_proposal.md` 请求人工审核，**`/learn` 绝不跳过提案直接改写配置文件**。早期版本曾出现 `/learn` 反复往 `GEMINI.md` / `AGENTS.md` 末尾追加内容、超过单文件上限后每轮静默截去尾部的事故；1.5.8 专门补上写前体积核查，一旦改动临近或超出上限，提案会自动改为浓缩旧条目、拆成按需触发的局部规则，或把步骤指南转成 Skill（<Src {...AGY} p="CHANGELOG.md" l="1099" label="更新日志 1.5.8" />）。
+4. **批准落盘**：用户审阅并可加行内评论调整措辞或作用域（工作区还是 `~/.gemini/config/` 全局），明确批准后才执行写入。
+
+<Infer />这种取舍在工程上利弊分明：放弃隐式记忆库让进入提示词的定制文件更容易随 Git 审阅、减少黑盒记忆悄悄漂移的风险，但代价是手动摩擦偏高。截至 2026-12-30，公开仓库里已累积多条请求独立长期记忆层的未关闭 issue，包括请求项目级自动记忆的 [#1585](https://github.com/google-antigravity/antigravity-cli/issues/1585)、[#1799](https://github.com/google-antigravity/antigravity-cli/issues/1799)、[#2209](https://github.com/google-antigravity/antigravity-cli/issues/2209)，以及提议建立审批制全局/项目分层记忆并与 `/learn` 联动路由的 [#2349](https://github.com/google-antigravity/antigravity-cli/issues/2349)；另有一条未关闭的 `agy acp` 报告记录了较早版本（ACP Server 1.5.17–1.5.18）中 `session/prompt` 在正文、引号或 XML 块任意位置误触发 `/learn` 等内置斜杠命令的问题（[#1898](https://github.com/google-antigravity/antigravity-cli/issues/1898)，1.6.6 是否仍复现未单独实测）。
+
+**一句话总结：Antigravity CLI 没有内置隐式自动记忆库，而是以审批式 `/learn` 提案（及用户手改文件）把经验沉淀到规则或 Skill，并用 1.5.8 的写前体积检查堵住了规则越写越长被静默截尾的漏洞。**
+
+## 规则层级与第一份 20,000 token 预算：累积拼接、四类触发与安全收紧
+
+先把规则发现放到一个真实的 Monorepo 里看一遍。假设你在 `repo/services/billing` 目录启动 `agy`：
+
+```text title="Antigravity CLI 规则文件发现与边界示例"
+~/.gemini/
+├── AGENTS.md                        # 全局独立规则（常开；无需 frontmatter）
+├── GEMINI.md                        # 全局独立规则（与上面累积，不互盖）
+└── config/
+    ├── AGENTS.md                    # 全局独立规则（1.2.15 去重全局软链；1.6.2 去重指向工作区的软链）
+    ├── rules/style.md               # 全局模块化规则（必须带 YAML trigger；只扫 1 层）
+    └── rules.json                   # 全局清单（支持 entries / inherits / exclude）
+
+repo/                                # 仓库根（.git 或非共置 .jj，向上遍历在此停止）
+├── AGENTS.md                        # 仓库根独立规则（1.5.23 起可写可选 description 供降级用）
+├── .agents/
+│   ├── rules/
+│   │   ├── api.md                   # 有效：1 层子文件，带 trigger: glob / model_decision
+│   │   └── security/keys.md         # 默认忽略：嵌套 2 层，须在 rules.json include_only 点名
+│   └── rules.json                   # 工作区清单（1.2.16 起从 cwd 到仓库根每层 .agents/ 均读取）
+└── services/billing/
+    ├── AGENTS.md                    # 当前工作目录规则 → 与上层全部累积拼接
+    └── subpkg/AGENTS.md             # 永不自动加载：即便模型读写该子目录文件也不加载
+```
+
+### 向上累积、四类触发器与两种 `@` 引用语法
+
+Antigravity 的规则发现遵循五条硬约束（[Rules 文档](https://antigravity.google/docs/rules)、[Customization discovery 文档](https://antigravity.google/docs/customization-discovery)）：
+
+- **从起始目录向上到仓库根，全量累积不互盖**：CLI 从启动 `agy` 的目录（及 `--add-dir` / `/add-dir` 附加目录）逐级向上读取，直至包含 `.git` 或非共置 `.jj` 的仓库根（非仓库目录则只读当前目录）；兼容旧目录名 `.agent/`、`_agents/`、`_agent/`。所有命中的规则**互相累加而非覆盖**，且 1.4.4 专门改写了系统提示词措辞，使 `GEMINI.md` 与 `AGENTS.md` 明确覆写更早的内置指令（<Src {...AGY} p="CHANGELOG.md" l="1357" label="更新日志 1.4.4" />）。但**子目录中的规则永不按需加载**，这是公开仓库中呼声持续存在的未关闭功能请求（[#1858](https://github.com/google-antigravity/antigravity-cli/issues/1858)）。
+- **扁平 1 层扫描与 `rules.json` 清单**：`.agents/rules/` 与 `~/.gemini/config/rules/` 只扫紧邻的一层 `.md` 文件（1.2.10 起 `rules.json` 的目录 `entries` 同样改为 1 层扫描 <Src {...AGY} p="CHANGELOG.md" l="1594" label="更新日志 1.2.10" />），更深层文件必须通过 `rules.json` 的 `include_only` 显式点名（`include_only` 与 `exclude` 均为字面量匹配，不支持通配符）。1.2.16 修复了从子目录启动时忽略上级 `.agents/rules.json` 的缺陷（<Src {...AGY} p="CHANGELOG.md" l="1530" label="更新日志 1.2.16" />），1.0.4 修复了 `rules.json` 排除列表失效的问题（<Src {...AGY} p="CHANGELOG.md" l="2352" label="更新日志 1.0.4" />）。
+- **四类触发模式与静默丢弃陷阱**：独立 `AGENTS.md` / `GEMINI.md` 无需 frontmatter、固定常开；而 `rules/*.md` 必须以含合法 `trigger` 的 YAML frontmatter 开头——缺失或拼错大小写（如写成 `alwaysOn`）会被**静默丢弃**。四种模式如下表所示：
+
+| `trigger` 值 | 必填字段 | 生效方式与 CLI 边界 |
+|---|---|---|
+| `always_on` | 无 | 每轮全文注入系统提示词，计入 20,000 token 规则预算 |
+| `model_decision` | `description` | 渐进式披露：只注入路径与描述，由模型判断是否读取全文 |
+| `glob` | `globs`（逗号分隔字符串，亦可写 `glob`） | 当 Agent 操作匹配 glob 的文件时自动激活；`*` 开头须加引号防 YAML 解析成别名锚点 |
+| `manual` | 无 | 仅靠用户 `@` 提及加载；**Antigravity CLI 不支持 `@` 提及规则**，因此在 CLI 中无法触发 |
+
+- **两种 `@` 语法与工作区安全围栏**：规则文件内部支持 `@filename`（不内联正文，改写为规范绝对路径指针）与 `@[label](path)`（在长度校验之前把目标文件正文内联进来，若目标文件带 YAML frontmatter 会自动剥离）。这里存在一处关键的**文档滞后**：在线 [Rules 文档](https://antigravity.google/docs/rules) 仍笼统写着 `@[label](path)` 支持 `~/` 展开到家目录，但 CLI 在 **1.5.32** 与 **1.6.4** 连续收紧安全边界——**工作区规则文件（`AGENTS.md`、`GEMINI.md`、`.agents/rules/*.md`）中的 `@[label](path)` 已被禁止读取工作区之外的文件**，拦截 `../` 越级、家目录 `~/`、绝对路径及逃逸软链，仅全局规则与受信任全局插件保留跨目录内联能力（<Src {...AGY} p="CHANGELOG.md" l="457" label="更新日志 1.5.32" /> <Src {...AGY} p="CHANGELOG.md" l="140" label="更新日志 1.6.4" />）。
+- **去重、编码与产物隔离防线**：规则按解析后的文件路径去重——1.2.15 修复了 `~/.gemini/GEMINI.md`、`~/.gemini/AGENTS.md` 与 `~/.gemini/config/` 下同名文件互为软链时重复加载的问题（<Src {...AGY} p="CHANGELOG.md" l="1548" label="更新日志 1.2.15" />），1.6.2 则进一步修复了全局规则软链指向**工作区**已加载规则时重复注入，以及 Agent 保存为会话产物的 `AGENTS.md` / `GEMINI.md` 被误当成当前会话规则加载的两类污染（<Src {...AGY} p="CHANGELOG.md" l="282-283" label="更新日志 1.6.2" />）；1.5.8 修复了 Windows UTF-8 BOM 导致规则和 frontmatter 静默失效的问题（<Src {...AGY} p="CHANGELOG.md" l="1089" label="更新日志 1.5.8" />）。
+
+### 第一份硬预算：单文件 24,000 字节与总计 20,000 token
+
+在 1.2.7 之前，庞大的规则文件会直接把 Skill、工作流和 MCP 工具挤出提示词；1.2.7 把规则预算彻底独立出来，形成两道硬阀门（<Src {...AGY} p="CHANGELOG.md" l="1639" label="更新日志 1.2.7" />，[Rules 文档](https://antigravity.google/docs/rules)）：
+
+1. **单文件 24,000 字节（24 KB）**：在展开所有 `@[label](path)` 内联之后计量，超限在换行边界处截断。
+2. **全局与 `always_on` 合计 20,000 token**：与 Skill/MCP 的定制预算完全隔离。超限时，系统按 **全局 `~/.gemini` 先于工作区** 的作用域顺序（1.5.24 确立 <Src {...AGY} p="CHANGELOG.md" l="744" label="更新日志 1.5.24" />），把最大的规则文件从全文降级为 `- <path>: <description>` 轻量指针，交由模型按需用 `read_file` 读取。为了让没有触发器的独立 `AGENTS.md` / `GEMINI.md` 降级后依然有摘要可读，1.5.23 专门允许它们在文件头附带可选的 YAML `description`（或 `summary`）字段（<Src {...AGY} p="CHANGELOG.md" l="783" label="更新日志 1.5.23" />）。
+
+**一句话总结：Antigravity CLI 用「向上累积 + 四类触发 + 24,000 字节/20,000 token 独立预算」稳住了规则膨胀，并在 1.5.32–1.6.4 用工作区 `@[...]` 禁越界、软链去重与产物隔离补齐了真实工程漏洞，但仍不支持子目录按需规则与 CLI 端 `manual` 规则提及。**
+
+## Agent Skills 与第二份 20,000 token 定制预算：多级发现、淘汰改序与压缩保留
+
+先看一个符合 Agent Skills 开放标准的典型 Skill 包布局（[Skills 文档](https://antigravity.google/docs/skills)）：
+
+```text title="Antigravity Skill 目录与版本包结构示例"
+.agents/skills/
+├── deploy-staging/                   # 标准 1 层 Skill 目录
+│   ├── SKILL.md                      # 必填：YAML frontmatter（description 必填）+ 正文
+│   ├── scripts/deploy.sh             # 可选：黑盒脚本（推荐引导模型先跑 --help）
+│   ├── references/endpoints.md       # 可选：长参考文档，从 SKILL.md 链到 1 层深度按需读
+│   └── resources/                    # 可选：模板、schema 或静态数据
+└── db-migrate/                       # SemVer 版本化包（1.5.21 起仅加载单一版本）
+    ├── 1.0.0/SKILL.md
+    ├── v2.1.0/SKILL.md               # 无 stable 通道时自动选最高 SemVer 版本
+    └── stable/SKILL.md               # 存在 stable 时优先解析 stable
+```
+
+### 六级发现优先级、CLI 独有目录与 Workflows 退场
+
+与规则「全部累加」相反，同名 Skill 采用**严格优先级覆盖**（插件 Skill 除外，统一以 `<plugin>:<skill>` 命名空间隔离，不与裸名冲突；版本化目录 `<package>/<version>/SKILL.md` 自 1.5.21 起仅加载 `stable` 或最高 SemVer 单一版本 <Src {...AGY} p="CHANGELOG.md" l="834" label="更新日志 1.5.21" />）。综合 [Customization discovery 文档](https://antigravity.google/docs/customization-discovery) 与更新日志，CLI 的 Skill 优先级从高到低共分六档，其中最高一档是 CLI 独有的特殊规则：
+
+| 优先级 | 路径 / 来源 | 作用范围与关键细则 |
+|---|---|---|
+| **1（最高，CLI 独有）** | `~/.gemini/antigravity-cli/skills/` 与 `~/.gemini/skills/` | **仅 CLI 读取**（Antigravity App 不读）；优先级压过下方全部来源，且 **`skills.json` 的 `exclude` 列表无法隐藏它们** |
+| **2** | 仓库内个人目录（`.gemini/config.json` 的 `personal_customization_dir`，含 `{user}` 占位符） | 用 `USER`（Windows 为 `USERNAME`）或系统用户名替换 `{user}`，扫描 `<dir>/.agents/skills/`，压过项目公用 `.agents/skills/` |
+| **3** | 工作区目录（cwd 到 `.git`/`.jj` 仓库根各层 `.agents/skills/` 及 `.agents/skills.json`） | 兼容 `.agent/skills/`；1.5.2 起为防不可信仓库越界，工作区 `skills.json` / `plugins.json` 指向工作区或仓库根之外的绝对路径、`../` 或逃逸软链会被跳过（<Src {...AGY} p="CHANGELOG.md" l="1200" label="更新日志 1.5.2" />） |
+| **4** | 全局配置目录 `~/.gemini/config/skills/` 与 `~/.gemini/config/skills.json` | 跨 App、CLI 与 IDE 通用；同名时压过 `~/.agents/skills/`；1.5.30 起清单全面支持 `~` / `~/` / `~\` 展开（<Src {...AGY} p="CHANGELOG.md" l="527" label="更新日志 1.5.30" />） |
+| **5** | 跨工具个人目录 `~/.agents/skills/` | 1.5.16 加入，与外部 Agent Skills 生态互通（<Src {...AGY} p="CHANGELOG.md" l="911" label="更新日志 1.5.16" />，解决 [#103](https://github.com/google-antigravity/antigravity-cli/issues/103)） |
+| **6（最低）** | 内置 Skill（随应用挂载） | 并非目录扫盘发现，而是由配置按名挂载；1.5.30 起不计入 20,000 token 用户定制预算（<Src {...AGY} p="CHANGELOG.md" l="528" label="更新日志 1.5.30" />） |
+
+此外有三条与日常使用直接相关的治理机制：
+
+- **旧版 Markdown Workflows 正式退场**：早期 IDE 的单文件 `.agents/workflows/<name>.md` 与 `~/.gemini/config/global_workflows/<name>.md`（单文件硬限 **12,000 字符**、启动整份进提示词）已标记弃用，由 Agent Skills 接替步骤型任务，由 Python [Dynamic Workflows (`/run-workflow`)](https://antigravity.google/docs/dynamic-workflows) 接替多 Agent 编排；Skill 与旧版 Workflow 同名时 **Skill 胜出**，自动迁移命令 `/migrate-workflows` 仅限 Antigravity App，CLI 需手工迁移（[Workflows 迁移文档](https://antigravity.google/docs/migration/workflows-to-skills)）。
+- **斜杠命令控制与热重载**：每个 Skill 默认暴露为 `/<skill-name>`（1.1.9 起连非交互 `-p "/my-skill ..."` 也自动展开，可用 `--disable-slash-commands` 或 `disableSlashCommands: true` 关闭 <Src {...AGY} p="CHANGELOG.md" l="2039" label="更新日志 1.1.9" />）。在 `SKILL.md` frontmatter 中，`disable-slash-command: true`（1.1.12 引入 <Src {...AGY} p="CHANGELOG.md" l="1971" label="更新日志 1.1.12" />）可把它从 `/` 菜单隐藏但保留模型自动触发；插件/构建文档另记录 `disable-model-invocation: true` 用于禁止模型自动触发、仅限用户手调（[Build plugins 文档](https://antigravity.google/docs/build-plugins)）。会话中途修改磁盘后，规则与 Skill 会在下一轮重读，CLI 端用 `/skills reload`（1.2.4 引入 <Src {...AGY} p="CHANGELOG.md" l="1674" label="更新日志 1.2.4" />）即可异步刷新 `/skills` 面板和自动补全列表而不重启会话。
+- **双读限与单次加载天花板**：CLI 激活 Skill 走普通 `read_file` 读取 `SKILL.md`，因此受单次文件读取上限 **800 行或 45 KiB（46,080 字节）** 约束；当运行时直接解析并预载 Skill 正文（例如预载场景）时，则在 YAML frontmatter 之后按 **24,000 字节从底部截断**（保留开头），`agy plugin validate` 也会在正文超过 24,000 字节时告警（[Skills 文档](https://antigravity.google/docs/skills)，<Src {...AGY} p="CHANGELOG.md" l="1388" label="更新日志 1.4.1" />）。
+
+### 第二份 20,000 token 定制预算：1.6.4 淘汰改序与 1.6.2 压缩重读提醒
+
+按 [Skills 文档](https://antigravity.google/docs/skills) 说明，模型每轮看到的是各 Skill 的 `name` 与 `description`，而在上下文配额计费上，所有活跃用户 Skill（按名称、路径与 `description` 计入）、旧版工作流、自定义子 Agent 与 MCP 工具共用第二份 **20,000 token 定制预算**。这条预算在 1.5.24–1.6.5 的五个版本中经历了四轮关键演进，彻底改变了超限时的实际行为：
+
+1. **1.5.24 定作用域顺序**：超限时先淘汰低优先级的全局 `~/.gemini` 项，再动工作区项（<Src {...AGY} p="CHANGELOG.md" l="744" label="更新日志 1.5.24" />）。
+2. **1.5.26 & 1.6.5 稳住 MCP 挤占**：此前多 MCP 服务器共享体积上限时可能静默丢弃大型工具定义（通用 MCP 预算报告见 [#2055](https://github.com/google-antigravity/antigravity-cli/issues/2055)），而 `agy acp` 侧更曾因强制全量急加载把工具挤出 20,000 token 预算（[#1530](https://github.com/google-antigravity/antigravity-cli/issues/1530)）；1.5.26 将 ACP 客户端 MCP 默认改为经 `call_mcp_tool` 延后加载（<Src {...AGY} p="CHANGELOG.md" l="684" label="更新日志 1.5.26" />），1.6.5 又把 MCP schema 与 server instructions 缓存改为原子写入，杜绝多进程启动竞态把懒加载服务器打回全量急加载（<Src {...AGY} p="CHANGELOG.md" l="72" label="更新日志 1.6.5" />）。
+3. **1.5.30 豁免内置 Skill**：内置 Skill 不再消耗这 20,000 token 用户配额（<Src {...AGY} p="CHANGELOG.md" l="528" label="更新日志 1.5.30" />）。
+4. **1.6.4 改写同作用域淘汰顺序（在线文档尚未同步）**：在线 [Skills 文档](https://antigravity.google/docs/skills) 至今仍写「最大项先被淘汰（evicts the largest items first）」；但 **1.6.4 明确改成同作用域内优先淘汰 Skill、工作流与子 Agent 摘要，再淘汰 MCP 工具**，同时跳过放不进剩余预算的大项而不误删后面能放下的小项（<Src {...AGY} p="CHANGELOG.md" l="134" label="更新日志 1.6.4" />）。被淘汰的 Skill 只留名称、去掉描述。
+
+关于[跨家记忆与 Skill 横评](/notes/harness-memory-skills/)中标为「未核实」的压缩后 Skill 行为，**1.6.2** 更新日志补充了关键的可观测事实：**上下文压缩时会列出 Agent 已经读过的 Skill 并提醒模型重新读取，以降低长会话中遗忘 Skill 指示的概率**（<Src {...AGY} p="CHANGELOG.md" l="229" label="更新日志 1.6.2" />）。不过，闭源二进制在压缩时是否会同步剥离或部分保留此前已读入历史的 Skill 正文，公开更新日志与文档均未写明，仍属闭源未核实项。
+
+### SDK 双轨线索：`localharness` 协议的 `SkillsConfig` 与 Python `InlineSkill`
+
+虽然 CLI 面向开发者暴露的是 `SKILL.md` 文件与 `read_file` 按需读取，但开源 Python SDK 的 `localharness.proto` 声明了**工具查表枚举（`PresentationMode` / `ActionSkillLookup`）与 `SkillSource`**（其中 `SkillSource.skill` 引用 `skill.proto` 定义的 `.genai.skills.Skill`），而 Python 层的 `types.py` 定义了 `InlineSkill` 并由 `local_connection.py` 映射到 `.genai.skills.Skill`（注意：`localharness.proto` 仅声明了 `PresentationMode` 字段，Python SDK 并未将其暴露为公开配置开关）<Src {...SDK} p="google/antigravity/proto/skill.proto" l="28-37" />：
+
+<CodeTr>
+
+```protobuf title="google/antigravity/proto/localharness.proto · SkillsConfig & ActionSkillLookup · 321–339、708–719"
+message SkillSource {
+  oneof source {
+    .genai.skills.Skill skill = 1;
+    string directory_path = 2;
+  }
+}
+message SkillsConfig {
+  enum PresentationMode {
+    PRESENTATION_MODE_UNSPECIFIED = 0;
+    TOOL = 1;
+    FILE_SYSTEM = 2;
+  }
+  bool enabled = 1 [default = true];
+  repeated .antigravity.localharness.SkillSource skills = 2;
+  map<string, string> skill_versions = 3;
+  .antigravity.localharness.SkillsConfig.PresentationMode presentation_mode = 4;
+  string materialized_skills_dir = 5;
+  repeated string preactivate_skills = 6;
+}
+// ...
+message ActionSkillLookup {
+  enum Operation {
+    OPERATION_UNSPECIFIED = 0;
+    OPERATION_LIST_SKILLS = 1;
+    OPERATION_LOOKUP_SKILLS = 2;
+    OPERATION_GET_SKILL_RESOURCES = 3;
+  }
+  .antigravity.localharness.ActionSkillLookup.Operation operation = 1;
+  repeated string requested_skill_names = 2;
+  repeated string resolved_skill_names = 3;
+  string error_message = 4;
+}
+```
+
+<div slot="tr">
+
+```protobuf title="google/antigravity/proto/localharness.proto · SkillsConfig 与 ActionSkillLookup · 321–339、708–719"
+message SkillSource {
+  oneof source {
+    .genai.skills.Skill skill = 1;       // 内存内联 Skill 对象
+    string directory_path = 2;           // 磁盘 Skill 目录路径
+  }
+}
+message SkillsConfig {
+  enum PresentationMode {
+    PRESENTATION_MODE_UNSPECIFIED = 0;
+    TOOL = 1;                            // 经专用 lookup_skill 工具查表
+    FILE_SYSTEM = 2;                     // 经文件系统直接读取
+  }
+  bool enabled = 1 [default = true];
+  repeated .antigravity.localharness.SkillSource skills = 2;
+  map<string, string> skill_versions = 3;
+  .antigravity.localharness.SkillsConfig.PresentationMode presentation_mode = 4;
+  string materialized_skills_dir = 5;    // 物化 Skill 目录
+  repeated string preactivate_skills = 6;// 预激活 Skill 列表
+}
+// ...
+message ActionSkillLookup {
+  enum Operation {
+    OPERATION_UNSPECIFIED = 0;
+    OPERATION_LIST_SKILLS = 1;           // 列出可用 Skill
+    OPERATION_LOOKUP_SKILLS = 2;         // 按名查询 Skill 正文
+    OPERATION_GET_SKILL_RESOURCES = 3;   // 获取关联资源
+  }
+  .antigravity.localharness.ActionSkillLookup.Operation operation = 1;
+  repeated string requested_skill_names = 2;
+  repeated string resolved_skill_names = 3;
+  string error_message = 4;
+}
+```
+
+</div>
+</CodeTr>
+<Src {...SDK} p="google/antigravity/proto/localharness.proto" l="321-339" /> <Src {...SDK} p="google/antigravity/proto/localharness.proto" l="708-719" />
+
+在 Python SDK 的 `LocalAgentConfig` 中，开发者可以传磁盘目录 `skills_paths` 或内存对象 `inline_skills`：其中 `InlineSkill.allowed_tools` 会写入独立的 `repeated` proto 字段 `entry.skill.allowed_tools`，而 `dependent_tools` 与 `dependent_skills` 仅在非空且 `metadata` 无同名键时才会被序列化成 JSON 字符串写入 `entry.skill.metadata` 供 `InMemoryProvider.GetDependencies` 解析；同时 **Python 适配层**（`local_connection.py`）强制两者互斥——同时传入非空 `skills_paths` 与 `inline_skills` 会在 Python 侧直接抛出 `ValueError`（<Src {...SDK} p="google/antigravity/types.py" l="319-340" /> <Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="1437-1487" />）。
+
+**一句话总结：Antigravity CLI 的 Skill 体系靠 6 档优先级（CLI 独有目录最高）、SemVer 版本选择、1.6.4 先汰摘要后动 MCP 的 20,000 token 定制预算与 1.6.2 压缩后已读清单提醒，兼顾了插件生态与长会话稳定；而 `localharness.proto` 另定义了 `TOOL`/`FILE_SYSTEM` 呈现枚举与 `SkillSource`（引用 `skill.proto` 的 `.genai.skills.Skill`），Python SDK 则以 `InlineSkill` 映射到该结构。**
+
+## 会话持久态、产物目录与跨端检索边界
+
+初学者容易把会话 SQLite 数据库、`transcript.jsonl`、`brain/<conversation-id>/` 产物目录和长期记忆混为一谈。把所有持久载体放到同一张决策表里，边界一目了然：
+
+| 机制 | 磁盘形态与路径 | 生命周期与是否自动进新会话 | 什么时候用 |
+|---|---|---|---|
+| **规则（Rules）** | `AGENTS.md`、`GEMINI.md`、`.agents/rules/*.md`、`~/.gemini/config/rules/` | 长期随仓库或本机存在；按触发规则**自动进新会话** | 项目红线、编译测试规范、按文件 glob 自动生效的模块约束 |
+| **Agent Skills** | `.agents/skills/<name>/SKILL.md` 及全局/插件路径 | 长期存在；启动仅进清单，命中或 `/<name>` **按需读正文** | 多步骤排障手册、带 `scripts/` 和 `references/` 的专项流程 |
+| **显式 `/learn`** | 先落 `learning_proposal.md` 产物，获批写回规则或 Skill | 人工触发、人工审阅；审批后才持久化到上述两类文件 | 会话里踩坑纠错完毕，想把一次性的经验固化给未来会话 |
+| **会话数据库与日志** | 每会话独立 SQLite + `<appDataDir>/brain/<id>/.system_generated/logs/transcript(_full).jsonl` | 单会话持久化（按启动目录隔离作用域）；**绝不自动注入新会话** | `/resume`、`/fork`、`/rewind` 续跑或回溯；磁盘过大时跑 `agy conversations clean` / `compact` |
+| **会话产物（Artifacts）** | `<appDataDir>/brain/<id>/`（如实施计划、`walkthrough.md`、截图、`scratch/`） | 随单会话生成，压缩后保留当前产物，执行 `clean`/`compact` 仍保留用户产物；**不自动跨会话注入** | `/plan` 方案审阅、`/artifact` 逐行评论与异步里程碑交付 |
+
+围绕会话持久态，有三条必须提前看清的工程边界与跨端差异：
+
+1. **离线磁盘瘦身与 `/compact` 职责完全不同**：`/compact` 在活跃会话里调用模型写检查点摘要以腾出上下文窗口；`agy conversations compact` 则是离线 SQLite 整理命令，无参数运行时只选择 **≥ 10 MB**、最近 **10 分钟**未修改、未被其他进程打开且**尚无既有压缩前备份**的空闲会话（传入显式 `[id...]` 时仅忽略 10 MB 体积门槛，其余三项安全检查仍照常执行），先写去重 vacuum 副本再把原库移入 `<appDataDir>/conversations_precompact/`。执行 `--undo` 恢复原库会**丢弃压缩后新增的所有轮次**；执行 `agy conversations clean` 删除会话时会**一并清理其压缩前备份**，而 `clean` 与 `compact` 均明确保留用户产物文件（[Conversations 文档](https://antigravity.google/docs/cli/conversations)）。1.5.26 还加固了 `transcript.jsonl` / `transcript_full.jsonl` 满盘写入回滚与残尾自愈，防止 `/fork` 与日志搜索损坏（<Src {...AGY} p="CHANGELOG.md" l="693" label="更新日志 1.5.26" />）。
+2. **`@conversation:` 与 `/resume` 检索因文档口径、鉴权方式与会话模式而分化**：在线 [Mentions 文档](https://antigravity.google/docs/at-mentions) 把 `@rules:`（`manual` 规则）与 `@conversation:` 均标为 CLI「Not available」，在线 [Search 文档](https://antigravity.google/docs/search) 也写常规 CLI `/resume` 仅按标题、首条提示首行与会话 ID 筛选、全文检索需用 v1.6.0 引入的 `agy agentview`（如 `agy agentview webhook`）。但更新日志显示 CLI 并非一刀切缺失这两项能力：1.5.19 为 **Gemini API Key 会话**补上了 `/resume` 与 `@conversation:` 补全的**历史正文全文匹配**（<Src {...AGY} p="CHANGELOG.md" l="869" label="更新日志 1.5.19" />）；1.5.26 与 1.5.29 又为 **`--remote-agent` 远程会话**加入了云端范围的 `/resume` 检索与 `@conversation:` 补全及远程搜索超时（<Src {...AGY} p="CHANGELOG.md" l="682" label="更新日志 1.5.26" /> <Src {...AGY} p="CHANGELOG.md" l="594" label="更新日志 1.5.29" />）。相比之下，`@rules:` 触发 `manual` 规则在 CLI 中仍确实不可用。
+3. **1.6.4 起新增无头运行的检索隔离边界**：1.6.4 新增 `showHeadlessSessions` 设置（默认 `on`），控制 `-p` / `stream-json` 无头运行在未被交互式恢复前是否显示在 `/resume` 和 Agent View 中（显式 `/resume <id>` 与 `--continue` 始终不受过滤）；同时，对 **1.6.4 及之后发起、且尚未在本地交互式 CLI 或 `agy acp` 发送过新轮次**的无头会话，即便该开关为 `on`，也会被排除在 `@conversation:` 补全、`agy acp` 的 `session/list`、会话搜索与 Remote Control 列表/通知之外（更早版本产生的旧运行保持不变 <Src {...AGY} p="CHANGELOG.md" l="127" label="更新日志 1.6.4" /> <Src {...AGY} p="CHANGELOG.md" l="132" label="更新日志 1.6.4" />）。
+
+**一句话总结：Antigravity CLI 把「过去做过什么」（SQLite、transcript、Artifacts）与「以后该怎么做」（规则、Skill）物理隔离；跨会话查找在常规本地依赖 `/resume` 与 `agy agentview`，在 Gemini API Key 会话中额外支持 `/resume` 与 `@conversation:` 正文搜索，在 `--remote-agent` 模式下额外支持云端 `/resume` 与 `@conversation:` 补全，而不会像云端记忆那样自动注入新会话。**
+
+## 插件、Hooks、工作区信任与子 Agent 的隔离边界
+
+当规则与 Skill 之外还叠加了插件、Hooks、不可信仓库和后台子 Agent 时，能否改写上下文、哪些会被隔离，决定了整个系统的安全边界。
+
+### 原生 `hooks.json`、便携 1.1.0 `hooks.json` 与 SDK 10 钩子
+
+Antigravity 的生命周期拦截分为三套形态各异的契约：
+
+- **原生 `hooks.json`**（`.agents/hooks.json`、`~/.gemini/config/hooks.json`、插件根目录 `hooks.json`）：仅支持同步 shell 命令（`type: "command"`，默认超时 **30 秒**），支持 `SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation`、`Stop` 六个事件，在 `stdin`/`stdout` 使用 camelCase JSON（[Hooks 文档](https://antigravity.google/docs/hooks)）。三条关键演进：1.1.10 把 `hooks.json` 提到内置终止检查之前，使 `PostInvocation` 和 `Stop` 真正可达（<Src {...AGY} p="CHANGELOG.md" l="2023" label="更新日志 1.1.10" />）；1.2.4 修复了定制预算截断时静默丢弃 `hooks.json` 的严重 bug（<Src {...AGY} p="CHANGELOG.md" l="1681" label="更新日志 1.2.4" />）；**1.5.25 把用户与工作区 `PreToolUse` 钩子的执行错误（缺程序、超时、非零退出、非法 JSON 或无法识别的 `decision`）改为 fail-open**——要硬拦截必须以退出码 `0` 输出 `{"decision": "deny"}`，仅显式策略决定与企业管理员配置的组织强制 `PreToolUse` 钩子保持 fail-closed（<Src {...AGY} p="CHANGELOG.md" l="709" label="更新日志 1.5.25" />，[Hooks 文档](https://antigravity.google/docs/hooks)）。另外，`PreInvocation` 注入的 `systemMessage` / `userMessage` 会留在对话历史中，因此文档建议**仅在注入内容发生变化时才注入**（例如按需结合 `invocationNum == 0` 门控），避免每轮重复追加撑爆上下文（[Hooks 文档](https://antigravity.google/docs/hooks)）。
+- **Agent Plugins 1.1.0 便携 `hooks.json`**：声明 `agent-plugins.org/schemas/1.1.0/hooks.schema.json` 时启用，改用 `snake_case` 协议、直接执行可执行文件（不经 shell）、无 `matcher` 过滤、`{}` 不再视作无意见（须空输出），新增了原生格式没有的 **`UserPromptSubmit`**（可在用户消息入队前返回 `additional_context` 或直接 `deny` 拒收），但需注意在线文档仍写仅支持 App，实则 CLI **1.6.1** 已在本地会话中支持（`--remote-agent` 不支持，且便携条目不显示在 `/hooks` 面板中 <Src {...AGY} p="CHANGELOG.md" l="311" label="更新日志 1.6.1" />，[Build plugins 文档](https://antigravity.google/docs/build-plugins)）。
+- **Python SDK 10 钩子**：分 `InspectHook`（只读）、`DecideHook`（放行/拒绝/浅合改参）与 `TransformHook`（改错/交互/续跑）三类，覆盖到 `on_compaction` 与 `on_tool_error`；在子 Agent 轨迹上，官方文档明确指出覆盖子轨迹的是注册在根配置的**三个工具生命周期钩子**（`@hooks.pre_tool_call_decide`、`@hooks.post_tool_call` 与 `@hooks.on_tool_error`，而非全部 10 个钩子），且**内部编排调用（`schedule`、`manage_task` 与内置 skill 查找工具）绕过 `pre_tool_call_decide`**（[SDK Subagents 文档](https://antigravity.google/docs/sdk/subagents)，[SDK Lifecycle 文档](https://antigravity.google/docs/sdk/lifecycle)）。
+
+### 信任边界与子 Agent 继承的「能 / 不能」对照
+
+把 Hooks、工作区信任、Markdown 自定义子 Agent 与 SDK `SubagentConfig` 的隔离边界放在一张表里，避免配置时踩空：
+
+| 机制 / 接口 | 能做什么 | 不能做什么（隔离与硬边界） | 一手出处 |
+|---|---|---|---|
+| **原生 & 1.1.0 Hooks** | `SessionStart` / `PreInvocation` / `PostInvocation` 经 `injectSteps` 注入持久步骤；`PostToolUse` 用 `overwriteResult`（1.5.21）覆盖工具输出；1.1.0 `UserPromptSubmit` 可拒收用户消息 | 仅支持同步命令，无 HTTP / Prompt 钩子；用户/工作区钩子异常 **fail-open**（组织强制 `PreToolUse` 与显式策略决定仍 fail-closed）；1.1.0 便携钩子不在 `/hooks` 显示且不跑在 `--remote-agent`；原生 `hooks.json` 必须放在插件根目录（仅 `agy plugin import` 会转换 `hooks/hooks.json`） | [Hooks 文档](https://antigravity.google/docs/hooks) <Src {...AGY} p="CHANGELOG.md" l="709" label="更新日志 1.5.25" /> <Src {...AGY} p="CHANGELOG.md" l="831" label="更新日志 1.5.21" /> |
+| **工作区信任与插件围栏** | App 限制模式（Restricted Mode）下**允许**加载仓库规则、`SKILL.md` 与旧版 Markdown 工作流，同时保留个人/内置/组织/插件管理器已装插件 | 限制模式**阻断**仓库 `mcp_config.json`、`hooks.json`、工作区自定义 Agent、Python 工作流、仓库插件可执行组件与 `.gemini/config.json` 环境变量（多目录项目只要有一目录未信任则整体受限）；CLI 使用独立的启动信任提示，且 1.6.1/1.6.2/1.6.4 严格把插件与规则软链限制在各自根目录内 | [Workspace trust 文档](https://antigravity.google/docs/workspace-trust) <Src {...AGY} p="CHANGELOG.md" l="323" label="更新日志 1.6.1" /> <Src {...AGY} p="CHANGELOG.md" l="239" label="更新日志 1.6.2" /> <Src {...AGY} p="CHANGELOG.md" l="140" label="更新日志 1.6.4" /> |
+| **Markdown 自定义子 Agent** | 通过 `inheritCustomizations`（默认 `true`，1.1.14 统一开关）与 `inheritMcp`（默认 `true`）继承技能/规则/钩子/MCP；通过 `skills`/`rules`/`agents`/`hooks` 路径列表声明依赖（支持相对路径、`//` 仓库根、`/` 绝对路径）；设 `excludeDefaultComponents: true` 剥离默认系统提示词与默认工具 | 子 Agent 拥有独立干净上下文窗口，不继承父对话历史；文档写嵌套上限 **10 层**，但 1.6.4 将本地会话默认上限下调至 **5 层**（`--remote-agent` 维持原有上限）；在 `excludeDefaultComponents: true` 下连默认 `send_message` 也会被剥离，须在 `tools` 里显式加回才能回信给父 Agent；`tools` 拼错工具名可能导致子 Agent 无响应 | [Subagents 文档](https://antigravity.google/docs/subagents) [Build plugins 文档](https://antigravity.google/docs/build-plugins) <Src {...AGY} p="CHANGELOG.md" l="1930" label="更新日志 1.1.14" /> <Src {...AGY} p="CHANGELOG.md" l="1710" label="更新日志 1.2.1" /> <Src {...AGY} p="CHANGELOG.md" l="130" label="更新日志 1.6.4" /> |
+| **SDK `SubagentConfig.skills_config`** | 默认继承全部父 Skill；可切为 `SubagentInheritSkillsConfig`（按 `skill_names` 白名单过滤 + `extra_skills_paths` 追加）、`SubagentOverrideSkillsConfig`（整套替换）或 `SubagentNoneSkillsConfig`（彻底禁用 Skill 与 `lookup_skill`） | 在本地配置（`LocalAgentConfig` / `LiteRTAgentConfig` / `LocalOpenAIAgentConfig`）中，**Python 适配层在 `SubagentOverrideSkillsConfig` 中拒接 `inline_skills`**（启动会话时抛 `ValueError`），须改用磁盘 `skills_paths`，或把 `InlineSkill` 挂在根配置再靠 `Inherit(skill_names=...)` 与 `None` 分发 | [SDK Subagents 文档](https://antigravity.google/docs/sdk/subagents) <Src {...SDK} p="google/antigravity/types.py" l="343-412" /> <Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="1287-1296" /> |
+
+**一句话总结：Antigravity 在边界控制上把「纯文本知识」和「可执行扩展」切得很开——限制模式放行规则与 Skill 但锁死可执行组件，原生用户钩子异常 fail-open，自定义 Agent 用 `inheritCustomizations` 与 `excludeDefaultComponents` 精细开关继承，SDK 再把子 Agent 的 Skill 隔离细化成继承、替换、禁用三态且仅让三个工具钩子覆盖子轨迹。**
+
+## 设计评价、文档差异与闭源未公开项
+
+### 做得好的地方
+
+- **两份 20,000 token 硬预算解耦了规则与工具生态。** 1.2.7 拆分规则预算与定制预算，1.5.24 确立先淘汰全局 `~/.gemini` 再动工作区，1.5.30 豁免内置 Skill，1.6.4 改为同作用域先淘汰摘要再动 MCP 工具——每一步都在堵真实的多插件挤压事故，而不是放任提示词无限膨胀（<Src {...AGY} p="CHANGELOG.md" l="1639" label="更新日志 1.2.7" /> <Src {...AGY} p="CHANGELOG.md" l="134" label="更新日志 1.6.4" />）。
+- **审批式 `/learn` 与纯文本知识源保证了可审计性。** 没有黑盒隐式记忆改写，`/learn` 的每一处落盘都经产物审阅；1.5.8 加入写前 24 KB 检查后，进一步避免了规则文件滚雪球导致末尾红线被截掉（<Src {...AGY} p="CHANGELOG.md" l="1099" label="更新日志 1.5.8" />）。
+- **压缩后列出已读 Skill 提醒重读降低了长会话遗忘风险。** 1.6.2 在压缩检查点中显式列出已读 Skill 并提示模型按需重读，为长会话延续 Skill 约束补上了关键锚点（<Src {...AGY} p="CHANGELOG.md" l="229" label="更新日志 1.6.2" />）。
+- **安全围栏持续补齐真实攻击面。** 从工作区 `@[label](path)` 禁越界（1.5.32 / 1.6.4）、工作区 `skills.json`/`plugins.json` 禁外链（1.5.2）、插件软链限域（1.6.1 <Src {...AGY} p="CHANGELOG.md" l="323" /> / 1.6.2 <Src {...AGY} p="CHANGELOG.md" l="239" />），到产物 `AGENTS.md` 禁作规则（1.6.2 <Src {...AGY} p="CHANGELOG.md" l="283" />），对多仓库与不可信代码的边界防守非常扎实。
+
+### 代价与风险
+
+<Infer />以下风险由公开文档、更新日志与 issue 记录直接推出：
+
+- **零自动记忆在高频迭代项目里摩擦偏高。** 每次踩坑都依赖开发者主动跑 `/learn` 审批提案或手工改文件，否则下个会话完全失忆；社区已多次请求补齐原生长期记忆层（[#1585](https://github.com/google-antigravity/antigravity-cli/issues/1585)、[#2209](https://github.com/google-antigravity/antigravity-cli/issues/2209)、[#2349](https://github.com/google-antigravity/antigravity-cli/issues/2349)）。
+- **CLI 独有 Skill 目录破坏了直觉中的优先级模型。** `~/.gemini/antigravity-cli/skills/` 与 `~/.gemini/skills/` 既高于项目工作区目录又不受 `skills.json` 的 `exclude` 约束（[Customization discovery 文档](https://antigravity.google/docs/customization-discovery)）；如果在旧环境里遗留了同名个人 Skill，它会静默覆盖团队提交在仓库里的 `.agents/skills/`。
+- **规则静默丢弃与缺子目录按需加载容易埋坑。** `.agents/rules/*.md` 一旦漏写或拼错 `trigger` 会无声消失；大仓里只能从 cwd 向上爬而不能在模型触达深层子模块时按需加载局部 `AGENTS.md`（[#1858](https://github.com/google-antigravity/antigravity-cli/issues/1858)），同时规则被降级为路径指针后是否真正被读回完全依赖模型自律。
+
+### 文档与实现不一致 / 滞后之处
+
+2026-12-30 交叉核对官方在线文档与 `antigravity-cli @ 2ed6354` 更新日志（1.6.6）时，发现七处直接滞后、差异或遗漏：
+
+| 主题 | 差异类型 | 官方在线文档说法（2026-12-30 抓取） | 更新日志 / 另一文档一手证据 |
+|---|---|---|---|
+| 20,000 token 定制预算淘汰顺序 | **文档滞后于实现** | [Skills 文档](https://antigravity.google/docs/skills)：「When exceeded, Antigravity evicts the largest items first」 | 1.6.4 更新日志：同作用域内改为**先淘汰 Skill、工作流与子 Agent 摘要，再动 MCP 工具**（并跳过超大项不误删能放下的小项）<Src {...AGY} p="CHANGELOG.md" l="134" label="更新日志 1.6.4" /> |
+| 工作区规则 `@[label](path)` 能否用 `~/` 或外部路径 | **文档滞后于安全收紧** | [Rules 文档](https://antigravity.google/docs/rules)：未区分工作区与全局，笼统写相对路径与 `~/` 均可内联展开 | 1.5.32 与 1.6.4 更新日志：**工作区规则的 `@[label](path)` 已禁止 `../`、`~/`、绝对路径及逃逸软链**，仅全局规则与受信任全局插件保留 <Src {...AGY} p="CHANGELOG.md" l="457" label="更新日志 1.5.32" /> <Src {...AGY} p="CHANGELOG.md" l="140" label="更新日志 1.6.4" /> |
+| Agent Plugins 1.1.0 便携 `hooks.json` 的 CLI 支持 | **文档滞后于实现** | [Hooks 文档](https://antigravity.google/docs/hooks) 与 [Build plugins 文档](https://antigravity.google/docs/build-plugins) 均标明 1.1.0 便携钩子仅「Supported in Antigravity App」 | 1.6.1 更新日志：CLI 本地会话已支持加载 Agent Plugins 1.1.0 及其便携 `hooks.json`（含 `UserPromptSubmit`；`--remote-agent` 不支持，不列于 `/hooks`）<Src {...AGY} p="CHANGELOG.md" l="311" label="更新日志 1.6.1" /> |
+| CLI 的 `@conversation:` 与 `/resume` 全文搜索 | **文档未细分会话模式** | [Mentions 文档](https://antigravity.google/docs/at-mentions) 标 `@conversation:` 为 CLI「Not available」；[Search 文档](https://antigravity.google/docs/search) 称 `/resume` 不搜正文 | 1.5.19 为 **Gemini API Key 会话**补齐 `/resume` 与 `@conversation:` 正文搜索；1.5.26/1.5.29 为 **`--remote-agent`** 加入云端 `/resume` 与 `@conversation:` 补全 <Src {...AGY} p="CHANGELOG.md" l="869" /> <Src {...AGY} p="CHANGELOG.md" l="682" /> <Src {...AGY} p="CHANGELOG.md" l="594" /> |
+| 本地会话子 Agent 嵌套深度上限 | **文档滞后于实现** | [Subagents 文档](https://antigravity.google/docs/subagents) 写最大嵌套深度 **10 层** | 1.6.4 更新日志：本地会话默认最大嵌套深度由 **10 降至 5**（`--remote-agent` 保留原有上限）<Src {...AGY} p="CHANGELOG.md" l="130" label="更新日志 1.6.4" /> |
+| 自定义 Agent 的 `inheritCustomizations` / `inheritMcp` 字段 | **主文档遗漏** | [Subagents 文档](https://antigravity.google/docs/subagents) 的 YAML frontmatter 属性表未列出这两个字段 | [Build plugins 文档](https://antigravity.google/docs/build-plugins) 明确列出 `inheritMcp` / `inheritCustomizations`（默认 `true`），1.1.14 更新日志亦记明该统一开关 <Src {...AGY} p="CHANGELOG.md" l="1930" label="更新日志 1.1.14" /> |
+| `/context` 界面里的命令提示与 `Knowledge files` 分栏 | **界面提示偏差** | [/context 文档](https://antigravity.google/docs/cli/commands/context) 自己注明：分栏标题提示 `/skill`，但实际可运行命令是 `/skills`；且列有 `Knowledge files` 统计区却未给出对应 CLI 知识库功能说明 | CLI 公开命令表中无独立 `/knowledge` 命令，亦无内置自动记忆库 |
+
+### 闭源未公开项（源码不可见）
+
+由于 Antigravity CLI 与底层 `localharness` 均为闭源二进制，以下五点无法从公开更新日志、文档或 Python SDK 源码中核实：
+
+1. **规则、Skill 与 `/learn` 的完整内置系统提示词原文。** 仅知道 1.4.4 调整了规则覆写措辞、1.6.2 在压缩后附上已读 Skill 重读提醒，未公开精确模板。
+2. **压缩后已读 Skill 正文的具体去留与两份 20,000 token 预算的精确估算器。** 已知 1.6.2 会在压缩时列出已读 Skill 并提醒重读，但原历史中已读 Skill 正文是被彻底剥离还是部分保留，以及 20,000 token 的分词/估算方式均未公开。
+3. **`glob` 规则在压缩后的生命周期与重新触发条件。** 规则在模型触及匹配文件时加载，但压缩之后已激活的 `glob` 规则是被摘要吸收、自动重挂还是随下次文件读取重触发，公开材料未说明。
+4. **CLI 内部如何把 `SKILL.md` 映射到 `localharness` 的 `SkillsConfig.PresentationMode`。** 协议同时定义了 `TOOL`（`ActionSkillLookup`）与 `FILE_SYSTEM` 两种呈现枚举，而 CLI 面向模型采用 `read_file` 读取；CLI 内部如何接线不可见。
+5. **CLI 独立启动信任提示与 App Restricted Mode 的细粒度差异。** [Workspace trust 文档](https://antigravity.google/docs/workspace-trust) 只详细列出了 App 限制模式的放行/阻断表，并注明 CLI 使用独立启动信任提示，但未单列 CLI 拒绝信任后的逐项能力清单。
+
+## 回看开篇的几个问题
+
+**1. 为什么 Antigravity CLI 没有内置类似 Claude Code Auto Memory 或 Copilot Memory 的后台自动记忆库？审批式 `/learn` 怎样把单会话教训沉淀成规则或 Skill，又怎样防止 `AGENTS.md` / `GEMINI.md` 反复追加后被静默截尾？**
+
+**官方文档明确表示「Agents don't remember conversations」，Antigravity CLI 不提供后台自动记忆库，而是让开发者手工编辑或借审批式 `/learn` 把教训沉淀成规则或 Skill。** <Infer />这种设计把跨会话知识收敛为可随 Git 审阅的纯文本文件，代价是日常摩擦偏高（社区因此存在 `#1585`、`#1799`、`#2209` 以及提议审批制分层记忆的 `#2349` 等开放请求）。`/learn` 会复盘显式纠错、区分规则与 Skill、优先更新既有文件并产出 `learning_proposal.md` 产物请求人工审批；自 **1.5.8** 起，写前先校验 24,000 字节规则上限，临近或超限时改为提议浓缩旧条目、拆分作用域规则或迁移为 Skill，堵住了反复追加导致末尾被静默截断的问题。
+
+**2. 规则文件（`AGENTS.md`、`GEMINI.md`、`.agents/rules/*.md` 与 `rules.json`）怎样沿当前目录向上累积、处理 4 类触发模式与两种 `@` 引用语法？单文件 24,000 字节与总计 20,000 token 规则预算如何降级，工作区 `@[label](path)` 的安全收紧又在哪里与在线文档口径打架？**
+
+**规则从起始目录向上累积至 `.git` / 非共置 `.jj` 仓库根，全量拼接不互盖，且永不向下按需加载子目录规则（`#1858`）。** 独立 `AGENTS.md` / `GEMINI.md` 固定常开（1.5.23 起可写可选 `description` / `summary` 供降级指针使用），`.agents/rules/*.md` 只做 1 层扫描（深层须经 `rules.json` 的 `include_only` 点名）且缺失或拼错 `trigger`（`always_on`、`model_decision`、`glob`、`manual`）会静默丢弃，其中 `manual` 在 CLI 不可触发；去重由 1.2.15（全局互指软链）与 1.6.2（全局指向工作区软链及产物文件隔离）分步补齐。单文件在展开 `@[label](path)` 后限 **24,000 字节**（换行截断），所有全局与常开规则共享独立的 **20,000 token** 预算（1.2.7 拆分），超限按全局 `~/.gemini` 先于工作区降级为 `- <path>: <description>` 指针。矛盾在于：在线 Rules 文档仍称 `@[label](path)` 支持 `~/`，而 **1.5.32 与 1.6.4 已封锁工作区规则通过 `../`、`~/`、绝对路径或逃逸软链读取工作区外文件**。
+
+**3. Agent Skills（`SKILL.md`）按怎样的多级优先级发现（含 CLI 独有目录、`personal_customization_dir` 与 SemVer 版本包）并接替已弃用的 Markdown Workflows？共享 20,000 token 定制预算在 1.6.4 改了什么淘汰顺序，压缩后已读 Skill 又如何提醒重读？**
+
+**同名 Skill 按六档严格覆盖：CLI 独有目录（`~/.gemini/antigravity-cli/skills/`、`~/.gemini/skills/`，且不受 `exclude` 影响）> 仓库 `personal_customization_dir` > 工作区 `.agents/skills/` 与清单 > `~/.gemini/config/skills/` > `~/.agents/skills/`（1.5.16）> 内置 Skill；插件 Skill 统一以 `<plugin>:<skill>` 隔离，SemVer 版本包自 1.5.21 起只载 `stable` 或最高版，且同名时 Skill 压过已弃用的 12,000 字符旧版 Markdown Workflows。** 模型每轮只看名称与描述，计费则将名称、路径与描述同工作流、子 Agent、MCP 一起纳入第二份 **20,000 token** 定制预算（1.5.30 豁免内置 Skill）；不同于在线文档仍写的「最大项先淘汰」，**1.6.4 改为同作用域内先淘汰 Skill/工作流/子 Agent 摘要、再动 MCP 工具**，并跳过放不下的大项以保留小项。加载受单次 `read_file` **800 行 / 46,080 字节** 与预载截尾 **24,000 字节** 限制；上下文压缩时，**1.6.2 起会列出已读 Skill 并提醒模型按需重读**（闭源二进制是否同步剥离旧正文仍未公开）。
+
+**4. 单会话 SQLite 数据库、`transcript.jsonl`、`brain/<conversation-id>/` 产物目录与 `agy conversations` / `agy agentview` 检索各自承担什么职责？不同鉴权与会话模式（常规本地、Gemini API Key、`--remote-agent`、无头 `-p`）下的 `/resume` 与 `@conversation:` 又存在哪些边界差异？**
+
+**会话 SQLite、`transcript(_full).jsonl` 与 `brain/<conversation-id>/` 产物全部严格按会话隔离，只负责单会话续跑（`/resume`、`/fork`、`/rewind`）、交付审阅（`/artifact`）与离线磁盘维护（`agy conversations compact` 默认只选 ≥ 10 MB、空闲 ≥ 10 分钟、未被打开且无既有备份的会话，显式传 ID 仅豁免体积门槛，`--undo` 丢弃压缩后新增轮次，`clean` 连带删备份但保留产物），绝不自动灌进新会话。** 跨会话查找呈现明显的模式分化：在线文档将 `@rules:`（`manual` 规则）与 `@conversation:` 均标为 CLI 不可用，常规本地 `/resume` 也仅按标题/首行/ID 筛选（全文检索靠 v1.6.0 `agy agentview`）；但更新日志确认 **Gemini API Key 会话**（1.5.19）的 `/resume` 与 `@conversation:` 支持正文全文匹配，**`--remote-agent`**（1.5.26/1.5.29）支持云端 `/resume` 与 `@conversation:` 补全，而 **1.6.4 起新发起且未交互恢复的 `-p` 无头运行**则被排除在 `@conversation:`、`session/list`、搜索与 Remote Control 列表之外（显式 `/resume <id>` 与 `--continue` 除外）。
+
+**5. 当自定义 Agent 配置 `inheritCustomizations` / `excludeDefaultComponents`、插件接入原生与 Agent Plugins 1.1.0 `hooks.json`，以及开源 Python SDK 使用 `InlineSkill` 与 `SubagentSkillsConfig` 时，各自有哪些硬隔离与能/不能边界？**
+
+**隔离规则按「文本 vs 可执行」与「声明式 vs SDK」清晰分层。** 原生 `hooks.json` 仅支持同步命令（默认 30 秒，camelCase JSON），用户/工作区 `PreToolUse` 异常自 1.5.25 起 **fail-open**（硬阻断须退出 `0` 输出 `deny`，组织强制钩子与显式策略决定仍 fail-closed），1.6.1 另在 CLI 本地会话支持 Agent Plugins 1.1.0 便携 `hooks.json`（含 `UserPromptSubmit`，不在 `/hooks` 显示）；App 限制模式放行仓库规则与 Skill 但阻断仓库 MCP/Hooks/Agent/Python 工作流。Markdown 自定义子 Agent 嵌套上限文档写 **10 层**（1.6.4 本地会话默认下调至 **5 层**），通过 `inheritCustomizations` / `inheritMcp`（默认 `true`，主 Subagents 文档遗漏）控制继承，设 `excludeDefaultComponents: true` 会连 `send_message` 一并剥离。Python SDK 适配层禁止根配置同时传 `skills_paths` 与 `inline_skills`、`SubagentConfig.skills_config` 提供 `Inherit` / `Override` / `None` 三模式但本地 `Override` 拒接 `inline_skills`（抛 `ValueError`），且根配置中覆盖子轨迹的是三个工具钩子（`pre_tool_call_decide`、`post_tool_call`、`on_tool_error`），内部 `schedule`、`manage_task` 与内置 skill 查找工具会绕过 `pre_tool_call_decide`。
+
+<details>
+<summary>附录：磁盘路径清单、核心配置默认值与一手核验命令</summary>
+<div class="d-body">
+
+### 1. 工作区与本机磁盘路径清单
+
+| 类别 | 路径 | 说明与出处 |
+|---|---|---|
+| 全局配置根目录 | `~/.gemini/config/`（Windows 为 `%USERPROFILE%\.gemini\config\`） | 存放共享 `AGENTS.md`、`GEMINI.md`、`rules/*.md`、`skills/<name>/SKILL.md`、`agents/`、`plugins/`、`hooks.json`、`mcp_config.json` 与 `*.json` 发现清单（[Customization discovery 文档](https://antigravity.google/docs/customization-discovery)） |
+| 全局顶层规则 | `~/.gemini/AGENTS.md`、`~/.gemini/GEMINI.md` | 与 `~/.gemini/config/` 同名文件累积生效；1.2.15 去重全局软链同指，1.6.2 去重全局指向工作区软链（[Rules 文档](https://antigravity.google/docs/rules) <Src {...AGY} p="CHANGELOG.md" l="1548" /> <Src {...AGY} p="CHANGELOG.md" l="282" />） |
+| CLI 独有 Skill 与配置 | `~/.gemini/antigravity-cli/skills/`、`~/.gemini/skills/`、`~/.gemini/antigravity-cli/settings.json` | 两个 Skill 目录仅 CLI 读取、优先级最高且不受 `exclude` 过滤；CLI 的 `<appDataDir>` 为 `~/.gemini/antigravity-cli`（[Customization discovery 文档](https://antigravity.google/docs/customization-discovery)，[Hooks 文档](https://antigravity.google/docs/hooks)） |
+| 跨工具个人 Skill | `~/.agents/skills/<name>/SKILL.md` | 1.5.16 起自动发现，优先级低于 `~/.gemini/config/skills/` <Src {...AGY} p="CHANGELOG.md" l="911" /> |
+| 工作区定制根 | `<dir>/.agents/`（兼容 `.agent/`、`_agents/`、`_agent/`）、`<dir>/AGENTS.md`、`<dir>/GEMINI.md` | 从启动目录向上扫至 `.git` 或非共置 `.jj` 仓库根；子目录不按需加载（[Customization discovery 文档](https://antigravity.google/docs/customization-discovery)） |
+| 仓库个人定制目录 | `.gemini/config.json` 中 `personal_customization_dir`（含 `{user}`） | 指向仓库内个人子目录的 `.agents/`，优先级高于项目公用 `.agents/`（[Customization discovery 文档](https://antigravity.google/docs/customization-discovery)） |
+| 会话产物与日志 | `<appDataDir>/brain/<conversation-id>/` 及 `.system_generated/logs/transcript(_full).jsonl`、`conversations_precompact/` | 存放单会话产物、结构化日志与 `agy conversations compact` 压缩前备份（[Hooks 文档](https://antigravity.google/docs/hooks)，[Conversations 文档](https://antigravity.google/docs/cli/conversations)） |
+
+### 2. 核心限制、配置键与 CLI 参数速查
+
+| 名称 | 默认值 / 阈值 | 作用与出处 |
+|---|---|---|
+| 单规则文件上限 | **24,000 字节**（24 KB） | 展开 `@[label](path)` 后计量，超限在换行边界截断（[Rules 文档](https://antigravity.google/docs/rules)） |
+| 聚合规则预算 | **20,000 token** | 全局与 `always_on` 规则共享；超限按全局先于工作区降为 `- <path>: <description>` 指针 <Src {...AGY} p="CHANGELOG.md" l="1639" /> |
+| 聚合定制预算 | **20,000 token** | 用户 Skill、工作流、子 Agent 与 MCP 共享（1.5.30 豁免内置 Skill）；1.6.4 同作用域先汰摘要再动 MCP <Src {...AGY} p="CHANGELOG.md" l="134" /> |
+| Skill 读取与预载上限 | 按需读 **800 行 / 46,080 字节**；预载截尾 **24,000 字节** | 分别对应 `read_file` 单次读取上限与预载内联正文上限（[Skills 文档](https://antigravity.google/docs/skills)） |
+| `disable-slash-command` / `disable-model-invocation` | 均为 `false` | 控制 `SKILL.md` 是否隐藏出 `/` 菜单 / 是否禁止模型自动触发（[Skills 文档](https://antigravity.google/docs/skills)，[Build plugins 文档](https://antigravity.google/docs/build-plugins)） |
+| `--disable-slash-commands` / `disableSlashCommands` | `false` | 关闭 `-p` 无头模式下的斜杠命令与 Skill 展开（[CLI Reference 文档](https://antigravity.google/docs/cli/reference)） |
+| `showHeadlessSessions` | `true`（`on`） | 1.6.4 新增；控制 `-p` 会话在交互恢复前是否出现在 `/resume` 与 Agent View（1.6.4+ 未恢复无头运行排除在搜索、`session/list` 与 `@conversation:` 之外；显式 `/resume <id>` 与 `--continue` 除外）<Src {...AGY} p="CHANGELOG.md" l="127" /> <Src {...AGY} p="CHANGELOG.md" l="132" /> |
+| `inheritCustomizations` / `inheritMcp` / `excludeDefaultComponents` | `true` / `true` / `false` | Markdown 自定义 Agent 的继承与默认段剥离开关（[Build plugins 文档](https://antigravity.google/docs/build-plugins)，[Subagents 文档](https://antigravity.google/docs/subagents)） |
+| 子 Agent 最大嵌套深度 | 文档 **10 层**；1.6.4 本地默认 **5 层** | 防止递归扇出耗尽资源（`--remote-agent` 维持原有上限）[Subagents 文档](https://antigravity.google/docs/subagents) <Src {...AGY} p="CHANGELOG.md" l="130" /> |
+
+### 3. 一手核验命令（固定提交 `2ed6354` 与 `97c5c53`）
+
+```bash
+# 1. 核查 1.6.4 定制预算淘汰改序、工作区 @[...] 围栏与 1.6.2 压缩后 Skill 重读提醒
+git -C /path/to/antigravity-cli show 2ed63548a25f7dccbb18892f7d706f0979e116de:CHANGELOG.md | sed -n '127,142p;228,232p;280,285p;310,315p'
+
+# 2. 核查 1.5.32 工作区 @[...] 禁越界、1.5.30 内置 Skill 豁免与 1.5.8 /learn 写前体积检查
+git -C /path/to/antigravity-cli show 2ed63548a25f7dccbb18892f7d706f0979e116de:CHANGELOG.md | sed -n '455,460p;524,532p;1098,1102p;1638,1642p'
+
+# 3. 核查 SDK SkillsConfig（PresentationMode / preactivate_skills）与 ActionSkillLookup 协议
+git -C /path/to/antigravity-sdk-python show 97c5c53d0741c601ea8c2401497cad3b5ee8dc98:google/antigravity/proto/localharness.proto | sed -n '321,339p;708,719p;829,858p'
+
+# 4. 核查 SDK InlineSkill 与 skills_paths 互斥、SubagentOverrideSkillsConfig 本地拒接 inline_skills
+git -C /path/to/antigravity-sdk-python show 97c5c53d0741c601ea8c2401497cad3b5ee8dc98:google/antigravity/connections/local/local_connection.py | sed -n '1285,1298p;1435,1488p'
+```
+
+官方在线文档 Markdown 镜像均于 **2026-12-30** 从 `antigravity.google/docs/` 抓取，核对页面包括：`rules.md`、`skills.md`、`customization-discovery.md`、`commands/learn.md`、`plugins.md`、`build-plugins.md`、`hooks.md`、`subagents.md`、`artifacts.md`、`at-mentions.md`、`cli/conversations.md`、`cli/commands/context.md`、`workspace-trust.md`、`search.md`、`migration/workflows-to-skills.md`、`sdk/tools.md`、`sdk/subagents.md` 与 `sdk/lifecycle.md`。
+
+</div>
+</details>
