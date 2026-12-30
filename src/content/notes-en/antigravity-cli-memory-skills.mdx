@@ -1,0 +1,359 @@
+---
+title: "Antigravity CLI: Explicit /learn Distillation, Dual 20K Budgets and Tiered Skills"
+dek: "Antigravity CLI intentionally omits a background auto-memory store, distilling session lessons into rules or skills through approval-gated /learn proposals, guarding rules and customizations under two separate 20,000-token budgets (with 1.6.4 evicting summaries before MCP tools), and listing read skills after compaction so the model re-reads them."
+summary: "From Google Antigravity CLI 1.6.6 changelog (antigravity-cli @ 2ed6354), official docs (fetched 2026-12-30), and the open-source Python SDK (antigravity-sdk-python @ 97c5c53): why Antigravity CLI omits implicit auto-memory in favor of approval-gated /learn proposals, cumulative rule discovery and dual hard limits, tiered skill discovery with 1.6.4 budget eviction order and 1.6.2 post-compaction skill reminders, session persistence versus search gaps, and plugin, hook, trust, and subagent isolation boundaries."
+date: "2026-12-30"
+updated: "2026-12-30"
+topic: "Agent engineering"
+status: "published"
+pinned: "Google Antigravity CLI 1.6.6 (closed-source) · google-antigravity/antigravity-cli @ 2ed6354 · antigravity-sdk-python @ 97c5c53 · docs fetched 2026-12-30"
+tags:
+  - Memory
+  - Skills
+  - Closed source
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigAntigravityCliMemorySkills from '../../components/FigAntigravityCliMemorySkills.astro';
+
+export const AGY = { repo: 'google-antigravity/antigravity-cli', rev: '2ed63548a25f7dccbb18892f7d706f0979e116de' };
+export const SDK = { repo: 'google-antigravity/antigravity-sdk-python', rev: '97c5c53d0741c601ea8c2401497cad3b5ee8dc98' };
+
+**One-line takeaway:** Antigravity CLI intentionally omits a hidden auto-memory store, distilling lessons into rules or skills via approval-gated `/learn` proposals under dual 20,000-token budgets and tiered discovery.
+
+The subject is closed-source Google Antigravity CLI (command `agy`, public changelog up through **1.6.6** <Src {...AGY} p="CHANGELOG.md" l="7" />; note that the earlier Tools and Context notes were pinned at 1.5.27, while 1.5.28–1.6.6 introduced critical changes to rule confinement, budget eviction ordering, post-compaction skill reminders, and Agent Plugins 1.1.0). Every factual claim is anchored to three publicly verifiable primary sources: the `google-antigravity/antigravity-cli` changelog and public issues at pinned commit `2ed6354`, official documentation Markdown mirrors (fetched 2026-12-30), and the open-source `google-antigravity/antigravity-sdk-python` at pinned commit `97c5c53` driving the shared Go `localharness` binary (SDK files document the programmatic contract and protobuf schema rather than proving closed-source CLI internals). Built-in tools and context compaction are covered in [Antigravity CLI: Tools](/notes/antigravity-cli-tools/) and [Antigravity CLI: Context](/notes/antigravity-cli-context/); wherever closed-source runtime details remain undisclosed, this note marks the boundary explicitly.
+
+Five concrete questions guide the audit:
+
+1. Why does Antigravity CLI omit a background auto-memory store like Claude Code Auto Memory or Copilot Memory? How does approval-gated `/learn` distill single-session fixes into rules or skills, and how does it prevent `AGENTS.md` / `GEMINI.md` from silently truncating after repeated appends?
+2. How do rule files (`AGENTS.md`, `GEMINI.md`, `.agents/rules/*.md`, and `rules.json`) accumulate upward from the working directory, handle four trigger modes and two `@` reference syntaxes, and degrade under the 24,000-byte per-file cap and 20,000-token rules budget—and where does workspace `@[label](path)` confinement conflict with the live docs?
+3. What tiered precedence order governs Agent Skills (`SKILL.md`)—including CLI-only directories, `personal_customization_dir`, and SemVer versioned packages—as they replace deprecated Markdown workflows? What changed in the shared 20,000-token customization budget's eviction order in 1.6.4, and how do previously read skills survive compaction?
+4. How do per-conversation SQLite databases, `transcript.jsonl`, `brain/<conversation-id>/` artifacts, and `agy conversations` / `agy agentview` search divide responsibilities—and why are cross-session `@conversation:` mentions and `manual` rules unavailable in the CLI?
+5. What hard isolation and mutation boundaries apply across custom agent `inheritCustomizations` / `excludeDefaultComponents`, native versus Agent Plugins 1.1.0 `hooks.json`, workspace trust, and Python SDK `InlineSkill` / `SubagentSkillsConfig`?
+
+## Overview: no hidden auto-memory, dual 20K budgets, and four durable lanes
+
+Start with the top-level map. Unlike Hermes (self-curated `MEMORY.md`) or Copilot CLI (cloud citation-verified memory), Antigravity CLI deliberately **has no implicit background memory store**—the official `/learn` documentation opens with "Agents don't remember conversations" ([/learn docs](https://antigravity.google/docs/commands/learn)). Cross-session persistence is separated into four explicit lanes: human-approved **`/learn` distillation**, cumulative **Rules**, progressively disclosed **Agent Skills** (superseding deprecated Markdown workflows), and strictly per-session **SQLite databases, transcripts, and artifacts** that are never auto-injected into new conversations.
+
+| Lane | Actual mechanism | Key numbers & defaults | Primary source |
+|---|---|---|---|
+| Explicit learning (`/learn`) | No hidden auto-memory; user runs `/learn` to analyze corrections, draft a `learning_proposal.md` artifact, and write or update rules/skills only after approval | Since 1.5.8, checks size limits before updating rules and proposes condensing, splitting, or converting to a skill | [/learn docs](https://antigravity.google/docs/commands/learn) <Src {...AGY} p="CHANGELOG.md" l="1099" label="Changelog 1.5.8" /> |
+| Rules | Accumulates upward from cwd to `.git` or non-colocated `.jj` repo root without overriding; never lazy-loads subdirectories; 4 triggers plus `rules.json` manifests | **24,000-byte** per-file cap (after `@[label](path)` expansion); dedicated **20,000-token** budget for global + `always_on` rules (built-in plugin rules exempt), demoting global before workspace to `- <path>: <description>` pointers | [Rules docs](https://antigravity.google/docs/rules) <Src {...AGY} p="CHANGELOG.md" l="1639" label="Changelog 1.2.7" /> <Src {...AGY} p="CHANGELOG.md" l="744" label="Changelog 1.5.24" /> |
+| Agent Skills (`SKILL.md`) | One-level scan (plus SemVer `<package>/<version>/SKILL.md` resolving `stable` or highest version) and `skills.json`; upfront name/path/description, body read via `read_file` | Shares a second **20,000-token** customization budget with workflows, subagents, and MCP (built-in skills exempt since 1.5.30; 1.6.4 evicts summaries before MCP within the same scope); **800-line / 46,080-byte** read ceiling, **24,000-byte** preloaded body cap; 1.6.2 lists read skills after compaction to prompt re-reading | [Skills docs](https://antigravity.google/docs/skills) <Src {...AGY} p="CHANGELOG.md" l="134" label="Changelog 1.6.4" /> <Src {...AGY} p="CHANGELOG.md" l="229" label="Changelog 1.6.2" /> |
+| Session state & artifacts | Per-conversation SQLite DB + `transcript.jsonl` / `transcript_full.jsonl` + `<appDataDir>/brain/<id>/` artifacts; never auto-injected across sessions | `agy conversations compact` targets idle DBs **>= 10 MB** untouched for **>= 10 minutes** with backups in `conversations_precompact/`; `agy agentview` (v1.6.0+) adds full-text history search | [Conversations docs](https://antigravity.google/docs/cli/conversations) [Search docs](https://antigravity.google/docs/search) |
+| Plugins, hooks & subagents | Native `hooks.json` (6 camelCase events; user/workspace `PreToolUse` errors fail open since 1.5.25) + 1.6.1 portable 1.1.0 `hooks.json` (5 snake_case events incl. `UserPromptSubmit`); `inheritCustomizations` & SDK 3-mode skill config | Native hook default timeout **30 s**; subagent max nesting depth **10 levels**; SDK `InlineSkill` and `skills_paths` are mutually exclusive; local `SubagentOverrideSkillsConfig` rejects `inline_skills` | [Hooks docs](https://antigravity.google/docs/hooks) <Src {...AGY} p="CHANGELOG.md" l="311" label="Changelog 1.6.1" /> <Src {...SDK} p="google/antigravity/types.py" l="319-412" /> |
+
+<FigAntigravityCliMemorySkills lang="en" />
+
+The diagram highlights two structural invariants: rules and customizations are protected by separate **20,000-token** budgets and sorted deterministically since 1.1.6 to preserve server-side prefix caching (<Src {...AGY} p="CHANGELOG.md" l="2077" label="Changelog 1.1.6" />), while session-local lessons stay locked out of persistent context until approved through `/learn`.
+
+## Restraint in long-term memory: no auto-memory store, approval-gated `/learn` instead
+
+Consider a concrete debugging session. You spend twenty minutes discovering that running `vitest` in a repository requires `--pool=forks` or worker threads hang. Once the conversation ends, the next `agy` session knows nothing about it—as the official docs state plainly, "Agents don't remember conversations" unless the lesson is written down as a customization ([/learn docs](https://antigravity.google/docs/commands/learn)).
+
+Antigravity CLI intentionally folds cross-session learning into a single explicit, human-reviewed command, `/learn` (run bare as `/learn` to reflect on recent turns, or targeted as `/learn always run vitest with --pool=forks` to skip discovery). Its mandatory four-step workflow keeps every durable edit auditable ([/learn docs](https://antigravity.google/docs/commands/learn)):
+
+1. **Lesson extraction with update preference**: Scans recent turns for explicit corrections ("no", "instead", "that failed") and contrasts failed attempts against the final fix. When an existing rule or skill was outdated or missed an edge case, `/learn` updates it rather than duplicating files; if nothing reusable surfaced, it exits without a proposal.
+2. **Binary classification**: Short, continuous guardrails ("always validate inputs with `zod`", "never import `internal/` across packages") become **rules**; multi-step procedures, flag recipes, and cheat sheets become **skills**.
+3. **Pre-write size check and proposal artifact**: Inspects existing conventions and drafts a `learning_proposal.md` artifact for review—**never editing configuration files directly**. Earlier versions repeatedly appended to `GEMINI.md` or `AGENTS.md` until files crossed the per-file cap and silently lost their tails every turn; CLI 1.5.8 added a size-limit check so `/learn` now proposes condensing entries, splitting into a scoped rule, or moving procedures into a skill whenever an update nears the ceiling (<Src {...AGY} p="CHANGELOG.md" l="1099" label="Changelog 1.5.8" />).
+4. **Approved apply**: Only after explicit approval (with optional inline comments adjusting wording or workspace vs. global scope) does the agent write or edit files.
+
+The engineering trade-off is sharp: pure file-backed customizations keep every prompt-injected constraint Git-reviewable and eliminate silent memory drift, at the cost of manual friction. As of 2026-12-30, multiple open issues request native project-scoped auto-memory ([#1585](https://github.com/google-antigravity/antigravity-cli/issues/1585), [#1799](https://github.com/google-antigravity/antigravity-cli/issues/1799), [#2209](https://github.com/google-antigravity/antigravity-cli/issues/2209), [#2349](https://github.com/google-antigravity/antigravity-cli/issues/2349)), alongside an open `agy acp` bug where `session/prompt` matches built-in commands like `/learn` anywhere inside prose, quotes, or XML blocks and triggers them silently ([#1898](https://github.com/google-antigravity/antigravity-cli/issues/1898)).
+
+**Bottom line: Antigravity CLI trades automatic background memory for zero-drift, Git-auditable rules and skills written through `/learn` proposals, using 1.5.8's pre-write size check to stop silent rule-file tail truncation.**
+
+## Rule hierarchy and the first 20,000-token budget: cumulative loading, four triggers, and confinement
+
+Ground rule discovery in a monorepo example. Suppose you launch `agy` inside `repo/services/billing`:
+
+```text title="Antigravity CLI rule discovery layout"
+~/.gemini/
+├── AGENTS.md                        # Global standalone rule (always active, no frontmatter needed)
+├── GEMINI.md                        # Global standalone rule (cumulative, never replaces AGENTS.md)
+└── config/
+    ├── AGENTS.md                    # Global standalone rule (deduped if symlinked to workspace, 1.6.2)
+    ├── rules/style.md               # Global modular rule (YAML trigger required; 1-level scan)
+    └── rules.json                   # Global manifest (entries / inherits / exclude)
+
+repo/                                # Repo root (.git or non-colocated .jj; upward walk stops here)
+├── AGENTS.md                        # Root standalone rule (optional description/summary since 1.5.23)
+├── .agents/
+│   ├── rules/
+│   │   ├── api.md                   # Loaded: immediate child with trigger: glob / model_decision
+│   │   └── security/keys.md         # Ignored unless listed in rules.json include_only
+│   └── rules.json                   # Workspace manifest (loaded from every .agents/ up to root, 1.2.16)
+└── services/billing/
+    ├── AGENTS.md                    # Working-dir rule -> concatenated with all ancestors
+    └── subpkg/AGENTS.md             # Never loaded, even when the agent reads or edits files there
+```
+
+### Cumulative upward loading, four trigger modes, and two `@` syntaxes
+
+Five hard constraints define rule discovery ([Rules docs](https://antigravity.google/docs/rules), [Customization discovery docs](https://antigravity.google/docs/customization-discovery)):
+
+- **Upward accumulation to the repository root without replacement**: CLI walks up from the launch directory (plus `--add-dir` / `/add-dir` folders) to the `.git` or non-colocated `.jj` root (non-repo folders inspect only the current folder), also recognizing legacy `.agent/`, `_agents/`, and `_agent/`. Rules are **strictly cumulative**, and CLI 1.4.4 updated system-prompt wording so `GEMINI.md` and `AGENTS.md` explicitly override earlier built-in instructions (<Src {...AGY} p="CHANGELOG.md" l="1357" label="Changelog 1.4.4" />). Subdirectory rules below the workspace folder are **never loaded on demand** ([#1858](https://github.com/google-antigravity/antigravity-cli/issues/1858)).
+- **One-level scan depth plus `rules.json`**: `.agents/rules/` and `~/.gemini/config/rules/` scan only immediate `.md` children (1.2.10 aligned `rules.json` directory entries to the same one-level scan <Src {...AGY} p="CHANGELOG.md" l="1594" label="Changelog 1.2.10" />); nested files require `include_only` in `rules.json` (literal strings only, no wildcards). Parent `.agents/rules.json` manifests load when starting in a subfolder since 1.2.16 (<Src {...AGY} p="CHANGELOG.md" l="1530" label="Changelog 1.2.16" />).
+- **Four triggers with silent discard on schema errors**: Standalone `AGENTS.md` and `GEMINI.md` need no frontmatter and stay always active, whereas every `.md` file under `rules/` must begin with valid YAML frontmatter and a recognized `trigger`—omitting frontmatter or misspelling a trigger (such as `alwaysOn`) causes **silent discard**:
+
+| `trigger` | Required fields | Runtime behavior & CLI boundary |
+|---|---|---|
+| `always_on` | None | Full text injected into the system prompt every turn; counts toward the 20,000-token rules budget |
+| `model_decision` | `description` | Progressive disclosure: only path and description enter the index; agent reads full text when relevant |
+| `glob` | `globs` (comma-separated string; singular `glob` accepted) | Activates automatically when the agent works with matching files; quote `*`-leading patterns for YAML |
+| `manual` | None | Loaded only via user `@`-mention; **not supported in Antigravity CLI** |
+
+- **Two `@` syntaxes and workspace confinement drift**: Rule files support `@filename` (rewritten to a canonical absolute path pointer without inlining) and `@[label](path)` (inlines target content before length checks, stripping target YAML frontmatter). Here the online [Rules docs](https://antigravity.google/docs/rules) lag behind security hardening: the docs still claim `~/` expands to the home directory inside any rule file, whereas **CLI 1.5.32 and 1.6.4 blocked workspace rule files (`AGENTS.md`, `GEMINI.md`, `.agents/rules/*.md`) from reading outside the workspace via `@[label](path)`**—rejecting `../` traversal, `~/`, absolute paths, and escaping symlinks while leaving only global rules and trusted global plugins unrestricted (<Src {...AGY} p="CHANGELOG.md" l="457" label="Changelog 1.5.32" /> <Src {...AGY} p="CHANGELOG.md" l="140" label="Changelog 1.6.4" />).
+- **Deduplication, BOM handling, and artifact isolation**: Rules deduplicate by resolved path; 1.5.8 fixed Windows UTF-8 BOM silently dropping rules and frontmatter (<Src {...AGY} p="CHANGELOG.md" l="1089" label="Changelog 1.5.8" />), and 1.6.2 stopped symlinked global rules from double-loading and stopped `AGENTS.md` / `GEMINI.md` files saved as conversation artifacts from loading as active rules (<Src {...AGY} p="CHANGELOG.md" l="282-283" label="Changelog 1.6.2" />).
+
+### The first budget: 24,000 bytes per file and 20,000 tokens aggregate
+
+Prior to 1.2.7, oversized rules evicted skills, workflows, and MCP tools. CLI 1.2.7 carved out a dedicated rules budget with two hard limits (<Src {...AGY} p="CHANGELOG.md" l="1639" label="Changelog 1.2.7" />, [Rules docs](https://antigravity.google/docs/rules)):
+
+1. **24,000 bytes (24 KB) per file**: Measured after expanding `@[label](path)` includes; truncated on newline boundaries when exceeded.
+2. **20,000 tokens across all global and `always_on` rules**: Separate from the customization budget (rules shipped by built-in plugins are exempt and always inlined in full). Over budget, Antigravity evicts **global `~/.gemini` entries before workspace entries** (1.5.24 <Src {...AGY} p="CHANGELOG.md" l="744" label="Changelog 1.5.24" />), demoting the largest files from inline text to `- <path>: <description>` pointers for on-demand reading. Since 1.5.23, standalone `AGENTS.md` and `GEMINI.md` files can carry optional leading YAML `description` (or `summary`) fields so demoted pointers retain useful context (<Src {...AGY} p="CHANGELOG.md" l="783" label="Changelog 1.5.23" />).
+
+**Bottom line: cumulative upward rules, four triggers, and a dedicated 24,000-byte / 20,000-token budget keep workspace guidelines predictable, tightened by 1.5.32–1.6.4 confinement and dedup fixes, while leaving subdirectory lazy rules and CLI `manual` mentions unsupported.**
+
+## Agent Skills and the second 20,000-token budget: tiered discovery, eviction re-ordering, and compaction survival
+
+Start with a standard Agent Skills folder layout ([Skills docs](https://antigravity.google/docs/skills)):
+
+```text title="Antigravity skill package & SemVer directory example"
+.agents/skills/
+├── deploy-staging/                   # Standard 1-level skill folder
+│   ├── SKILL.md                      # Required: YAML frontmatter (description required) + body
+│   ├── scripts/deploy.sh             # Optional: black-box helper scripts (run --help first)
+│   ├── references/endpoints.md       # Optional: bulky docs linked one level deep for lazy reads
+│   └── resources/                    # Optional: templates, schemas, or static data
+└── db-migrate/                       # Versioned package (1.5.21 loads a single version only)
+    ├── 1.0.0/SKILL.md
+    ├── v2.1.0/SKILL.md               # Highest SemVer selected when no stable channel exists
+    └── stable/SKILL.md               # Preferred when present
+```
+
+### Six-tier precedence, CLI-only directories, and legacy workflow deprecation
+
+Unlike cumulative rules, colliding skill names resolve by **strict precedence** (plugin skills are isolated as `<plugin>:<skill>` so they never clash with bare names). Combining [Customization discovery docs](https://antigravity.google/docs/customization-discovery) with the changelog yields six tiers, topped by a CLI-specific override:
+
+| Tier | Path / source | Scope & resolution rules |
+|---|---|---|
+| **1 (highest, CLI-only)** | `~/.gemini/antigravity-cli/skills/` and `~/.gemini/skills/` | **Read by CLI only** (ignored by Antigravity App); outranks every lower tier and is **immune to manifest `exclude` lists** |
+| **2** | Per-user repository folder (`personal_customization_dir` in `.gemini/config.json` with `{user}`) | Substitutes `USER` (`USERNAME` on Windows) or OS account name; scans `<dir>/.agents/skills/` ahead of shared workspace `.agents/skills/` |
+| **3** | Workspace (`.agents/skills/` and `.agents/skills.json` from cwd to `.git`/`.jj` root) | Backward-compatible with `.agent/skills/`; since 1.5.2, workspace `skills.json` / `plugins.json` entries escaping the workspace/repo root via absolute paths, `../`, or symlinks are skipped (<Src {...AGY} p="CHANGELOG.md" l="1200" label="Changelog 1.5.2" />) |
+| **4** | Global personal `~/.gemini/config/skills/` and `~/.gemini/config/skills.json` | Shared across App, CLI, and IDE; outranks `~/.agents/skills/`; 1.5.30 fixed `~` / `~/` / `~\` expansion in manifests (<Src {...AGY} p="CHANGELOG.md" l="527" label="Changelog 1.5.30" />) |
+| **5** | Cross-tool personal `~/.agents/skills/` | Added in 1.5.16 for cross-client Agent Skills interoperability (<Src {...AGY} p="CHANGELOG.md" l="911" label="Changelog 1.5.16" />, closing [#103](https://github.com/google-antigravity/antigravity-cli/issues/103)) |
+| **6 (lowest)** | Built-in skills | Mounted by agent config rather than directory scan; exempt from the 20,000-token user customization budget since 1.5.30 (<Src {...AGY} p="CHANGELOG.md" l="528" label="Changelog 1.5.30" />) |
+
+Three operational rules govern day-to-day usage:
+
+- **Legacy Markdown workflows deprecated**: Single-file `.agents/workflows/<name>.md` and `~/.gemini/config/global_workflows/<name>.md` (capped at **12,000 characters** and loaded wholesale) are deprecated in favor of Agent Skills for procedures and Python [Dynamic Workflows (`/run-workflow`)](https://antigravity.google/docs/dynamic-workflows) for multi-agent orchestration. Skills beat legacy workflows on name collisions, and `/migrate-workflows` runs only in the Antigravity App ([Workflows migration docs](https://antigravity.google/docs/migration/workflows-to-skills)).
+- **Slash invocation and live reload**: Skills become `/<skill-name>` commands in both the TUI and headless `-p "/my-skill ..."` mode (added in 1.1.9; opt out via `--disable-slash-commands` or `disableSlashCommands: true` <Src {...AGY} p="CHANGELOG.md" l="2039" label="Changelog 1.1.9" />). `disable-slash-command: true` hides a skill from `/` menus while keeping automatic discovery (<Src {...AGY} p="CHANGELOG.md" l="1971" label="Changelog 1.1.12" />); plugin docs also specify `disable-model-invocation: true` to restrict a skill to explicit slash calls ([Build plugins docs](https://antigravity.google/docs/build-plugins)). Run `/skills reload` (1.2.4 <Src {...AGY} p="CHANGELOG.md" l="1674" label="Changelog 1.2.4" />) to refresh disk edits mid-session without restarting.
+- **Two size ceilings**: On-demand activation reads `SKILL.md` through `read_file`, capped at **800 lines or 45 KiB (46,080 bytes)** per read; when Antigravity parses and preloads a skill body directly, it truncates the Markdown body after YAML frontmatter at **24,000 bytes from the bottom** (keeping the top), and `agy plugin validate` warns above 24,000 bytes ([Skills docs](https://antigravity.google/docs/skills), <Src {...AGY} p="CHANGELOG.md" l="1388" label="Changelog 1.4.1" />).
+
+### The second 20,000-token budget: 1.6.4 eviction re-ordering and 1.6.2 post-compaction reminders
+
+All active user skills (counting name, path, and `description`), legacy workflows, custom subagents, and MCP tools share a second **20,000-token customization budget** ([Skills docs](https://antigravity.google/docs/skills)). Four releases reshaped how this pool behaves under pressure:
+
+1. **1.5.24 scope order**: Evicts global `~/.gemini` items before workspace items (<Src {...AGY} p="CHANGELOG.md" l="744" label="Changelog 1.5.24" />).
+2. **1.5.26 & 1.6.5 MCP budget protection**: Large eager MCP servers previously overflowed the 20,000-token cap and dropped tools ([#1530](https://github.com/google-antigravity/antigravity-cli/issues/1530), [#2055](https://github.com/google-antigravity/antigravity-cli/issues/2055)). CLI 1.5.26 switched client-configured `agy acp` MCP servers to lazy `call_mcp_tool` loading by default (<Src {...AGY} p="CHANGELOG.md" l="684" label="Changelog 1.5.26" />), and 1.6.5 made MCP schema/instruction cache writes atomic so concurrent startups cannot force lazy servers back into eager mode (<Src {...AGY} p="CHANGELOG.md" l="72" label="Changelog 1.6.5" />).
+3. **1.5.30 built-in skill exemption**: Built-in skills stopped counting against the 20,000-token user budget (<Src {...AGY} p="CHANGELOG.md" l="528" label="Changelog 1.5.30" />).
+4. **1.6.4 eviction order change (not yet reflected in online docs)**: While live [Skills docs](https://antigravity.google/docs/skills) still state "evicts the largest items first", **CLI 1.6.4 changed truncation within the same scope to evict skill, workflow, and subagent summaries BEFORE MCP tools**, and to skip oversized entries that cannot fit without dropping smaller entries that still fit (<Src {...AGY} p="CHANGELOG.md" l="134" label="Changelog 1.6.4" />). Evicted skills shrink to name-only entries.
+
+This audit also resolves the open "unverified" cell in [Cross-Harness Memory & Skills](/notes/harness-memory-skills/) for post-compaction skill bodies: **since CLI 1.6.2, context compaction neither silently drops read skills nor re-inlines their full bodies—instead, it lists the skills the agent has already read and reminds the model to re-read them** (<Src {...AGY} p="CHANGELOG.md" l="229" label="Changelog 1.6.2" />).
+
+### SDK dual track: `SkillsConfig` and `InlineSkill` inside `localharness`
+
+Although the CLI loads `SKILL.md` through `read_file`, the open-source Python SDK reveals that the underlying Go `localharness` binary also defines a **tool-lookup presentation mode (`ActionSkillLookup`) and in-memory `InlineSkill` support**:
+
+```protobuf title="google/antigravity/proto/localharness.proto · SkillsConfig & ActionSkillLookup · 321–339, 708–719"
+message SkillSource {
+  oneof source {
+    .genai.skills.Skill skill = 1;
+    string directory_path = 2;
+  }
+}
+message SkillsConfig {
+  enum PresentationMode {
+    PRESENTATION_MODE_UNSPECIFIED = 0;
+    TOOL = 1;
+    FILE_SYSTEM = 2;
+  }
+  bool enabled = 1 [default = true];
+  repeated .antigravity.localharness.SkillSource skills = 2;
+  map<string, string> skill_versions = 3;
+  .antigravity.localharness.SkillsConfig.PresentationMode presentation_mode = 4;
+  string materialized_skills_dir = 5;
+  repeated string preactivate_skills = 6;
+}
+// ...
+message ActionSkillLookup {
+  enum Operation {
+    OPERATION_UNSPECIFIED = 0;
+    OPERATION_LIST_SKILLS = 1;
+    OPERATION_LOOKUP_SKILLS = 2;
+    OPERATION_GET_SKILL_RESOURCES = 3;
+  }
+  .antigravity.localharness.ActionSkillLookup.Operation operation = 1;
+  repeated string requested_skill_names = 2;
+  repeated string resolved_skill_names = 3;
+  string error_message = 4;
+}
+```
+<Src {...SDK} p="google/antigravity/proto/localharness.proto" l="321-339" /> <Src {...SDK} p="google/antigravity/proto/localharness.proto" l="708-719" />
+
+On `LocalAgentConfig`, callers may configure filesystem `skills_paths` or in-memory `inline_skills` (`InlineSkill` carries `allowed_tools`, `dependent_tools`, and `dependent_skills`, serialized into `genai.skills.Skill.metadata` JSON for `InMemoryProvider.GetDependencies`), but the two are **mutually exclusive**: supplying both non-empty raises `ValueError` (<Src {...SDK} p="google/antigravity/types.py" l="319-340" /> <Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="1437-1487" />).
+
+**Bottom line: Antigravity CLI pairs six-tier skill precedence (topped by CLI-only folders), SemVer resolution, 1.6.4's summary-before-MCP 20,000-token eviction order, and 1.6.2's post-compaction re-read reminders, while `localharness` additionally exposes `TOOL`/`FILE_SYSTEM` modes and `InlineSkill` to SDK consumers.**
+
+## Session persistence, artifact directories, and cross-surface search gaps
+
+Comparing every persistent store side by side prevents confusing conversation logs with cross-session memory:
+
+| Mechanism | On-disk form & path | Lifecycle & cross-session injection | When to use |
+|---|---|---|---|
+| **Rules** | `AGENTS.md`, `GEMINI.md`, `.agents/rules/*.md`, `~/.gemini/config/rules/` | Long-lived in repo or machine; **auto-injected** by trigger | Permanent conventions, build commands, and file-glob constraints |
+| **Agent Skills** | `.agents/skills/<name>/SKILL.md` + global/plugin paths | Long-lived; catalog upfront, body **read on demand** or via `/<name>` | Multi-step runbooks with `scripts/` and `references/` |
+| **Explicit `/learn`** | Drafts `learning_proposal.md` artifact, writes rules/skills on approval | User-triggered and approval-gated | Turning hard-won session fixes into versioned customizations |
+| **Session SQLite & transcripts** | Per-conversation SQLite DB + `<appDataDir>/brain/<id>/.system_generated/logs/transcript(_full).jsonl` | Per-session, scoped to launch cwd; **never auto-injected into new sessions** | `/resume`, `/fork`, `/rewind`, or disk cleanup via `agy conversations clean` / `compact` |
+| **Artifacts** | `<appDataDir>/brain/<id>/` (plans, `walkthrough.md`, screenshots, `scratch/`) | Preserved across compaction and across `clean`/`compact`; **never auto-injected across sessions** | `/plan` review, `/artifact` line comments, and milestone deliverables |
+
+Three practical boundaries stand out:
+
+1. **Offline disk compaction is distinct from `/compact`**: `/compact` summarizes in-flight turns to free model context; `agy conversations compact` vacuums idle SQLite databases (**>= 10 MB**, untouched **>= 10 minutes**, not open elsewhere), moves originals into `<appDataDir>/conversations_precompact/` for reversible `--undo` (until `--delete-backups`), and preserves user-facing artifacts across both `clean` and `compact` ([Conversations docs](https://antigravity.google/docs/cli/conversations)). CLI 1.5.26 also added rollback and tail self-healing for `transcript.jsonl` / `transcript_full.jsonl` when disks fill up (<Src {...AGY} p="CHANGELOG.md" l="693" label="Changelog 1.5.26" />).
+2. **`@conversation:` and `@rules:` are missing in the CLI**: The [Mentions docs](https://antigravity.google/docs/at-mentions) allow referencing past conversations (`@conversation:<query>`) and manual rules (`@rules:`) in Antigravity App and Mobile, but mark both **"Not available"** in Antigravity CLI—CLI `@` autocomplete supports only files, directories, and direct subagent messages (`@<type>:<role> <message>`).
+3. **Two-tier history search with headless exclusion**: `/resume` filters only by title, first prompt line, and ID—not full message text. Full-text search across past prompts and responses requires `agy agentview` (v1.6.0+, e.g., `agy agentview webhook`) ([Search docs](https://antigravity.google/docs/search)). Since 1.6.4, `showHeadlessSessions` (default `on`) controls visibility of `-p` / `stream-json` runs in `/resume` and Agent View, while unresumed headless runs are **always excluded** from `@conversation:`, `agy acp` `session/list`, and conversation search (<Src {...AGY} p="CHANGELOG.md" l="127" label="Changelog 1.6.4" />).
+
+**Bottom line: Antigravity CLI keeps "what happened before" (SQLite, transcripts, artifacts) physically separate from "what to follow next" (rules and skills), requiring explicit `/resume` or `agy agentview` lookup instead of automatic cross-session recall.**
+
+## Plugins, hooks, workspace trust, and subagent isolation boundaries
+
+### Native `hooks.json`, portable 1.1.0 `hooks.json`, and SDK's 10 hooks
+
+Lifecycle interception spans three surfaces over the same engine:
+
+- **Native `hooks.json`** (`.agents/hooks.json`, `~/.gemini/config/hooks.json`, `<plugin-root>/hooks.json`): Synchronous shell commands only (`type: "command"`, **30-second** default timeout) across six events (`SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`, `Stop`) using strict camelCase protojson ([Hooks docs](https://antigravity.google/docs/hooks)). CLI 1.1.10 moved `hooks.json` ahead of built-in termination checks so `PostInvocation` and `Stop` fire reliably (<Src {...AGY} p="CHANGELOG.md" l="2023" label="Changelog 1.1.10" />); 1.2.4 stopped budget truncation from silently dropping `hooks.json` (<Src {...AGY} p="CHANGELOG.md" l="1681" label="Changelog 1.2.4" />); and **1.5.25 switched user/workspace `PreToolUse` execution errors to fail open**—hard denials require exit code `0` with `{"decision": "deny"}`, while org-required hooks, sandbox refusals, and MCP/SDK policies remain fail-closed (<Src {...AGY} p="CHANGELOG.md" l="709" label="Changelog 1.5.25" />). Because `PreInvocation` fires before **every** model call within a turn, hooks must gate turn-level reminders on `invocationNum == 0`.
+- **Agent Plugins 1.1.0 portable `hooks.json`**: Enabled via `agent-plugins.org/schemas/1.1.0/hooks.schema.json`; uses `snake_case`, direct execution (no shell), no `matcher`, empty output for no-opinion (`{}` is invalid), and adds **`UserPromptSubmit`** (injecting `additional_context` or denying prompts before queueing). Although online docs still list 1.1.0 portable hooks as App-only, **CLI 1.6.1 added local-session support** (excluded from `--remote-agent` and omitted from `/hooks` <Src {...AGY} p="CHANGELOG.md" l="311" label="Changelog 1.6.1" />, [Build plugins docs](https://antigravity.google/docs/build-plugins)).
+- **Python SDK 10 hooks**: Split into `InspectHook`, `DecideHook`, and `TransformHook` (including `on_compaction` and `on_tool_error`), applying across both root and subagent trajectories; however, **internal orchestration calls (`schedule`, `manage_task`, and built-in skill lookup tools) bypass `pre_tool_call_decide`** ([SDK Lifecycle docs](https://antigravity.google/docs/sdk/lifecycle)).
+
+### Decision-boundary matrix: what can and cannot be done
+
+| Surface / mechanism | What it can do | What it cannot do (hard boundaries) | Primary source |
+|---|---|---|---|
+| **Native & 1.1.0 hooks** | Inject persistent steps via `SessionStart` / `PreInvocation` / `PostInvocation`; replace tool output with `PostToolUse` `overwriteResult` (1.5.21); deny prompts via 1.1.0 `UserPromptSubmit` | Synchronous commands only (no HTTP/prompt hooks); user/workspace hook errors **fail open**; 1.1.0 hooks do not appear in `/hooks` or run on `--remote-agent`; native plugin `hooks.json` must sit at plugin root (`hooks/hooks.json` is staged only by `agy plugin import`) | [Hooks docs](https://antigravity.google/docs/hooks) <Src {...AGY} p="CHANGELOG.md" l="709" label="Changelog 1.5.25" /> <Src {...AGY} p="CHANGELOG.md" l="831" label="Changelog 1.5.21" /> |
+| **Workspace trust & symlink confinement** | App Restricted Mode **allows** inert repo rules, `SKILL.md`, and legacy Markdown workflows alongside personal, built-in, org, and manager-installed plugins | Restricted Mode **blocks** repo `mcp_config.json`, `hooks.json`, workspace custom agents, Python workflows, executable components of repo plugins, and `.gemini/config.json` env vars (one untrusted folder restricts the whole multi-folder project); CLI uses a separate startup trust prompt, and 1.6.1/1.6.4 confine plugin and rule symlinks to their allowed roots | [Workspace trust docs](https://antigravity.google/docs/workspace-trust) <Src {...AGY} p="CHANGELOG.md" l="323" label="Changelog 1.6.1" /> <Src {...AGY} p="CHANGELOG.md" l="140" label="Changelog 1.6.4" /> |
+| **Markdown custom subagents** | Inherit workspace skills, rules, hooks, and MCP via `inheritCustomizations` (default `true`, unified in 1.1.14) and `inheritMcp` (default `true`); declare dependency paths in `skills`/`rules`/`agents`/`hooks` (relative, `//` repo-root, or `/` absolute); opt out of defaults with `excludeDefaultComponents: true` | Clean context window (no parent chat history); **10-level** max nesting depth; `excludeDefaultComponents: true` strips even auto-provisioned `send_message` unless explicitly re-listed in `tools`; misspelled tool names can stall subagents | [Subagents docs](https://antigravity.google/docs/subagents) [Build plugins docs](https://antigravity.google/docs/build-plugins) <Src {...AGY} p="CHANGELOG.md" l="1930" label="Changelog 1.1.14" /> <Src {...AGY} p="CHANGELOG.md" l="1710" label="Changelog 1.2.1" /> |
+| **SDK `SubagentConfig.skills_config`** | Defaults to inheriting all parent skills; supports `SubagentInheritSkillsConfig` (`skill_names` allowlist + `extra_skills_paths`), `SubagentOverrideSkillsConfig`, or `SubagentNoneSkillsConfig` (disables all skills and `lookup_skill`) | On local configs (`LocalAgentConfig`, `LiteRTAgentConfig`, `LocalOpenAIAgentConfig`), **`SubagentOverrideSkillsConfig` rejects `inline_skills` with `ValueError`**—use filesystem `skills_paths`, or attach root `inline_skills` and filter per child via `Inherit` / `None` | [SDK Subagents docs](https://antigravity.google/docs/sdk/subagents) <Src {...SDK} p="google/antigravity/types.py" l="343-412" /> <Src {...SDK} p="google/antigravity/connections/local/local_connection.py" l="1287-1296" /> |
+
+**Bottom line: Antigravity cleanly separates inert text customizations (allowed under Restricted Mode) from executable extensions (blocked until trusted), fails user hooks open on errors, toggles custom-agent inheritance via `inheritCustomizations` / `excludeDefaultComponents`, and exposes three explicit subagent skill modes in the SDK.**
+
+## Design evaluation, doc-vs-implementation gaps, and closed-source unknowns
+
+### What works well
+
+- **Dual 20,000-token budgets isolate rules from the tool/skill ecosystem.** Splitting rules out (1.2.7), evicting global `~/.gemini` before workspace (1.5.24), exempting built-in skills (1.5.30), and evicting summaries before MCP tools within a scope (1.6.4) systematically eliminated multi-plugin starvation (<Src {...AGY} p="CHANGELOG.md" l="1639" label="Changelog 1.2.7" /> <Src {...AGY} p="CHANGELOG.md" l="134" label="Changelog 1.6.4" />).
+- **Approval-gated `/learn` keeps durable guidance 100% auditable.** No silent background memory writes corrupt repository behavior, and 1.5.8's pre-write size check guards against silent 24 KB tail truncation (<Src {...AGY} p="CHANGELOG.md" l="1099" label="Changelog 1.5.8" />).
+- **Post-compaction re-read reminders strike a disciplined balance.** Listing read skills in 1.6.2 preserves long-session discipline without burning post-compaction token headroom on full skill bodies (<Src {...AGY} p="CHANGELOG.md" l="229" label="Changelog 1.6.2" />).
+- **Hardened filesystem confinement across untrusted repos.** Confinement of workspace `@[label](path)` includes (1.5.32 / 1.6.4), workspace `skills.json`/`plugins.json` (1.5.2), plugin symlinks (1.6.1 / 1.6.2), and artifact `AGENTS.md` exclusion (1.6.2) closes concrete escape vectors.
+
+### Costs and risks
+
+<Infer lang="en" />The following risks follow directly from the public docs, changelog, and issues:
+
+- **High manual friction without automatic memory.** Teams must remember to invoke and approve `/learn` after every debugging breakthrough, driving repeated requests for native project-scoped auto-memory ([#1585](https://github.com/google-antigravity/antigravity-cli/issues/1585), [#2209](https://github.com/google-antigravity/antigravity-cli/issues/2209)).
+- **CLI-only skill directories invert expected project-over-personal precedence.** Because `~/.gemini/antigravity-cli/skills/` and `~/.gemini/skills/` outrank workspace `.agents/skills/` and ignore manifest `exclude` lists ([Customization discovery docs](https://antigravity.google/docs/customization-discovery)), stale personal skills can silently shadow team-committed workspace skills.
+- **Silent rule discard and no lazy subdirectory rules create blind spots.** Misspelled triggers in `.agents/rules/*.md` vanish without warning, monorepos cannot lazily load nested `AGENTS.md` files on file access ([#1858](https://github.com/google-antigravity/antigravity-cli/issues/1858)), and demoted pointer rules depend entirely on model initiative to be read back.
+
+### Doc-vs-implementation lags and omissions
+
+Cross-checking the official docs fetched on 2026-12-30 against `antigravity-cli @ 2ed6354` (1.6.6) reveals five concrete discrepancies:
+
+| Topic | Gap type | Live docs statement (2026-12-30) | Primary evidence from changelog / sibling docs |
+|---|---|---|---|
+| 20,000-token customization eviction order | **Docs lag implementation** | [Skills docs](https://antigravity.google/docs/skills): "When exceeded, Antigravity evicts the largest items first" | CLI 1.6.4 changelog: within the same scope, **evicts skill, workflow, and subagent summaries before MCP tools**, skipping oversized items without dropping smaller fitting ones <Src {...AGY} p="CHANGELOG.md" l="134" label="Changelog 1.6.4" /> |
+| Workspace `@[label](path)` with `~/` or outside paths | **Docs lag security hardening** | [Rules docs](https://antigravity.google/docs/rules): states relative paths and `~/` expand inside any rule file | CLI 1.5.32 & 1.6.4 changelogs: **blocks workspace rules from pulling outside-workspace files** via `../`, `~/`, absolute paths, or escaping symlinks (global rules/plugins unchanged) <Src {...AGY} p="CHANGELOG.md" l="457" label="Changelog 1.5.32" /> <Src {...AGY} p="CHANGELOG.md" l="140" label="Changelog 1.6.4" /> |
+| Agent Plugins 1.1.0 portable `hooks.json` in CLI | **Docs lag implementation** | [Hooks docs](https://antigravity.google/docs/hooks) & [Build plugins docs](https://antigravity.google/docs/build-plugins): list 1.1.0 portable hooks as "Supported in Antigravity App" | CLI 1.6.1 changelog: local CLI sessions load 1.1.0 plugins and portable `hooks.json` including `UserPromptSubmit` (not `--remote-agent`, omitted from `/hooks`) <Src {...AGY} p="CHANGELOG.md" l="311" label="Changelog 1.6.1" /> |
+| `inheritCustomizations` / `inheritMcp` frontmatter | **Omitted in main doc** | [Subagents docs](https://antigravity.google/docs/subagents) frontmatter table omits both keys | [Build plugins docs](https://antigravity.google/docs/build-plugins) documents both (`true` by default); CLI 1.1.14 changelog records the unified switch <Src {...AGY} p="CHANGELOG.md" l="1930" label="Changelog 1.1.14" /> |
+| `/context` hint `/skill` & `Knowledge files` section | **UI hint mismatch** | [/context docs](https://antigravity.google/docs/cli/commands/context) itself notes headers display `/skill` while the runnable command is `/skills`, and lists a `Knowledge files` section without a corresponding CLI knowledge feature | No `/knowledge` command or built-in auto-memory store exists in the CLI command reference |
+
+### Closed-source unknowns (source unavailable)
+
+Because both `agy` and `localharness` ship as closed-source binaries, five internal details cannot be verified publicly:
+
+1. **Exact standing system-prompt templates for rules, skills, and `/learn`.** Only behavioral changes (1.4.4 override wording, 1.6.2 re-read reminders) are documented.
+2. **Exact token estimator backing the two 20,000-token budgets.** The 24,000-byte per-file cut and 20,000-token ceilings are published, but the tokenizer or byte-to-token heuristic is undisclosed.
+3. **Post-compaction lifecycle of `glob`-triggered rules.** Whether previously matched `glob` rules stay summarized, re-attach automatically, or wait for the next matching file touch is undocumented.
+4. **How the CLI maps `SKILL.md` onto `localharness` `SkillsConfig.PresentationMode`.** The protobuf defines both `TOOL` (`ActionSkillLookup`) and `FILE_SYSTEM`, while the CLI instructs the model via `read_file`; internal wiring is opaque.
+5. **Exact feature-by-feature table for CLI startup trust refusal.** [Workspace trust docs](https://antigravity.google/docs/workspace-trust) detail App Restricted Mode and note the CLI uses its own startup trust prompt, without an equivalent CLI breakdown table.
+
+## Revisiting the opening questions
+
+**1. Why does Antigravity CLI omit a background auto-memory store like Claude Code Auto Memory or Copilot Memory? How does approval-gated `/learn` distill single-session fixes into rules or skills, and how does it prevent `AGENTS.md` / `GEMINI.md` from silently truncating after repeated appends?**
+
+**Antigravity deliberately restricts durable guidance to human-reviewed, Git-versionable text files so hidden memory never silently drifts across sessions.** Official docs explicitly state that agents do not remember conversations (driving open auto-memory requests `#1585`, `#1799`, `#2209`, `#2349`). `/learn` extracts corrections, prefers updating existing files, classifies lessons into rules vs. skills, and drafts a `learning_proposal.md` artifact for approval; since **1.5.8**, it checks the 24,000-byte rule cap beforehand and proposes condensing, splitting into scoped rules, or moving procedures into a skill rather than blindly appending past the truncation boundary.
+
+**2. How do rule files (`AGENTS.md`, `GEMINI.md`, `.agents/rules/*.md`, and `rules.json`) accumulate upward from the working directory, handle four trigger modes and two `@` reference syntaxes, and degrade under the 24,000-byte per-file cap and 20,000-token rules budget—and where does workspace `@[label](path)` confinement conflict with the live docs?**
+
+**Rules walk upward from cwd to the `.git` or non-colocated `.jj` root, concatenate cumulatively without overriding, and never lazy-load subdirectories (`#1858`).** Standalone `AGENTS.md`/`GEMINI.md` stay always active (accepting optional `description`/`summary` frontmatter since 1.5.23), while `.agents/rules/*.md` scans one level deep (nested files need `rules.json` `include_only`) and silently drops files with missing or invalid `trigger` (`always_on`, `model_decision`, `glob`, `manual`—with `manual` unsupported in CLI). Each file caps at **24,000 bytes** after `@[label](path)` expansion, and active global/`always_on` rules share a dedicated **20,000-token** budget (1.2.7; built-in plugin rules exempt) that evicts global `~/.gemini` before workspace entries into `- <path>: <description>` pointers. While online docs still describe `~/` expansion globally, **CLI 1.5.32 and 1.6.4 blocked workspace rule `@[label](path)` includes from escaping via `../`, `~/`, absolute paths, or escaping symlinks**.
+
+**3. What tiered precedence order governs Agent Skills (`SKILL.md`)—including CLI-only directories, `personal_customization_dir`, and SemVer versioned packages—as they replace deprecated Markdown workflows? What changed in the shared 20,000-token customization budget's eviction order in 1.6.4, and how do previously read skills survive compaction?**
+
+**Skill name collisions resolve strictly across six tiers: CLI-only `~/.gemini/antigravity-cli/skills/` and `~/.gemini/skills/` (immune to manifest `exclude`) > repo `personal_customization_dir` > workspace `.agents/skills/` and manifests > `~/.gemini/config/skills/` > `~/.agents/skills/` (1.5.16) > built-in skills, with plugin skills isolated as `<plugin>:<skill>`, SemVer packages picking `stable` or highest version (1.5.21), and skills superseding deprecated 12,000-char Markdown workflows.** User skills share a second **20,000-token** budget with workflows, subagents, and MCP tools (built-in skills exempted in 1.5.30); contradicting the lagging online docs ("largest first"), **CLI 1.6.4 evicts skill, workflow, and subagent summaries before MCP tools within the same scope** while skipping oversized items to preserve smaller ones. Reads cap at **800 lines / 46,080 bytes** (preloaded bodies truncate from the bottom at **24,000 bytes**), and **since 1.6.2 compaction lists already-read skills and reminds the model to re-read them** rather than re-inlining full bodies or dropping them silently.
+
+**4. How do per-conversation SQLite databases, `transcript.jsonl`, `brain/<conversation-id>/` artifacts, and `agy conversations` / `agy agentview` search divide responsibilities—and why are cross-session `@conversation:` mentions and `manual` rules unavailable in the CLI?**
+
+**Per-conversation SQLite DBs, `transcript(_full).jsonl`, and `brain/<conversation-id>/` artifacts remain strictly session-scoped for resumption (`/resume`, `/fork`, `/rewind`), review (`/artifact`), and offline disk maintenance (`agy conversations clean` / `compact`, targeting idle DBs >= 10 MB untouched for >= 10 minutes with backups in `conversations_precompact/`), never injecting into fresh sessions.** Official Mentions docs mark both `@conversation:` and `@rules:` (`manual` rules) unavailable in Antigravity CLI; `/resume` filters only titles, first prompts, and IDs, full-text search requires `agy agentview` (v1.6.0+), and 1.6.4 permanently excludes unresumed `-p` runs from search and `@conversation:`.
+
+**5. What hard isolation and mutation boundaries apply across custom agent `inheritCustomizations` / `excludeDefaultComponents`, native versus Agent Plugins 1.1.0 `hooks.json`, workspace trust, and Python SDK `InlineSkill` / `SubagentSkillsConfig`?**
+
+**Isolation splits cleanly along inert-text vs. executable and declarative vs. SDK boundaries.** Native `hooks.json` supports synchronous commands only (30 s timeout), fails user/workspace `PreToolUse` errors **open** since 1.5.25 (denial requires exit `0` + `deny`), and is joined in CLI 1.6.1 by local Agent Plugins 1.1.0 portable `hooks.json` (adding `UserPromptSubmit`, omitted from `/hooks`); App Restricted Mode allows repo rules and skills while blocking executable repo components. Markdown custom subagents enforce a **10-level** nesting ceiling, control inheritance through `inheritCustomizations` / `inheritMcp` (default `true`, omitted from the main Subagents doc), and strip even `send_message` when `excludeDefaultComponents: true`. In Python SDK, root `skills_paths` and `inline_skills` are mutually exclusive, `SubagentConfig.skills_config` offers `Inherit` / `Override` / `None` (with local `Override` rejecting `inline_skills` via `ValueError`), and internal `schedule`, `manage_task`, and built-in skill-lookup calls bypass `pre_tool_call_decide`.
+
+<details>
+<summary>Appendix: filesystem paths, key defaults, and primary verification commands</summary>
+<div class="d-body">
+
+### 1. Workspace and local filesystem paths
+
+| Category | Path | Notes & source |
+|---|---|---|
+| Global config root | `~/.gemini/config/` (`%USERPROFILE%\.gemini\config\` on Windows) | Shared `AGENTS.md`, `GEMINI.md`, `rules/*.md`, `skills/<name>/SKILL.md`, `agents/`, `plugins/`, `hooks.json`, `mcp_config.json`, and `*.json` manifests ([Customization discovery docs](https://antigravity.google/docs/customization-discovery)) |
+| Global top-level rules | `~/.gemini/AGENTS.md`, `~/.gemini/GEMINI.md` | Cumulative with `~/.gemini/config/`; symlink dedup fixed in 1.6.2 ([Rules docs](https://antigravity.google/docs/rules) <Src {...AGY} p="CHANGELOG.md" l="282" />) |
+| CLI-only skills & settings | `~/.gemini/antigravity-cli/skills/`, `~/.gemini/skills/`, `~/.gemini/antigravity-cli/settings.json` | CLI-only skill folders outrank all other scopes and ignore `exclude`; CLI `<appDataDir>` is `~/.gemini/antigravity-cli` ([Customization discovery docs](https://antigravity.google/docs/customization-discovery), [Hooks docs](https://antigravity.google/docs/hooks)) |
+| Cross-tool personal skills | `~/.agents/skills/<name>/SKILL.md` | Added in 1.5.16; lower precedence than `~/.gemini/config/skills/` <Src {...AGY} p="CHANGELOG.md" l="911" /> |
+| Workspace root | `<dir>/.agents/` (compat `.agent/`, `_agents/`, `_agent/`), `<dir>/AGENTS.md`, `<dir>/GEMINI.md` | Walks up from cwd to `.git` or non-colocated `.jj` root; subdirectories never load lazily ([Customization discovery docs](https://antigravity.google/docs/customization-discovery)) |
+| Per-user repo folder | `personal_customization_dir` in `.gemini/config.json` (with `{user}`) | Scans `<dir>/.agents/` ahead of shared workspace `.agents/` ([Customization discovery docs](https://antigravity.google/docs/customization-discovery)) |
+| Artifacts & transcripts | `<appDataDir>/brain/<conversation-id>/`, `.system_generated/logs/transcript(_full).jsonl`, `conversations_precompact/` | Per-conversation deliverables, logs, and pre-compact SQLite backups ([Hooks docs](https://antigravity.google/docs/hooks), [Conversations docs](https://antigravity.google/docs/cli/conversations)) |
+
+### 2. Core limits, settings, and CLI flags
+
+| Key / limit | Default / threshold | Purpose & source |
+|---|---|---|
+| Per-rule file limit | **24,000 bytes** (24 KB) | Measured after `@[label](path)` expansion; cut on newline boundaries ([Rules docs](https://antigravity.google/docs/rules)) |
+| Aggregate rules budget | **20,000 tokens** | Shared by global & `always_on` rules (built-in plugin rules exempt); demotes global before workspace to `- <path>: <description>` <Src {...AGY} p="CHANGELOG.md" l="1639" /> |
+| Aggregate customization budget | **20,000 tokens** | Shared by user skills, workflows, subagents, and MCP (built-in skills exempt since 1.5.30); 1.6.4 evicts summaries before MCP <Src {...AGY} p="CHANGELOG.md" l="134" /> |
+| Skill read & preload caps | **800 lines / 46,080 B** read; **24,000 B** preloaded body | `read_file` ceiling vs. bottom-truncated preloaded Markdown body ([Skills docs](https://antigravity.google/docs/skills)) |
+| `disable-slash-command` / `disable-model-invocation` | `false` / `false` | Hide skill from `/` menu / block autonomous model invocation ([Skills docs](https://antigravity.google/docs/skills), [Build plugins docs](https://antigravity.google/docs/build-plugins)) |
+| `--disable-slash-commands` / `disableSlashCommands` | `false` | Disable slash-command and skill expansion in `-p` headless runs ([CLI Reference docs](https://antigravity.google/docs/cli/reference)) |
+| `showHeadlessSessions` | `true` (`on`) | Added in 1.6.4; toggles `-p` visibility in `/resume` & Agent View (unresumed runs stay excluded from search & `@conversation:`) <Src {...AGY} p="CHANGELOG.md" l="127" /> |
+| `inheritCustomizations` / `inheritMcp` / `excludeDefaultComponents` | `true` / `true` / `false` | Custom agent inheritance and default-component opt-out flags ([Build plugins docs](https://antigravity.google/docs/build-plugins), [Subagents docs](https://antigravity.google/docs/subagents)) |
+| Subagent max nesting depth | **10 levels** | Hard recursion cap ([Subagents docs](https://antigravity.google/docs/subagents)) |
+
+### 3. Primary verification commands (pinned `2ed6354` and `97c5c53`)
+
+```bash
+# 1. Verify 1.6.4 budget eviction order, workspace @[...] confinement, and 1.6.2 post-compaction skill reminders
+git -C /path/to/antigravity-cli show 2ed63548a25f7dccbb18892f7d706f0979e116de:CHANGELOG.md | sed -n '127,142p;228,232p;280,285p;310,315p'
+
+# 2. Verify 1.5.32 workspace @[...] confinement, 1.5.30 built-in skill exemption, and 1.5.8 /learn size check
+git -C /path/to/antigravity-cli show 2ed63548a25f7dccbb18892f7d706f0979e116de:CHANGELOG.md | sed -n '455,460p;524,532p;1098,1102p;1638,1642p'
+
+# 3. Verify SDK SkillsConfig (PresentationMode / preactivate_skills) and ActionSkillLookup protos
+git -C /path/to/antigravity-sdk-python show 97c5c53d0741c601ea8c2401497cad3b5ee8dc98:google/antigravity/proto/localharness.proto | sed -n '321,339p;708,719p;829,858p'
+
+# 4. Verify SDK InlineSkill / skills_paths mutual exclusion and local SubagentOverrideSkillsConfig rejection of inline_skills
+git -C /path/to/antigravity-sdk-python show 97c5c53d0741c601ea8c2401497cad3b5ee8dc98:google/antigravity/connections/local/local_connection.py | sed -n '1285,1298p;1435,1488p'
+```
+
+Official documentation Markdown mirrors were fetched on **2026-12-30** from `antigravity.google/docs/`: `rules.md`, `skills.md`, `customization-discovery.md`, `commands/learn.md`, `plugins.md`, `build-plugins.md`, `hooks.md`, `subagents.md`, `artifacts.md`, `at-mentions.md`, `cli/conversations.md`, `cli/commands/context.md`, `workspace-trust.md`, `search.md`, `migration/workflows-to-skills.md`, `sdk/tools.md`, `sdk/subagents.md`, and `sdk/lifecycle.md`.
+
+</div>
+</details>
