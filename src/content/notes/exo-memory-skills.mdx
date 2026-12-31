@@ -1,0 +1,362 @@
+---
+title: "Exo：产物驱动的全局记忆、渐进 Skill 与本机外置扩展"
+titleEn: "Exo: Artifact-Backed Global Memory, Progressive Skills and Host-Side Extension"
+dek: "Exo 内核不内置记忆、规则或 Skill 策略，全部下放给 harness 层；示例 Agent 将全量注入记忆与三段披露 Skill 存入版本化 Agent 产物，仓库规则交由模型自读、个人配置每轮读自本机，同时存在无 CAS 覆盖写、8,000 字符工具结果内联截断与单行正则 frontmatter 解析等边界。"
+summary: "依据 exoharness/exo 固定提交 8ec59e09 的源码，拆解 Exo 底层 Rust 三入口两目录产物存储与示例 harness（self-improving-agent）的分层边界、200 条×600 字符无向量全量注入记忆、会话级待办与分叉拷贝差异、无自动加载 AGENTS.md 的 9 类来源（最多 10 条消息）指令装配、agentskills.io 三段披露 Skill 及其 8,000/4,000 字符截断与卸载读穿边界，以及与 manage_tool 和外部 coding harness 的隔离对比。"
+summaryEn: "From exoharness/exo at commit 8ec59e09: how the Rust artifact layer delegates all memory, rules, and skill policy to the harness; self-improving-agent's 200×600-char full-dump memory and conversation-scoped todos; the 9-source (up to 10-message) instruction assembly with no automatic AGENTS.md loader; artifact-backed agentskills.io progressive disclosure and its 8,000/4,000-unit truncation and post-uninstall read-through bounds; plus boundaries against manage_tool and external coding-agent harnesses."
+date: "2026-12-31"
+updated: "2026-12-31"
+topic: "Agent 工程"
+status: "published"
+pinned: "exoharness/exo @ 8ec59e09"
+tags:
+  - 记忆
+  - Skill
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigExoMemorySkills from '../../components/FigExoMemorySkills.astro';
+
+export const EXO = { repo: 'exoharness/exo', rev: '8ec59e0975c97d5a3fe52dc21aa7edea21451432' };
+
+**一句话结论：** Exo 内核不内置记忆、规则与 Skill，示例 harness 将全量记忆与 Skill 清单存入产物、配置读自本机，代价是无 CAS 并发写与 8,000 码元截断。
+
+本文研究对象是开源仓库 `exoharness/exo` 固定提交 `8ec59e09`（2026-12-29 默认分支最新提交；记忆、待办、Skill 与提示词装配源码与[工具篇](/notes/exo-tools/)、[上下文篇](/notes/exo-context/)所用的 `42add20` 完全一致）。范围涵盖底层 Rust 持久化层 `crates/exoharness`、Agent 定义解析层 `crates/managed-agents`、通用 TypeScript 框架层 `exoharness/typescript/`、示例长期运行 Agent `examples/self-improving-agent/`，以及内置的外部 coding-agent harness（Claude Code、Codex、Cursor、Pi）。
+
+动身前先交代两处影响全局判断的**源码现状**：
+
+1. **全仓无向量检索，也无后台自动记忆提取**：记忆与 Skill 均未接入向量数据库、嵌入模型或全文索引；长期记忆全靠模型前台显式调用 `remember` / `forget`，每轮全量注入提示词；Skill 则仅在每轮注入名称与描述清单，正文与附带文件按需调用工具读取；仓库规则靠提示词要求模型自读，本机个人配置则每轮从主机文件系统读取并 `trim()` 后注入。<Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="20" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="115-144" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="390-396" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="432-444" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="525-534" />
+2. **记忆与 Skill 并非 Exo 内核功能**：Rust 运行时、`agent.md` 声明格式、通用 `basic-harness.ts` 以及 Claude Code / Codex / Cursor / Pi 适配器都没有挂载记忆或 Skill；整套机制仅在 `examples/self-improving-agent`（默认 `practical` 配置）中完成装配。<Src {...EXO} p="examples/self-improving-agent/profiles/index.ts" l="10-17" />
+
+带着下面五个具体问题进入源码：
+
+1. 为什么 Exo 的 Rust 运行时与 `agent.md` 声明都没有内置记忆库和 Skill 加载器？跨会话的记忆与 Skill 到底存在哪一层、写盘时怎样区分 Agent 级与会话级产物？
+2. `remember` / `forget` 怎样用单份 JSON 产物实现长期记忆（200 条、每条 600 字符、先进先出淘汰）？为何没有向量检索与更新工具，并发写和产物损坏又各自怎么处理？
+3. 规则文件（`AGENTS.md` / `CLAUDE.md`）、本地配置文件（`.exo/exo-profile.md`）与会话待办（`todowrite`）按什么顺序拼进 9 类指令来源（最多 10 条消息）？为何切换 `EXO_PROFILE=bootstrap` 或执行 `conversation fork` 会出现不对称边界？
+4. `skill-tools.ts` 怎样用 `skills/index.json` + `skills/<name>.json` 落地 `agentskills.io` 三段渐进披露？为什么安装允许 100,000 字符 `SKILL.md` 与 200,000 字符附带文件，读出时却会被 8,000 字符内联上限截成 4,000 字符预览，且卸载后 `read_skill_file` 还能直接读穿？
+5. 同样是运行中扩展能力，Skill（产物指令包）与 `manage_tool`（`.exo/tools/` 受信任 TypeScript 模块）在存储、锁机制与信任边界上有什么区别？接入外部 coding-agent harness 时，记忆与 Skill 哪些能透传、哪些完全隔离？
+
+## 全景：核心运行时留白，示例 harness 以产物承载三套状态
+
+先建顶层地图。Exo 把系统严格拆成两层：Rust 写的 `exoharness` 是持久状态内核，只提供只追加事件日志（event log）与版本化产物（artifact，带单调递增版本号的不可变文件）**三个写入口、两套存储目录**——**Agent 级**存于 `agents/<agent_id>/artifacts/`，**会话级**（Conversation / Thread）与 **轮次级**（Turn）共用所属会话的 `conversations/<conversation_id>/artifacts/`；所有关于「记什么、读哪些规则、怎么装 Skill」的策略，全归上层 harness 自行决定。<Src {...EXO} p="crates/exoharness/src/basic.rs" l="318-334" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="1282-1350" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2142-2252" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2359-2392" />
+
+这种留白直接体现在 `agent.md` 声明层：`crates/managed-agents` 用 `#[serde(deny_unknown_fields)]` 严格校验 YAML frontmatter，只接受 `resources`、`name`、`harness`、`model`、`permission_policy`、`tool_policies`、`mcp_servers`、`tools`、`tool_creation`、`adapters` 十项字段，并将 frontmatter 之后的 Markdown 正文裁剪为 `instructions`。<Src {...EXO} p="crates/managed-agents/src/lib.rs" l="42-67" /> <Src {...EXO} p="crates/managed-agents/src/lib.rs" l="89-91" /> <Src {...EXO} p="crates/managed-agents/src/frontmatter.rs" l="13-33" /> 官方文档的待办清单里，`Skills in agent definitions` 与 `Memory store` 至今仍是未勾选状态。<Src {...EXO} p="website/docs-src/agent-definition.md" l="533-534" />
+
+仓库内真正把记忆、待办和 Skill 全部接通的，只有示例 `examples/self-improving-agent`（默认 `EXO_PROFILE=practical`）。<Src {...EXO} p="examples/self-improving-agent/profiles/index.ts" l="10-17" /> 下表汇总该示例与通用层各条持久通道的实现与关键数字：
+
+<div class="fig-scroll">
+
+| 通道 | 所属层与存储位置 | 注入方式与关键上限 | 主要边界 | 出处 |
+|---|---|---|---|---|
+| 长期记忆 | 示例 harness；Agent 产物 `memory/exo-memory.json`（跨会话共享、耐沙箱回退） | 每轮 `developer` 消息全量注入（为空时跳过）；至多 **200 条**、每条 **600 字符**（理论上限 **120,000 字符**），超 200 条按 FIFO 丢弃最旧条目 | 无向量/关键词检索、无 `update`、无后台抽取；无 CAS 锁，并发会话写盘会丢失逻辑更新 | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="19-22" /> <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="71-76" /> <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="127-133" /> <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="210-212" /> |
+| 会话待办 | 示例 harness；会话产物 `todos/exo-todos.json`（单会话隔离） | 存在 `pending` 或 `in_progress` 项时每轮注入完整列表；至多 **50 条**、每条 **300 字符** | 损坏静默回退空列表；成功分叉（`fork --up-to`）时整目录拷贝会话产物，不按事件截断点回退（含线程文件系统资源时前置拒绝分叉） | <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="18-28" /> <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="161-176" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2030-2031" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2081-2085" /> <Src {...EXO} p="crates/exoharness/src/basic/native.rs" l="1408-1418" /> |
+| 规则与配置 | 无自动读 `AGENTS.md` / `CLAUDE.md` 代码；本机 `.exo/exo-profile.md`（或 `EXO_LOCAL_PROMPT_FILE`） | `prompts/me.md` 要求模型自行读取规则（不限定工具；经工具读出受 `compactToolResult` 8,000 内联 / 4,000 预览上限约束）；本地配置每轮 `readFileSync` 并 `trim()` 后注入，**无体积上限** | `EXO_PROFILE=bootstrap` 自身不注册记忆/待办/Skill 工具，却照常组装它们的说明与内容 | <Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="20" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="26" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="115-144" /> <Src {...EXO} p="examples/self-improving-agent/profiles/bootstrap.ts" l="5-13" /> |
+| Skill 体系 | 框架库 `@exo/harness`（仅示例接线）；Agent 产物 `skills/index.json` + `skills/<name>.json` | 三段渐进披露：名称+描述（≤ **1,024 字符**）每轮全量注入，无总条数上限；安装限 `SKILL.md` ≤ **100,000 字符**、附带文件 ≤ **64 个** × **200,000 字符** | 读出受 `compactToolResult` 约束（超 **8,000** JS 码元丢弃 `value` 只留 **4,000** 码元预览）；单行正则解析不兼容多行 YAML；卸载后 `read_skill_file` 仍可读穿最新版附带文件 | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="20-32" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="244-252" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="426-445" /> |
+| 工具与外部 | 本机 `.exo/tools/tools.lock.json` + `store/`（`manage_tool`）；外部 harness 不挂载 Exo 记忆与 Skill | `manage_tool` 走 `O_EXCL` 文件锁 `registry.lock`（60 秒过期、10 秒超时），下一模型轮生效；无子 Agent 与通用 Hook 引擎 | 自装工具在本机 harness 进程以受信任代码运行（脱离沙箱）；Claude Code / Codex / Cursor / Pi 不共享 Exo 记忆与 Skill | <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="11-19" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="138-145" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="513-515" /> <Src {...EXO} p="exoharness/docs/tools.md" l="16-19" /> <Src {...EXO} p="exoharness/examples/typescript/pi-harness.ts" l="130-156" /> |
+
+</div>
+
+<FigExoMemorySkills />
+
+图里最关键的一道分界线是**产物归属与沙箱的分离**：沙箱文件系统是可回退的临时工作区（`rewind_sandbox` 只恢复沙箱快照，不动事件日志与产物），因此 `memory/exo-memory.json`、`skills/index.json` 和 `skills/<name>.json` 故意存在 Agent 产物空间，保证跨会话持久且耐回退；`todos/exo-todos.json` 与 `tool-results/` 存在会话产物空间，随会话隔离。<Src {...EXO} p="examples/self-improving-agent/docs/SELF-CONTROL.md" l="56-80" />
+
+## 长期记忆：Agent 产物全量注入、FIFO 淘汰与无 CAS 并发边界
+
+先看一个具体日常场景。周一你在 Slack 对话 A 里告诉 Exo：「以后代码审查结论先给风险排序，不要复述 diff。」模型前台调用 `remember(text)`，将一条带 8 位随机编号的记录写进 Agent 产物 `memory/exo-memory.json`；周二你在终端开启全新对话 B，哪怕中途执行了 `rewind_sandbox` 把容器回退到上周快照，对话 B 的每一轮请求仍然会把这条 `- [mem_1a2b3c4d] ...` 作为 `developer` 消息贴进提示词。
+
+### 底层物理存储布局与版本扫描开销
+
+在 Rust 默认实现 `BasicExoHarness` 里，虽然 API 提供了 Agent、Conversation、Turn 三个写入口，但落盘只复用**两套目录空间**（Turn 写入直接复用所属会话的 `artifacts/` 目录），并共用同一套版本化写入函数 `write_artifact_version`：<Src {...EXO} p="crates/exoharness/src/basic.rs" l="318-334" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="1340-1350" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2242-2252" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2372-2377" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2942-2982" />
+
+```text title=".exo/exoharness/ 产物落盘与作用域布局"
+agents/<agent_id>/
+├── artifacts/<artifact_id>/
+│   ├── 1.json / 1.bin                # memory/exo-memory.json、skills/index.json、skills/<name>.json
+│   └── 2.json / 2.bin                # 每次写入递增版本号，旧版本永不物理删除；Agent 写本身不发 ArtifactWritten
+└── conversations/<conversation_id>/
+    ├── events/<event_id>.json        # 只追加对话事件日志
+    └── artifacts/<artifact_id>/
+        └── 1.json / 1.bin            # todos/exo-todos.json 与 tool-results/<tool>/<callId>/result.json
+                                      # Conversation/Turn 写入同步向对话日志追加 ArtifactWritten 事件
+```
+
+两处底层实现细节直接影响可观测性与长期性能：
+
+- **Agent 产物写入本身不发 `ArtifactWritten`，但工具返回结果会发**：`BasicConversationHandle::write_artifact` 与 `BasicTurnHandle::write_artifact` 写入后会向对话日志追加 `EventData::ArtifactWritten`；`BasicAgentHandle::write_artifact` 归属 Agent 而非某条对话，落盘 `<version>.json` + `<version>.bin` 时**不会**为 `memory/exo-memory.json` 或 `skills/*.json` 发出 `ArtifactWritten` 事件。<Src {...EXO} p="crates/exoharness/src/basic.rs" l="1282-1290" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2162-2176" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2378-2392" /> 需注意区分：正常通过 `remember` 或 `install_skill` 调用时，工具返回值本身仍会被 `HarnessToolRegistry` 写入当前轮次的 `tool-results/<tool>/<callId>/result.json`，因此对话日志里除了 `tool_requested` / `tool_result`，**仍会出现一条对应 `result.json` 的 `ArtifactWritten` 事件**。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="81-104" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="126-137" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="156-166" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="210-222" />
+- **每轮重复全量扫描历史元数据**：`list_artifacts` 调用 `load_artifact_versions` 枚举并解析产物目录下**全部历史版本**的 `.json` 元数据文件，而 `read_artifact` 内部会再次调用 `load_artifact_versions`。<Src {...EXO} p="crates/exoharness/src/basic.rs" l="1298-1329" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2928-2940" /> TypeScript 侧 `readLatestMemoryArtifact` 与 `readLatestArtifactJson` 均采用「先 `listArtifacts()` 选最大版本，再 `readArtifactJson()`」两步读法；由于 `turn-loop.ts` 在工具循环的**每一轮模型调用前**都会执行 `exoInstructions`，只要 `memory/exo-memory.json` 与 `skills/index.json` 两份产物都已存在（哪怕后续条目被删光变成空数组），每轮仅组装提示词就要扫描 4 次 Agent 产物目录，且历史版本只增不减。<Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="220-245" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="537-559" /> <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="113-155" />
+
+### 写入、淘汰、降级与无 CAS 并发陷阱
+
+`memory-tools.ts`（最初由 `cb8d0787` / #75 引入）只向模型提供两个前台工具，没有 `update`、没有检索工具，也没有后台总结线程：<Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="87-176" />
+
+| 工具 | 参数与校验 | 写盘与返回行为 | 出处 |
+|---|---|---|---|
+| `remember` | `text`（去除首尾空白后 1–**600 字符**；超限直接拒写并提示 `summarize it first`） | 生成 `mem_<UUID前8位>` 与 ISO-8601 时间戳（`new Date().toISOString()`）追加到数组末尾；总条数超过 **200 条**时执行 `slice(-200)` 丢弃最旧条目，返回 `{ ok, id, total, dropped }` | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="108-135" /> |
+| `forget` | `id`（先执行 `trim()`，非空后按精确等值过滤） | 仅当 `removed > 0` 时写新版本产物；未命中时不写盘，返回 `{ ok: false, id, removed: 0 }` | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="159-174" /> |
+
+读路径由 `memoryInstruction(context)` 承担：条目为空时返回 `null` 跳过注入、不占上下文；非空时把全部条目格式化为 `- [mem_xxxxxxxx] <text>`，附带「将它们视为权威上下文，用 `remember` 新增、用 `forget(id)` 删除过期项」的说明，以 `role: "developer"` 拼进指令区。<Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="190-218" />
+
+源码里刻意做了两处值得注意的工程取舍——一处是**读写不对称的损坏保护（含 JSON `null` 例外）**，另一处是**尚未解决的并发覆盖写**：
+
+- **损坏降级策略与 `null` 例外**：如果 `memory/exo-memory.json` 出现非法 JSON 或结构校验失败（`isMemoryStore` 要求每条含字符串类型的 `id`、`text`、`createdAt`），提示词装配路径 `memoryInstruction` 捕获异常、打错误日志，并注入一条明确的 `developer` 告警（「持久记忆产物疑似损坏，不要假定记忆为空，若用户问起已保存事实请告知暂不可用」），避免整机瘫痪；而写路径 `remember` / `forget` 不吞异常、直接抛错（由 `HarnessToolRegistry` 捕获后先构造中间对象 `{ ok: false, error }`，再经 `normalizeToolResult` 包装——普通短错误的诊断文本位于 `result.value.error`，外层另附 `ok`、`preview`、`resultArtifact` 等字段，由 `harness/index.ts` 原样重放），防止后续写入覆盖损坏前的历史数据。<Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="44-69" /> <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="194-209" /> <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="247-257" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="90-104" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="126-137" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="156-181" /> <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="738-742" /> 但有一个边界例外：`client.ts` 的 `decodeArtifactJson` 解析合法 JSON 字面量 `null` 时同样返回 `null`，与产物缺失无法区分；`readMemory` 在结构校验前碰到 `raw === null` 就直接返回 `{ entries: [] }`，因此内容为字面量 `null` 的产物会被视作空库而非损坏，后续写入会直接覆盖。<Src {...EXO} p="exoharness/typescript/harness/client.ts" l="576-581" /> <Src {...EXO} p="exoharness/typescript/harness/client.ts" l="759-764" />
+- **无 CAS 导致的并发丢失更新**：`writeMemory` 上方留有一段直言不讳的 `TODO(storage-rework)` 注释，解释了多渠道并发对话共享同一 Agent 记忆时的竞态问题（同一 Rust 实例内虽有单次写的 `write_lock`，但缺乏跨读-改-写的乐观锁，会丢失逻辑更新）：
+
+<CodeTr>
+
+```ts title="examples/self-improving-agent/tools/memory-tools.ts · writeMemory · 71–85"
+// TODO(storage-rework): remember/forget are read-modify-write with no
+// compare-and-swap. Agent-scoped memory is shared across conversations, so two
+// channels running turns concurrently can both read version N and both write
+// N+1, losing one update. Fix alongside the artifact versioning rework — either
+// an optimistic write that rejects when the latest version moved, or an
+// append-entry store op instead of rewriting the whole store.
+async function writeMemory(
+  handle: MemoryHandle,
+  store: MemoryStore,
+): Promise<void> {
+  await handle.writeArtifactJson({
+    path: MEMORY_ARTIFACT_PATH,
+    value: store as unknown as JsonValue,
+  });
+}
+```
+
+<div slot="tr">
+
+```ts title="examples/self-improving-agent/tools/memory-tools.ts · writeMemory · 71–85"
+// TODO(storage-rework)：remember/forget 是没有 compare-and-swap（乐观锁）
+// 的读-改-写操作。Agent 级记忆在所有对话间共享，因此两个渠道并发执行轮次时，
+// 可能都读到版本 N 并各自写出新版本，导致其中一次更新丢失。
+// 需配合产物版本机制重构解决——要么在最新版本变动时拒绝写入，要么改为追加单条记录。
+async function writeMemory(
+  handle: MemoryHandle,
+  store: MemoryStore,
+): Promise<void> {
+  await handle.writeArtifactJson({
+    path: MEMORY_ARTIFACT_PATH,
+    value: store as unknown as JsonValue,
+  });
+}
+```
+
+</div>
+</CodeTr>
+<Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="71-85" />
+
+**一句话总结：Exo 的长期记忆放弃检索与后台提炼，用单份版本化 Agent 产物（200 条 × 600 字符、FIFO 淘汰、读降级写拒覆盖）换取极简可审计性，但在多会话并发写入和长周期版本扫描上留有明确工程债。**
+
+## 规则、本地配置与会话待办：9 类指令来源（最多 10 条消息）与三处不对称边界
+
+想象你在一个带 `AGENTS.md` 的业务仓库里启动 Exo，本机还有 `.exo/exo-profile.md` 写着个人偏好，本轮任务又拆了 5 步待办。接下来发往模型的提示词是怎么拼出来的？
+
+### 9 类来源的指令装配顺序与服务商映射
+
+在 `examples/self-improving-agent/harness.ts` 中，`exoInstructions(context)` 在每个工具循环轮次都会按固定顺序汇总 **9 类指令来源**，排在历史事件重放之前——当旧版自建工具开关 `enableAgentToolCreation` 开启且 4 项可选来源全有内容时，共拼出 **10 条消息**（来源 1 拆为 1 条 `system` + 1 条 `developer`，加上来源 2–5 共 4 条固定 `developer` 和来源 6–9 共 4 条可选 `developer`）：<Src {...EXO} p="crates/executor/src/managed_agents/config.rs" l="341-344" /> <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="88-100" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="57-135" /> <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="754-762" />
+
+| 顺序 | 指令来源 | 角色与刷新频率 | 大小限制 | 出处 |
+|---|---|---|---|---|
+| 1 | `basicHarnessInstructions`：`agent.md` 正文（1 条 `system`）+ 可选旧版自建工具说明（`enableAgentToolCreation` 开启时再加 1 条 `developer`） | 1–2 条消息；每轮拼入 | 无上限 | <Src {...EXO} p="crates/executor/src/managed_agents/config.rs" l="341-344" /> <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="88-100" /> |
+| 2 | `examples/self-improving-agent/prompts/me.md`（身份与操作守则） | `developer`；模块加载时 `readFileSync` 并 `trim()` 读一次（Git blob **3,802 字节**，`trim()` 后 **3,801 字节**；CRLF 检出为 3,826 字节） | 无上限 | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="22-25" /> |
+| 3 | 配置显示名称声明（`Your configured display name is ...`） | `developer`；每轮拼入 | 单行固定模板 | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="69-72" /> |
+| 4 | 运行时能力总说明（定时任务、快照、guardian、自建工具、沙箱作用域、Memory、Todos、Skills、Web） | `developer`；每轮拼入 | 硬编码长文本 | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="73-109" /> |
+| 5 | 自身源码路径指针（`EXO_REPO` 默认 `/workspace/exo` 与 `EXO_SELF_MAP`） | `developer`；每轮拼入 | 单行固定模板 | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="27-28" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="110-113" /> |
+| 6 | 本地个人配置（`EXO_LOCAL_PROMPT_FILE` 或默认 `.exo/exo-profile.md`） | `developer`；**每轮直接从本机工作目录 `readFileSync` 并 `trim()`**，文件不存在或空则跳过 | **无上限** | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="26" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="115-121" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="137-144" /> |
+| 7 | `memoryInstruction(context)`（全局记忆列表） | `developer`；每轮读最新 Agent 产物，空则跳过 | ≤ 200 条 × 600 字符 | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="122-125" /> |
+| 8 | `todoInstruction(context)`（当前会话待办） | `developer`；每轮读最新会话产物，无未完成项则跳过 | ≤ 50 条 × 300 字符 | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="126-129" /> |
+| 9 | `skillsInstruction(context)`（已安装 Skill 清单） | `developer`；每轮读最新 Agent 索引，空则跳过 | **无总条数上限**（单描述 ≤ 1,024 字符） | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="130-133" /> |
+
+发往底层模型 API 时，Anthropic 路径会把全部 `system` 与 `developer` 消息用 `\n\n` 合并进顶层 `system` 字段，且不附带任何 `cache_control` 断点；OpenAI Responses 路径固定 `store: false` 且不传 `prompt_cache_key`。<Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="488-524" /> <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="661-691" /> <Infer />由于来源 6–9 排在全部历史事件之前且每轮重新组装，只要一次写入真正改变了注入文本（例如 `remember`、`forget`、修改 `.exo/exo-profile.md`、更新处于显示态的待办或改变 Skill 清单的名称/描述），下一轮请求的前缀就会变动，可能影响服务商的自动前缀缓存复用（实际缓存行为未作远端实测）；反过来，如果同名 Skill 仅修改正文而未改描述，或 `todowrite` 写入后仍无未完成项使待办块保持隐藏，则不会改变这几段注入文本。<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="299-319" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="528-534" /> <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="165-171" />
+
+### 三处源码级不对称边界
+
+除了上述前缀变动，规则与待办路径还存在三处容易踩坑的边界：
+
+1. **没有自动加载 `AGENTS.md` / `CLAUDE.md` 的代码**：全仓 `.ts` 与 `.rs` 源码中不存在任何发现或读取仓库规则文件的逻辑。示例 harness 仅在 `prompts/me.md` 第 20 行用自然语言要求模型阅读并遵守作用范围内的 `AGENTS.md` 或 `CLAUDE.md`（更深目录优先、用户显式指令高于两者；该句未限定具体工具，但在 `practical` 默认工具面下通常经 `shell` 读取）。<Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="20" /> 读到的规则文本作为普通工具结果进入历史，受 `compactToolResult` 约束：`preview` 只取序列化 JSON 的前 **4,000 个 JS 字符串码元**（超长附 `\n...[truncated]`），而 **8,000 个码元**是内联 `value` 的阈值——4,001–8,000 码元仍保留完整 `value`，超过 8,000 码元才丢弃 `value` 只剩 4,000 码元预览。<Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="156-182" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="244-252" />
+2. **会话待办（`todowrite`）与长期记忆在容错和分叉上的反差**：`todos/exo-todos.json` 挂在会话句柄上，每次调用 `todowrite(todos)` 整表覆写（上限 **50 条**、每条 **300 字符**，状态为 `pending` / `in_progress` / `completed` / `cancelled`）。只要清单里还剩至少 1 条 `pending` 或 `in_progress`，`todoInstruction` 就注入整张表（含已完成项）；全部结束则彻底隐藏。<Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="18-28" /> <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="43-59" /> <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="70-75" /> <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="112-142" /> <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="161-176" /> 与记忆不同，待办产物损坏或 `listArtifacts` 临时报错时，`readTodos` 静默返回 `[]` 让下次 `todowrite` 直接覆盖。<Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="60-68" /> 更隐蔽的是会话分叉（CLI 命令 `exo thread fork` / 别名 `exo conversation fork --up-to`）：`basic-backend` 会先调用 `check_resource_fork`，**若线程挂有文件系统资源则直接拒绝分叉**；在分叉成功的前提下，`BasicConversationHandle::fork` 按 `up_to_inclusive` 截断事件日志，却通过 `copy_prefix(self.artifacts_dir(), ...)` **整目录拷贝全部会话产物**——新分支会继承截断点之后才写入的最新 `todos/exo-todos.json`，而 Agent 级的记忆与 Skill 则继续与父会话实时共享。<Src {...EXO} p="crates/cli/src/main.rs" l="655" /> <Src {...EXO} p="crates/cli/src/main.rs" l="744-752" /> <Src {...EXO} p="crates/cli/src/main.rs" l="1652-1666" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2030-2031" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2057-2085" /> <Src {...EXO} p="crates/exoharness/src/basic/native.rs" l="1408-1418" />
+3. **`EXO_PROFILE=bootstrap` 出现「提示词与默认工具脱节」**：`bootstrapProfile` 自身只注册 `shell`、`inspect_tools`、`manage_tool` 与 `rebuild_and_restart_exo` 四项工具，默认不注册记忆、待办与 Skill 工具（不过 `harness.ts` 随后仍会加载配置里的 `toolModulePaths` 与已安装工具，`turn-loop.ts` 也可继续注入旧版或运行时工具；`prompts/me.md` 第 17 行则要求模型以本轮实际工具表为准）。<Src {...EXO} p="examples/self-improving-agent/profiles/bootstrap.ts" l="5-13" /> <Src {...EXO} p="examples/self-improving-agent/tools/guardian-tools.ts" l="43-51" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="47-54" /> <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="68-76" /> <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="122-144" /> <Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="17" /> 但 `exoInstructions` 并未按 profile 裁剪——在 `bootstrap` 模式下依然照常注入「Memory / Todos / Skills」运行指南以及已有的记忆、待办与 Skill 清单，默认配置下模型若按指南调用这些工具会找不到对应注册项。<Src {...EXO} p="examples/self-improving-agent/harness.ts" l="98-134" />
+
+**一句话总结：Exo 把规则读取完全交给模型自行执行，用无上限的本机 `.exo/exo-profile.md` 承担本地偏好，并把所有动态状态每轮重装进 9 类来源（最多 10 条消息）的前缀——结构直白，但也带来前缀文本变动、成功分叉时的待办越界拷贝与 `bootstrap` 默认配置下提示词脱节。**
+
+## Skill 体系：三段渐进披露与四处源码硬边界
+
+与只存在于示例目录的 `memory-tools.ts` 不同，Skill 模块位于通用框架包 `@exo/harness` 的 `exoharness/typescript/harness/skill-tools.ts` 并从包入口重新导出（`index.ts:962`），但当前仓库内只有 `examples/self-improving-agent` 调用了 `registerSkillTools` 与 `skillsInstruction`。<Src {...EXO} p="exoharness/typescript/harness/index.ts" l="962" /> <Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="32" />
+
+### 产物结构、演进历史与五工具三段披露
+
+设想你要让 Exo 掌握一套「PDF 表单提取」技能。和其他扫描 `.claude/skills/` 或 `.agents/skills/` 磁盘目录的 Agent 不同，Exo **不会扫描任何本地 Skill 目录**。模型或用户必须先读出 `SKILL.md` 与辅助脚本文本，调用 `install_skill(skillMd, files)` 把它们写进 Agent 产物空间；此后每轮只注入名称和简介，真正遇到 PDF 任务时才按需加载正文与脚本：<Src {...EXO} p="exoharness/docs/design/skills.md" l="19-48" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="20-69" />
+
+- **两类 Agent 产物与非原子两步写**：清单 `skills/index.json` 保存 `{ skills: [{ name, description, installedAt, updatedAt }] }`；每个 Skill 单独存为 `skills/<name>.json`，保存 `{ name, description, skillMd, files: [{ path, contents }] }`。安装时**先写内容产物、再更新清单产物**，保证首次安装时清单中列出的 Skill 一定有内容可读，但这两步写入**并不具备原子性且没有回滚**：正常同名更新在两步写入之间会出现短暂错位；如果第二步失败且旧索引仍是最新可读版本，清单里的旧描述与 `use_skill` 读出的新正文可能一直不一致，直到后续成功更新；卸载时只从 `skills/index.json` 删掉条目，保留历史内容产物版本。<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="95-106" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="295-320" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="376-396" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="475-483" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="525-534" />
+- **来自 `git log` 的一次关键加固**：Skill 模块于 `146ac189`（#105，2026-07-02）合入，仅隔一天，`af41a642`（#115，2026-07-03）就紧急补上了 `RESERVED_SKILL_NAMES = new Set(["index"])`——因为路径模板是 `skills/${name}.json`，此前安装名为 `index` 的 Skill 会先用 `SkillRecord` 短暂覆盖 `skills/index.json`，紧接着 `writeIndex` 又把清单写回同一路径，反过来遮蔽并破坏该 Skill 本身。<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="24-26" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="156-158" />
+
+五项 Skill 工具的职责与源码校验上限如下：
+
+| 工具 | 所属披露阶段 | 核心参数与源码校验 | 返回与副作用 | 出处 |
+|---|---|---|---|---|
+| `install_skill` | 管理（安装/更新） | `skillMd`（≤ **100,000 字符**，须含 `---` frontmatter，`name` 须满足 `^[a-z0-9]+(-[a-z0-9]+)*$`、1–**64 字符**且非保留名 `index`，`description` 为 1–**1,024 字符**）；`files`（`array \| null`，≤ **64 个**，单文件 ≤ **200,000 字符**，须为 `/` 相对路径，禁前导 `/`、`\`、空段、`..` 与重复路径） | 先校验清单可读，再追加写出新版 `skills/<name>.json`，最后追加写出新版 `skills/index.json`；同名更新替换索引条目并刷新 `updatedAt` | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="22-32" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="149-212" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="256-321" /> |
+| `list_skills` | 阶段 1（清单查询） | 无参数 | 返回 `skills/index.json` 中的全部条目与时间戳；清单损坏时抛错 | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="326-347" /> |
+| `use_skill` | 阶段 2（加载正文） | `name`（先做格式校验，再核对是否仍在 `skills/index.json` 中） | 返回 `{ ok, name, description, skillMd, files: paths[] }`（附带文件只给路径列表，不给内容） | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="349-400" /> |
+| `read_skill_file` | 阶段 3（按需读附带文件） | `name`、`path`（均先 `trim()`；仅校验 `name` 格式，**未检查清单**） | 读取该名称最新版本的 `skills/<name>.json`，按 `item.path === path` 精确匹配后返回 `{ ok, name, path, contents }`；未命中时附带可用路径列表 | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="109-117" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="402-448" /> |
+| `uninstall_skill` | 管理（卸载） | `name`（`trim()` 后非空） | 仅从 `skills/index.json` 移除条目并写新版本清单；不删除 `skills/<name>.json` | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="450-487" /> |
+
+与记忆一致，阶段 1 提示词装配 `skillsInstruction(context)` 对清单损坏采取**读降级、写拒覆盖**（同样存在合法 JSON 字面量 `null` 被当作空清单的例外）：解析或结构损坏时输出 `developer` 告警（不抛错），写路径 `install_skill` / `uninstall_skill` 则抛出 `corrupt skills index` 阻止覆写（经注册表包装成错误结果返回）。<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="71-93" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="507-535" /> <Src {...EXO} p="exoharness/typescript/harness/client.ts" l="576-581" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="90-104" />
+
+### 四处源码核实的 Skill 硬边界
+
+把 `skill-tools.ts` 和 `tools.ts` 串起来读，能看到四处文档未曾点破的硬边界：
+
+1. **100,000 / 200,000 字符安装上限与 8,000 字符结果截断正面冲突**：`install_skill` 放行高达 **100,000 字符**的 `SKILL.md` 与 **200,000 字符**的附带文件；但 `use_skill` 与 `read_skill_file` 作为普通注册表工具执行，返回值一律经过 `HarnessToolRegistry` 的 `compactToolResult`——只要缩进 JSON 序列化后超过 **8,000 个 JS 码元**（`TOOL_RESULT_INLINE_LIMIT_CHARS`，其中换行符转义为 `\n` 占 2 码元，且 `description` 与 `files` 路径列表同占预算），`value` 立刻置为 `null`，模型只能收到开头 **4,000 码元**的 `preview` 加 `\n...[truncated]`。<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="30-31" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="90-137" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="156-182" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="244-252" /> 偏偏 `use_skill` 与 `read_skill_file` 都没有分页参数，Exo 也没有向模型暴露读取 `tool-results/.../result.json` 的工具（仅有框架 SDK 侧的产物读取 API），因此**任何序列化后超过 8,000 码元的 Skill 正文或参考文档，装得进去却读不完整**。
+2. **极简正则 frontmatter 解析器不兼容多行 YAML**：设计文档声称面向 Claude Code、OpenClaw、Hermes 发布的 `agentskills.io` Skill 可「原封不动」安装；但源码 `parseSkillFrontmatter` 并没有引入 YAML 解析库，而是逐行匹配单行 `key: value`：
+
+<CodeTr>
+
+```ts title="exoharness/typescript/harness/skill-tools.ts · parseSkillFrontmatter · 124–147"
+export function parseSkillFrontmatter(
+  skillMd: string,
+): { fields: Record<string, string>; body: string } | null {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(skillMd);
+  if (!match) {
+    return null;
+  }
+  const fields: Record<string, string> = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    const entry = /^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/.exec(line);
+    if (!entry) {
+      continue;
+    }
+    let value = entry[2].trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    }
+    fields[entry[1]] = value;
+  }
+  return { fields, body: match[2] };
+}
+```
+
+<div slot="tr">
+
+```ts title="exoharness/typescript/harness/skill-tools.ts · parseSkillFrontmatter · 124–147"
+export function parseSkillFrontmatter(
+  skillMd: string,
+): { fields: Record<string, string>; body: string } | null {
+  // 提取 --- 包裹的 frontmatter 块与正文
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(skillMd);
+  if (!match) {
+    return null;
+  }
+  const fields: Record<string, string> = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    // 仅逐行匹配单行 `key: value`，忽略缩进续行与多行块语法
+    const entry = /^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/.exec(line);
+    if (!entry) {
+      continue;
+    }
+    let value = entry[2].trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    }
+    fields[entry[1]] = value;
+  }
+  return { fields, body: match[2] };
+}
+```
+
+</div>
+</CodeTr>
+<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="124-147" />
+
+一旦外部 `SKILL.md` 使用常见的多行块标量（`description: |` 或 `description: >`），正则只会把 `|` 或 `>` 当作整条描述存入清单，后续缩进说明行全部被忽略，直接破坏阶段 1 路由信号；而行内字符串里的转义引号也不会被反转义。<Src {...EXO} p="exoharness/docs/design/skills.md" l="27-30" />
+
+3. **卸载后 `read_skill_file` 仍可直接读穿最新版本的附带文件**：`use_skill` 在读内容前会先调用 `readIndex` 检查 `index.skills.some(entry => entry.name === name)`；但 `read_skill_file` 跳过了清单检查，直接调用 `readSkill(handle, name)` 读取 `skills/<name>.json` 的最新版本，并按 `trim()` 后的精确路径返回（仍受同样的 `compactToolResult` 截断约束，且无法指定读取任意更早历史版本）。<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="109-117" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="376-389" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="426-445" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="475-483" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="537-559" /> 因为 `uninstall_skill` 只删清单条目、保留内容产物，所以一个已卸载的 Skill 虽然无法 `use_skill`，却仍能被 `read_skill_file(name, path)` 读出最新版中已知路径的附带文件。
+4. **无清单总量上限、无 CAS 并发锁、且路径校验漏放 `.` 段**：与 `memory-tools.ts` 设有 200 条上限不同，`skills/index.json` 与 `skillsInstruction` **没有任何总条数或总 token 预算上限**，安装过多 Skill 会线性撑大每轮前缀；同时 `writeIndex` 与 `writeMemory` 存在完全相同的无 CAS 覆盖写隐患（源码明确标注 `TODO(storage-rework)`）。<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="95-98" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="528-534" /> 此外，`validateFilePath` 拒绝了空段和 `..`，却未拒绝单个 `.` 路径段（例如 `./scripts/run.sh`），与 `tool-registry.ts` 的路径归一化口径略有差异。<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="162-174" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="584-591" />
+
+**一句话总结：Exo 用版本化 Agent 产物把 `agentskills.io` 三段披露做得干净利落，但受限于 8,000 码元通用结果截断、极简单行正则解析和 `read_skill_file` 未查清单，实际仅适合存放短小精炼、单行 frontmatter 的操作手册。**
+
+## 扩展与执行体边界：Skill vs 自装工具，以及外部 Coding Harness
+
+Exo 是一套以「自我进化」为目标的框架，运行中扩展能力有三条路径。下面这张表把 Skill 与两套代码工具扩展并排对比，直接标出**什么时候用**与安全边界：
+
+<div class="fig-scroll">
+
+| 扩展路径 | 存储位置与形态 | 并发与校验 | 执行环境与信任边界 | 生效时机 | 什么时候用 |
+|---|---|---|---|---|---|
+| **Skill（`install_skill`）** | Agent 产物 `skills/index.json` + `skills/<name>.json`（纯文本指令与附带文件） | 无 CAS 锁；仅校验单行 frontmatter、大小与相对路径 | **不执行本机代码**；仅注入提示词，具体命令仍在沙箱 `shell` 内执行，耐沙箱回退 | 下一模型轮即进入 `skillsInstruction` | 沉淀跨会话可复用的工作流、排障手册、短脚本模板（须保证整条返回 JSON 序列化后含转义与路径列表不超 8,000 码元） |
+| **托管工具（`manage_tool`）** | 本机 `.exo/tools/tools.lock.json` + `.exo/tools/store/<id>/<uuid>/`（本地相对目录或 40–64 位 Git 提交） | `O_EXCL` 跨进程文件锁 `registry.lock`（60 秒陈旧抢锁、10 秒超时）；强制严格 JSON Schema 校验 | **本机 harness 进程受信任代码，脱离沙箱隔离**；`${ENV_VAR}` 凭据在加载时从主机环境解析 | 下一模型轮自动注册进工具表 | 需要封装结构化 API、绕过 `shell` 限制或跨对话复用强类型能力时 |
+| **旧版自建工具（`install_agent_tool`，默认关闭）** | 本机 `.exo/agent-tools/<name>.ts` + `<name>.source.ts`（需开启 `enableAgentToolCreation`） | 无跨进程锁，仅先写 `.tmp` 试加载再覆盖 | 同样在本机 harness 进程受信任执行，脱离沙箱隔离 | 下一模型轮生效 | 仅用于兼容旧配置；新场景优先用 `manage_tool` |
+
+</div>
+
+出处：<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="20-32" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="11-19" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="138-145" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="258-262" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="436-483" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="513-515" /> <Src {...EXO} p="exoharness/typescript/harness/tool-modules.ts" l="244-282" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="266-283" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="331-384" /> <Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="393-593" /> <Src {...EXO} p="exoharness/docs/tools.md" l="16-24" /> <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="68-76" />
+
+再看**跨执行体与多 Agent / Hooks 边界**。Exo 内置了多套执行器与外部 coding-agent 适配器，但不同执行体对记忆、待办、Skill 与规则的承接能力泾渭分明：
+
+<div class="fig-scroll">
+
+| 执行体 / Harness | 能做什么（已接入的能力） | 不能做什么（硬隔离与缺失边界） | 出处 |
+|---|---|---|---|
+| **`self-improving-agent`（`practical`，默认）** | 完整接通 `remember`/`forget`、`todowrite`、5 个 Skill 工具、`manage_tool` 与 9 类来源指令装配 | 不自动读 `AGENTS.md`/`CLAUDE.md`；无子 Agent 编排框架；无用户可配 Hook 引擎 | <Src {...EXO} p="examples/self-improving-agent/profiles/index.ts" l="10-17" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="43-135" /> <Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="16-39" /> |
+| **`self-improving-agent`（`bootstrap`）** | profile 自身注册 `shell`、`inspect_tools`、`manage_tool`、`rebuild_and_restart_exo`（后续仍可加载配置模块/已装工具），且能看到已存记忆/待办/Skill 文本 | **默认不注册**记忆、待办与 Skill 工具；指令文本却仍照常要求调用它们 | <Src {...EXO} p="examples/self-improving-agent/profiles/bootstrap.ts" l="5-13" /> <Src {...EXO} p="examples/self-improving-agent/tools/guardian-tools.ts" l="43-51" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="47-54" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="98-134" /> |
+| **通用 `basic-harness.ts`、Rust `basic.rs` 与 `rlm.rs`** | 仅透传 `agentConfig.instructions`（及开启 `enableAgentToolCreation` 时的自建工具说明）；`rlm.rs` 根调用另附 RLM 系统提示与根用户消息，子查询附 `instructions`、单行子查询系统提示与 `user_message(prompt)` 且不带工具 | **完全不加载** `memoryInstruction`、`todoInstruction`、`skillsInstruction` 与 `.exo/exo-profile.md` | <Src {...EXO} p="exoharness/examples/typescript/basic-harness.ts" l="1-14" /> <Src {...EXO} p="crates/executor/src/basic.rs" l="130-176" /> <Src {...EXO} p="crates/executor/src/native/rlm.rs" l="72-80" /> <Src {...EXO} p="crates/executor/src/native/rlm.rs" l="365-379" /> |
+| **外部 Coding Harness（`claude-code`、`codex`、`cursor`、`pi`）** | 以 `exoharness` 事件日志作为权威历史并透传 `agentConfig.instructions`；`claude-code`（内置 `PreToolUse` 钩子）、`codex`、`pi`（将生成的 Exo 桥接扩展 `--extension "$dir/exo.mjs"` 与 `--no-session`、`--no-extensions` 一并传入 `exec pi`）支持 Exo 工具授权；`cursor` 设 `nativeToolApprovals: false`，调 `validateToolPolicies(context, [], false)` 拒绝 `always_ask` 及具名工具策略 | **均不接入** Exo 的 `memory`、`todos`、`skills` 产物；Claude Code 设 `persistSession: false`、Pi 传 `--no-session --no-extensions`，屏蔽外部自带会话与扩展持久态；文档指出 Codex、Claude Code 与 Pi 尚未加载配置的 TypeScript 工具模块 | <Src {...EXO} p="exoharness/examples/typescript/claude-code-harness.ts" l="273" /> <Src {...EXO} p="exoharness/examples/typescript/claude-code-harness.ts" l="299-352" /> <Src {...EXO} p="exoharness/examples/typescript/claude-code-harness.ts" l="538-544" /> <Src {...EXO} p="exoharness/typescript/codex/harness.ts" l="881-882" /> <Src {...EXO} p="exoharness/typescript/codex/harness.ts" l="1025-1043" /> <Src {...EXO} p="exoharness/examples/typescript/cursor-sdk-harness.ts" l="63-66" /> <Src {...EXO} p="exoharness/examples/typescript/cursor-sdk-harness.ts" l="459-487" /> <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="450-467" /> <Src {...EXO} p="exoharness/examples/typescript/pi-harness.ts" l="43-50" /> <Src {...EXO} p="exoharness/examples/typescript/pi-harness.ts" l="130-156" /> <Src {...EXO} p="exoharness/examples/typescript/pi-harness.ts" l="221-224" /> <Src {...EXO} p="website/docs-src/agent-definition.md" l="519-521" /> |
+
+</div>
+
+最后顺手核对三处**文档与实现的口径差异**，便于后续查阅源码时避坑：
+
+| 主题 | 文档写法 | 源码实际 |
+|---|---|---|
+| 生态 Skill 兼容性 | `skills.md` 称 Claude Code / OpenClaw / Hermes 的 Skill 可「原封不动」安装 <Src {...EXO} p="exoharness/docs/design/skills.md" l="27-30" /> | `parseSkillFrontmatter` 只支持单行 `key: value` 正则，多行 YAML `description: \|` / `>` 会解析失真 <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="124-147" /> |
+| 自身源码地图路径与设计文档链接 | `prompts/me.md` 写 `/workspace/examples/self-improving-agent/examples/self-improving-agent/SELF.md` <Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="21" />；`SELF-CONTROL.md` 引用 `docs/design/skills-arch.md` <Src {...EXO} p="examples/self-improving-agent/docs/SELF-CONTROL.md" l="141" /> | `harness.ts` 实际默认路径为 `/workspace/exo/examples/self-improving-agent/SELF.md` <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="27-28" />；Skill 设计文档实际位于 `exoharness/docs/design/skills.md` |
+| 产物版本审计与事件日志口径 | `SELF-CONTROL.md` 将每次 Skill 安装描述为版本化、可审计的产物写入，并概括称事件日志捕获产物写入，但**未区分「磁盘版本可审计」与「对话日志事件」** <Src {...EXO} p="examples/self-improving-agent/docs/SELF-CONTROL.md" l="69-70" /> <Src {...EXO} p="examples/self-improving-agent/docs/SELF-CONTROL.md" l="139" /> | Agent 级产物（记忆与 Skill）落盘版本文件但本身不发 `ArtifactWritten` 事件；仅会话级与轮次级产物追加 `ArtifactWritten`（其中工具调用结果 `result.json` 仍会在当前轮发出各自的 `ArtifactWritten`） <Src {...EXO} p="crates/exoharness/src/basic.rs" l="1282-1290" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2162-2176" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2372-2392" /> |
+
+## 回看开篇的几个问题
+
+1. **为什么 Exo 的 Rust 运行时与 `agent.md` 声明都没有内置记忆库和 Skill 加载器？跨会话的记忆与 Skill 到底存在哪一层、写盘时怎样区分 Agent 级与会话级产物？**
+
+   **Exo 内核刻意只提供版本化产物容器与只追加事件日志，把全部记忆与 Skill 策略下放给上层 harness。** `agent.md` 用 `#[serde(deny_unknown_fields)]` 拒绝未知字段，记忆与 Skill 仍列在未来路线图中；真正接通的是 `examples/self-improving-agent`，它通过三个写入口、两套存储目录管理状态——把跨会话持久的 `memory/exo-memory.json`、`skills/index.json`、`skills/<name>.json` 存在 Agent 产物目录（耐 `rewind_sandbox`、本身不发 `ArtifactWritten` 事件），把 `todos/exo-todos.json` 与 `tool-results/` 存在会话产物目录（同步写 `ArtifactWritten` 事件）。
+
+2. **`remember` / `forget` 怎样用单份 JSON 产物实现长期记忆（200 条、每条 600 字符、先进先出淘汰）？为何没有向量检索与更新工具，并发写和产物损坏又各自怎么处理？**
+
+   **全量注入换极简可审计性，但付出了无 CAS 并发覆盖与每轮全量扫描历史元数据的代价。** `remember` 校验 1–600 字符后带 ISO 时间戳追加条目，超 200 条按 FIFO 执行 `slice(-200)`；`forget` 对 `id` 先 `trim()` 再精确过滤删除，为空时跳过注入，没有 `update`、向量库或后台抽取。除字面量 JSON `null` 被视为空库外，损坏时 `memoryInstruction` 降级注入告警不阻断对话，而 `remember`/`forget` 抛错防覆写；多会话并发写存在 `TODO(storage-rework)` 记录的无 CAS 丢逻辑更新竞态。
+
+3. **规则文件（`AGENTS.md` / `CLAUDE.md`）、本地配置文件（`.exo/exo-profile.md`）与会话待办（`todowrite`）按什么顺序拼进 9 类指令来源（最多 10 条消息）？为何切换 `EXO_PROFILE=bootstrap` 或执行 `conversation fork` 会出现不对称边界？**
+
+   **`exoInstructions` 在每轮工具循环按固定 9 类来源（开启旧版自建工具时最多 10 条消息）重建前缀，且没有任何自动读取 `AGENTS.md`/`CLAUDE.md` 的代码。** 来源 1–5 是固定定义与身份，来源 6 每轮从本机 `readFileSync` 并 `trim()` 读取无大小限制的 `.exo/exo-profile.md`，来源 7–9 依次拼入记忆、待办（仅存在未完成项时显示，损坏静默回退 `[]`）与 Skill 清单——只要写入实际改变了这几段文本，前缀就会随之变动。`EXO_PROFILE=bootstrap` 自身不注册记忆/待办/Skill 工具却未裁掉对应说明与块；`conversation fork --up-to` 会先拒绝带线程文件系统资源的分叉，成功分叉时截断事件日志却整目录复制会话产物，会把截断点后的待办带入新分支。
+
+4. **`skill-tools.ts` 怎样用 `skills/index.json` + `skills/<name>.json` 落地 `agentskills.io` 三段渐进披露？为什么安装允许 100,000 字符 `SKILL.md` 与 200,000 字符附带文件，读出时却会被 8,000 字符内联上限截成 4,000 字符预览，且卸载后 `read_skill_file` 还能直接读穿？**
+
+   **三段披露通过「先写内容产物、再更清单产物」（非原子）与保留名 `index` 维护清单可读性，但读出链路被通用工具结果截断卡死。** 阶段 1 `skillsInstruction` 每轮全量注入名称与描述（无总条数上限）；阶段 2 `use_skill` 与阶段 3 `read_skill_file` 的返回值均须经过 `compactToolResult`，JSON 序列化超 8,000 JS 码元即清空 `value`、只留 4,000 码元预览且无分页工具。此外，`parseSkillFrontmatter` 仅支持单行正则导致多行 YAML 失真；`read_skill_file` 未校验 `skills/index.json`，导致 `uninstall_skill` 后仍可按已知路径读穿该 Skill 最新版本的附带文件。
+
+5. **同样是运行中扩展能力，Skill（产物指令包）与 `manage_tool`（`.exo/tools/` 受信任 TypeScript 模块）在存储、锁机制与信任边界上有什么区别？接入外部 coding-agent harness 时，记忆与 Skill 哪些能透传、哪些完全隔离？**
+
+   **Skill 留在提示词层与沙箱内、无并发锁；`manage_tool` 走 `O_EXCL` 文件锁、却以受信任代码直接运行在本机 harness 进程中脱离沙箱。** 外部 coding-agent harness（`claude-code`、`codex`、`cursor`、`pi`）与通用 `basic-harness.ts` / Rust `basic.rs` / `rlm.rs` 均不挂载 Exo 的记忆、待办与 Skill 产物（`rlm.rs` 另按根调用与无工具子查询拼入系统提示与用户问题；`cursor` 禁用原生工具审批并拒绝 `always_ask` 及具名策略），且全仓无子 Agent 框架与用户级 Hook 引擎。
+
+<details>
+<summary>附录：核心常量、产物路径与 Git 演进记录（8ec59e09）</summary>
+<div class="d-body">
+<div class="fig-scroll">
+
+| 类别 | 常量 / 路径 / 提交 | 数值或含义 | 源码出处 |
+|---|---|---|---|
+| 记忆产物 | `MEMORY_ARTIFACT_PATH` | `memory/exo-memory.json`（Agent 级） | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="19" /> |
+| 记忆上限 | `MAX_ENTRIES` / `MAX_TEXT_CHARS` | **200 条** / **600 字符**（FIFO `slice(-200)`） | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="21-22" /> |
+| 待办产物 | `TODO_ARTIFACT_PATH` | `todos/exo-todos.json`（会话级） | <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="18" /> |
+| 待办上限 | `MAX_TODOS` / `MAX_CONTENT_CHARS` | **50 条** / **300 字符** | <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="20-21" /> |
+| Skill 产物 | `SKILLS_INDEX_ARTIFACT_PATH` / `skillArtifactPath` | `skills/index.json` / `skills/<name>.json`（Agent 级） | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="20" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="67-69" /> |
+| Skill 上限 | `MAX_NAME_CHARS` / `MAX_DESCRIPTION_CHARS` / `MAX_SKILL_MD_CHARS` / `MAX_FILE_CHARS` / `MAX_FILES` | **64 字符** / **1,024 字符** / **100,000 字符** / **200,000 字符** / **64 个文件**；保留名 `index` | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="26-32" /> |
+| 结果截断 | `TOOL_RESULT_INLINE_LIMIT_CHARS` / `TOOL_RESULT_PREVIEW_CHARS` | **8,000 码元**内联上限 / **4,000 码元**预览上限 | <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" /> |
+| 工具注册表锁 | `DEFAULT_TOOL_REGISTRY_DIRECTORY` / `REGISTRY_LOCK_STALE_MS` / `REGISTRY_LOCK_ACQUIRE_TIMEOUT_MS` | `.exo/tools`（`tools.lock.json` + `registry.lock`）/ **60,000 ms** / **10,000 ms** | <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="11-19" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="513-515" /> |
+| 演进里程碑 | `cb8d0787`（#75，2026-06-25） | 引入 `memory-tools.ts`（`remember`/`forget` 全局 Agent 产物记忆） | [commit cb8d0787](https://github.com/exoharness/exo/commit/cb8d078734cc1146e3bc5b30f83293c1f38393ce) |
+| 演进里程碑 | `146ac189`（#105，2026-07-02） | 引入 `skill-tools.ts`（产物驱动 `agentskills.io` 三段渐进披露） | [commit 146ac189](https://github.com/exoharness/exo/commit/146ac189ff3393225d4d07655b38e34001360a69) |
+| 演进里程碑 | `af41a642`（#115，2026-07-03） | 禁止保留名 `index`，防止覆盖并被 `skills/index.json` 清单遮蔽 | [commit af41a642](https://github.com/exoharness/exo/commit/af41a642440609c2cee63ed5ef3d535bab398c65) |
+
+</div>
+</div>
+</details>
