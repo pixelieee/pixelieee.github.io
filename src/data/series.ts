@@ -122,6 +122,7 @@ export const SERIES: SeriesDef[] = [
       'minimax-code': 'minimax-code-memory-skills',
       'antigravity-cli': 'antigravity-cli-memory-skills',
       'exo': 'exo-memory-skills',
+      'gemini-cli': 'gemini-cli-memory-skills',
     },
   },
   {
