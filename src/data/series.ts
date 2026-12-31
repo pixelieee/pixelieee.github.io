@@ -121,6 +121,7 @@ export const SERIES: SeriesDef[] = [
       'copilot-cli': 'copilot-cli-memory-skills',
       'minimax-code': 'minimax-code-memory-skills',
       'antigravity-cli': 'antigravity-cli-memory-skills',
+      'exo': 'exo-memory-skills',
     },
   },
   {

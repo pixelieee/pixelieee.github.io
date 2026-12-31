@@ -1,0 +1,273 @@
+---
+title: "Exo: Artifact-Backed Global Memory, Progressive Skills and Host-Side Extension"
+dek: "Exo's core runtime ships no memory, rule, or skill policy—leaving everything to the harness layer. The example agent stores 200 full-dump memories and three-stage skills in versioned agent artifacts, trading simplicity for lost-update races, an 8,000-char tool-result cap, and a single-line regex frontmatter parser."
+summary: "From exoharness/exo at commit 8ec59e09: how the Rust artifact layer delegates all memory, rules, and skill policy to the harness; self-improving-agent's 200×600-char full-dump memory and conversation-scoped todos; the 9-slot instruction assembly with no automatic AGENTS.md loader; artifact-backed agentskills.io progressive disclosure and its 8,000-char truncation and post-uninstall read-through bounds; plus boundaries against manage_tool and external coding-agent harnesses."
+date: "2026-12-31"
+updated: "2026-12-31"
+topic: "Agent engineering"
+status: "published"
+pinned: "exoharness/exo @ 8ec59e09"
+tags:
+  - Memory
+  - Skills
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigExoMemorySkills from '../../components/FigExoMemorySkills.astro';
+
+export const EXO = { repo: 'exoharness/exo', rev: '8ec59e0975c97d5a3fe52dc21aa7edea21451432' };
+
+**One-line takeaway:** Exo's core runtime implements no memory, rule, or skill policy; the example harness stores them in versioned artifacts and injects them into the prompt prefix every round, trading simplicity for lost-update races and an 8,000-char tool-result cap.
+
+This study audits open-source `exoharness/exo` at pinned commit `8ec59e09` (default-branch HEAD as of 2026-12-29; all memory, todo, skill, and prompt-assembly code is unchanged from `42add20` used in [Exo: Tools](/notes/exo-tools/) and [Exo: Context](/notes/exo-context/)). Scope covers the Rust persistence layer (`crates/exoharness`), agent definition parser (`crates/managed-agents`), TypeScript harness library (`exoharness/typescript/`), the `examples/self-improving-agent/` reference harness, and the bundled external coding-agent harnesses (Claude Code, Codex, Cursor, and Pi).
+
+Two upfront boundaries frame every conclusion below:
+
+1. **No vector retrieval or background memory extraction anywhere:** neither memory nor skills use embeddings, a vector store, or full-text search. Long-term memory relies solely on foreground `remember` / `forget` tool calls and full-dump prompt injection on every model round.
+2. **Memory and skills are harness-layer add-ons, not core runtime features:** the Rust runtime, `agent.md` schema, generic `basic-harness.ts`, and external Claude Code / Codex / Cursor / Pi adapters wire neither memory nor skills; only `examples/self-improving-agent` (`practical` profile) wires the full stack.
+
+Five concrete questions guide the audit:
+
+1. Why do Exo's Rust runtime and `agent.md` schema omit built-in memory and skill loaders? Where do cross-conversation memory and skills actually live, and how do agent-scoped and conversation-scoped artifacts differ on disk?
+2. How do `remember` and `forget` implement durable memory in a single JSON artifact (200 entries, 600 chars each, FIFO eviction)? Why are search and `update` absent, and how are concurrent writes and corrupt artifacts handled?
+3. In what order do instruction files (`AGENTS.md` / `CLAUDE.md`), the host local profile (`.exo/exo-profile.md`), and conversation todos (`todowrite`) enter the 9-slot prompt prefix—and what asymmetric boundaries surface under `EXO_PROFILE=bootstrap` or `conversation fork`?
+4. How does `skill-tools.ts` implement three-stage `agentskills.io` progressive disclosure via `skills/index.json` + `skills/<name>.json`? Why can `install_skill` accept 100,000-char `SKILL.md` bodies and 200,000-char bundled files when reads get truncated past 8,000 chars into 4,000-char previews, and why can `read_skill_file` still read files after `uninstall_skill`?
+5. How do artifact-backed skills compare against host-installed TypeScript tools (`manage_tool` under `.exo/tools/`) in storage, locking, and trust boundaries—and what crosses versus stays isolated when running external coding-agent harnesses?
+
+## Overview: a neutral persistence core, with state wired in the example harness
+
+Start with the top-level split. Exo separates durable infrastructure from policy: the Rust `exoharness` core provides append-only conversation event logs and immutable, monotonically versioned **artifacts** across three scopes—**Agent**, **Conversation (Thread)**, and **Turn**—while leaving memory, rule loading, and skills entirely to upper-layer harnesses. <Src {...EXO} p="crates/exoharness/src/basic.rs" l="1282-1350" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2142-2220" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2359-2392" />
+
+That minimalism extends to agent definitions: `crates/managed-agents` deserializes `agent.md` YAML frontmatter with `#[serde(deny_unknown_fields)]`, accepting only `resources`, `name`, `harness`, `model`, `permission_policy`, `tool_policies`, `mcp_servers`, `tools`, `tool_creation`, and `adapters`, with the Markdown body becoming `instructions`. <Src {...EXO} p="crates/managed-agents/src/lib.rs" l="42-67" /> <Src {...EXO} p="crates/managed-agents/src/frontmatter.rs" l="13-33" /> Both `Skills in agent definitions` and `Memory store` remain unchecked roadmap items in the docs. <Src {...EXO} p="website/docs-src/agent-definition.md" l="533-534" />
+
+Only `examples/self-improving-agent` (default `EXO_PROFILE=practical`) wires memory, todos, and skills together:
+
+| Channel | Layer & storage | Injection & key caps | Primary boundaries | Source |
+|---|---|---|---|---|
+| Durable memory | Example harness; agent artifact `memory/exo-memory.json` (shared across conversations, survives sandbox rewind) | Injected verbatim as a `developer` message every model round; max **200 entries** × **600 chars** (theoretical **120,000 chars**); FIFO drops oldest beyond 200 | No search, no `update`, no background extraction; no CAS lock (concurrent conversations can lose updates) | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="19-22" /> <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="71-76" /> <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="127-133" /> |
+| Conversation todos | Example harness; conversation artifact `todos/exo-todos.json` (isolated per conversation) | Full list injected every round while any item is `pending` or `in_progress`; max **50 items** × **300 chars** | Corruption silently falls back to `[]`; `fork --up-to` copies the entire `artifacts/` dir regardless of event cutoff | <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="18-28" /> <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="161-176" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2081-2085" /> |
+| Rules & local profile | No code reads `AGENTS.md` / `CLAUDE.md`; host file `.exo/exo-profile.md` (or `EXO_LOCAL_PROMPT_FILE`) | `prompts/me.md` tells the model to read repo rules via `shell`; local profile is `readFileSync`-ed every round with **no size cap** | `EXO_PROFILE=bootstrap` unregisters memory/todo/skill tools yet still injects their instructions and live contents | <Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="20" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="115-144" /> <Src {...EXO} p="examples/self-improving-agent/profiles/bootstrap.ts" l="5-13" /> |
+| Skills pipeline | Library `@exo/harness` (wired only by example); agent artifacts `skills/index.json` + `skills/<name>.json` | 3-stage disclosure: name + description (≤ **1,024 chars**) injected every round with no catalog count cap; install allows `SKILL.md` ≤ **100,000 chars** and ≤ **64 files** × **200,000 chars** | Reads pass through `compactToolResult` (**8,000-char** inline cap → **4,000-char** preview); regex parser breaks multiline YAML; `read_skill_file` bypasses index after uninstall | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="20-32" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="426-445" /> |
+| Managed tools & external harnesses | Host `.exo/tools/tools.lock.json` + `store/` (`manage_tool`); external harnesses pass `agentConfig.instructions` only | `manage_tool` uses `O_EXCL` `registry.lock` (60 s stale / 10 s timeout), active next round; no subagent or general hook engine | Installed tools run as trusted host TypeScript code outside the sandbox; Claude Code / Codex / Cursor / Pi do not share Exo memory or skills | <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="11-19" /> <Src {...EXO} p="exoharness/docs/tools.md" l="16-19" /> <Src {...EXO} p="exoharness/examples/typescript/pi-harness.ts" l="130-144" /> |
+
+<FigExoMemorySkills lang="en" />
+
+The defining architectural split in the diagram is **artifacts versus sandbox filesystem**: `rewind_sandbox` rolls back only the container filesystem while leaving event logs and artifacts untouched. Placing `memory/exo-memory.json`, `skills/index.json`, and `skills/<name>.json` on the agent handle guarantees survival across conversations and sandbox rewinds, while `todos/exo-todos.json` and `tool-results/` remain conversation-scoped. <Src {...EXO} p="examples/self-improving-agent/docs/SELF-CONTROL.md" l="56-80" />
+
+## Durable memory: full-dump agent artifact, FIFO cap, and no-CAS writes
+
+Consider a concrete scenario. On Monday in Slack conversation A, you tell Exo: "In code reviews, always sort findings by severity first and skip recapping the diff." The model calls `remember(text)`, persisting an entry with an 8-hex-char ID into agent artifact `memory/exo-memory.json`. On Tuesday you open a fresh terminal conversation B—even after rewinding the sandbox to last week's snapshot, every model round in B receives `- [mem_1a2b3c4d] ...` inside a `developer` message.
+
+### On-disk artifact layout and per-round scan cost
+
+In the default Rust backend `BasicExoHarness`, agent and conversation artifacts live under separate subtrees but share `write_artifact_version`: <Src {...EXO} p="crates/exoharness/src/basic.rs" l="1340-1350" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2942-2982" />
+
+```text title=".exo/exoharness/ artifact layout across scopes"
+agents/<agent_id>/
+├── artifacts/<artifact_id>/
+│   ├── 1.json / 1.bin                # memory/exo-memory.json, skills/index.json, skills/<name>.json
+│   └── 2.json / 2.bin                # monotonic versions, never GC'd; no ArtifactWritten event emitted
+└── conversations/<conversation_id>/
+    ├── events/<event_id>.json        # append-only conversation event log
+    └── artifacts/<artifact_id>/
+        └── 1.json / 1.bin            # todos/exo-todos.json & tool-results/<tool>/<callId>/result.json
+                                      # appends EventData::ArtifactWritten to conversation log
+```
+
+Two storage-layer details shape observability and long-term cost:
+
+- **Agent artifact writes emit no `ArtifactWritten` event:** `BasicConversationHandle::write_artifact` and `BasicTurnHandle::write_artifact` append `EventData::ArtifactWritten` to the conversation log, whereas `BasicAgentHandle::write_artifact` writes only `<version>.json` and `<version>.bin` (so only `tool_requested` / `tool_result` record the call in the calling conversation). <Src {...EXO} p="crates/exoharness/src/basic.rs" l="1282-1290" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2162-2176" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2378-2392" />
+- **Full metadata scan on every model round:** `load_artifact_versions` enumerates and parses **every historical version's `.json` metadata** under `artifacts_dir`, and `read_artifact` invokes `load_artifact_versions` a second time internally. <Src {...EXO} p="crates/exoharness/src/basic.rs" l="1298-1308" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2928-2940" /> Because `turn-loop.ts` calls `exoInstructions` inside `for (let round = 0; ; round += 1)`, prompt assembly alone rescans the entire agent artifact history 4 times per tool-loop round whenever both memory and skills are populated. <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="113-155" />
+
+### Write path, eviction, corruption degradation, and the no-CAS race
+
+`memory-tools.ts` (introduced in `cb8d0787` / #75) exposes only two foreground tools—no `update`, no search, and no background extractor: <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="87-176" />
+
+| Tool | Validation | Persistence & return | Source |
+|---|---|---|---|
+| `remember` | Trimmed `text`, 1–**600 chars** (oversized text is rejected with `summarize it first`) | Appends `{ id: "mem_<8 hex>", text, createdAt }`; beyond **200 entries**, slices `store.entries.slice(-200)` (FIFO drop) and returns `{ ok, id, total, dropped }` | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="108-135" /> |
+| `forget` | Non-empty trimmed `id` (exact match) | Writes a new artifact version only when `removed > 0`; returns `{ ok: false, id, removed: 0 }` on miss | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="159-174" /> |
+
+`memoryInstruction(context)` returns `null` when empty; otherwise it formats every entry as `- [mem_xxxxxxxx] <text>` inside a `role: "developer"` message instructing the model to treat them as authoritative context. <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="190-218" />
+
+Two implementation trade-offs stand out in the source:
+
+- **Asymmetric corruption handling:** if `memory/exo-memory.json` fails JSON parsing or schema validation (`isMemoryStore`), `memoryInstruction` catches the error, logs it, and injects a `developer` warning ("do not assume it is empty; tell the user memory is temporarily unavailable") so conversations keep running; `remember` and `forget`, however, let `readMemory` throw so writes never silently overwrite a corrupt store. <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="44-69" /> <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="194-209" />
+- **Lost-update race without compare-and-swap:** an explicit `TODO(storage-rework)` comment above `writeMemory` documents the concurrency hazard across channels sharing one agent:
+
+```ts title="examples/self-improving-agent/tools/memory-tools.ts · writeMemory · 71–85"
+// TODO(storage-rework): remember/forget are read-modify-write with no
+// compare-and-swap. Agent-scoped memory is shared across conversations, so two
+// channels running turns concurrently can both read version N and both write
+// N+1, losing one update. Fix alongside the artifact versioning rework — either
+// an optimistic write that rejects when the latest version moved, or an
+// append-entry store op instead of rewriting the whole store.
+async function writeMemory(
+  handle: MemoryHandle,
+  store: MemoryStore,
+): Promise<void> {
+  await handle.writeArtifactJson({
+    path: MEMORY_ARTIFACT_PATH,
+    value: store as unknown as JsonValue,
+  });
+}
+```
+<Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="71-85" />
+
+**Takeaway:** Exo trades retrieval machinery for a single auditable agent artifact (200 × 600 chars, FIFO eviction, degrade-on-read / throw-on-write), leaving concurrency control (CAS) and version-scan scaling as explicit technical debt.
+
+## Rules, local profile, and todos: 9-slot prefix assembly and three asymmetries
+
+Suppose you launch Exo inside a repo containing `AGENTS.md`, maintain local preferences in `.exo/exo-profile.md`, and track a 5-step task with `todowrite`. Every model round in `examples/self-improving-agent/harness.ts` rebuilds up to 9 instruction messages ahead of replayed conversation events: <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="57-135" /> <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="754-762" />
+
+| Slot | Source | Role & refresh cadence | Size cap | Source |
+|---|---|---|---|---|
+| 1 | `basicHarnessInstructions`: `agent.md` body + optional legacy `agentToolCreationInstruction()` when `enableAgentToolCreation` is enabled | `system` + optional `developer`; every round | Unbounded | <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="88-100" /> |
+| 2 | `examples/self-improving-agent/prompts/me.md` (identity & operating rules) | `developer`; `readFileSync` once at module load (**3,826 bytes**) | Unbounded | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="22-25" /> |
+| 3 | Configured display name notice (`Your configured display name is ...`) | `developer`; every round | Fixed 1-line template | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="69-72" /> |
+| 4 | Standing Exo policy block (scheduler, snapshots, guardian, `manage_tool`, sandbox scope, Memory, Todos, Skills, Web) | `developer`; every round | Hardcoded prose | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="73-109" /> |
+| 5 | Self source-tree pointer (`EXO_REPO` default `/workspace/exo` & `EXO_SELF_MAP`) | `developer`; every round | Fixed 1-line template | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="27-28" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="110-113" /> |
+| 6 | Host local profile (`EXO_LOCAL_PROMPT_FILE` or `.exo/exo-profile.md`) | `developer`; **`readFileSync` from host cwd every round** (skipped if missing/empty) | **Unbounded** | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="115-121" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="137-144" /> |
+| 7 | `memoryInstruction(context)` (agent memory dump) | `developer`; reads latest agent artifact every round | ≤ 200 × 600 chars | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="122-125" /> |
+| 8 | `todoInstruction(context)` (conversation todo list) | `developer`; reads latest conversation artifact every round; omitted if 0 open items | ≤ 50 × 300 chars | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="126-129" /> |
+| 9 | `skillsInstruction(context)` (installed skill catalog) | `developer`; reads latest agent index every round | **No entry count cap** (desc ≤ 1,024 chars) | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="130-133" /> |
+
+On Anthropic requests, all `system` and `developer` messages are concatenated with `\n\n` into the top-level `system` string with no `cache_control`; on OpenAI Responses requests, `store` is hardcoded `false` with no `prompt_cache_key`. <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="488-524" /> <Src {...EXO} p="exoharness/typescript/model-runtime/responses.ts" l="661-691" /> <Infer />Because slots 6–9 sit ahead of conversation history and reload every round, any mid-turn `remember`, `todowrite`, `install_skill`, or `.exo/exo-profile.md` edit mutates the prompt prefix immediately, invalidating automatic provider prefix caches from that point forward.
+
+Three concrete asymmetries follow from this layout:
+
+1. **Zero code auto-loads `AGENTS.md` or `CLAUDE.md`:** neither TypeScript nor Rust discovers or reads repository rule files. `prompts/me.md` line 20 merely tells the model in prose to read and follow in-scope `AGENTS.md` or `CLAUDE.md` via `shell` (deeper files win, explicit user instructions beat both), meaning rule content lands as ordinary shell tool output subject to the 8,000-char preview cap. <Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="20" />
+2. **Todos diverge from memory on corruption and conversation forks:** `todos/exo-todos.json` lives on the conversation handle, rewrites the full list on every `todowrite` call (max **50 items**, **300 chars** each; statuses `pending`, `in_progress`, `completed`, `cancelled`), and disappears once no `pending`/`in_progress` item remains. <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="18-28" /> <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="161-176" /> Unlike memory, `readTodos` silently falls back to `[]` on corruption or `listArtifacts` failures so the next `todowrite` overwrites it. <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="60-68" /> More subtly, `BasicConversationHandle::fork` filters events by `up_to_inclusive` yet calls `copy_prefix(self.artifacts_dir(), ...)` to copy **all** conversation artifacts wholesale—so a fork inherits todo versions written *after* the `--up-to` event cutoff, while agent-scoped memory and skills stay live-shared with the parent. <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2057-2085" />
+3. **Prompt/tool mismatch under `EXO_PROFILE=bootstrap`:** `bootstrapProfile` registers only `shell`, `inspect_tools`, `manage_tool`, and `rebuild_and_restart_exo`, omitting memory, todo, and skill tools; yet `exoInstructions` never checks `EXO_PROFILE`, unconditionally injecting the standing Memory/Todos/Skills instructions and live artifact blocks even when those tools cannot be called. <Src {...EXO} p="examples/self-improving-agent/profiles/bootstrap.ts" l="5-13" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="98-134" />
+
+**Takeaway:** Exo delegates repo rules to model-driven `shell` reads, keeps host preferences in an uncapped `.exo/exo-profile.md`, and rebuilds all dynamic state into the 9-slot prefix every round—simple, but prone to prefix-cache churn, post-cutoff fork artifact leakage, and `bootstrap` prompt drift.
+
+## Skills: three-stage progressive disclosure and four hard code boundaries
+
+Unlike `memory-tools.ts`, the skills subsystem lives in the core `@exo/harness` library (`exoharness/typescript/harness/skill-tools.ts`, re-exported from `index.ts:962`), though only `examples/self-improving-agent` currently calls `registerSkillTools` and `skillsInstruction`. <Src {...EXO} p="exoharness/typescript/harness/index.ts" l="962" /> <Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="32" />
+
+### Artifact layout, git origin, and five tools across three stages
+
+Unlike agents that scan `.claude/skills/` or `.agents/skills/` on disk, Exo **never auto-discovers local skill directories**. To install a PDF-processing skill, the model or user reads `SKILL.md` and bundled text files and passes their contents to `install_skill(skillMd, files)`: <Src {...EXO} p="exoharness/docs/design/skills.md" l="19-48" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="20-69" />
+
+- **Two agent artifacts:** `skills/index.json` stores the stage-1 catalog (`{ skills: [{ name, description, installedAt, updatedAt }] }`), while each skill lives at `skills/<name>.json` (`{ name, description, skillMd, files: [{ path, contents }] }`). `install_skill` writes `skills/<name>.json` **before** publishing `skills/index.json` so listed skills always have content; `uninstall_skill` removes only the catalog entry, leaving prior content versions in artifact history. <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="299-319" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="475-483" />
+- **Origin fix in `git log`:** skills landed in `146ac189` (#105, 2026-07-02); one day later, `af41a642` (#115, 2026-07-03) added `RESERVED_SKILL_NAMES = new Set(["index"])` because `skillArtifactPath("index")` resolved to `skills/index.json` and overwrote the catalog itself. <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="24-26" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="156-158" />
+
+| Tool | Disclosure stage | Key arguments & validation | Output & side effects | Source |
+|---|---|---|---|---|
+| `install_skill` | Manage (install/update) | `skillMd` (≤ **100,000 chars**, `---` frontmatter; `name` 1–**64 chars** `[a-z0-9-]+`, not `index`; `description` 1–**1,024 chars**); `files` (`array \| null`, ≤ **64 files**, ≤ **200,000 chars** each, relative `/` paths, no leading `/`, `\`, empty/`..` segments, or duplicates) | Validates catalog readable, writes `skills/<name>.json`, then updates `skills/index.json` in place | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="22-32" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="149-212" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="256-321" /> |
+| `list_skills` | Stage 1 (catalog) | None | Returns `skills/index.json` entries + timestamps; throws on corrupt index | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="326-347" /> |
+| `use_skill` | Stage 2 (load body) | `name` (format check + membership check in `skills/index.json`) | Returns `{ ok, name, description, skillMd, files: paths[] }` (paths only, no file contents) | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="349-400" /> |
+| `read_skill_file` | Stage 3 (bundled file) | `name`, `path` (validates `name` format only; **skips index check**) | Exact `item.path === path` lookup returning `{ ok, name, path, contents }`, or available file list on miss | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="402-448" /> |
+| `uninstall_skill` | Manage (remove) | Non-empty `name` | Drops entry from `skills/index.json` only; leaves `skills/<name>.json` intact | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="450-487" /> |
+
+Like memory, `skillsInstruction(context)` degrades cleanly on a corrupt index (injecting a `developer` warning instead of throwing), while `install_skill` and `uninstall_skill` throw to avoid overwriting broken state. <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="71-93" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="507-535" />
+
+### Four source-verified skill boundaries
+
+Reading `skill-tools.ts` alongside `tools.ts` exposes four hard limits that the design doc omits:
+
+1. **100K/200K install caps collide with the 8,000-char `compactToolResult` ceiling:** `install_skill` accepts `SKILL.md` bodies up to **100,000 chars** and bundled files up to **200,000 chars**, yet `use_skill` and `read_skill_file` execute through `HarnessToolRegistry` → `compactToolResult`. Whenever the pretty-printed JSON payload exceeds **8,000 chars** (`TOOL_RESULT_INLINE_LIMIT_CHARS`, where every newline escapes to `\n` = 2 chars), `value` becomes `null` and the model receives only the first **4,000 chars** in `preview` plus `...[truncated]`. <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="30-31" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" /> <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="156-182" /> Because neither tool accepts offset/limit pagination and Exo exposes no artifact-reader tool for `tool-results/.../result.json`, **any skill body or bundled file whose serialized result exceeds 8,000 chars installs cleanly but cannot be read past 4,000 chars**.
+2. **Single-line regex frontmatter parser breaks multiline YAML:** although `exoharness/docs/design/skills.md` claims skills built for Claude Code, OpenClaw, or Hermes install "unchanged," `parseSkillFrontmatter` uses no YAML parser—only a per-line regex:
+
+```ts title="exoharness/typescript/harness/skill-tools.ts · parseSkillFrontmatter · 124–147"
+export function parseSkillFrontmatter(
+  skillMd: string,
+): { fields: Record<string, string>; body: string } | null {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(skillMd);
+  if (!match) {
+    return null;
+  }
+  const fields: Record<string, string> = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    const entry = /^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/.exec(line);
+    if (!entry) {
+      continue;
+    }
+    let value = entry[2].trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    }
+    fields[entry[1]] = value;
+  }
+  return { fields, body: match[2] };
+}
+```
+<Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="124-147" />
+
+Any ecosystem `SKILL.md` using YAML block scalars (`description: |` or `>`) parses `description` as literal `|` or `>` and silently drops the indented lines, breaking stage-1 routing; escaped quotes inside quoted strings are not unescaped either. <Src {...EXO} p="exoharness/docs/design/skills.md" l="27-30" />
+
+3. **`read_skill_file` reads through after `uninstall_skill`:** `use_skill` verifies `index.skills.some(entry => entry.name === name)` before loading content, whereas `read_skill_file` skips `readIndex` and calls `readSkill(handle, name)` directly. <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="376-389" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="429-445" /> Because `uninstall_skill` leaves `skills/<name>.json` intact in the artifact store, bundled files of an uninstalled skill remain directly readable by name.
+4. **No catalog size cap, no CAS lock, and `.` segments accepted:** unlike memory's 200-entry ceiling, `skills/index.json` and `skillsInstruction` enforce **no total skill count or catalog token cap**; `writeIndex` carries the same `TODO(storage-rework)` lost-update race as `writeMemory`. <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="95-98" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="528-534" /> Also, `validateFilePath` rejects empty and `..` segments but allows `.` (unlike `tool-registry.ts`, which rejects `.`). <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="162-174" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="584-591" />
+
+**Takeaway:** Artifact-backed progressive disclosure gives Exo clean, rewind-proof skill persistence, but the 8,000-char tool-result cap, single-line regex frontmatter parser, and unchecked `read_skill_file` confine practical skills to compact, single-line-frontmatter playbooks.
+
+## Extension and actor boundaries: skills vs. managed tools, and external harnesses
+
+Exo offers three runtime self-extension paths. The decision table below compares storage, concurrency, trust, and **when to use** each:
+
+| Extension surface | Storage & format | Concurrency & validation | Execution & trust boundary | Activation | When to use |
+|---|---|---|---|---|---|
+| **Skills (`install_skill`)** | Agent artifacts `skills/index.json` + `skills/<name>.json` (prompt text + UTF-8 files) | No CAS lock; single-line frontmatter, char caps, relative path check | **No host code execution**; instructions enter prompts while commands stay inside sandbox `shell`, surviving rewinds | Next model round via `skillsInstruction` | Reusable workflows, playbooks, and compact templates (keep bodies under ~6,000 chars to avoid 8,000-char truncation) |
+| **Managed tools (`manage_tool`)** | Host `.exo/tools/tools.lock.json` + `.exo/tools/store/<id>/<uuid>/` (workspace-relative dir or 40–64 hex Git commit) | Cross-process `O_EXCL` `registry.lock` (60 s stale steal / 10 s timeout); strict JSON schema validation | **Trusted TypeScript inside the host harness process, outside the sandbox**; `${ENV_VAR}` resolved from host env on load | Next model round in tool registry | Structured APIs, typed helpers, or host integrations that need strict schemas |
+| **Legacy agent tools (`install_agent_tool`, default off)** | Host `.exo/agent-tools/<name>.ts` + `<name>.source.ts` (requires `enableAgentToolCreation`) | No cross-process lock; temp-file load validation before write | Trusted TypeScript in host harness process, outside sandbox | Next model round | Legacy compatibility only; prefer `manage_tool` |
+
+Sources: <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="20-32" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="11-19" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="258-262" /> <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="436-483" /> <Src {...EXO} p="exoharness/typescript/harness/built-in-tools.ts" l="393-593" /> <Src {...EXO} p="exoharness/docs/tools.md" l="16-24" /> <Src {...EXO} p="exoharness/typescript/model-runtime/turn-loop.ts" l="68-76" />
+
+Across Exo's built-in executors and external coding-agent adapters, durable state isolation is equally stark:
+
+| Executor / Harness | Can do (wired capabilities) | Cannot do (hard boundaries & absences) | Source |
+|---|---|---|---|
+| **`self-improving-agent` (`practical`, default)** | Full memory (`remember`/`forget`), todos (`todowrite`), 5 skill tools, `manage_tool`, and 9-slot prompt assembly | No automatic `AGENTS.md`/`CLAUDE.md` loader; no subagent framework; no user-configured hook engine | <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="43-135" /> <Src {...EXO} p="examples/self-improving-agent/profiles/practical.ts" l="16-39" /> |
+| **`self-improving-agent` (`bootstrap`)** | Retains `shell`, `inspect_tools`, `manage_tool`, `rebuild_and_restart_exo`, and still reads existing memory/todo/skill blocks into prompts | **Unregisters** all memory, todo, and skill tools (read-only prompt drift; calls fail) | <Src {...EXO} p="examples/self-improving-agent/profiles/bootstrap.ts" l="5-13" /> <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="98-134" /> |
+| **Generic `basic-harness.ts`, Rust `basic.rs`, and `rlm.rs`** | Forwards `agentConfig.instructions` (plus legacy tool-creation instructions if enabled); `rlm.rs` subqueries carry `instructions` + 1-line system prompt only | **Never loads** `memoryInstruction`, `todoInstruction`, `skillsInstruction`, or `.exo/exo-profile.md` | <Src {...EXO} p="exoharness/examples/typescript/basic-harness.ts" l="1-14" /> <Src {...EXO} p="crates/executor/src/basic.rs" l="130-176" /> <Src {...EXO} p="crates/executor/src/native/rlm.rs" l="72" /> <Src {...EXO} p="crates/executor/src/native/rlm.rs" l="365" /> |
+| **External coding harnesses (`claude-code`, `codex`, `cursor`, `pi`)** | Hydrate from canonical `exoharness` event logs, pass `agentConfig.instructions`, and enforce Exo tool authorization (`claude-code` uses SDK `PreToolUse` internally for auth) | **Never wire** Exo memory, todos, or skills; Claude Code sets `persistSession: false` and Pi passes `--no-session --no-extensions` to suppress external runtime persistence; docs note none of them load configured TS tool modules yet | <Src {...EXO} p="exoharness/examples/typescript/claude-code-harness.ts" l="273" /> <Src {...EXO} p="exoharness/examples/typescript/claude-code-harness.ts" l="299-352" /> <Src {...EXO} p="exoharness/examples/typescript/claude-code-harness.ts" l="538-544" /> <Src {...EXO} p="exoharness/typescript/codex/harness.ts" l="881-882" /> <Src {...EXO} p="exoharness/examples/typescript/cursor-sdk-harness.ts" l="486" /> <Src {...EXO} p="exoharness/examples/typescript/pi-harness.ts" l="130-144" /> <Src {...EXO} p="website/docs-src/agent-definition.md" l="519-521" /> |
+
+Three verified **doc-vs-code discrepancies** are worth noting:
+
+| Topic | Documentation claim | Actual source behavior |
+|---|---|---|
+| Ecosystem skill compatibility | `skills.md` states Claude Code / OpenClaw / Hermes skills install "unchanged" <Src {...EXO} p="exoharness/docs/design/skills.md" l="27-30" /> | `parseSkillFrontmatter` only parses single-line `key: value`, breaking multiline YAML `description: \|` / `>` <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="124-147" /> |
+| Self-map path & design-doc link | `prompts/me.md` writes `/workspace/examples/self-improving-agent/examples/self-improving-agent/SELF.md` <Src {...EXO} p="examples/self-improving-agent/prompts/me.md" l="21" />; `SELF-CONTROL.md` points to `docs/design/skills-arch.md` <Src {...EXO} p="examples/self-improving-agent/docs/SELF-CONTROL.md" l="141" /> | `harness.ts` defaults to `/workspace/exo/examples/self-improving-agent/SELF.md` <Src {...EXO} p="examples/self-improving-agent/harness.ts" l="27-28" />; the actual skill design doc is `exoharness/docs/design/skills.md` |
+| Artifact audit events | `SELF-CONTROL.md` describes skill installs as auditable artifact writes and lists artifact writes under event-log capture <Src {...EXO} p="examples/self-improving-agent/docs/SELF-CONTROL.md" l="69-70" /> <Src {...EXO} p="examples/self-improving-agent/docs/SELF-CONTROL.md" l="139" /> | Agent-scoped artifact writes (memory & skills) persist versioned files but emit **no `ArtifactWritten` event**; only conversation and turn artifact writes append `ArtifactWritten` <Src {...EXO} p="crates/exoharness/src/basic.rs" l="1282-1290" /> <Src {...EXO} p="crates/exoharness/src/basic.rs" l="2162-2176" /> |
+
+## Revisiting the opening questions
+
+1. **Why do Exo's Rust runtime and `agent.md` schema omit built-in memory and skill loaders? Where do cross-conversation memory and skills actually live, and how do agent-scoped and conversation-scoped artifacts differ on disk?**
+   **Exo's core intentionally supplies only immutable versioned artifact containers and append-only event logs, delegating all memory and skill policy to the harness.** `agent.md` rejects unknown fields via `#[serde(deny_unknown_fields)]`, keeping memory and skills on the roadmap. Only `examples/self-improving-agent` wires them: cross-conversation `memory/exo-memory.json`, `skills/index.json`, and `skills/<name>.json` live on the agent handle (surviving `rewind_sandbox`, emitting no `ArtifactWritten` event), while `todos/exo-todos.json` and `tool-results/` live on the conversation handle (appending `ArtifactWritten`).
+
+2. **How do `remember` and `forget` implement durable memory in a single JSON artifact (200 entries, 600 chars each, FIFO eviction)? Why are search and `update` absent, and how are concurrent writes and corrupt artifacts handled?**
+   **Full-dump injection trades retrieval complexity for simplicity, at the cost of no-CAS lost-update races and per-round version scanning.** `remember` validates 1–600 chars and FIFO-slices to 200 entries; `forget` filters by ID, with no `update`, search, or background capture. Corrupt artifacts degrade gracefully in `memoryInstruction` (warning message, no crash) while `remember`/`forget` throw to avoid overwriting broken state; concurrent channels writing the same agent artifact face the `TODO(storage-rework)` lost-update race.
+
+3. **In what order do instruction files (`AGENTS.md` / `CLAUDE.md`), the host local profile (`.exo/exo-profile.md`), and conversation todos (`todowrite`) enter the 9-slot prompt prefix—and what asymmetric boundaries surface under `EXO_PROFILE=bootstrap` or `conversation fork`?**
+   **`exoInstructions` rebuilds a 9-slot prefix every model round with zero automatic `AGENTS.md`/`CLAUDE.md` loading.** Slots 1–5 hold static identity/policy, slot 6 reads uncapped host `.exo/exo-profile.md` via `readFileSync`, and slots 7–9 inject memory, open todos (silently falling back to `[]` on corruption), and the skill catalog—mutating the prefix whenever state changes. Under `EXO_PROFILE=bootstrap`, tools are unregistered while their instructions and live state stay injected; under `conversation fork --up-to`, events are trimmed while `copy_prefix` copies all conversation artifacts regardless of the event cutoff.
+
+4. **How does `skill-tools.ts` implement three-stage `agentskills.io` progressive disclosure via `skills/index.json` + `skills/<name>.json`? Why can `install_skill` accept 100,000-char `SKILL.md` bodies and 200,000-char bundled files when reads get truncated past 8,000 chars into 4,000-char previews, and why can `read_skill_file` still read files after `uninstall_skill`?**
+   **Content-first writes and the reserved `index` check keep the catalog consistent, but reads hit the generic 8,000-char tool-result cap.** Stage 1 injects every installed name and description (no total count cap); stages 2 (`use_skill`) and 3 (`read_skill_file`) run through `compactToolResult`, clearing `value` to `null` and leaving a 4,000-char `preview` past 8,000 serialized chars with no pagination or artifact-reader tool. Meanwhile, `parseSkillFrontmatter` only matches single-line regexes (breaking multiline YAML), and `read_skill_file` skips the `skills/index.json` membership check so uninstalled skills' bundled files remain readable.
+
+5. **How do artifact-backed skills compare against host-installed TypeScript tools (`manage_tool` under `.exo/tools/`) in storage, locking, and trust boundaries—and what crosses versus stays isolated when running external coding-agent harnesses?**
+   **Skills stay prompt-level and sandbox-contained without a lock; `manage_tool` uses an `O_EXCL` lock (`registry.lock`) but executes trusted TypeScript directly in the host harness process outside the sandbox.** External coding-agent harnesses (`claude-code`, `codex`, `cursor`, `pi`) and generic `basic-harness.ts` / Rust `basic.rs` / `rlm.rs` receive only `agentConfig.instructions`, sharing none of Exo's memory, todo, or skill artifacts, and Exo ships neither a subagent framework nor a user-configured hook engine.
+
+<details>
+<summary>Appendix: Key constants, artifact paths, and git milestones (8ec59e09)</summary>
+<div class="d-body">
+
+| Category | Constant / Path / Commit | Value or meaning | Source |
+|---|---|---|---|
+| Memory artifact | `MEMORY_ARTIFACT_PATH` | `memory/exo-memory.json` (agent scope) | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="19" /> |
+| Memory caps | `MAX_ENTRIES` / `MAX_TEXT_CHARS` | **200 entries** / **600 chars** (FIFO `slice(-200)`) | <Src {...EXO} p="examples/self-improving-agent/tools/memory-tools.ts" l="21-22" /> |
+| Todo artifact | `TODO_ARTIFACT_PATH` | `todos/exo-todos.json` (conversation scope) | <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="18" /> |
+| Todo caps | `MAX_TODOS` / `MAX_CONTENT_CHARS` | **50 items** / **300 chars** | <Src {...EXO} p="examples/self-improving-agent/tools/todo-tools.ts" l="20-21" /> |
+| Skill artifacts | `SKILLS_INDEX_ARTIFACT_PATH` / `skillArtifactPath` | `skills/index.json` / `skills/<name>.json` (agent scope) | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="20" /> <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="67-69" /> |
+| Skill caps | `MAX_NAME_CHARS` / `MAX_DESCRIPTION_CHARS` / `MAX_SKILL_MD_CHARS` / `MAX_FILE_CHARS` / `MAX_FILES` | **64 chars** / **1,024 chars** / **100,000 chars** / **200,000 chars** / **64 files**; reserved name `index` | <Src {...EXO} p="exoharness/typescript/harness/skill-tools.ts" l="26-32" /> |
+| Result truncation | `TOOL_RESULT_INLINE_LIMIT_CHARS` / `TOOL_RESULT_PREVIEW_CHARS` | **8,000-char** inline cap / **4,000-char** preview | <Src {...EXO} p="exoharness/typescript/harness/tools.ts" l="14-15" /> |
+| Tool registry lock | `DEFAULT_TOOL_REGISTRY_DIRECTORY` / `REGISTRY_LOCK_STALE_MS` / `REGISTRY_LOCK_ACQUIRE_TIMEOUT_MS` | `.exo/tools` (`tools.lock.json` + `registry.lock`) / **60,000 ms** / **10,000 ms** | <Src {...EXO} p="exoharness/typescript/harness/tool-registry.ts" l="11-19" /> |
+| Git milestone | `cb8d0787` (#75, 2026-06-25) | Added `memory-tools.ts` (`remember`/`forget` agent-artifact memory) | [commit cb8d0787](https://github.com/exoharness/exo/commit/cb8d078734cc1146e3bc5b30f83293c1f38393ce) |
+| Git milestone | `146ac189` (#105, 2026-07-02) | Added `skill-tools.ts` (artifact-backed `agentskills.io` progressive disclosure) | [commit 146ac189](https://github.com/exoharness/exo/commit/146ac189ff3393225d4d07655b38e34001360a69) |
+| Git milestone | `af41a642` (#115, 2026-07-03) | Reserved skill name `index` to protect `skills/index.json` | [commit af41a642](https://github.com/exoharness/exo/commit/af41a642440609c2cee63ed5ef3d535bab398c65) |
+
+</div>
+</details>
