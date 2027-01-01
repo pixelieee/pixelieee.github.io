@@ -124,6 +124,7 @@ export const SERIES: SeriesDef[] = [
       'exo': 'exo-memory-skills',
       'gemini-cli': 'gemini-cli-memory-skills',
       'goose': 'goose-memory-skills',
+      'openhands': 'openhands-memory-skills',
     },
   },
   {
