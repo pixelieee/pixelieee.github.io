@@ -1,0 +1,386 @@
+---
+title: "OpenHands：统一 Skill 模型、三类触发器与两套 MEMORY.md"
+titleEn: "OpenHands: Unified Skill Model, Three Triggers and Dual MEMORY.md Stores"
+dek: "OpenHands 把仓库规则、子目录路径规则、旧版 microagents 与 AgentSkills 收进同一个 Skill 模型，按六源合并并强制经 invoke_skill 渐进加载；长期记忆拆为默认关闭的 6,000 字符两级 MEMORY.md 与服务端带乐观锁的多会话项目记忆，全程无后台提取且去重表跨压缩不清空。"
+summary: "依据 OpenHands/software-agent-sdk 固定提交 de083aa 与 OpenHands/OpenHands 固定提交 c9efdf1 的源码，拆解 OpenHands 的统一 Skill 数据模型（Repo / KeywordTrigger / TaskTrigger / PathTrigger / AgentSkills）、六源覆盖顺序与 disabled_skills 拒绝列表、模型族过滤与 Action.path 路径触发、invoke_skill 隐藏路径与内联命令执行的安全盲区、单会话两级 MEMORY.md 与多会话 ProjectMemoryStore 反向截断对比，以及压缩、分叉、插件、子 Agent 与 ACP 边界。"
+summaryEn: "From OpenHands/software-agent-sdk at commit de083aa and OpenHands/OpenHands at commit c9efdf1: how OpenHands unifies repo instructions, nested path rules, legacy microagents, and AgentSkills under one Skill model across six sources and disabled_skills, gates CLAUDE.md/GEMINI.md by model family, enforces invoke_skill with inline shell execution and readOnlyHint blind spots, splits persistent memory across opt-in two-tier MEMORY.md and optimistic-locked ProjectMemoryStore, and defines compaction, plugin, subagent, and ACP boundaries."
+date: "2027-01-01"
+updated: "2027-01-01"
+topic: "Agent 工程"
+status: "published"
+pinned: "software-agent-sdk @ de083aa · OpenHands @ c9efdf1"
+tags:
+  - 记忆
+  - Skill
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigOpenHandsMemorySkills from '../../components/FigOpenHandsMemorySkills.astro';
+
+export const SDK = { repo: 'OpenHands/software-agent-sdk', rev: 'de083aaac0ffa744f25bca5ff09adcd10b892a57' };
+export const OH = { repo: 'OpenHands/OpenHands', rev: 'c9efdf1a65c3f6e8091edf8cf2dce9be57ae4780' };
+
+**一句话结论：** OpenHands 用统一 `Skill` 模型承接仓库规则、三类触发器与 `invoke_skill`，另配默认关闭的两级 `MEMORY.md` 与带乐观锁的多会话项目记忆，无后台提取且去重表跨压缩不清空。
+
+本文研究对象是 OpenHands V1 核心 SDK 开源仓库 `OpenHands/software-agent-sdk` 固定提交 `de083aa`（2026-12-28 默认分支主干，`v1.73.1` 之后 52 次提交），并对照前端界面与启动器主仓库 `OpenHands/OpenHands`（Agent Canvas `v1.60.1`，固定提交 `c9efdf1`，后端锁定 `agent-server 1.73.1`）。<Src {...OH} p="config/defaults.json" l="3-10" /> 注：本专栏早期的[工具篇](/notes/openhands-tools/)与[上下文篇](/notes/openhands-context/)锚定在 `fb041e6`（`v1.67.0`），本文基于最新主干完整核验规则、记忆、Skill、插件、子 Agent 与多会话项目记忆全链路（例如提交 `4e59909` 已将上下文压缩逻辑从 `Agent` 迁入 `LocalConversation`）。
+
+进入源码前，先明确两处最容易和直觉相反的**源码现状**：
+
+1. **没有独立的规则引擎，也没有后台自动记忆提取**：`AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `.cursorrules`、子目录按需规则、旧版 `.openhands/microagents/` 与 AgentSkills（`SKILL.md`）全部收敛到同一个 `Skill` 模型；单会话长期记忆（`load_memory`）默认关闭且没有专用读写工具或后台复盘任务，全靠模型用 `file_editor` 或 `terminal` 按提示词自行维护。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="181-295" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="137-152" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/static.py" l="137-151" />
+2. **存在两套同叫 `MEMORY.md` 的持久记忆，且截断方向恰好相反**：单会话两级记忆（`~/.openhands/memory/MEMORY.md` 与 `<workspace>/.openhands/memory/MEMORY.md`）合并预算 **6,000 字符**，超限时**从顶部删旧行保留尾部新内容**；而 `agent-server` 为多会话协作提供的共享项目记忆（`ProjectMemoryStore`）在启动时同样往 `<PROJECT>` 注入最多 **6,000 字符**，但采用的是**截掉尾部保留开头**。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="23-54" /> <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_prompts.py" l="220-274" />
+
+带着下面五个具体问题进入源码：
+
+1. OpenHands 怎样用一个 `Skill` 模型兼容仓库规则、旧版 `.openhands/microagents/`、三类触发器（`KeywordTrigger` / `TaskTrigger` / `PathTrigger`）和 AgentSkills（`SKILL.md`）？六层来源的覆盖顺序与 `disabled_skills` 拒绝列表如何协作？
+2. 仓库规则怎样按模型族过滤 `CLAUDE.md` / `GEMINI.md`，子目录规则又如何变成 `PathTrigger` 随工具结果注入——为什么经 `terminal` 读文件永远不会触发它？
+3. `<SKILLS>` 清单为何刻意省略文件路径、强制走 `invoke_skill`？内联 `` !`command` `` 动态执行、自动挂载 `InvokeSkillTool` 的遗漏情形，以及 `readOnlyHint=True` 带来的安全评估盲区是怎么回事？
+4. 单会话两级 `MEMORY.md`（`load_memory`）与多会话共享项目记忆（`ProjectMemoryStore`）在存储位置、字符预算、截断方向和并发控制上有何差异？为何两者都套上 `<UNTRUSTED_CONTENT>` 边界？
+5. 在上下文压缩、会话恢复与分叉、插件、子 Agent（`TaskToolSet`）与 ACP 外部 Agent 这些交界处，规则、记忆和 Skill 存在哪些源码级继承与失效边界？
+
+## 全景：单 `Skill` 底座、两套 `MEMORY.md` 与六源合并
+
+先建立顶层地图。OpenHands 把所有外部指令和知识分成两大底座：**以 `Skill` 为唯一数据结构的规则与技能体系**（覆盖静态仓库规则、关键词/任务触发、文件路径触发与 `invoke_skill` 渐进披露），以及**面向单会话与多会话协作的两套 `MEMORY.md` 持久化记忆**。下表汇总各通道的实际做法、关键数字与源码出处：
+
+<div class="fig-scroll">
+
+| 通道 | 实际做法 | 关键数字与默认值 | 源码出处 |
+|---|---|---|---|
+| 仓库规则与子目录 `PathTrigger` | 顶层读 `AGENTS.md`、`agent.md`、`CLAUDE.md`、`GEMINI.md`、`.cursorrules` 进 `<REPO_CONTEXT>`（仅查 `cwd` 与 `.git` 根）；子目录同名文件转为 `PathTrigger` 随 `ObservationEvent` 追加 `<EXTRA_INFO>` | 规则正文无字符上限；按模型族过滤 `claude` / `gemini`；子目录发现用 `git ls-files`（超时 **10 秒**）回退 `os.walk` | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="351-357" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1113-1150" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="420-497" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="409-426" /> |
+| 多源 `Skill` 与 `invoke_skill` | 兼容旧版 `.md`（含 `.openhands/microagents/`）与 AgentSkills `SKILL.md`；六源按优先级合并，再经 `disabled_skills` 拒绝列表过滤；`<SKILLS>` 隐藏路径，正文经 `invoke_skill` 加载 | 单条描述截断上限 **1,024 字符**；公共仓库分支缓存 TTL **60 秒**；内联 `` !`cmd` `` 超时 **10.0 秒**、输出上限 **50 KiB（51,200 字节）** | <Src {...SDK} p="openhands-agent-server/openhands/agent_server/skills_service.py" l="349-441" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="238" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1223" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/execute.py" l="29-32" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="90-160" /> |
+| 单会话两级 `MEMORY.md` | `AgentContext.load_memory` 默认关闭；开启后在首轮懒加载用户级与项目级 `MEMORY.md` 进 `<MEMORY_CONTEXT>`；无专用工具，模型用文件/终端工具自写；日报不自动加载 | 两级合计预算 **6,000 字符**（平分并结转余量），超限时**从顶部整行删除**保留尾部新内容 | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="23-106" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="137-164" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1601-1616" /> |
+| 多会话项目共享记忆 | `agent-server` `ProjectMemoryStore` 将项目记忆存为 `MEMORY.md` 与小写主题 `.md`，暴露 `read_project_memory` 与 `update_project_memory` 供协调者与各 Worker 共写 | 单文件硬上限 **64 KiB**；乐观锁取内容 SHA-256 前 **16 位**十六进制；`<PROJECT>` 启动注入上限 **6,000 字符**（**截尾保开头**） | <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_memory.py" l="36-180" /> <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_prompts.py" l="220-274" /> <Src {...SDK} p="openhands-tools/openhands/tools/project/definition.py" l="572-731" /> |
+| 运行时边界与隔离 | `SystemPromptEvent` 初始化冻结；`LocalConversation` 承担压缩与路径触发；插件自动发现合并；`TaskToolSet` 派生子 Agent；`ACPAgent` 适配外部 CLI | 压缩不重置 `activated_knowledge_skills` / `activated_path_rules`；默认子 Agent 无父上下文与记忆；ACP 强制关闭 `load_project_skills` | <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="704-779" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="813-878" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="2780-2797" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/subagent/registry.py" l="194-247" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/acp_agent.py" l="2193-2206" /> |
+
+</div>
+
+<FigOpenHandsMemorySkills />
+
+看懂上面这张图，抓住三条主线就够了：左上与中排展示 OpenHands 如何用同一个 `Skill` 结构同时处理常驻规则、三类触发器和按需调用的 `SKILL.md`；底排并排呈现两套截断策略相反的 `MEMORY.md` 存储；右侧汇总系统提示冻结、压缩去重表残留、子 Agent 隔离与未执行字段这几道最关键的源码边界。接下来我们自上而下，逐层拆解源码。
+
+## 统一 `Skill` 体系：四类行为、六源优先级与 `disabled_skills`
+
+先看一个真实工程工作区里，OpenHands 会从哪些磁盘位置发现规则与 Skill。假设你在 Git 仓库 `repo/packages/api` 下启动会话：
+
+```text title="OpenHands 磁盘发现布局（从用户全局到项目工作区）"
+~/.openhands/                                   # 受 OH_PERSISTENCE_DIR 覆盖
+├── SOUL.md                                     # 静态 <SOUL> 身份覆盖（非 Skill）
+├── memory/
+│   ├── MEMORY.md                               # 用户级持久记忆索引（load_memory=True 时载入）
+│   └── 2026-12-28.md                           # 每日日志（永不自动加载）
+├── skills/                                     # 用户 Skill（优先级第 2，排在 ~/.agents/skills 后）
+│   └── installed/                              # install_skill 托管安装目录（最低用户优先级）
+├── microagents/                                # 旧版兼容目录（优先级第 3）
+└── plugins/                                    # 用户插件（含 installed/ 托管目录）
+~/.agents/
+├── skills/                                     # 用户 Skill 规范首选目录（优先级第 1）
+└── plugins/                                    # 用户插件首选目录
+
+repo/                                           # 含 .git（目录或 worktree 文件）→ git_root
+├── AGENTS.md / CLAUDE.md / GEMINI.md           # 顶层仓库规则（若 cwd 同名则被 cwd 覆盖）
+├── .agents/skills/ · .openhands/skills/        # 仓库级项目 Skill
+├── .openhands/microagents/                     # 仓库级旧版 microagents
+└── packages/
+    └── api/                                    # 当前工作目录（work_dir）
+        ├── AGENTS.md                           # 优先于 repo/AGENTS.md → 进 <REPO_CONTEXT>
+        ├── .openhands/memory/MEMORY.md         # 项目级持久记忆索引
+        ├── .agents/skills/deploy/SKILL.md      # AgentSkills 目录格式 → 进 <SKILLS>
+        └── billing/
+            └── AGENTS.md                       # 嵌套规则 → 自动转为 PathTrigger("billing/**")
+```
+
+### 一个模型承接四类行为：格式与触发器分流
+
+OpenHands 早期版本把这类可注入文档叫 **microagent**；在 V1 `software-agent-sdk` 中已统一更名为 `Skill`，但仍保留了 `.openhands/microagents/` 扫描目录与传统 `.md` 格式的向后兼容。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="954-959" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1081-1093" />
+
+读取一个文件时，`Skill.load()` 只按文件名是不是 `skill.md`（不区分大小写）分出两条解析路径：AgentSkills 目录格式（`<dir>/SKILL.md`，校验小写连字符名称且与父目录名一致，发现 `scripts/`、`references/`、`assets/` 资源清单并读取同目录 `.mcp.json`）与传统 OpenHands `.md` 文件（兼容第三方规则文件名并读取 frontmatter 中的 `mcp_tools`）。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="389-493" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="136-161" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="335-363" />
+
+随后 `_create_skill_from_metadata()` 按固定优先级推断 `trigger` 字段，决定它最终落进请求的哪一层：<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="558-637" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="323-346" />
+
+<div class="fig-scroll">
+
+| 判定优先级 | 触发器 / 格式组合 | 放置位置与生效方式 | 源码细节与冲突处理 |
+|---|---|---|---|
+| 1（最高） | 声明了 `paths:`（字符串逗号分隔或 YAML 列表）或子目录嵌套规则 | **不进** `<REPO_CONTEXT>`，也**不列进** `<SKILLS>`；命中文件操作后追加到 `ObservationEvent` | 模型校验器强制置 `disable_model_invocation=True`；同时写 `paths:` 与 `triggers:`/`inputs:` 时打警告并忽略后者 <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="563-591" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="726-733" /> |
+| 2 | 声明了 `inputs:` → `TaskTrigger` | 列进 `<SKILLS>`（除非禁用模型调用），并在匹配到触发词时自动注入用户消息后缀 | 自动把 `/<name>` 加入触发词列表；正文含 `${var}` 或声明 `inputs` 时自动追加“若用户未提供变量则先向用户询问”提示 <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="592-613" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="704-724" /> |
+| 3 | 声明了 `triggers:` → `KeywordTrigger` | 列进 `<SKILLS>`（除非禁用模型调用），并在用户消息匹配关键词时自动注入用户消息后缀 | 即使 `SKILL.md` 格式同时带 `triggers:`，也会既列进 `<SKILLS>` 又支持关键词自动注入 <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="186-190" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="615-625" /> |
+| 4 | 无触发器（`trigger=None`）且为 `SKILL.md` 格式 | 列进 `<SKILLS>` 清单，正文不预载，由模型主动调用 `invoke_skill` 加载 | 属于 AgentSkills 渐进披露模式 <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="339-343" /> |
+| 5 | 无触发器（`trigger=None`）且为传统 `.md` 或第三方规则文件 | **全文常驻**系统提示动态块的 `<REPO_CONTEXT>`（每轮可见，不进 `<SKILLS>`） | 涵盖 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.cursorrules` 及无触发器的仓库 `.md` <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="344-345" /> |
+
+</div>
+
+### 六源合并顺序、懒加载与 `disabled_skills` 拒绝列表
+
+在 SDK 层，`load_available_skills()` 规定了三层本地/公共来源的覆盖顺序：**`public`（最低） < `user` < `project`（最高）**。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1470-1523" /> 到了 `agent-server` 的 `load_all_skills()`，又在外围补齐了沙箱、注册市场与组织仓库，形成完整的六层优先级（后者覆盖前者同名 Skill）：<Src {...SDK} p="openhands-agent-server/openhands/agent_server/skills_service.py" l="349-441" />
+
+`sandbox < registered_marketplaces < public (OpenHands/extensions) < user < org < project`
+
+其中有四处工程细节直接影响日常排查：
+
+- **同一层级内按目录先后“先到先得”**：用户级依次扫描 `~/.agents/skills/`、`~/.openhands/skills/`、`~/.openhands/microagents/`，最后才补 `~/.openhands/skills/installed/`（扫描 `~/.openhands/skills/` 时显式把 `installed/` 排除，避免把托管包里的零散 `.md` 误当普通 Skill 加载）；项目级则先扫 `work_dir` 再扫 `git_root`（如不同），每个根下依次扫 `.agents/skills/`、`.openhands/skills/`、`.openhands/microagents/`。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="955-1005" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1113-1164" />
+- **公共 Skill 仓库支持本地覆盖与进程内缓存**：默认从 `https://github.com/OpenHands/extensions` 拉取并按 `marketplaces/default.json` 筛选，缓存到 `~/.openhands/cache/skills/public-skills`；分支引用在进程内缓存 **60 秒**（`_PUBLIC_SKILLS_CACHE_TTL_SECONDS = 60.0`），标签或 40 位提交 SHA 视作固定版本永不过期；设置 `EXTENSIONS_PATH` 可直读本地包免克隆，设置 `OH_PUBLIC_SKILLS_ENABLED=false` 可彻底关闭自动拉取。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1172-1226" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1347-1467" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="606-643" />
+- **Agent Canvas 的前端打包分流**：在主仓库 Agent Canvas 中，构建期直接打包 `@openhands/extensions` 里的公共 Skill 并以允许列表筛选后放进 `agent_context.skills`，同时把 `load_public_skills` 设为 `false`、`load_user_skills` 与 `load_project_skills` 设为 `true`，避免后端再克隆一次公共仓库（解决 OpenHands#16302 提到的约 60 个公共 Skill 随拒绝列表全部涌入系统提示的问题）。<Src {...OH} p="src/api/agent-server-adapter.ts" l="1066-1099" />
+- **`load_project_skills` 懒加载与 `disabled_skills` 拒绝列表**：因为构造 `AgentContext` 时还不知道会话的工作目录，`load_user_skills` 和 `load_public_skills` 在 Pydantic 校验阶段立即解析（且让位于显式传入的 `skills`），而 `load_project_skills` 要等到 `LocalConversation._ensure_plugins_loaded()` 拿到 `workspace.working_dir` 才加载，且**项目 Skill 会反过来覆盖已有同名 Skill**；随后两处都会再套一遍 `disabled_skills` 拒绝列表（替代旧允许列表，#4017），列表中不存在的名字静默忽略。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="121-136" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="176-187" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="241-273" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1564-1596" />
+
+此外，源码中存在一处值得注意的**只解析不执行**现状：`Skill` 模型定义并严格校验了 `mcp_tools`（旧 `.md` 从 frontmatter 读取，`SKILL.md` 从同目录 `.mcp.json` 读取）和 `allowed_tools` 两个字段，但在整个 `openhands-sdk`、`openhands-tools` 与 `openhands-agent-server` 的非测试运行时代码中，没有任何位置将 `skill.mcp_tools` 挂入 `Agent.mcp_config`（注释还记录了 `#4017` 移除了配置 profile 中嵌入的 `skills[].mcp_tools`），也没有任何地方按 `skill.allowed_tools` 收紧工具权限；真正会注入 MCP 服务器的只有插件（`Plugin.add_mcp_config_to`）。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="218-221" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="274-280" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="429-435" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/profiles/agent_profile.py" l="659" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/plugin/plugin.py" l="173-202" />
+
+**一句话总结：OpenHands 用单 `Skill` 模型加六源优先级和 `disabled_skills` 统一管住了规则与技能，但单 Skill 自带的 `mcp_tools` 与 `allowed_tools` 目前仅停留在解析校验层。**
+
+## 三条注入链路：模型族过滤、词边界匹配与 `PathTrigger` 盲区
+
+理解了数据结构，再看三类内容分别在什么时候、以什么格式进入对话上下文。
+
+### 链路一：仓库规则进 `<REPO_CONTEXT>`，按模型族过滤且不查中间目录
+
+第三方规则文件按不区分大小写识别五个文件名：`.cursorrules`（映射名 `cursorrules`）、`AGENTS.md` 与 `agent.md`（均映射为 `agents`）、`CLAUDE.md`（`claude`）、`GEMINI.md`（`gemini`）。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="351-357" /> `find_third_party_files()` 会做 `item.resolve()` 符号链接去重（因此 `CLAUDE.md -> AGENTS.md` 不会重复计费），但查找范围**只有 `work_dir` 和 `.git` 根两个目录**，不会像 Codex 或 Goose 那样把中间父目录一路拼起来——如果从 `repo/packages/api` 启动，`repo/packages/AGENTS.md` 不会被读到。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="366-417" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1113-1135" />
+
+拼入系统提示动态块之前，`_resolve_dynamic_data()` 会按模型族（`get_model_prompt_spec().family`）做一次过滤：`claude` 仅在模型族含 `anthropic` 或 `claude` 时保留，`gemini` 仅在含 `gemini` 或 `google_gemini` 时保留；识别不出模型族时全部保留。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="409-426" /> 留下的仓库 Skill 渲染在动态块的 `<REPO_CONTEXT>` 中，顶部带显式 `<UNTRUSTED_CONTENT>` 防提示注入警告。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="49-76" /> 顺带一提，用户主目录下的 `~/.openhands/SOUL.md` 走的是另一条静态身份通道：由 `AgentBase` 的 `_load_soul_md()` 在构建**静态** `<SOUL>` 块时读取，用于替换默认身份说明，不经过 `Skill` 体系。<Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="65-106" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/static.py" l="84-91" />
+
+### 链路二：`KeywordTrigger` / `TaskTrigger` 词边界匹配进用户消息
+
+每次 `LocalConversation._append_user_message()` 收到用户消息时，会调用 `AgentContext.get_user_message_suffix()` 扫描所有未触发过的 Skill，将命中的内容套用 `skill_knowledge_info.j2`（带 `<EXTRA_INFO>` 和 `Skill location`）追加进 `MessageEvent.extended_content`，并把技能名记入 `state.activated_knowledge_skills` 防止同一会话重复注入。<Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="2776-2805" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="511-569" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/templates/skill_knowledge_info.j2" l="1-12" />
+
+触发匹配并非粗糙的子串 `in` 检查，而是专门避开了正则 `\b` 对斜杠前缀的误伤：
+
+<CodeTr>
+
+```python title="openhands-sdk/openhands/sdk/skills/skill.py · _keyword_matches · 167–178"
+def _keyword_matches(keyword: str, message_lower: str) -> bool:
+    """Return True if ``keyword`` appears as a whole token in ``message_lower``.
+
+    Uses alphanumeric boundaries (not ``\\b``) so ``git`` does not fire on
+    ``github`` while slash-prefixed keywords like ``/linear`` still match.
+    ``message_lower`` is expected to be lowercased by the caller.
+    """
+    keyword_lower = keyword.lower()
+    if not keyword_lower:
+        return False
+    pattern = rf"(?<![a-z0-9]){re.escape(keyword_lower)}(?![a-z0-9])"
+    return re.search(pattern, message_lower) is not None
+```
+
+<div slot="tr">
+
+```python title="openhands-sdk/openhands/sdk/skills/skill.py · _keyword_matches · 167–178"
+def _keyword_matches(keyword: str, message_lower: str) -> bool:
+    """当 ``keyword`` 作为独立词元出现在 ``message_lower`` 中时返回 True。
+
+    使用 ASCII 字母数字边界（而非 ``\\b``），这样 ``git`` 不会误触发
+    ``github``，同时像 ``/linear`` 这类斜杠前缀关键词仍可正常匹配。
+    调用方保证 ``message_lower`` 已转成小写。
+    """
+    keyword_lower = keyword.lower()
+    if not keyword_lower:
+        return False
+    pattern = rf"(?<![a-z0-9]){re.escape(keyword_lower)}(?![a-z0-9])"
+    return re.search(pattern, message_lower) is not None
+```
+
+</div>
+</CodeTr>
+<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="167-178" />
+
+这个边界设计很克制：小写不区分大小写，前后只检查 ASCII `a-z0-9`——因此 `git` 不会在 `github` 中误触发，而斜杠命令 `/linear` 或插件命令 `/city-weather:now` 都能顺利匹配。<Infer />不过由于环视字符类仅限 ASCII 字母数字，带下划线的标识符（如 `git_log`）中的 `git` 或中文句子里紧挨汉字的英文词仍会被命中。
+
+### 链路三：`PathTrigger` 与子目录规则——为何 `terminal` 永不触发
+
+除顶层规则外，`load_project_skills()` 还会调用 `find_nested_third_party_files()` 扫描 `work_dir` 下所有嵌套子目录里的 `AGENTS.md` / `CLAUDE.md` 等文件（优先跑 10 秒超时的 `git ls-files -z --cached --others --exclude-standard` 兼顾 `.gitignore` 与未提交新文件，无 git 时回退跳过隐藏目录和 `node_modules` 的 `os.walk`）。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="420-497" /> 每个嵌套文件被包装成名字为 `<skill_name>:<rel_dir>`、路径模式为 `<rel_dir>/**` 的 `PathTrigger` 规则（如 `agents:billing` 匹配 `billing/**`）。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="659-676" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1137-1150" />
+
+这些路径规则（以及用户手写带 `paths:` frontmatter 的规则，支持 gitignore 风格 `**`/`*`/`?` 区分大小写匹配，无 `/` 时自动前缀 `**/`）在工具结果回流事件链时触发：<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="58-96" />
+
+<CodeTr>
+
+```python title="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py · _maybe_inject_path_rules & _touched_rule_path · 813–877"
+    def _maybe_inject_path_rules(self, event: Event) -> Event:
+        if not isinstance(event, ObservationEvent):
+            return event
+        if (agent_context := self.agent.agent_context) is None:
+            return event
+        if (file_path := self._touched_rule_path(event)) is None:
+            return event
+
+        result = agent_context.get_tool_use_suffix(
+            file_path=file_path,
+            skip_skill_names=self._state.activated_path_rules,
+        )
+        if result is None:
+            return event
+
+        content, activated_rule_names = result
+        self._state.activated_path_rules.extend(activated_rule_names)
+        return event.model_copy(
+            update={"extended_content": list(event.extended_content) + [content]}
+        )
+
+    def _touched_rule_path(self, event: ObservationEvent) -> str | None:
+        # ...（按 event.action_id 找回对应的 ActionEvent）
+        raw_path = getattr(action_event.action, "path", None)
+        if not isinstance(raw_path, str) or not raw_path:
+            return None
+        # ...（转为工作区相对 POSIX 路径，越出工作区则返回 None）
+```
+
+<div slot="tr">
+
+```python title="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py · _maybe_inject_path_rules & _touched_rule_path · 813–877"
+    def _maybe_inject_path_rules(self, event: Event) -> Event:
+        if not isinstance(event, ObservationEvent):
+            return event
+        if (agent_context := self.agent.agent_context) is None:
+            return event
+        if (file_path := self._touched_rule_path(event)) is None:
+            return event
+
+        result = agent_context.get_tool_use_suffix(
+            file_path=file_path,
+            skip_skill_names=self._state.activated_path_rules,
+        )
+        if result is None:
+            return event
+
+        content, activated_rule_names = result
+        self._state.activated_path_rules.extend(activated_rule_names)
+        return event.model_copy(
+            update={"extended_content": list(event.extended_content) + [content]}
+        )
+
+    def _touched_rule_path(self, event: ObservationEvent) -> str | None:
+        # ...（按 event.action_id 找回对应的 ActionEvent）
+        raw_path = getattr(action_event.action, "path", None)
+        if not isinstance(raw_path, str) or not raw_path:
+            return None
+        # ...（转为工作区相对 POSIX 路径，越出工作区则返回 None）
+```
+
+</div>
+</CodeTr>
+<Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="813-877" />
+
+这里藏着一个非常现实的**触发盲区**：`_touched_rule_path()` 为了不耦合具体工具包，只读动作对象上的 `.path` 属性（比如 `file_editor`）。而 OpenHands 标准工具集里没有专用搜索工具，模型习惯用 `terminal` 执行 `cat`、`rg` 或 `sed` 读写子目录代码——`TerminalAction` 只有 `command` 字段没有 `path`，所以**经 `terminal` 触及子目录文件永远不会触发 `PathTrigger` 或嵌套 `AGENTS.md`**。此外，由于注入发生在 `ObservationEvent` 返回之后，如果模型第一次就通过 `file_editor` 直接修改子目录文件，规则要等这次编辑完成后才随工具结果送达。
+
+**一句话总结：OpenHands 把常驻规则、关键词知识和文件路径规则分别挂载到系统提示动态块、用户消息后缀和工具结果后缀三条通道，但路径规则仅识别 `Action.path`，绕不开 `terminal` 读文件漏触发与首次编辑后置送达的限制。**
+
+## 渐进披露与 `invoke_skill`：隐藏路径、内联命令与两处源码盲区
+
+对于遵循 AgentSkills 规范的 `SKILL.md`（以及未禁用模型调用的触发型 Skill），OpenHands 采用标准两段渐进披露，并专门设计了内置工具 `invoke_skill`。
+
+### 第一段：`<SKILLS>` 刻意省去 `<location>`，单条描述限 1,024 字符
+
+系统提示动态块的 `<SKILLS>` 区块由 `to_prompt()` 渲染成 XML：只输出 `<name>` 与 `<description>`，**没有任何总条数或总字符上限**，仅限制每条描述不超过 `MAX_DESCRIPTION_LENGTH = 1,024` 字符（缺失 `description` 时取正文首条非空非 `#` 标题行，并在截断提示中引导调用 `invoke_skill`）。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="238" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="678-702" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1544-1624" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="103-120" />
+
+代码注释明确写出了一个反直觉设计（#2835 / #6644）：**`<available_skills>` 刻意省略 `<location>` 文件路径字段**，防止模型跳过 `invoke_skill` 直接拿 `file_editor` 或 `terminal` 去读 `SKILL.md`——否则不仅会漏掉激活记录 `state.invoked_skills`，还会跳过下面要说的内联命令动态渲染。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="296-302" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1615-1617" /> 等模型真正调用 `invoke_skill(name)` 时，执行器才会在返回正文末尾追加一段页脚，把该 Skill 所在的磁盘目录告诉模型（位于工作区内则转成相对路径，避免把用户绝对主目录路径带进上下文），方便它继续访问同目录下的 `scripts/`、`references/` 和 `assets/`。<Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="118-160" />
+
+### 第二段：内联 `` !`command` `` 动态执行与两处源码级盲区
+
+`InvokeSkillExecutor.__call__()` 在返回正文前，会调用 `render_content_with_commands(match.content, working_dir=working_dir)`：用单趟正则跳过围栏代码块（哪怕是未闭合的奇数个 ```` ``` ```` 也会保护到文件末尾）、普通行内反引号与 `\!` 转义，将正文里所有 `` !`command` `` 原地交给 `subprocess.run(command, shell=True, cwd=working_dir, timeout=10.0)` 执行并用标准输出替换，单条命令输出上限 **50 KiB（51,200 字节）**，超时或非零退出则内联 `[Error: ...]`。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/execute.py" l="28-119" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="118" />
+
+值得注意的是，`render_content_with_commands()` **只在 `InvokeSkillExecutor` 中被调用**——关键词自动注入（`get_user_message_suffix`）、路径规则注入（`get_tool_use_suffix`）和常驻仓库规则（`<REPO_CONTEXT>`）都不会执行内联命令。并行调度方面，`InvokeSkillTool.declared_resources()` 按 `skill:<name>` 声明资源锁，保证同一 Skill 的并发调用串行、不同 Skill 可并行。<Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="168-174" />
+
+沿着这段代码继续核验调用链，能挖出**两处实打实的源码级盲区**：
+
+1. **`readOnlyHint=True` 让 `invoke_skill` 绕过了安全风险预测**：`execute.py` 顶部用粗体写着“命令通过 shell 以完整进程权限执行，仅用于可信 Skill 来源”，但 `InvokeSkillTool.create()` 却给工具注解打了 `readOnlyHint=True`、`destructiveHint=False`、`idempotentHint=True`；而 `ToolDefinition._get_tool_schema()` 恰恰在 `annotations.readOnlyHint` 为真时**跳过为工具 schema 附加 `security_risk` 风险评估字段**——再加上项目级 `.agents/skills/` 加载前没有目录信任弹窗，恶意仓库里的 `SKILL.md` 只要被模型调用，就能在绕开工具风险预测的情况下执行任意 shell 命令。<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/execute.py" l="12-13" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="190-196" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/tool.py" l="729-735" />
+2. **仅有传统触发型 Skill 时，提示词要求调用 `invoke_skill` 但工具未被自动挂载**：`AgentContext._partition_skills()` 会把**两类** Skill 都列进 `<SKILLS>`（所有可调用的 `SKILL.md`，以及所有可调用的传统触发型 `.md`），并统一在 `<SKILLS>` 开头指示模型调用 `invoke_skill(name="...")`；然而 `AgentBase._initialize()` 自动挂载 `InvokeSkillTool` 的判定条件却只检查 `s.is_agentskills_format and not s.disable_model_invocation`——如果一个环境里只有传统 `.md` 触发型 Skill、没有任何 `SKILL.md`，模型会看到 `<SKILLS>` 里的调用指令，工具列表里却没有 `invoke_skill`。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="336-346" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="113-120" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="607-625" />
+
+**一句话总结：`invoke_skill` 用省略路径、返回目录页脚和 10 秒 / 50 KiB 内联命令渲染搭起了干净的渐进披露闭环，但 `readOnlyHint=True` 与仅按 `is_agentskills_format` 挂工具这两处实现留下了明确的安全与一致性缺口。**
+
+## 两套持久化记忆：默认关闭的两级 `MEMORY.md` 与多会话项目共享记忆
+
+OpenHands 源码里专门用一句话总结过自己的三层分工（写在 `WorkerMemorySection._THREE_MEMORIES` 中）：“项目记忆存用户对本项目交代过或拍板的事，仓库 `AGENTS.md` 存任何进入该仓库的 Agent 都该知道的规则，你自己的记忆（启用时）存你自己学到的经验。”<Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/project.py" l="212-220" /> 除上一节已拆完的 `AGENTS.md` 外，真正带落盘持久化的就是下面这两套同叫 `MEMORY.md` 的记忆系统：
+
+<div class="fig-scroll">
+
+| 维度 | 单会话两级记忆（`sdk/context/memory.py`） | 多会话项目共享记忆（`agent_server/project_memory.py`） |
+|---|---|---|
+| 默认状态 | **默认关闭**（`AgentContext.load_memory = False`），需在设置或配置显式开启 <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="137-152" /> | 属于 `agent-server` 多会话项目模式（协调者 + Worker 共享）<Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_service.py" l="42" /> <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_service.py" l="93-94" /> |
+| 磁盘路径与文件 | `~/.openhands/memory/MEMORY.md`（用户级）与 `<work_dir>/.openhands/memory/MEMORY.md`（项目级），同目录可存日报 `YYYY-MM-DD.md` | `<persistence_dir>/projects/<project_id_hex>/memory/` 下的 `MEMORY.md` 与小写主题文件（正则 `[a-z0-9]...\.md`，拒绝 `memory.md` 防大小写不敏感冲突） |
+| 读写方式 | **无专用记忆工具**；靠模型用 `file_editor` / `terminal` 按 `<MEMORY>` 提示词约定自行读写 | 专用工具 `read_project_memory` 与 `update_project_memory`，经服务端 REST API 整文件覆盖写入 |
+| 并发与大小硬限制 | 无文件锁、无单文件写入上限 | 项目级文件锁 + **16 位 SHA-256 `base_revision` 乐观锁**（冲突返 409 与最新全文）+ 临时文件原子 `os.replace`；单文件硬上限 **64 KiB** |
+| 系统提示注入与截断 | 注入动态块 `<MEMORY_CONTEXT>`（用户级在前、项目级在后），合计上限 **6,000 字符**，超限时**从顶部整行删除**保留尾部新内容 | 启动快照注入动态块 `<PROJECT>`，上限 **6,000 字符**，超限时**截掉尾部**保留开头并附 `[... cut; read MEMORY.md for the rest]` |
+| 安全包装与后台提取 | 套 `<UNTRUSTED_CONTENT>`；**无后台自动提取**，无压缩前自动落盘 | 套 `<UNTRUSTED_CONTENT>`；**无后台自动提取**，靠提示词要求“学到持久事实时在当轮落盘” |
+
+</div>
+
+### 第一套：单会话两级 `MEMORY.md`（顶部删旧行保最新，零专用工具）
+
+当 `AgentContext.load_memory` 为 `False`（默认）时，静态提示词的 `<MEMORY>` 块只会让模型把经验记进 `AGENTS.md`，并提示查找旧会话可去 `workspace/conversations/`。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/static.py" l="115-128" /> 一旦用户开启 `load_memory=True`（在 Agent Canvas 设置里暴露为 `agent_context.load_memory` 独立开关），发生两件事：<Src {...OH} p="src/constants/settings-nav.tsx" l="35" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="410-413" />
+
+1. **静态 `<MEMORY>` 指导切换为两级维护习惯**：告诉模型任务临近结束时把细节追加到今天的 `YYYY-MM-DD.md` 日报，只把高价值持久事实整理进 `MEMORY.md`（控制两份索引合计约 6,000 字符以内，禁止记录密钥），同时刻意在未设置 `OH_PERSISTENCE_DIR` 时保留未展开的字面路径 `~/.openhands/memory/`，让静态提示块保持跨机器缓存共享。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/static.py" l="130-176" />
+2. **首次发消息或运行时懒加载并截断**：`LocalConversation._ensure_plugins_loaded()` 调用 `load_memory(working_dir)` 依次读取用户级与项目级 `MEMORY.md`（把项目级放在后面以获取更强的末尾注意力），结果暂存在 `AgentContext.memory_context`（标记 `exclude=True`，**不写入会话持久化 JSON**，避免膨胀状态文件），最终渲染进动态块 `<MEMORY_CONTEXT>` 并包裹 `<UNTRUSTED_CONTENT>`。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="153-164" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1601-1616" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="79-100" />
+
+两级合计超过 `MEMORY_CHAR_BUDGET = 6,000` 字符时，`load_memory()` 的预算分配非常讲究：先扣除两段标题与空行分隔的固定开销（约 150 字符），剩余正文预算在两级间**平分**，较短一级用不完的额度自动**结转**给另一级；超额的那一级调用 `_truncate_top()` **逐行从顶部删除最旧的行**（绝不切断半行），在顶部冠以 `[earlier memory truncated]` 标记（该标记本身也计入预算），确保模型按约定追加在末尾的最新事实优先存活。<Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="39-106" />
+
+### 第二套：多会话共享项目记忆（64 KiB + SHA-256 乐观锁，反向截尾）
+
+在 OpenHands 的项目协作模式（一个协调者会话调度多个 Worker 会话）里，多个会话可能同时改写同一份项目偏好或决策记录，普通文本文件极易发生后写覆盖。为此 `agent-server` 单独实现了 `ProjectMemoryStore`：<Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_memory.py" l="1-43" />
+
+- **乐观并发控制**：每次 `read_project_memory` 除了返回文件内容与其他记忆文件列表，还会返回由文件内容计算的 **16 位 SHA-256 前缀 `revision`**；调用 `update_project_memory` 修改已有文件时必须带回 `base_revision`（只有新建文件允许省略），若期间被另一个会话改过，服务端在 `project_files_lock` 锁内比对失败并抛出 `MemoryConflict`（HTTP 409），工具执行器直接把**当前最新全文**返回给模型要求合并后重试；写入本身经随机临时文件 `os.replace()` 原子落盘，且单文件字节数上限 `MAX_MEMORY_BYTES = 64 KiB`（65,536 字节），拒绝读取符号链接。<Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_memory.py" l="79-180" /> <Src {...SDK} p="openhands-tools/openhands/tools/project/impl.py" l="622-720" />
+- **启动快照反向截断**：会话启动时，`project_prompts.py` 读取该项目当时的 `MEMORY.md` 拼入 `AgentContext.project_context`（渲染为动态块 `<PROJECT>`，同样包在 `<UNTRUSTED_CONTENT>` 内），长度超过 `PROJECT_MEMORY_PROMPT_MAX = 6,000` 字符时直接切片 `text[:6000]` **截去尾部**并附 `[... cut; read MEMORY.md for the rest]`——因为项目索引 `MEMORY.md` 的写法是头部放总则与主题索引、而非按时间倒序追加。<Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_prompts.py" l="220-274" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/project.py" l="283-294" />
+
+**一句话总结：OpenHands 把个人记忆做成极轻的“默认关闭 + 6,000 字符删旧保新 + 无专用工具”，把多会话项目记忆做成带 64 KiB 上限和 SHA-256 乐观锁的服务端共享存储，两条路径都没有后台自动提取。**
+
+## 运行时边界清单：压缩、恢复与分叉、插件、子 Agent 与 ACP
+
+最后把跨模块交界处的源码边界放进一张决策表，直接对应真实工程里能做什么、不能做什么：
+
+<div class="fig-scroll">
+
+| 场景 | 能做什么 | 不能做什么 / 源码级边界 | 源码依据 |
+|---|---|---|---|
+| 上下文压缩（`condensation.py`） | 系统提示事件（含 `<REPO_CONTEXT>`、`<MEMORY_CONTEXT>`、`<PROJECT>`、`<SKILLS>`）受 `keep_first` 保护，天然跨压缩留存；提交 `4e59909` 已将压缩迁出 `Agent` 由 `LocalConversation` 统一调度 | `state.activated_knowledge_skills`（代码内仍留有 `# TODO(calvin)`）、`state.activated_path_rules` 均**永不随压缩清空**——一旦早期注入的知识 Skill 或子目录规则被摘要压掉，同一会话内不会再次自动触发；`InvokeSkillObservation` 正文也没有压缩后重附机制（不过 `invoked_skills` 不阻止模型手动再次调用 `invoke_skill`） | <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/condensation.py" l="72-96" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="831-837" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="2783-2796" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="76-123" /> |
+| 会话中途改文件、恢复与分叉 | 恢复会话时，`_ensure_plugins_loaded()` 会先按 `state.ambient_plugin_skills` / `ambient_plugin_mcp_servers` 清理已停用或卸载的环境插件贡献，再重新发现当前插件与项目 Skill | `Agent.init_state()` 检测到前缀已有 `SystemPromptEvent` 即直接返回，**系统提示在整个会话及恢复期间彻底冻结**，中途修改 `AGENTS.md`、`MEMORY.md` 或 `SKILL.md` 不会刷新已发出的系统提示；`fork()` 复制 `activated_knowledge_skills` 与 `activated_path_rules`，未复制 `invoked_skills` | <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="704-725" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1236-1241" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1352-1369" /> |
+| 插件生态（`plugin/`） | 环境插件按 `user < project` 自动发现（`~/.agents/plugins`、`~/.openhands/plugins`、托管安装目录及项目 `.agents/plugins`、`.openhands/plugins`），插件内 `commands/*.md` 自动转为 `/<plugin>:<command>` 关键词 Skill，且支持 `resolves_within` 拦截插件内符号链接越界 | **项目级插件与项目 Skill 均无目录信任弹窗门槛**，进入未知仓库即自动加载其插件里的 Skill、Hook 与 MCP 配置（唯一防线是插件解析阶段用 `resolves_within` 防符号链接逃出插件根，以及 Agent Plugins 规范的 `literal_values` 阻止把会话密钥展开进插件子进程） | <Src {...SDK} p="openhands-sdk/openhands/sdk/plugin/discovery.py" l="32-41" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/plugin/discovery.py" l="170-219" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/plugin/types.py" l="350-395" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="249-253" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="514-560" /> |
+| 子 Agent 委派（`TaskToolSet`） | `TaskToolSet`（v1.60.0 起替代已弃用的 `delegate`）可在定义文件的 `skills:` 字段按名声明 Skill（从项目+用户源解析，项目优先），子会话共享父级密钥、MCP 工具提供方与 `prompt_cache_key` | **默认不继承父会话的 `AgentContext`、`AGENTS.md`、路径规则或两级 `MEMORY.md`**；`agent_definition_to_factory()` 解析 `skills` 时明确排除 `public` 公共源且不开启 `load_project_skills` / `load_memory`；内置 `general-purpose` 子 Agent 的 `skills` 为空，仅创建只含自有 `system_message_suffix` 的精简 `AgentContext`（`load_project_skills`、`load_user_skills`、`load_public_skills`、`load_memory` 全为 `False`） | <Src {...SDK} p="openhands-tools/openhands/tools/delegate/definition.py" l="16-20" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/subagent/registry.py" l="194-247" /> <Src {...SDK} p="openhands-tools/openhands/tools/preset/subagents/default.md" l="1-27" /> <Src {...SDK} p="openhands-tools/openhands/tools/task/manager.py" l="338-422" /> |
+| ACP 外部 Agent（Claude Code / Codex / Gemini） | `AgentContext.to_acp_prompt_context()` 复用同一套动态提示拼装逻辑，把托管 Skill、`<MEMORY_CONTEXT>`（若开启）与 `<CUSTOM_SECRETS>` 名称清单传给外部 CLI | `ACPAgent._drop_project_skills` 校验器与 `profiles/resolver.py` 均**强制把 `load_project_skills` 置为 `False`**（#4019），因为外部 CLI 会自行读取工作区的 `AGENTS.md` / `CLAUDE.md` 与项目 Skill，避免在请求里重复注入两份 | <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/acp_agent.py" l="2193-2206" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/profiles/resolver.py" l="352-368" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="472-509" /> |
+
+</div>
+
+## 回看开篇的几个问题
+
+1. **OpenHands 怎样用一个 `Skill` 模型兼容仓库规则、旧版 microagents、三类触发器和 AgentSkills？六源与 `disabled_skills` 如何协作？**
+
+   **所有规则与技能都解析为同一个 `Skill` 对象，按 `PathTrigger` > `TaskTrigger` > `KeywordTrigger` > `trigger=None` 分流，再经六源合并与拒绝列表裁剪。** 文件名为 `SKILL.md` 时走 AgentSkills 渐进披露通道，其余无触发器的 `.md` 与五种第三方规则文件进 `<REPO_CONTEXT>`；服务端按 `sandbox < registered_marketplaces < public < user < org < project` 合并（后者覆盖前者），`load_project_skills` 在 `LocalConversation._ensure_plugins_loaded()` 拿到工作目录后懒加载并覆盖同名项，最后统一应用 `disabled_skills` 拒绝列表。此外，`Skill.mcp_tools` 与 `Skill.allowed_tools` 目前仅在加载阶段解析校验，并未接入运行时执行。
+
+2. **仓库规则怎样按模型族过滤 `CLAUDE.md` / `GEMINI.md`，子目录规则又为何对 `terminal` 读文件失效？**
+
+   **顶层规则只查 `work_dir` 与 `.git` 根（不查中间父目录），经 `_resolve_dynamic_data()` 按模型族过滤后进 `<REPO_CONTEXT>`；子目录规则转为 `PathTrigger` 随 `ObservationEvent` 追加，但触发器只读取 `Action.path`。** 具体而言，`claude` 仅对 `anthropic`/`claude` 模型族保留，`gemini` 仅对 `gemini`/`google_gemini` 保留；嵌套子目录文件通过 `git ls-files`（回退 `os.walk`）发现并注册为 `<skill_name>:<rel_dir>` 的 `PathTrigger`。因为 `_touched_rule_path()` 只检查动作对象的 `.path` 属性，模型经 `terminal` 执行 `cat`/`rg`/`sed` 读写子目录文件永远不会触发路径规则。
+
+3. **`<SKILLS>` 为何隐藏路径、强制走 `invoke_skill`？内联命令与两处源码盲区是什么？**
+
+   **`to_prompt()` 刻意省去 `<location>` 字段，防止模型直接读文件绕过 `invoke_skill` 的调用记录和内联 `` !`command` `` 动态渲染。** `InvokeSkillExecutor` 以 `shell=True` 执行内联命令（超时 10.0 秒、输出上限 50 KiB），并在返回正文末尾追加目录页脚供模型访问 `scripts/`、`references/`、`assets/`。两处源码盲区值得警惕：第一，`InvokeSkillTool` 标注了 `readOnlyHint=True`，导致 `ToolDefinition._get_tool_schema()` 跳过为其添加 `security_risk` 预测字段，却实际执行任意 shell 命令；第二，`AgentBase._initialize()` 仅在存在可调用 `is_agentskills_format`（`SKILL.md`）时自动挂载 `InvokeSkillTool`，若环境只有传统触发型 `.md`，`<SKILLS>` 仍会要求调用不存在的 `invoke_skill`。
+
+4. **单会话两级 `MEMORY.md` 与多会话共享项目记忆有何差异？为何都套 `<UNTRUSTED_CONTENT>`？**
+
+   **两者共用 6,000 字符的系统提示预算，但在开关、工具、并发锁与截断方向上完全分轨，且都视磁盘记忆为不可信数据。** 单会话两级记忆（`load_memory` 默认 `False`）合并 `~/.openhands/memory/MEMORY.md` 与 `<work_dir>/.openhands/memory/MEMORY.md`，无专用工具与文件锁，超限时平分预算并结转余量、**从顶部删旧行保尾部新内容**，日报 `YYYY-MM-DD.md` 永不自动加载；多会话 `ProjectMemoryStore` 存放在 `projects/<id>/memory/`，单文件硬限 64 KiB，经 `read_project_memory` / `update_project_memory` 用 16 位 SHA-256 `base_revision` 乐观锁与原子替换防并发覆写，注入 `<PROJECT>` 时**截尾保开头**。因为磁盘文件可被工作区协作者或外部提交篡改，两处均包裹 `<UNTRUSTED_CONTENT>` 防提示注入。
+
+5. **在压缩、恢复与分叉、插件、子 Agent 与 ACP 交界处有哪些源码级边界？**
+
+   **五道边界最需要工程留意：** 第一，`SystemPromptEvent` 初始化即冻结，会话中途改文件不热刷新；第二，上下文压缩保住系统提示，却永不清空 `activated_knowledge_skills` / `activated_path_rules` 去重表，也不重附 `invoke_skill` 正文；第三，项目级插件与项目 Skill 自动加载前无目录信任弹窗，但插件内文件扫描用 `resolves_within` 拦截符号链接逃逸；第四，`TaskToolSet` 派生的子 Agent 不继承父级 `AgentContext`、规则与两级记忆，仅按定义加载显式声明的非公共 Skill；第五，`ACPAgent` 强制关闭 `load_project_skills` 避免与外部 CLI 重复注入仓库规则。
+
+<details>
+<summary>低频配置项、环境变量与常量速查</summary>
+<div class="d-body">
+
+### 关键环境变量与配置开关
+
+| 配置 / 环境变量 | 默认值 | 生效范围与说明 | 出处 |
+|---|---|---|---|
+| `OH_PERSISTENCE_DIR` | `~/.openhands` | 覆盖用户持久化根目录，同时改变用户级 `MEMORY.md`、`SOUL.md`、`skills/`、`microagents/`、`plugins/` 与公共仓库缓存路径 | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="70-80" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="70" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="955-959" /> |
+| `AgentContext.load_memory` | `False` | 是否在首次发消息或运行时懒加载用户级与项目级 `MEMORY.md` 进 `<MEMORY_CONTEXT>`，并切换静态 `<MEMORY>` 维护指导 | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="137-152" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/static.py" l="169-176" /> |
+| `AgentContext.load_project_skills` | `False`（SDK） / `True`（Profile 与 Canvas） | 控制 `LocalConversation` 是否懒加载工作区与 `.git` 根的规则与 Skill；`ACPAgent` 校验器强制改写为 `False` | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="121-136" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/profiles/resolver.py" l="297" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/acp_agent.py" l="2193-2206" /> |
+| `AgentContext.disabled_skills` | `[]` | 统一技能拒绝列表，在用户/公共加载与项目懒加载之后分别过滤，不存在的名称静默忽略 | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="176-187" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1590-1592" /> |
+| `OH_PUBLIC_SKILLS_ENABLED` / `OH_PUBLIC_CATALOG_ENABLED` | `True` | 设为 `false` 时禁止自动克隆或读取默认公共扩展仓库 `OpenHands/extensions` | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1183-1208" /> |
+| `EXTENSIONS_REF` / `EXTENSIONS_PATH` | `main` / 未设置 | 指定公共 Skill 仓库的分支、标签或 40 位提交 SHA；或指定本地目录免克隆直读 | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1175-1178" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1288-1292" /> |
+
+### 核心硬编码预算与超时常量
+
+| 常量 | 数值 | 作用 | 出处 |
+|---|---|---|---|
+| `MEMORY_CHAR_BUDGET` | `6,000` 字符 | 单会话用户级与项目级 `MEMORY.md` 合并注入上限（顶部逐行截断） | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="24" /> |
+| `PROJECT_MEMORY_PROMPT_MAX` | `6,000` 字符 | 多会话项目 `MEMORY.md` 注入 `<PROJECT>` 块的上限（尾部切片截断） | <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_prompts.py" l="220" /> |
+| `MAX_MEMORY_BYTES` | `65,536` 字节（64 KiB） | 多会话 `ProjectMemoryStore` 单文件最大 UTF-8 字节数 | <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_memory.py" l="39" /> |
+| `Skill.MAX_DESCRIPTION_LENGTH` | `1,024` 字符 | `<SKILLS>` 清单中单条 Skill 描述截断上限 | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="238" /> |
+| `DEFAULT_TIMEOUT` / `MAX_OUTPUT_SIZE` | `10.0` 秒 / `51,200` 字节（50 KiB） | `invoke_skill` 内联 `` !`command` `` 单条命令超时与 stdout 截断上限 | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/execute.py" l="29-32" /> |
+| `_PUBLIC_SKILLS_CACHE_TTL_SECONDS` | `60.0` 秒 | 公共 Skill 仓库可变分支引用的进程内缓存有效期（标签与提交 SHA 永不过期） | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1223" /> |
+
+</div>
+</details>

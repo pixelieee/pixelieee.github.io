@@ -1,0 +1,315 @@
+---
+title: "OpenHands: Unified Skill Model, Three Triggers and Dual MEMORY.md Stores"
+dek: "OpenHands funnels repo instructions, nested path rules, legacy microagents, and AgentSkills into one Skill model merged across six sources with forced invoke_skill loading, pairs opt-in 6,000-char two-tier MEMORY.md with optimistic-locked ProjectMemoryStore, and never runs background extraction or resets dedup sets on compaction."
+summary: "From OpenHands/software-agent-sdk at commit de083aa and OpenHands/OpenHands at commit c9efdf1: how OpenHands unifies repo instructions, nested path rules, legacy microagents, and AgentSkills under one Skill model across six sources and disabled_skills, gates CLAUDE.md/GEMINI.md by model family, enforces invoke_skill with inline shell execution and readOnlyHint blind spots, splits persistent memory across opt-in two-tier MEMORY.md and optimistic-locked ProjectMemoryStore, and defines compaction, plugin, subagent, and ACP boundaries."
+date: "2027-01-01"
+updated: "2027-01-01"
+topic: "Agent engineering"
+status: "published"
+pinned: "software-agent-sdk @ de083aa · OpenHands @ c9efdf1"
+tags:
+  - Memory
+  - Skills
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigOpenHandsMemorySkills from '../../components/FigOpenHandsMemorySkills.astro';
+
+export const SDK = { repo: 'OpenHands/software-agent-sdk', rev: 'de083aaac0ffa744f25bca5ff09adcd10b892a57' };
+export const OH = { repo: 'OpenHands/OpenHands', rev: 'c9efdf1a65c3f6e8091edf8cf2dce9be57ae4780' };
+
+**One-line takeaway:** OpenHands unifies repo rules, three trigger types, and `invoke_skill` under one `Skill` model, adds opt-in two-tier `MEMORY.md` plus optimistic-locked project memory, and keeps zero background extraction with compaction-persistent dedup sets.
+
+This study audits the OpenHands V1 SDK repository `OpenHands/software-agent-sdk` at pinned commit `de083aa` (default-branch HEAD as of 2026-12-28, 52 commits past `v1.73.1`), cross-referenced against the UI and launcher repository `OpenHands/OpenHands` (Agent Canvas `v1.60.1`, commit `c9efdf1`, pinning `agent-server 1.73.1`). <Src {...OH} p="config/defaults.json" l="3-10" /> Earlier [Tools](/notes/openhands-tools/) and [Context](/notes/openhands-context/) notes pinned `fb041e6` (`v1.67.0`); this audit verifies the complete rules, memory, skills, plugins, subagent, and multi-conversation project memory stack on mainline (including commit `4e59909`, which moved condensation out of `Agent` into `LocalConversation`).
+
+Two upfront source realities contradict common assumptions about OpenHands:
+
+1. **There is no separate rule engine and no background memory extractor:** repository instructions (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`), nested directory rules, legacy `.openhands/microagents/`, and AgentSkills (`SKILL.md`) all compile into a single `Skill` Pydantic model; session-level durable memory (`load_memory`) is off by default with no dedicated memory tools or background distillation job—the agent edits files directly via `file_editor` or `terminal`. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="181-295" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="137-152" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/static.py" l="137-151" />
+2. **Two distinct `MEMORY.md` systems coexist with opposite truncation directions:** opt-in two-tier session memory (`~/.openhands/memory/MEMORY.md` + `<workspace>/.openhands/memory/MEMORY.md`) enforces a shared **6,000-character** cap by **dropping oldest lines from the top** to keep the newest tail, whereas `agent-server`'s multi-conversation `ProjectMemoryStore` injects up to **6,000 characters** of project `MEMORY.md` into `<PROJECT>` by **slicing off the tail** and preserving the opening index. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="23-54" /> <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_prompts.py" l="220-274" />
+
+Five concrete questions guide the audit:
+
+1. How does OpenHands unify repo instructions, legacy `.openhands/microagents/`, three trigger types (`KeywordTrigger`, `TaskTrigger`, `PathTrigger`), and AgentSkills (`SKILL.md`) under one `Skill` model? How do the six-source precedence chain and `disabled_skills` deny-list work together?
+2. How does OpenHands gate `CLAUDE.md` / `GEMINI.md` by model family and convert nested directory rules into `PathTrigger` tool-result appends—and why do `terminal` file reads never fire them?
+3. Why does `<SKILLS>` intentionally omit file paths to enforce `invoke_skill`? What happens with inline `` !`command` `` execution, auto-attaching `InvokeSkillTool`, and the `readOnlyHint=True` security-prediction blind spot?
+4. How do two-tier session `MEMORY.md` (`load_memory`) and shared multi-conversation `ProjectMemoryStore` differ in storage layout, budgets, truncation direction, and concurrency control, and why do both wrap contents in `<UNTRUSTED_CONTENT>`?
+5. What source-level boundaries emerge across compaction, resume and fork, ambient plugins, `TaskToolSet` subagents, and ACP external agents?
+
+## Overview: one `Skill` model, dual `MEMORY.md` stores, and six-source precedence
+
+Start with the top-level map. OpenHands builds context persistence on two pillars: a **single `Skill` abstraction** covering static repo instructions, keyword/task triggers, path rules, and progressive-disclosure `SKILL.md` bundles, plus **two separate `MEMORY.md` persistence layers** for single-session vs. multi-conversation project work. The table below summarizes each channel, its defaults, and source citations:
+
+<div class="fig-scroll">
+
+| Channel | Mechanism | Key numbers & defaults | Source |
+|---|---|---|---|
+| Repo rules & nested `PathTrigger` | Top-level `AGENTS.md`, `agent.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules` enter `<REPO_CONTEXT>` (`cwd` and `.git` root only); nested files become `PathTrigger` rules appended to `ObservationEvent` as `<EXTRA_INFO>` | No rule body size cap; `claude`/`gemini` gated by model family; nested walk uses `git ls-files` (**10 s** timeout) falling back to `os.walk` | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="351-357" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1113-1150" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="420-497" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="409-426" /> |
+| 6-source `Skill` & `invoke_skill` | Supports legacy `.md` (including `.openhands/microagents/`) and AgentSkills `SKILL.md`; merges six sources then filters via `disabled_skills`; `<SKILLS>` omits paths and forces `invoke_skill` | Per-description cap **1,024 chars**; public repo branch cache TTL **60 s**; inline `` !`cmd` `` timeout **10.0 s**, output cap **50 KiB (51,200 bytes)** | <Src {...SDK} p="openhands-agent-server/openhands/agent_server/skills_service.py" l="349-441" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="238" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1223" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/execute.py" l="29-32" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="90-160" /> |
+| Two-tier session `MEMORY.md` | `AgentContext.load_memory` defaults to `False`; when enabled, lazily loads user and workspace `MEMORY.md` into `<MEMORY_CONTEXT>`; no dedicated tools; daily logs never auto-load | Shared **6,000-char** budget (fair split + unused rollover), **drops oldest top lines** to preserve recent tail | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="23-106" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="137-164" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1601-1616" /> |
+| Multi-conversation `ProjectMemoryStore` | `agent-server` stores `MEMORY.md` + lowercase topic `.md` files per project, exposing `read_project_memory` and `update_project_memory` across coordinator and workers | **64 KiB** per-file cap; **16-hex** SHA-256 optimistic lock; `<PROJECT>` startup snapshot head-caps at **6,000 chars** (**tail truncated**) | <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_memory.py" l="36-180" /> <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_prompts.py" l="220-274" /> <Src {...SDK} p="openhands-tools/openhands/tools/project/definition.py" l="572-731" /> |
+| Runtime boundaries | `SystemPromptEvent` freezes on init; `LocalConversation` runs condensation and path-rule hooks; ambient plugins auto-load; `TaskToolSet` spawns subagents; `ACPAgent` wraps external CLIs | Compaction never clears `activated_knowledge_skills` / `activated_path_rules`; default subagent gets no parent context/memory; ACP forces `load_project_skills=False` | <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="704-779" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="813-878" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="2780-2797" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/subagent/registry.py" l="194-247" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/acp_agent.py" l="2193-2206" /> |
+
+</div>
+
+<FigOpenHandsMemorySkills lang="en" />
+
+The diagram captures the runtime layout: the upper and middle tracks show one `Skill` model fanning out into frozen dynamic system blocks, user/tool JIT suffixes, and `invoke_skill`; the bottom track contrasts the two `MEMORY.md` stores; the right column flags the main runtime boundaries around prompt freezing, compaction dedup sets, subagents, and un-enforced schema fields. Let us walk through each layer in order.
+
+## Unified `Skill` system: four behaviors, six-source precedence, and `disabled_skills`
+
+Consider launching OpenHands inside a monorepo subdirectory `repo/packages/api`:
+
+```text title="OpenHands disk discovery layout (user home to workspace)"
+~/.openhands/                                   # Overridden by OH_PERSISTENCE_DIR
+├── SOUL.md                                     # Static <SOUL> identity override (not a Skill)
+├── memory/
+│   ├── MEMORY.md                               # User-tier memory index (when load_memory=True)
+│   └── 2026-12-28.md                           # Daily log (never auto-loaded)
+├── skills/                                     # User skills (priority 2, after ~/.agents/skills)
+│   └── installed/                              # install_skill managed store (lowest user tier)
+├── microagents/                                # Legacy compatibility dir (priority 3)
+└── plugins/                                    # User plugins (includes installed/ store)
+~/.agents/
+├── skills/                                     # Canonical user skills dir (priority 1)
+└── plugins/                                    # Canonical user plugins dir
+
+repo/                                           # Contains .git (dir or worktree file) → git_root
+├── AGENTS.md / CLAUDE.md / GEMINI.md           # Repo-root rules (overridden by cwd duplicates)
+├── .agents/skills/ · .openhands/skills/        # Repo-level project skills
+├── .openhands/microagents/                     # Repo-level legacy microagents
+└── packages/
+    └── api/                                    # Current working directory (work_dir)
+        ├── AGENTS.md                           # Wins over repo/AGENTS.md → <REPO_CONTEXT>
+        ├── .openhands/memory/MEMORY.md         # Project-tier memory index
+        ├── .agents/skills/deploy/SKILL.md      # AgentSkills dir format → <SKILLS>
+        └── billing/
+            └── AGENTS.md                       # Nested rule → PathTrigger("billing/**")
+```
+
+### One model for four behaviors: format and trigger dispatch
+
+OpenHands previously called these documents **microagents**; the V1 `software-agent-sdk` renamed them to `Skill` while retaining `.openhands/microagents/` discovery and legacy `.md` file parsing for backward compatibility. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="954-959" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1081-1093" />
+
+`Skill.load()` branches strictly on whether the filename is `skill.md` (case-insensitive): AgentSkills bundles (`<dir>/SKILL.md`, enforcing lowercase hyphenated names matching the parent directory, indexing `scripts/`, `references/`, `assets/`, and parsing sibling `.mcp.json`) versus legacy OpenHands `.md` files (handling third-party instruction filenames and frontmatter `mcp_tools`). <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="389-493" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="136-161" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="335-363" />
+
+`_create_skill_from_metadata()` then infers `trigger` in a fixed precedence order that determines where each skill lands: <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="558-637" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="323-346" />
+
+<div class="fig-scroll">
+
+| Priority | Trigger / format | Placement & activation | Source details & conflicts |
+|---|---|---|---|
+| 1 (highest) | `paths:` frontmatter (comma-separated string or YAML list) or nested repo rule | Excluded from both `<REPO_CONTEXT>` and `<SKILLS>`; appended to `ObservationEvent` on file touch | Validator forces `disable_model_invocation=True`; declaring `paths:` alongside `triggers:` or `inputs:` logs a warning and ignores the latter <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="563-591" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="726-733" /> |
+| 2 | `inputs:` frontmatter → `TaskTrigger` | Listed in `<SKILLS>` (unless model invocation disabled) and auto-injected into user message suffix on match | Auto-adds `/<name>` to trigger keywords; appends a "ask user for missing variables first" prompt when `${var}` or `inputs` exist <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="592-613" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="704-724" /> |
+| 3 | `triggers:` frontmatter → `KeywordTrigger` | Listed in `<SKILLS>` (unless model invocation disabled) and auto-injected into user message suffix on match | A `SKILL.md` with `triggers:` is both advertised in `<SKILLS>` and auto-injected on keyword match <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="186-190" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="615-625" /> |
+| 4 | `trigger=None` + `SKILL.md` format | Advertised in `<SKILLS>` only; body loaded on demand via `invoke_skill` | Standard AgentSkills progressive disclosure <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="339-343" /> |
+| 5 | `trigger=None` + legacy `.md` or third-party instruction file | **Full body always active** inside dynamic `<REPO_CONTEXT>` (omitted from `<SKILLS>`) | Covers `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, and triggerless repo `.md` files <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="344-345" /> |
+
+</div>
+
+### Six-source precedence, lazy loading, and `disabled_skills`
+
+In the SDK, `load_available_skills()` merges three sources in dict-update order: **`public` (lowest) < `user` < `project` (highest)**. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1470-1523" /> In `agent-server`, `load_all_skills()` wraps that with sandbox, registered marketplaces, and org repos into a full six-tier chain (later overrides earlier): <Src {...SDK} p="openhands-agent-server/openhands/agent_server/skills_service.py" l="349-441" />
+
+`sandbox < registered_marketplaces < public (OpenHands/extensions) < user < org < project`
+
+Four operational details matter in practice:
+
+- **First-match within each tier:** User discovery scans `~/.agents/skills/`, `~/.openhands/skills/`, and `~/.openhands/microagents/` in order, then appends enabled installed skills from `~/.openhands/skills/installed/` (explicitly excluding `installed/` from the regular scan so loose `.md` files inside installed bundles are not misloaded). Project discovery checks `work_dir` before `git_root`, scanning `.agents/skills/`, `.openhands/skills/`, and `.openhands/microagents/` under each. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="955-1005" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1113-1164" />
+- **Public repo caching & offline switches:** Public skills clone `https://github.com/OpenHands/extensions` into `~/.openhands/cache/skills/public-skills` filtered by `marketplaces/default.json`. Mutable branch refs cache in-process for **60 seconds** (`_PUBLIC_SKILLS_CACHE_TTL_SECONDS = 60.0`), while pinned tags and 40-char commit SHAs never expire; `EXTENSIONS_PATH` reads a local checkout without cloning, and `OH_PUBLIC_SKILLS_ENABLED=false` disables public fetching entirely. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1172-1226" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1347-1467" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="606-643" />
+- **Agent Canvas build-time bundling:** Agent Canvas bundles `@openhands/extensions` at build time, allow-lists the ~60 catalog skills into `agent_context.skills`, and sends `load_public_skills: false` alongside `load_user_skills: true` and `load_project_skills: true`—avoiding backend clone latency and preventing future catalog additions from flooding prompts via deny-list drift (OpenHands#16302). <Src {...OH} p="src/api/agent-server-adapter.ts" l="1066-1099" />
+- **Lazy project loading & `disabled_skills` deny-list:** Because `AgentContext` validates before a workspace path exists, `load_user_skills` and `load_public_skills` resolve eagerly (yielding to explicit `skills`), whereas `load_project_skills` resolves lazily in `LocalConversation._ensure_plugins_loaded()` where **project skills override same-named existing skills**. Both phases apply `disabled_skills` (the drift-tolerant deny-list introduced in #4017, where missing names are no-ops). <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="121-136" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="176-187" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="241-273" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1564-1596" />
+
+One important **parsed-but-unenforced** gap shows up in the source: `Skill` parses and validates both `mcp_tools` (from frontmatter on legacy `.md` or `.mcp.json` on `SKILL.md`) and `allowed_tools`, yet no non-test runtime code in `openhands-sdk`, `openhands-tools`, or `openhands-agent-server` mounts `skill.mcp_tools` onto `Agent.mcp_config` (a comment in `agent_profile.py` notes embedded `skills[].mcp_tools` was removed in #4017) or restricts tools by `skill.allowed_tools`. Only plugins (`Plugin.add_mcp_config_to`) wire MCP servers into a conversation. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="218-221" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="274-280" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="429-435" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/profiles/agent_profile.py" l="659" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/plugin/plugin.py" l="173-202" />
+
+**Takeaway:** A single `Skill` schema plus six-source precedence and `disabled_skills` cleanly unifies rules and skills, but `Skill.mcp_tools` and `Skill.allowed_tools` remain validation-only fields at runtime.
+
+## Three injection pipelines: model-family gating, token boundaries, and the `PathTrigger` blind spot
+
+### Pipeline 1: `<REPO_CONTEXT>` with model-family gating and no ancestor walk
+
+Third-party instruction files match five case-insensitive filenames: `.cursorrules` (`cursorrules`), `AGENTS.md` and `agent.md` (both `agents`), `CLAUDE.md` (`claude`), and `GEMINI.md` (`gemini`). <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="351-357" /> `find_third_party_files()` resolves symlinks to drop duplicates like `CLAUDE.md -> AGENTS.md`, but checks **only `work_dir` and `git_root`**—never intermediate parent directories, so launching in `repo/packages/api` misses `repo/packages/AGENTS.md`. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="366-417" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1113-1135" />
+
+Before rendering `<REPO_CONTEXT>` (wrapped in `<UNTRUSTED_CONTENT>`), `_resolve_dynamic_data()` gates vendor-specific repo skills by `get_model_prompt_spec().family`: `claude` survives only for `anthropic`/`claude` model families and `gemini` only for `gemini`/`google_gemini` (all survive if the model family is unrecognized). <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="409-426" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="49-76" /> Separately, `~/.openhands/SOUL.md` bypasses the `Skill` pipeline and is loaded by `_load_soul_md()` into the **static** `<SOUL>` section to override the default system identity. <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="65-106" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/static.py" l="84-91" />
+
+### Pipeline 2: `KeywordTrigger` and `TaskTrigger` appended to user messages
+
+On each `_append_user_message()`, `LocalConversation` runs `AgentContext.get_user_message_suffix()` against skills not yet in `state.activated_knowledge_skills`, renders hits with `skill_knowledge_info.j2` (`<EXTRA_INFO>` plus `Skill location`), appends them to `MessageEvent.extended_content`, and records their names to dedup for the rest of the conversation. <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="2776-2805" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="511-569" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/templates/skill_knowledge_info.j2" l="1-12" />
+
+Instead of naive substring checks or `\b` (which breaks slash-prefixed commands), `_keyword_matches()` uses ASCII alphanumeric boundaries:
+
+```python title="openhands-sdk/openhands/sdk/skills/skill.py · _keyword_matches · 167–178"
+def _keyword_matches(keyword: str, message_lower: str) -> bool:
+    """Return True if ``keyword`` appears as a whole token in ``message_lower``.
+
+    Uses alphanumeric boundaries (not ``\\b``) so ``git`` does not fire on
+    ``github`` while slash-prefixed keywords like ``/linear`` still match.
+    """
+    keyword_lower = keyword.lower()
+    if not keyword_lower:
+        return False
+    pattern = rf"(?<![a-z0-9]){re.escape(keyword_lower)}(?![a-z0-9])"
+    return re.search(pattern, message_lower) is not None
+```
+<Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="167-178" />
+
+Thus `git` will not misfire on `github`, while `/linear` and plugin commands like `/city-weather:now` match cleanly. <Infer />Because the boundary class only checks ASCII `a-z0-9`, snake-case tokens such as `git_log` or English keywords adjacent to CJK characters still trigger.
+
+### Pipeline 3: `PathTrigger` and nested `AGENTS.md`—why `terminal` never fires it
+
+`load_project_skills()` also runs `find_nested_third_party_files()` under `work_dir` (preferring a 10 s `git ls-files -z --cached --others --exclude-standard` call to honor `.gitignore` plus untracked files, falling back to `os.walk` pruning hidden dirs and `node_modules`). <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="420-497" /> Each nested file becomes a `PathTrigger` skill named `<skill_name>:<rel_dir>` with glob `<rel_dir>/**` (matching case-sensitively with gitignore-style `**`/`*`/`?`, auto-prefixing `**/` when a pattern has no `/`). <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="58-96" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="659-676" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1137-1150" />
+
+Injection happens on `ObservationEvent` via `_maybe_inject_path_rules()`:
+
+```python title="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py · _maybe_inject_path_rules & _touched_rule_path · 813–877 (excerpt)"
+def _maybe_inject_path_rules(self, event: Event) -> Event:
+    if not isinstance(event, ObservationEvent):
+        return event
+    if (agent_context := self.agent.agent_context) is None:
+        return event
+    if (file_path := self._touched_rule_path(event)) is None:
+        return event
+
+    result = agent_context.get_tool_use_suffix(
+        file_path=file_path,
+        skip_skill_names=self._state.activated_path_rules,
+    )
+    if result is None:
+        return event
+    content, activated_rule_names = result
+    self._state.activated_path_rules.extend(activated_rule_names)
+    return event.model_copy(
+        update={"extended_content": list(event.extended_content) + [content]}
+    )
+
+def _touched_rule_path(self, event: ObservationEvent) -> str | None:
+    # Looks up ActionEvent by event.action_id, then reads .path generically:
+    raw_path = getattr(action_event.action, "path", None)
+    if not isinstance(raw_path, str) or not raw_path:
+        return None
+    # Resolves to workspace-relative POSIX path; returns None outside workspace
+```
+<Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="813-877" />
+
+Notice the practical blind spot: `_touched_rule_path()` inspects only `action.path` (e.g., `file_editor`). Because OpenHands' standard toolset relies on `terminal` (`cat`, `rg`, `sed`) for code search and ad-hoc reads—and `TerminalAction` exposes `command`, not `path`—**reading or editing files through `terminal` never triggers `PathTrigger` or nested `AGENTS.md`**. And because rules attach to the `ObservationEvent`, a first-touch `file_editor` write receives the subdirectory rule only *after* that edit executes.
+
+**Takeaway:** Separating repo rules, keyword knowledge, and path rules across system, user, and tool-result slots keeps prompts modular, but inspecting only `Action.path` leaves `terminal` reads blind to nested rules.
+
+## Progressive disclosure and `invoke_skill`: hidden paths, inline shell execution, and two blind spots
+
+### Stage 1: `<SKILLS>` intentionally omits `<location>` with a 1,024-char description cap
+
+`to_prompt()` renders `<SKILLS>` as XML containing only `<name>` and `<description>`—**no total skill count or catalog budget**, only a **1,024-character** per-description cap (`MAX_DESCRIPTION_LENGTH`), falling back to the first non-empty non-`#` body line when `description` is absent. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="238" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="678-702" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1544-1624" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="103-120" />
+
+Source comments explicitly explain why `<location>` is omitted (#2835 / #6644): withholding the file path stops the model from bypassing `invoke_skill` with `file_editor` or `terminal`, which would skip `state.invoked_skills` tracking and inline command rendering. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="296-302" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1615-1617" /> Only after `invoke_skill(name)` runs does `InvokeSkillExecutor` append a directory footer (relativized when inside `working_dir`) pointing the model to bundled `scripts/`, `references/`, and `assets/`. <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="118-160" />
+
+### Stage 2: Inline `` !`command` `` execution and two source-level blind spots
+
+Before returning a skill body, `InvokeSkillExecutor.__call__()` runs `render_content_with_commands(match.content, working_dir=working_dir)`. A single-pass regex skips fenced blocks (even unclosed odd ```` ``` ```` fences through EOF), inline backticks, and `\!` escapes, executing every remaining `` !`command` `` via `subprocess.run(command, shell=True, cwd=working_dir, timeout=10.0)` with a **50 KiB (51,200-byte)** stdout cap and inline `[Error: ...]` fallback. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/execute.py" l="28-119" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="118" /> Only `InvokeSkillExecutor` invokes this renderer—keyword/task auto-injection and `<REPO_CONTEXT>` never run inline commands. `InvokeSkillTool.declared_resources()` keys locks by `skill:<name>`, serializing concurrent calls to the same skill while allowing distinct skills to render in parallel. <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="168-174" />
+
+Two concrete blind spots appear in the implementation:
+
+1. **`readOnlyHint=True` skips security-risk prediction despite `shell=True`:** `execute.py` explicitly warns that inline commands run via shell with full process privileges, yet `InvokeSkillTool.create()` declares `readOnlyHint=True`, `destructiveHint=False`, `idempotentHint=True`. Because `ToolDefinition._get_tool_schema()` omits `security_risk` prediction whenever `annotations.readOnlyHint` is true—and workspace `.agents/skills/` has no folder-trust gate—invoking an untrusted repo skill executes arbitrary shell commands without risk prediction. <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/execute.py" l="12-13" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="190-196" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/tool.py" l="729-735" />
+2. **`InvokeSkillTool` auto-attach misses legacy-only triggered skills:** `AgentContext._partition_skills()` places both `SKILL.md` bundles and invocable legacy triggered `.md` skills into `<SKILLS>` with instructions to call `invoke_skill(name="...")`, but `AgentBase._initialize()` auto-attaches `InvokeSkillTool` **only** when at least one skill has `s.is_agentskills_format and not s.disable_model_invocation`. Environments with only legacy triggered `.md` skills advertise `invoke_skill` in `<SKILLS>` without registering the tool. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="336-346" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="113-120" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="607-625" />
+
+**Takeaway:** Hiding `<location>` until `invoke_skill` runs enforces tracking and 10 s / 50 KiB inline command expansion, but `readOnlyHint=True` and the `is_agentskills_format`-only auto-attach check introduce clear security and consistency edges.
+
+## Dual persistent memory: opt-in two-tier `MEMORY.md` vs. shared `ProjectMemoryStore`
+
+`WorkerMemorySection._THREE_MEMORIES` explicitly documents OpenHands' three-way split: project memory holds decisions shared across project conversations, `AGENTS.md` holds repository conventions for any agent, and personal memory (when enabled) holds what the agent learned for itself. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/project.py" l="212-220" /> Beyond `AGENTS.md`, two separate `MEMORY.md` stores handle durable state:
+
+<div class="fig-scroll">
+
+| Dimension | Two-tier session memory (`sdk/context/memory.py`) | Shared project memory (`agent_server/project_memory.py`) |
+|---|---|---|
+| Default state | **Off by default** (`AgentContext.load_memory = False`); opt-in via settings/config <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="137-152" /> | Active in `agent-server` multi-conversation projects (coordinator + workers) <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_service.py" l="42" /> <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_service.py" l="93-94" /> |
+| Disk layout | `~/.openhands/memory/MEMORY.md` (user) and `<work_dir>/.openhands/memory/MEMORY.md` (project), plus on-demand `YYYY-MM-DD.md` daily logs | `<persistence_dir>/projects/<project_id_hex>/memory/` holding `MEMORY.md` and lowercase topic `.md` files (rejects `memory.md` for case-insensitive FS safety) |
+| Read/write path | **No dedicated tools**; model edits files via `file_editor` / `terminal` following `<MEMORY>` guidance | Dedicated `read_project_memory` and `update_project_memory` tools over REST API (whole-file replace) |
+| Concurrency & write cap | No file lock, no per-file write cap | Project lock + **16-hex SHA-256 `base_revision` optimistic lock** (HTTP 409 returns current text) + atomic `os.replace`; **64 KiB** per-file cap |
+| Prompt injection & truncation | Dynamic `<MEMORY_CONTEXT>` (user first, project second), shared **6,000-char** budget, **drops oldest top lines** to keep recent tail | Startup snapshot in dynamic `<PROJECT>`, **6,000-char** cap, **slices off tail** (`[... cut; read MEMORY.md for the rest]`) |
+| Trust wrapper & extraction | `<UNTRUSTED_CONTENT>`; **zero background extraction**, no pre-compaction flush | `<UNTRUSTED_CONTENT>`; **zero background extraction**, relies on in-turn prompt habits |
+
+</div>
+
+### Store 1: Opt-in two-tier `MEMORY.md` (top-down truncation, zero dedicated tools)
+
+When `load_memory` is `False` (default), static `<MEMORY>` simply directs the agent to store repository knowledge in `AGENTS.md` and search `workspace/conversations/` for prior local sessions. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/static.py" l="115-128" /> Enabling `load_memory=True` (exposed in Agent Canvas as `agent_context.load_memory`) triggers two changes: <Src {...OH} p="src/constants/settings-nav.tsx" l="35" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="410-413" />
+
+1. **Static `<MEMORY>` switches to two-tier maintenance habits:** instructs the model to append details to daily logs (`YYYY-MM-DD.md`), fold durable facts into `MEMORY.md` (~6,000 chars combined, no secrets), and deliberately emits literal `~/.openhands/memory/` when `OH_PERSISTENCE_DIR` is unset so the static system block stays cache-shared across machines. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/static.py" l="130-176" />
+2. **Lazy load & fair-split top truncation:** `LocalConversation._ensure_plugins_loaded()` calls `load_memory(working_dir)` (placing user tier first and project tier second for stronger recency attention), stores the result on `AgentContext.memory_context` (`exclude=True` so persisted conversation state never bloats), and renders it inside `<MEMORY_CONTEXT>` wrapped in `<UNTRUSTED_CONTENT>`. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="153-164" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1601-1616" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/dynamic.py" l="79-100" /> When combined size exceeds `MEMORY_CHAR_BUDGET = 6,000` characters, `load_memory()` deducts header/separator overhead (~150 chars), splits the remaining budget evenly across tiers while rolling unused slack from a short tier into the other, and calls `_truncate_top()` to drop whole lines from the top under `[earlier memory truncated]`—preserving the most recent appended tail. <Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="39-106" />
+
+### Store 2: Multi-conversation `ProjectMemoryStore` (64 KiB, SHA-256 lock, tail slice)
+
+When a project coordinator and multiple worker conversations share memory concurrently, raw file writes race. `agent-server`'s `ProjectMemoryStore` solves this with content-addressed optimistic concurrency: <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_memory.py" l="1-43" />
+
+- **Optimistic locking & atomic writes:** `read_project_memory` returns file contents alongside a **16-hex SHA-256 `revision`** and a listing of sibling topic files. `update_project_memory` requires `base_revision` for existing files (omitted only on creation); inside `project_files_lock`, any revision mismatch raises `MemoryConflict` (HTTP 409) and returns the current file text for merging. Writes cap at `MAX_MEMORY_BYTES = 64 KiB`, refuse symlinks, and commit via temp-file `os.replace()`. <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_memory.py" l="79-180" /> <Src {...SDK} p="openhands-tools/openhands/tools/project/impl.py" l="622-720" />
+- **Opposite prompt truncation:** At conversation launch, `project_prompts.py` snapshots `MEMORY.md` into `AgentContext.project_context` (`<PROJECT>` wrapped in `<UNTRUSTED_CONTENT>`) capped at `PROJECT_MEMORY_PROMPT_MAX = 6,000` characters by slicing `text[:6000]` (**dropping the tail**) with `[... cut; read MEMORY.md for the rest]`—matching an index-first file layout rather than an append-only log. <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_prompts.py" l="220-274" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/project.py" l="283-294" />
+
+**Takeaway:** OpenHands keeps personal memory minimal (opt-in, 6,000 chars dropping oldest top lines, no dedicated tools) while backing multi-conversation project memory with 64 KiB caps and SHA-256 optimistic locking—with zero background extraction on either path.
+
+## Runtime boundaries: compaction, resume/fork, plugins, subagents, and ACP
+
+The table below maps what works and where source-level boundaries bite across five cross-cutting seams:
+
+<div class="fig-scroll">
+
+| Scenario | What works | What breaks / source-level boundary | Source |
+|---|---|---|---|
+| Compaction (`condensation.py`) | `SystemPromptEvent` (`<REPO_CONTEXT>`, `<MEMORY_CONTEXT>`, `<PROJECT>`, `<SKILLS>`) survives via `keep_first`; commit `4e59909` moved condensation orchestration into `LocalConversation` | Neither `state.activated_knowledge_skills` (still carrying `# TODO(calvin)`) nor `state.activated_path_rules` is ever reset on compaction—once summarized away, triggered skills and nested rules never auto-inject again in that conversation; `InvokeSkillObservation` bodies have no post-compaction re-attach (though `invoked_skills` does not block manual re-invocation) | <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/condensation.py" l="72-96" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="831-837" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="2783-2796" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/tool/builtins/invoke_skill.py" l="76-123" /> |
+| Mid-session edits, resume & fork | On resume, `_ensure_plugins_loaded()` strips stale `ambient_plugin_skills` / `ambient_plugin_mcp_servers` before re-discovering enabled plugins and project skills | `Agent.init_state()` returns immediately if `SystemPromptEvent` already exists in the prefix—**system prompts freeze for the entire session and across resumes**, so edits to `AGENTS.md`, `MEMORY.md`, or `SKILL.md` never hot-refresh the prompt; `fork()` copies `activated_knowledge_skills` and `activated_path_rules`, but not `invoked_skills` | <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/agent.py" l="704-725" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1236-1241" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1352-1369" /> |
+| Plugin ecosystem (`plugin/`) | Ambient plugins merge `user < project` (`~/.agents/plugins`, `~/.openhands/plugins`, installed; `.agents/plugins`, `.openhands/plugins`), convert `commands/*.md` into `/<plugin>:<command>` `KeywordTrigger` skills, and confine symlink reads via `resolves_within` | **No folder-trust prompt gates project plugins or project skills**—entering an untrusted repo auto-loads its plugin skills, hooks, and MCP servers (guards are limited to `resolves_within` symlink confinement and Agent Plugins `literal_values` blocking conversation-secret expansion into plugin subprocesses) | <Src {...SDK} p="openhands-sdk/openhands/sdk/plugin/discovery.py" l="32-41" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/plugin/discovery.py" l="170-219" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/plugin/types.py" l="350-395" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="249-253" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/utils.py" l="514-560" /> |
+| Subagents (`TaskToolSet`) | `TaskToolSet` (replacing deprecated `delegate` since v1.60.0) resolves explicit `agent_def.skills` from project + user dirs (project priority) and shares parent secrets, MCP tool provider, and `prompt_cache_key` | **No automatic inheritance of parent `AgentContext`, `AGENTS.md`, path rules, or two-tier `MEMORY.md`:** `agent_definition_to_factory()` excludes `public` skills and leaves `load_project_skills` and `load_memory` off; the built-in `general-purpose` subagent declares no `skills`, creating a minimal `AgentContext(system_message_suffix=..., skills=[])` with `load_project_skills`, `load_user_skills`, `load_public_skills`, and `load_memory` all `False` | <Src {...SDK} p="openhands-tools/openhands/tools/delegate/definition.py" l="16-20" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/subagent/registry.py" l="194-247" /> <Src {...SDK} p="openhands-tools/openhands/tools/preset/subagents/default.md" l="1-27" /> <Src {...SDK} p="openhands-tools/openhands/tools/task/manager.py" l="338-422" /> |
+| ACP external agents (Claude Code / Codex / Gemini) | `AgentContext.to_acp_prompt_context()` reuses the shared dynamic prompt builder to forward managed skills, `<MEMORY_CONTEXT>` (when enabled), and `<CUSTOM_SECRETS>` names | Both `ACPAgent._drop_project_skills` and `profiles/resolver.py` **force `load_project_skills=False`** (#4019) because external CLIs ingest workspace `AGENTS.md` / `CLAUDE.md` and project skills themselves, avoiding duplicate prompt content | <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/acp_agent.py" l="2193-2206" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/profiles/resolver.py" l="352-368" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="472-509" /> |
+
+</div>
+
+## Revisiting the opening questions
+
+1. **How does OpenHands unify repo rules, legacy microagents, three trigger types, and AgentSkills? How do six sources and `disabled_skills` work together?**
+
+   **Everything parses into one `Skill` model routed by `PathTrigger` > `TaskTrigger` > `KeywordTrigger` > `trigger=None`, merged across six tiers and filtered by `disabled_skills`.** `SKILL.md` bundles enter `<SKILLS>` for progressive disclosure, while triggerless legacy `.md` and third-party rule files enter `<REPO_CONTEXT>`. `agent-server` merges `sandbox < registered_marketplaces < public < user < org < project` (later overrides earlier), `LocalConversation._ensure_plugins_loaded()` lazily loads authoritative project skills once the workspace is known, and both phases apply the `disabled_skills` deny-list. Note that `Skill.mcp_tools` and `Skill.allowed_tools` are validated on load but never wired into runtime execution.
+
+2. **How are `CLAUDE.md` / `GEMINI.md` gated by model family, and why do `terminal` reads never trigger nested rules?**
+
+   **Top-level rules scan only `work_dir` and `git_root` (no intermediate parent dirs), filter `claude` and `gemini` by `get_model_prompt_spec().family` before rendering `<REPO_CONTEXT>`, and convert nested files into `PathTrigger` rules that inspect only `Action.path`.** Nested files discovered via `git ls-files` (fallback `os.walk`) register as `<skill_name>:<rel_dir>` path rules and inject on `ObservationEvent`. Because `_touched_rule_path()` checks only `getattr(action, "path", None)`, shell commands run through `terminal` (`cat`/`rg`/`sed`) never trigger them.
+
+3. **Why does `<SKILLS>` omit file paths, and what are the two `invoke_skill` blind spots?**
+
+   **`to_prompt()` deliberately withholds `<location>` so the model cannot bypass `invoke_skill` tracking and inline `` !`command` `` execution.** `InvokeSkillExecutor` executes inline commands via `subprocess.run(..., shell=True)` (10.0 s timeout, 50 KiB stdout cap) and appends a directory footer after invocation for `scripts/`, `references/`, and `assets/`. Two source traps stand out: `InvokeSkillTool` sets `readOnlyHint=True`, causing `ToolDefinition._get_tool_schema()` to skip `security_risk` prediction despite running shell commands; and `AgentBase._initialize()` auto-attaches `InvokeSkillTool` only when an invocable `is_agentskills_format` (`SKILL.md`) exists, leaving legacy-only triggered skills advertised in `<SKILLS>` without the tool.
+
+4. **How do two-tier session `MEMORY.md` and shared `ProjectMemoryStore` differ, and why do both wrap `<UNTRUSTED_CONTENT>`?**
+
+   **Both cap system-prompt injection at 6,000 characters but diverge completely on defaults, tools, locking, and truncation direction, while treating disk memory as untrusted data.** Opt-in session memory (`load_memory=False` by default) merges `~/.openhands/memory/MEMORY.md` and `<work_dir>/.openhands/memory/MEMORY.md` with no dedicated tools, fair-splitting the budget with rollover and **dropping oldest top lines** while leaving `YYYY-MM-DD.md` daily logs on demand. Multi-conversation `ProjectMemoryStore` stores `MEMORY.md` plus topic `.md` files (64 KiB cap) under `projects/<id>/memory/` with 16-hex SHA-256 `base_revision` optimistic locks and atomic `os.replace`, **slicing off the tail** when rendering `<PROJECT>`. Both wrap `<UNTRUSTED_CONTENT>` because disk files can be tampered with in shared workspaces or repositories.
+
+5. **What source-level boundaries arise across compaction, resume/fork, plugins, subagents, and ACP?**
+
+   **Five boundaries define runtime behavior:** `SystemPromptEvent` freezes on first `init_state()` with no hot reload; compaction preserves the system prompt but never resets `activated_knowledge_skills` / `activated_path_rules` and never re-attaches `invoke_skill` bodies; project plugins and project skills auto-load without a folder-trust prompt (relying on `resolves_within` symlink confinement); `TaskToolSet` subagents do not inherit parent `AgentContext`, `AGENTS.md`, or two-tier memory (default `general-purpose` gets only its own `system_message_suffix` with `skills=[]` and all `load_*` flags `False`); and `ACPAgent` forces `load_project_skills=False` so external CLIs do not receive duplicate repo rules.
+
+<details>
+<summary>Configuration switches, environment variables, and hard-coded limits</summary>
+<div class="d-body">
+
+### Key environment variables & switches
+
+| Key / Env var | Default | Scope & effect | Source |
+|---|---|---|---|
+| `OH_PERSISTENCE_DIR` | `~/.openhands` | Relocates user persistence root, shifting user `MEMORY.md`, `SOUL.md`, `skills/`, `microagents/`, `plugins/`, and public skills cache | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="70-80" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/base.py" l="70" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="955-959" /> |
+| `AgentContext.load_memory` | `False` | Enables lazy loading of user & workspace `MEMORY.md` into `<MEMORY_CONTEXT>` and switches static `<MEMORY>` to two-tier guidance | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="137-152" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/context/prompts/sections/static.py" l="169-176" /> |
+| `AgentContext.load_project_skills` | `False` (SDK) / `True` (Profile & Canvas) | Enables lazy workspace/git-root rule & skill loading in `LocalConversation`; forced `False` on `ACPAgent` | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="121-136" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/profiles/resolver.py" l="297" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/agent/acp_agent.py" l="2193-2206" /> |
+| `AgentContext.disabled_skills` | `[]` | Drift-tolerant skill deny-list applied after both eager user/public load and lazy project load | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/agent_context.py" l="176-187" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py" l="1590-1592" /> |
+| `OH_PUBLIC_SKILLS_ENABLED` / `OH_PUBLIC_CATALOG_ENABLED` | `True` | Setting `false` disables automatic fetching/reading of the default `OpenHands/extensions` repo | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1183-1208" /> |
+| `EXTENSIONS_REF` / `EXTENSIONS_PATH` | `main` / unset | Pins branch/tag/40-char SHA for public skills repo, or points to a local checkout to skip cloning | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1175-1178" /> <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1288-1292" /> |
+
+### Core hard-coded budgets & timeouts
+
+| Constant | Value | Purpose | Source |
+|---|---|---|---|
+| `MEMORY_CHAR_BUDGET` | `6,000` chars | Combined cap for user + workspace `MEMORY.md` in `<MEMORY_CONTEXT>` (top-down line truncation) | <Src {...SDK} p="openhands-sdk/openhands/sdk/context/memory.py" l="24" /> |
+| `PROJECT_MEMORY_PROMPT_MAX` | `6,000` chars | Cap for shared project `MEMORY.md` in `<PROJECT>` (tail slice truncation) | <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_prompts.py" l="220" /> |
+| `MAX_MEMORY_BYTES` | `65,536` bytes (64 KiB) | Max UTF-8 byte size per file in `ProjectMemoryStore` | <Src {...SDK} p="openhands-agent-server/openhands/agent_server/project_memory.py" l="39" /> |
+| `Skill.MAX_DESCRIPTION_LENGTH` | `1,024` chars | Per-skill description cap inside `<SKILLS>` XML catalog | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="238" /> |
+| `DEFAULT_TIMEOUT` / `MAX_OUTPUT_SIZE` | `10.0` s / `51,200` bytes (50 KiB) | Per-command timeout and stdout cap for inline `` !`command` `` blocks in `invoke_skill` | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/execute.py" l="29-32" /> |
+| `_PUBLIC_SKILLS_CACHE_TTL_SECONDS` | `60.0` s | Process cache TTL for mutable branch refs of public skills (pinned tags/SHAs never expire) | <Src {...SDK} p="openhands-sdk/openhands/sdk/skills/skill.py" l="1223" /> |
+
+</div>
+</details>
