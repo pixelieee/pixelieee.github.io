@@ -1,0 +1,304 @@
+---
+title: "Goose: Three-Tier Hints, Opt-In Memory and Ten-Source Native Skills"
+dek: "Goose splits .goosehints and AGENTS.md across per-turn system prompts and JIT tool-result appends, keeps durable memory and chat recall as opt-in extensions with no background extractor, and runs ten-source Agent Skills natively in the state machine with symlink-confined supporting-file reads."
+summary: "From aaif-goose/goose (formerly block/goose) at commit 9bbd813: how Goose splits .goosehints and AGENTS.md across per-turn system prompts and tool-result JIT appends, keeps durable memory (MCP) and chatrecall opt-in with zero background extraction alongside default-on tom turn-context injection, runs 10-tier first-match Agent Skills natively in the state machine with confined supporting-file reads, and separates Recipes/Agents under Summon with Code Mode and subagent boundaries."
+date: "2027-01-01"
+updated: "2027-01-01"
+topic: "Agent engineering"
+status: "published"
+pinned: "aaif-goose/goose @ 9bbd813"
+tags:
+  - Memory
+  - Skills
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigGooseMemorySkills from '../../components/FigGooseMemorySkills.astro';
+
+export const GOOSE = { repo: 'aaif-goose/goose', rev: '9bbd8136fd893031fddde06e3b11a19f8c8e0c77' };
+
+**One-line takeaway:** Goose builds its base on uncapped three-tier hints and ten-source native `load_skill`, keeps `memory` and `chatrecall` opt-in with zero background extraction, and mutes extension instructions in Code Mode.
+
+This study audits open-source `aaif-goose/goose` (formerly `block/goose`, which redirects on GitHub) at pinned commit `9bbd813` (default-branch HEAD as of 2026-12-31; our earlier [Tools](/notes/goose-tools/) and [Context](/notes/goose-context/) notes pinned `20a5a9e`, while this audit verifies the full rules, memory, and skills stack on `9bbd813`—notably, subdirectory hints have since moved from system-prompt fragments to tool-result appends). Scope covers `crates/goose/src/hints/`, `crates/goose-mcp/src/memory/mod.rs`, `crates/goose/src/agents/platform_extensions/` (`chatrecall.rs`, `tom.rs`, `summon.rs`), `crates/oi-kit-agent/src/skills/`, `crates/goose/src/skills/`, `crates/goose/src/plugins/`, and the state-machine builder.
+
+Two upfront source realities contradict common assumptions about Goose:
+
+1. **Durable memory and session recall are off by default, with zero background extraction:** neither the built-in `memory` MCP server in `crates/goose-mcp` nor the `chatrecall` platform extension is enabled out of the box, and Goose has no background review agent or pre-compaction memory flush. <Src {...GOOSE} p="crates/goose/src/config/migrations.rs" l="47-126" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="85-100" /> <Src {...GOOSE} p="crates/goose-mcp/src/lib.rs" l="89-100" />
+2. **Skills and Recipes/Agents run on two separate engine tracks:** `SKILL.md` is managed natively by `SkillOperation` inside the shared `oi-kit-agent` state machine (exposing unprefixed `load_skill` and slash commands), whereas Recipes, Subrecipes, and custom Agents (`.md`) live under the `summon` platform extension via `load` and `delegate`. <Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="138-140" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="132-143" />
+
+Five concrete questions guide the audit:
+
+1. How are `.goosehints` and `AGENTS.md` discovered across global, git-root-to-`cwd`, and JIT subdirectory tiers? How do the 3-level / 64-op / 1 MiB `@path` budgets and `.git` guards prevent escapes, and why do subdirectory hints re-deliver automatically after compaction?
+2. How does the opt-in built-in `memory` MCP server store global and project `.txt` files? Why do only global memories enter the system prompt without mid-session hot refresh, and what behaviors arise from `BTreeMap` ordering, `\n\n` splitting, and substring removal?
+3. Beyond `memory`, what roles do opt-in `chatrecall` and default-on `tom` (per-turn `<turn-context>` injection) fill, and what query and size caps govern them?
+4. In what ten-tier order do Agent Skills (`SKILL.md`) resolve? How does `load_skill` combine argument substitution with directory-fd-confined supporting-file reads (`openat` + `O_NOFOLLOW` / Windows reparse-point checks), and how do slash commands hide the user trigger from the model?
+5. What source-level boundaries emerge across `summon` (Recipes/Agents), Code Mode, compaction, and `delegate` subagents?
+
+## Overview: rules, three memory channels, and the Skill / Summon split
+
+Start with the top-level map. Goose separates context persistence into four parts: a per-turn rebuilt **three-tier hints pipeline**, a **three-channel memory and recall layer** (two opt-in extensions plus one default-on per-turn injector), a state-machine-native **ten-source Skills pipeline**, and the **Summon** platform extension for Recipes and subagent delegation. The table below summarizes the mechanisms, defaults, and source citations:
+
+<div class="fig-scroll">
+
+| Channel | Mechanism | Key numbers & defaults | Source |
+|---|---|---|---|
+| 3-tier hints & `@` imports | Reads `.goosehints` and `AGENTS.md` (`CONTEXT_FILE_NAMES`); global + git-root-to-`cwd` rebuilt every inference into system prompt; subdirs appended via `SubdirectoryHintOperation` | No main-file byte/token cap; `@` import cap **3 levels**, **64 attempts**, **1 MiB**, skipping `@` parsing over **128 KiB**; `.git` pointer accepted up to **4,096 bytes** (reads up to 4,097 bytes to detect overflow) | <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="10-24" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="14-17" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="120-124" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="296-305" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="27-96" /> |
+| `memory` (built-in MCP) | Off by default; plaintext `<category>.txt` in global config dir and project `.goose/memory/`; tools prefixed with `memory__` | Only global memories flattened in `BTreeMap` tag-key order into `InitializeResult.instructions` at startup (no tag headers); no size cap, no dedup, no background extractor | <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="118-173" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="217-285" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/mod.rs" l="318" /> |
+| `chatrecall` & `tom` | `chatrecall` off by default (search mode isolates by session type with SQLite `OR LIKE`; load mode fetches by `session_id` directly); `tom` on by default (0 tools, injects text/file into `<turn-context>`) | `chatrecall` limit default **10**, max **50**, load mode returns plain "no messages" for 0, first segment only for 1–3, and first **3** + last **3** for 4+; `tom` caps text & file at **65,536 bytes (64 KiB)** each, skipped if window `< 32,000 tokens` | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="51-93" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="115-172" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="184-190" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/tom.rs" l="17" /> <Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="7" /> |
+| Native Agent Skills | `SkillOperation` discovers `SKILL.md` first-match across 10 tiers; standing `# Skills` catalog, `load_skill` tool, and `/<skill-name>` slash commands | Uncapped catalog; supporting files confined via dir-fd / reparse checks, capped at **200,000 total chars including wrapper header/footer** (`GOOSE_MAX_TOOL_RESPONSE_SIZE`); **2** built-in skills | <Src {...GOOSE} p="crates/goose/src/skills/mod.rs" l="320-392" /> <Src {...GOOSE} p="crates/goose/src/skills/builtin.rs" l="1-11" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="302-322" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="153-177" /> <Src {...GOOSE} p="crates/goose/src/agents/large_response_handler.rs" l="5-11" /> |
+| `summon` & runtime bounds | Default-on `summon` (`load`, `delegate`) merges fresh session Subrecipes with 60 s cached filesystem Recipes/Agents per `working_dir`; subagents reuse the full state machine | Description truncated to **160 chars**; default max **5** concurrent subagents; Code Mode mutes extension instructions while keeping `load_skill`; project plugin scan auto-writes `enabled: true` | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="34" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="554-584" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="214-218" /> <Src {...GOOSE} p="crates/goose/src/plugins/discovery.rs" l="123-158" /> |
+
+</div>
+
+<FigGooseMemorySkills lang="en" />
+
+The diagram captures the runtime split: the upper and middle lanes (**hints** and **Skills**) rebuild from disk on every inference turn, the dashed bottom track (**memory**, **chatrecall**, **tom**) feeds durable notes, old sessions, and per-turn reminders into distinct slots, and the right column flags the main cross-module boundaries around `summon`, Code Mode, and subagents. Let us walk through each layer in order.
+
+## Three-tier hints: uncapped main files, `@` import fences, and compaction-safe JIT
+
+Consider launching Goose inside a monorepo subdirectory `repo/packages/api` with the default `.goosehints` and `AGENTS.md` filenames:
+
+```text title="Goose three-tier hints discovery and landing zones"
+~/.config/goose/                                   # Paths::config_dir() (overridden by GOOSE_PATH_ROOT)
+├── .goosehints                                    # Tier 1: Global Hints → system prompt
+└── AGENTS.md                                      # Tier 1: Global Hints → system prompt
+~/.agents/
+└── AGENTS.md                                      # Tier 1: loaded only if AGENTS.md is in CONTEXT_FILE_NAMES
+
+repo/                                              # Contains .git (dir or worktree file) → upward ceiling
+├── .goosehints                                    # Tier 2: Project Hints (root first) → system prompt
+├── AGENTS.md                                      # Tier 2: Project Hints → system prompt
+└── packages/
+    ├── api/                                       # Current working directory (cwd)
+    │   ├── AGENTS.md                              # Tier 2: Project Hints (leaf last) → system prompt
+    │   └── billing/
+    │       └── AGENTS.md                          # Tier 3 (JIT): appended to tool result when billing/ is touched
+    └── web/
+        └── AGENTS.md                              # Never loaded unless touched
+```
+
+### Global and project hints: per-turn rebuild with no size budget
+
+Default filenames are `.goosehints` and `AGENTS.md`, replaceable via `CONTEXT_FILE_NAMES`. <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="10-24" /> `load_hint_files()` concatenates two sections in order: <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="160-244" />
+
+- **Global Hints (`### Global Hints`):** checks every configured filename under `Paths::config_dir()`; if `AGENTS.md` is present in `CONTEXT_FILE_NAMES`, it also appends `Paths::in_agents_home_dir("AGENTS.md")` (`~/.agents/AGENTS.md`, or `$GOOSE_PATH_ROOT/.agents/AGENTS.md` when an absolute `GOOSE_PATH_ROOT` is set). <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="232-244" /> <Src {...GOOSE} p="crates/goose/src/config/paths.rs" l="8-46" />
+- **Project Hints (`### Project Hints`):** `find_git_root(cwd)` climbs ancestors looking for `.git` (`exists()`, handling Git worktree `.git` files cleanly) and walks root-to-`cwd`; outside Git repositories, only `cwd` is checked. <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="98-137" />
+
+Files within each section join with `\n` with no deduplication or precedence clauses, while the Global and Project sections are separated by `\n\n`; `PromptManager::build_system_prompt_parts()` calls `SystemPromptBuilder::with_hints()` to insert the combined string under `extras["hints"]`, `SystemPromptParts::join()` joins extras with `\n\n` under `# Additional Instructions:`, and `sanitize_unicode_tags()` strips hidden Unicode Tag characters. <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="213-229" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="52" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="90-100" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="149-156" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="174-187" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="218-230" /> Because `GooseInferenceRequestPreparer::prepare()` constructs a fresh `PromptManager` on **every inference request**, mid-session edits to `.goosehints` or `AGENTS.md` take effect on the very next turn without a reload command. <Src {...GOOSE} p="crates/goose/src/agents/state_machine/inference_preparation.rs" l="60-61" />
+
+Main hint files themselves are read with `std::fs::read_to_string()` with **no per-file byte limit or total token budget**. <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="514-520" />
+
+### `@path` imports: three expansion budgets and `.git` metadata blocking
+
+Writing `@docs/api.md` or `@../shared.md` inside a hint file expands the target inline wrapped in `--- Content from <path> --- ... --- End of <path> ---`. <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="424-429" /> Four guardrails constrain expansion:
+
+1. **ReDoS parse cap:** if a file exceeds `MAX_CONTENT_LENGTH = 131_072` bytes (128 KiB), `find_file_references()` returns an empty list and skips `@` expansion while keeping the raw text intact. <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="294-305" />
+2. **Per-hint-file budget:** `read_referenced_files()` gives each root hint file an `ExpansionBudget` of **3 levels** (`MAX_DEPTH`), **64 resolution attempts** (`MAX_REFERENCE_OPERATIONS`, decremented via `consume_operation()` before `should_process_reference()` checks existence or safety, so skipped or invalid `@` matches still count), and **1 MiB** expanded output (`MAX_EXPANDED_OUTPUT_BYTES = 1024 * 1024`), guarded by a `visited` cycle set. <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="14-16" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="450-471" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="533-549" />
+3. **Boundary and `.git` metadata lockouts:** absolute paths are rejected; canonical parents and targets must stay inside `import_boundary` (git root or `cwd` for project hints, parent directory for global hints). <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="202-232" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="263-292" /> `ImportBoundary` blocks `.git` path components, follows worktree `.git` pointers (`O_NOFOLLOW | O_NONBLOCK` on Unix, accepting up to `MAX_GIT_POINTER_BYTES = 4,096` bytes by reading up to `4,097` bytes to detect oversized pointers) and `commondir`, and rejects structural Git metadata ancestors (`HEAD` plus `objects`/`refs` or `commondir`), blocking imports targeting `.git` directories, worktree pointer targets, or structural Git metadata dirs. <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="17" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="78-199" />
+4. **Asymmetric `.gitignore` filtering:** project hints filter `@` imports through `build_gitignore(cwd)` (hierarchical `.gitignore` from git root to `cwd`), global hints use a directory-local empty ignore so project rules never filter them, and **subdirectory JIT hints pass `Gitignore::empty()`**, bypassing `.gitignore` for `@` imports inside subdirectory hints. <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="84" /> <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="142-158" /> <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="174-183" />
+
+### Subdirectory JIT hints: appended to tool results and auto-resent after compaction
+
+Earlier Goose revisions (such as `20a5a9e`) injected subdirectory hints into the system prompt; on `9bbd813`, `SubdirectoryHintOperation::amend_tool_results()` appends them directly to the first successful `ToolResponse` as an assistant-only block, preserving system-prompt prefix caching: <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="19-96" />
+
+```rust title="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs · amend_tool_results · 62–95 (excerpt)"
+let delivered: HashSet<PathBuf> = visible()
+    .filter_map(|message| self.message_meta(message, FILES_NOTE)?.as_array())
+    .flatten()
+    .filter_map(serde_json::Value::as_str)
+    .map(PathBuf::from)
+    .collect();
+files.retain(|file| !delivered.contains(file));
+// ...
+let hints = sanitize_unicode_tags(&read_subdirectory_hints(&files, &session.working_dir));
+result.content.push(ContentBlock::Text(
+    TextContent::new(format!("<subdirectory-hints>\n{hints}\n</subdirectory-hints>"))
+        .with_annotations(Annotations::default().with_audience(vec![Role::Assistant])),
+));
+self.set_message_meta(results, FILES_NOTE, files.into());
+```
+
+Two details stand out. First, because Goose reads text files via `shell` (`cat`/`rg`) rather than a dedicated read tool, `hint_files_for_tool_call()` inspects both `path` arguments and `shell_words::split(command)` tokens (excluding `-` flags, requiring a path separator or `.`), canonicalizing each candidate token's **parent directory** (rather than the final target file) to verify containment beneath `working_dir` before scanning non-global hint files along strictly nested ancestor directories. <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="26-80" /> Second, `delivered` is reconstructed purely from `is_agent_visible()` conversation messages—so after `/compact` or automatic compaction marks older messages `agent_invisible`, touching that subdirectory again **automatically re-delivers its hints**, avoiding the stale-set trap seen in [Gemini CLI](/notes/gemini-cli-memory-skills/). <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="39-68" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/tests/prompt_skill_lifecycle.rs" l="22-50" />
+
+**Takeaway:** Goose pairs per-turn rebuilt global/project hints with tool-result subdirectory JIT to keep prompt caches stable and compaction-resilient, at the cost of no main-file size budget and `.gitignore`-free subdirectory `@` imports.
+
+## Durable memory and recall: opt-in `memory` MCP, `chatrecall`, and default-on `tom`
+
+Goose keeps durable memory out of the core loop and distributes it across three extensions: opt-in `memory` (explicit categorized notes), opt-in `chatrecall` (SQLite session search), and default-on `tom` (per-turn reminders).
+
+### Built-in `memory` MCP server: plaintext categories, global startup snapshot, and four traps
+
+`memory` lives in `crates/goose-mcp/src/memory/mod.rs` as an in-process built-in MCP server spawned over `tokio::io::DuplexStream` (`ExtensionConfig::Builtin`), not inside `PLATFORM_EXTENSIONS`. <Src {...GOOSE} p="crates/goose-mcp/src/lib.rs" l="57-100" /> Because `migrate_platform_extensions()` seeds only platform extensions, `memory` starts disabled until enabled via `goose configure`, config YAML, or a Recipe. <Src {...GOOSE} p="crates/goose/src/config/migrations.rs" l="47-126" /> <Src {...GOOSE} p="crates/goose-cli/src/commands/configure.rs" l="1259-1286" />
+
+When enabled, its four tools carry the `memory__` prefix (only platform extensions with `unprefixed_tools: true` drop prefixes). <Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/mod.rs" l="318" /> `MemoryServer`'s standing instructions encourage the model to save proactively when users share preferences, project configs, or workflow patterns and state **"Always confirm with the user before saving"**—a prompt-level guideline only, as `remember_memory` itself has no confirmation parameter or tool-level enforcement gate. <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="126-128" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="397-428" /> On disk, each category is a plaintext `<category>.txt` file with entries separated by blank lines (`\n\n`) and optional `# tag1 tag2` header lines:
+
+```text title="~/.config/goose/memory/workflow.txt (or project <working_dir>/.goose/memory/workflow.txt)"
+# rust test
+Always run cargo nextest instead of cargo test in this workspace.
+
+# deploy release
+Staging deploys require APPROVAL=1 in CI.
+```
+
+The four tools behave as follows:
+
+<div class="fig-scroll">
+
+| Tool | Parameters | Disk & return behavior | Source |
+|---|---|---|---|
+| `memory__remember_memory` | `category`, `data`, `tags?`, `is_global` | Rejects empty `data`; opens `<base_dir>/<category>.txt` in append mode, writing `# <tags>` (if non-empty) + `<data>\n\n`; **no deduplication** | <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="260-285" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="393-428" /> |
+| `memory__retrieve_memories` | `category` (`"*"` for all), `is_global` | Single category splits on `\n\n`, groups by `#` tag line (or `"untagged"`), and uses `extend` line by line into `BTreeMap<tag, Vec<body line>>` (a multi-line block yields multiple strings); `"*"` calls `retrieve_all()`, flattening each category in tag-key order into `BTreeMap<category, Vec<body line>>` (dropping tag headers); both return Rust `Debug` text | <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="217-258" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="287-328" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="431-454" /> |
+| `memory__remove_memory_category` | `category` (`"*"` for all), `is_global` | Deletes `<category>.txt`; `"*"` calls `fs::remove_dir_all()` on the entire global or local `memory/` directory | <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="358-390" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="457-483" /> |
+| `memory__remove_specific_memory` | `category`, `memory_content`, `is_global` | Splits on `\n\n`, retains `!entry.contains(memory_content)`, and rewrites the file | <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="330-356" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="486-510" /> |
+
+</div>
+
+`get_memory_file()` restricts `category` to a single safe filename component, rejecting `""`, `"*"`, `"."`, `".."`, `/`, `\`, `:`, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CLOCK$`, `COM1`–`COM9`, `LPT1`–`LPT9`, including superscripts `¹²³`). <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="23-40" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="184-203" /> Local memory resolves the session's working directory from MCP request `_meta["agent-working-dir"]` (falling back to `std::env::current_dir()`). <Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/client.rs" l="6" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/client.rs" l="977-982" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="42-48" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="208-213" />
+
+Four concrete implementation traps surface in the source:
+
+1. **Global-only startup snapshot with zero hot refresh:** `MemoryServer::new()` calls `retrieve_all(true, None)` once to embed **global** memories as `Category: <name>` plus `- <memory>` lines in MCP `InitializeResult.instructions` (using `retrieve_all()`'s flattened output, so **tag headers are not rendered in the system prompt**). <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="143-170" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="249-253" /> Local `.goose/memory/*.txt` entries are **never preloaded**—the model must explicitly call `retrieve_memories(..., is_global: false)`. Worse, `oi-kit-agent` clones `server_info` once at extension startup and never re-fetches it, while `remember_memory` / `remove_*` never mutate `self.instructions`. <Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/mod.rs" l="772-778" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/lease.rs" l="453-473" /> Even though the instructions ask the model to remove deleted memories from its system instructions, removed entries persist in the system prefix until the extension restarts. <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="152" />
+2. **`BTreeMap` ordering for prompt-cache stability:** our pinned commit [`9bbd813`](https://github.com/aaif-goose/goose/commit/9bbd8136fd893031fddde06e3b11a19f8c8e0c77) (#14271) switched `retrieve_all()` and `retrieve()` to `BTreeMap`, ordering single-category results by tag key while flattening `retrieve_all()` and the startup snapshot deterministically by category and internal tag-key order (without printing tag headers) so restarts do not shuffle and invalidate prefix caches. <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="158-168" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="217-221" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="249-253" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="287-325" />
+3. **Substring deletion and blank-line corruption:** `remove_specific_memory_internal()` filters `!entry.contains(memory_content)`, so an overly broad substring (or `""`) deletes every matching block in that category; likewise, saving multi-paragraph `data` containing `\n\n` breaks across entries on `retrieve()`, dropping later paragraphs into `"untagged"`. <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="303-325" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="346-353" />
+4. **`GOOSE_PATH_ROOT` blind spot:** `Paths::config_dir()` honors `GOOSE_PATH_ROOT`, whereas `MemoryServer::new()` in `goose-mcp` calls `etcetera::choose_app_strategy(APP_STRATEGY)` directly without checking `GOOSE_PATH_ROOT`, pointing isolated setups at the default OS config directory instead. <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="133-135" /> <Src {...GOOSE} p="crates/goose/src/config/paths.rs" l="8-37" />
+
+### Complementary channels: `chatrecall` session search and `tom` turn-context injection
+
+Two platform extensions round out recall and persistent reminders:
+
+- **`chatrecall` (default off, `chatrecall__chatrecall`):** queries Goose's SQLite session database in two mutually exclusive modes. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="85-100" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="20-37" />
+  - **Search mode (`query`):** splits on whitespace into case-insensitive `LOWER(json_extract(content.value, '$.text')) LIKE '%word%'` clauses joined by **`OR`** (with optional `after_date` / `before_date` and `limit` defaulting to **10**, capped at **50**), excludes the current session, skips `agentVisible = 0`, `turnContext = 1`, and non-assistant-audience blocks, and **in search mode only** isolates `SessionType::Acp` from `User` / `Scheduled`. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="115-125" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="184-215" /> <Src {...GOOSE} p="crates/goose/src/session/chat_history_search.rs" l="126-213" />
+  - **Load mode (`session_id`):** calls `session_manager.get_session(&sid, true)` directly **without `SessionType` isolation**; filters agent-visible, non-turn-context messages—returning plain `has no messages` text for 0 filtered messages, emitting only the `First Few Messages` section for 1–3 messages, and appending the last 3 for 4+ messages (so 4–5 message sessions overlap between the two segments), with non-empty excerpts wrapped in `Role::Assistant`-only audience annotations. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="44-93" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="140-172" />
+- **`tom` (Top Of Mind, default on, 0 tools):** exposes no tools; instead, its `get_moim()` hook injects `GOOSE_MOIM_MESSAGE_TEXT` and `GOOSE_MOIM_MESSAGE_FILE` (with tilde expansion) into every turn's agent-only `<turn-context>` user message, truncating each on UTF-8 char boundaries at **65,536 bytes (64 KiB)**. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="190-202" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/tom.rs" l="15-109" /> The entire `<turn-context>` block (including `tom`) is skipped whenever the model's context limit is below `MIN_CONTEXT_FOR_MOIM = 32_000` tokens. <Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="7" /> <Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="104-106" />
+
+**Takeaway:** Goose keeps durable memory deliberately minimal—opt-in plaintext `memory` with a frozen global startup snapshot, opt-in SQLite `OR LIKE` `chatrecall`, and default-on 64 KiB `tom` reminders—trading away automatic background distillation and hot refresh for simplicity.
+
+## Agent Skills: ten-tier discovery, native `load_skill`, and confined file reads
+
+A Goose Skill is a directory containing `SKILL.md` (with YAML frontmatter `name`, `description`, and optional nested `metadata`) plus optional scripts, references, or assets:
+
+```markdown title=".agents/skills/review/SKILL.md example"
+---
+name: review
+description: Review changed Rust modules against project conventions.
+metadata:
+  argument-hint: "<crate> [focus]"
+  arguments:
+    - crate
+    - focus
+---
+
+Inspect `$crate` focusing on `$focus`. Read `references/checklist.md` before commenting.
+```
+
+At turn start, the model sees only names and descriptions; full instructions and supporting-file listings enter context only via `load_skill` or `/<skill-name>`.
+
+### Ten-tier first-match discovery precedence
+
+Skills are driven natively by `SkillOperation` in `oi-kit-agent`, backed by `GooseSkillSource`. <Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="138-140" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_skills.rs" l="15-36" /> `all_skill_dirs_with_config()` and `discover_skills_with_config()` scan ten tiers in order, where the **first successfully parsed skill with a given exact, case-sensitive `name` wins** (names containing `/` are rejected): <Src {...GOOSE} p="crates/goose/src/skills/mod.rs" l="320-392" /> <Src {...GOOSE} p="crates/goose/src/skills/mod.rs" l="457-478" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/discovery.rs" l="65-79" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/discovery.rs" l="237-272" />
+
+<div class="fig-scroll">
+
+| Tier | Source directory / kind | Scope & writability | Notes |
+|---|---|---|---|
+| 1 (highest) | `<working_dir>/.agents/skills` | Project / writable | Canonical project write location |
+| 2 | `<working_dir>/.goose/skills` | Project / writable | Goose project compatibility path |
+| 3 | `<working_dir>/.claude/skills` | Project / writable | Claude Code project compatibility path |
+| 4 | `<working_dir>/.agents/plugins/*` (enabled) | Project / **read-only** (`writable: false`) | Keeps lexical paths (`preserve_path: true`); rejected by source CRUD |
+| 5 | `~/.agents/skills` | Global / writable | Canonical user write location |
+| 6 | `<Paths::config_dir()>/skills` | Global / writable | E.g. `~/.config/goose/skills` |
+| 7 | `~/.claude/skills` | Global / writable | Claude Code global compatibility path |
+| 8 | `~/.config/agents/skills` | Global / writable | XDG-style global compatibility path |
+| 9 | `~/.agents/plugins/*` (enabled) | Global / writable | Keeps lexical paths; Open Plugins install namespaces names as `<plugin>:<skill>` |
+| 10 (lowest) | Built-ins (`include_dir!`) | Global / built-in | Ships `goose-doc-guide` (substitutes `{{GOOSE_DOCS_ROOT}}`, default `https://goose-docs.ai`) and `web-search` <Src {...GOOSE} p="crates/goose/src/skills/builtin.rs" l="1-11" /> <Src {...GOOSE} p="crates/goose/src/skills/builtins/goose_doc_guide.md" l="1-3" /> <Src {...GOOSE} p="crates/goose/src/skills/builtins/web_search.md" l="1-3" /> |
+
+</div>
+
+Four discovery mechanics are worth noting:
+
+- **Recursive walk with hidden-dir exclusion:** `scan_skills_from_dir()` walks recursively for `SKILL.md`, skipping dot-prefixed directories below each root (including symlinks resolving into hidden dirs) and breaking cycles via canonical `visited_dirs`; `supporting_files` excludes `.git`, `.hg`, `.svn`, and nested subdirectories containing their own `SKILL.md`. <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/discovery.rs" l="94-235" />
+- **Unsorted intra-root walk, sorted prompt catalog:** `read_dir` order within a single root is unspecified (making intra-root duplicate winners non-deterministic), whereas `SkillOperation::sorted_skills()` sorts the final catalog by `(&a.name, &a.path)` for prompt-cache stability. <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/discovery.rs" l="240-242" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="53-57" />
+- **Live per-turn discovery:** `SkillOperation::prompt_parts()` rescans disk on every inference turn, so newly created skills appear immediately without a reload command—verified directly by `prompt_skill_lifecycle`. <Src {...GOOSE} p="crates/goose/src/agents/state_machine/tests/prompt_skill_lifecycle.rs" l="51-78" />
+- **Plugin auto-enable and scan-triggered updates:** `discover_enabled_plugins_with_config()` persists newly seen project or user plugin paths into `config.yaml` with `enabled: true` (no folder-trust prompt blocks project plugins), and `enabled_plugin_skill_dirs_with_config()` runs `auto_update_plugins_at_root()` **synchronously on scan** (not via a background poller), updating a user plugin only when it is Git-sourced (`source_type == "git"`), has `auto_update: true`, and either has never been checked or `>= 24 hours` have elapsed since its last check. <Src {...GOOSE} p="crates/goose/src/plugins/discovery.rs" l="120-158" /> <Src {...GOOSE} p="crates/goose/src/plugins/mod.rs" l="18" /> <Src {...GOOSE} p="crates/goose/src/plugins/mod.rs" l="126-138" /> <Src {...GOOSE} p="crates/goose/src/plugins/mod.rs" l="194-239" /> <Src {...GOOSE} p="crates/goose/src/plugins/formats/open_plugins.rs" l="100-108" />
+
+### Two-stage progressive disclosure, dual-mode `load_skill`, and confined file reads
+
+Skill activation follows a clean four-part loop:
+
+1. **Uncapped standing catalog:** `SkillOperation::prompt_parts()` renders `- <name>: <description>` under `# Skills` with no count or character budget, and `inference_tools()` always advertises unprefixed `load_skill(name, args?)`. <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="156-174" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="302-322" /> From the CLI, `goose skills list` prints a width-aware table with `Description tokens` and `Content tokens` counted by Goose's token counter. <Src {...GOOSE} p="crates/goose-cli/src/commands/skills.rs" l="33-58" />
+2. **Mode 1 — body load & argument substitution (`load_skill(name: "<skill>", args?)`):** `skill_content_with_args()` runs `apply_skill_arguments()` **only when `args` is `Some(...)`** (omitting `args` returns `skill.content` unchanged). <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/mod.rs" l="38-63" /> Substitution handles `$ARGUMENTS`, 0-indexed `$ARGUMENTS[i]` (e.g. `$ARGUMENTS[0]`), 1-indexed `$1`, and named placeholders declared in `metadata.arguments` (undeclared `$foo` stays literal; when no resolvable placeholder appears, it appends `\n\nARGUMENTS: <raw_args>`). <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/arguments.rs" l="37-83" /> `loaded_skill_context()` appends `## Supporting Files` listing both resolved paths and `load_skill(name: "<skill>/<rel>")` pointers. <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/mod.rs" l="66-100" />
+3. **Mode 2 — confined supporting-file read (`load_skill(name: "<skill>/<relative-path>")`):** when `name` contains `/`, `SkillOperation` checks that the relative path belongs to `skill.supporting_files`, then delegates to `supporting_files.rs`. <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="91-97" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="119-153" /> After canonicalizing `skill.path`, `read_confined_file_with_hook()` rejects `..` and root prefixes and walks component by component—using `openat(..., O_NOFOLLOW | O_CLOEXEC)` on Unix, and `FILE_FLAG_OPEN_REPARSE_POINT` on the root plus `windows_open_at()` (`FILE_OPEN_REPARSE_POINT`) and `windows_metadata_is_reparse_point()` checks on every nested directory and leaf file on Windows to block symlink escapes and TOCTOU races. <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_skills.rs" l="23-35" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="305-440" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="552-655" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="720-740" /> Total formatted response size is capped at `max_tool_response_size()` characters—**200,000 characters** by default (`GOOSE_MAX_TOOL_RESPONSE_SIZE`), **including the `# Loaded: <skill/path>` header and footer**—with streaming reads capped at `content_limit * 4 + 1` bytes to detect overflow before decoding. <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="140-177" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="226-257" /> <Src {...GOOSE} p="crates/goose/src/agents/large_response_handler.rs" l="5-11" />
+4. **Slash commands and collision precedence:** `SkillOperation::commands()` registers `/skills` (zero-inference list with `user_visible: true, agent_visible: false`) and lowercase `/<skill-name>` (marking the user's slash trigger `user_visible: true, agent_visible: false` and injecting an expanded user message with reversed visibility `user_visible: false, agent_visible: true`, running argument substitution only when non-empty arguments are supplied). <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="209-300" /> Collision order is **built-in commands (`/compact`, `/clear`, `/status`, `/summarize`) > Recipe slash commands (`slash_commands`) > Skill slash commands**. <Src {...GOOSE} p="crates/goose/src/slash_commands/skill_slash_command.rs" l="14-27" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/tests/prompt_skill_lifecycle.rs" l="102-145" />
+
+**Takeaway:** Running Agent Skills natively inside the state machine gives Goose live ten-source discovery, rich argument templating, and OS-hardened supporting-file reads, while leaving `# Skills` uncapped and project plugins unguarded by a trust prompt.
+
+## Recipes / Summon separation and runtime boundaries
+
+Why does Goose keep **Recipes** and `summon` alongside Skills? The data model makes the split clear: a Skill (`SKILL.md`) is a lightweight instruction bundle executed inside the current model and extension set, whereas a Recipe (`.yaml` / `.json`) is an executable workflow spec that can declare `extensions`, model/provider/temperature/`max_turns` `settings`, structured `response` JSON Schemas, typed `parameters`, and `sub_recipes` (cron schedules do not live on `Recipe` itself—the scheduler stores them externally in `ScheduledJob` pointing to the recipe file). <Src {...GOOSE} p="crates/goose/src/recipe/mod.rs" l="43-88" /> <Src {...GOOSE} p="crates/goose/src/recipe/mod.rs" l="99-117" /> <Src {...GOOSE} p="crates/goose/src/scheduler/common.rs" l="167-181" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_recipe.rs" l="63-142" />
+
+The default-on `summon` platform extension (unprefixed `load` and `delegate`) indexes Subrecipes, Recipes (from `working_dir`, `.goose/recipes`, `.agents/recipes`, `GOOSE_RECIPE_PATH`, and global dirs, capped at `MAX_SCHEDULE_RECIPE_BYTES = 1 MiB` per file), and custom `.md` Agents (`.goose/agents`, `.claude/agents`, `.agents/agents` and global equivalents) with **160-character** description truncation; its **60-second** cache applies only to filesystem sources (`Recipe` and `Agent`) for the same `working_dir`, while session Subrecipes are merged fresh on every `get_sources()` call, and calling `load()` with no arguments invalidates the filesystem cache immediately. <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="34" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="248-319" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="342-388" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="554-584" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="641-668" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="749-759" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="8" /> <Src {...GOOSE} p="crates/goose/src/scheduler/common.rs" l="11" />
+
+The table below summarizes what Goose can and cannot do at four key runtime boundaries:
+
+<div class="fig-scroll">
+
+| Scenario | What works | What breaks / source-level boundary | Source |
+|---|---|---|---|
+| Code Mode (`code_execution`) enabled | `SkillOperation` stays intact, keeping `# Skills` and `load_skill` directly advertised; `prepare_inference_tools()` runs a two-pass filter—first retaining only unowned (`owner.is_none()`) `final_output` / `load_skill`, unprefixed platform extensions (`developer`, `summon`), and tools with a UI resource URI, then stripping `app-only` tools via `is_tool_visible_to_model` | Both `PlatformExtensionOperation::prompt_parts()` and `GooseExtensions::prompt_parts()` return empty lists when `code_execution` is enabled—**silently dropping `memory`'s global memories and `summon`'s named subagent catalog from the system prompt** | <Src {...GOOSE} p="crates/goose/src/agents/reply_parts.rs" l="206-229" /> <Src {...GOOSE} p="crates/goose/src/agents/reply_parts.rs" l="1467-1500" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_platform_extensions.rs" l="55-58" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_toolcalling.rs" l="256-259" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/tests/prompt_skill_lifecycle.rs" l="147-168" /> |
+| `delegate` subagents | Subagents execute the full `build_state_machine()` via `create_state_machine_with_lease()`, swapping only the base prompt to `subagent_system.md` via `system_prompt_override`; they still load hints and keep `load_skill` + subdirectory JIT; extensions resolve **recipe-declared first, otherwise inherited from parent (including `memory`/`chatrecall`), then filtered by `delegate(extensions)`**, with `resume` and up to **5** concurrent runs | Both nested delegation and extension toggling are locked out: `SummonClient::list_tools()` omits `delegate`, `handle_delegate()` and `ForegroundSubagentRunner` reject nested spawns, and `ExtensionManagerClient` omits and rejects `manage_extensions` for `SessionType::SubAgent`; `working_dir` overrides must stay inside the parent directory | <Src {...GOOSE} p="crates/goose/src/agents/subagent_handler.rs" l="67-73" /> <Src {...GOOSE} p="crates/goose/src/agents/subagent_handler.rs" l="279-301" /> <Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="978-1002" /> <Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="1179-1192" /> <Src {...GOOSE} p="crates/goose/src/config/extensions.rs" l="435-450" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="874-876" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="1244-1271" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="1416-1431" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="1484-1507" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subagent.rs" l="104-116" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/ext_manager.rs" l="149-155" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/ext_manager.rs" l="261-264" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/ext_manager.rs" l="350-358" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="214-218" /> |
+| Compaction (`/compact` or auto) | Global/project hints, `# Skills`, and extension instructions rebuild every turn; `compacted_conversation()` hides old messages (`agent_invisible`), naturally clearing `SubdirectoryHintOperation`'s delivered set so revisited subdirs re-inject | Loaded `load_skill` and `summon::load` bodies are ordinary tool responses—neither `compacted_conversation()` nor `tool_ids_to_summarize()` grants a `load_skill` exemption, so once summarized away the model must reload them | <Src {...GOOSE} p="crates/goose/src/agents/state_machine/inference_preparation.rs" l="60-61" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="48-87" /> <Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="239-270" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="39-68" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/tests/prompt_skill_lifecycle.rs" l="41-50" /> |
+| Trust & confinement | `load_skill` supporting-file reads enforce `openat(O_NOFOLLOW)` / Windows reparse-point checks; `memory` rejects path separators and Windows device names | Workspace `.agents/skills/`, `.goosehints`, and `.agents/plugins/` have **no folder-trust dialog gate**; discovering a project plugin automatically persists `enabled: true` to `config.yaml`, and `discovery.rs` follows symlinks when scanning `SKILL.md` (confinement applies only during supporting-file opens) | <Src {...GOOSE} p="crates/goose/src/plugins/discovery.rs" l="123-158" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/discovery.rs" l="251-254" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="410-440" /> |
+
+</div>
+
+## Revisiting the opening questions
+
+1. **How are `.goosehints` and `AGENTS.md` discovered across three tiers, and how do `@` budgets and post-compaction JIT work?**
+
+   **Global hints (config dir plus `~/.agents/AGENTS.md`) and git-root-to-`cwd` project hints rebuild into the system prompt via `SystemPromptBuilder::with_hints()` on every inference with no main-file size budget, while subdirectory hints append to tool results.** `@path` expansion skips files above 128 KiB, caps each hint file at 3 levels / 64 resolution attempts / 1 MiB, and blocks `.git` metadata including worktree pointers (accepted up to 4,096 bytes). Because `SubdirectoryHintOperation::amend_tool_results()` derives its delivered set solely from `is_agent_visible()` messages, compaction clears the set and revisited subdirectories re-deliver automatically.
+
+2. **How does the opt-in `memory` MCP server store files, and where are its sharp edges?**
+
+   **It appends plaintext entries to `<category>.txt` under the global config `memory/` dir and project `.goose/memory/` without deduplication, exposing four concrete quirks.** Startup snapshots only global memories—flattened in `BTreeMap` category and tag-key order without tag headers—into `InitializeResult.instructions`; local project memory is pull-only and mid-session edits never hot-refresh the system prompt; `remove_specific_memory` uses substring matching over `\n\n` blocks; blank lines inside `data` split into `"untagged"` on read; and `MemoryServer` bypasses `GOOSE_PATH_ROOT`.
+
+3. **What roles do `chatrecall` and default-on `tom` fill?**
+
+   **Opt-in `chatrecall` searches historical SQLite sessions while default-on `tom` (0 tools) pins reminders into every turn.** In search mode, `chatrecall` runs multi-keyword `OR LIKE` queries (default 10, max 50, isolated between ACP and User/Scheduled); in load mode, passing `session_id` bypasses session-type isolation—returning plain "no messages" text for 0 filtered messages, only the first segment for 1–3 messages, and the first 3 plus last 3 for 4+ messages. `tom` injects `GOOSE_MOIM_MESSAGE_TEXT` and `GOOSE_MOIM_MESSAGE_FILE` (up to 65,536 bytes each) into `<turn-context>`, skipping models whose context window is below 32,000 tokens.
+
+4. **How do Agent Skills resolve across ten tiers, substitute arguments, confine supporting files, and hide slash triggers?**
+
+   **`SkillOperation` resolves first-match across ten tiers (project `.agents`/`.goose`/`.claude` → project plugins → four global dirs → user plugins → two built-ins), rescans disk every turn, and renders an uncapped, deterministically sorted `# Skills` catalog.** `load_skill` applies `$ARGUMENTS`, `$ARGUMENTS[i]`, `$1`, and named `metadata.arguments` (or appends `ARGUMENTS:`) only when `args` are supplied, and reads `<skill>/<rel>` files through `openat(O_NOFOLLOW)` / Windows reparse-point checks up to 200,000 total characters including header and footer. When invoked via `/<skill-name>`, Goose marks the user's trigger message `user_visible: true, agent_visible: false` and injects the expanded skill body with reversed visibility (`user_visible: false, agent_visible: true`); slash collisions yield to built-in commands and Recipes.
+
+5. **What source-level boundaries arise across `summon`, Code Mode, compaction, and subagents?**
+
+   **Four boundaries matter in practice:** Recipes/Agents run separately under `summon` (60 s cache for filesystem sources per `working_dir`, fresh session Subrecipes, 160-char description cap) for extensions and structured outputs; enabling Code Mode silences `memory`'s global instructions and `summon`'s subagent catalog while keeping native `load_skill` active; `delegate` subagents share the full state machine and inherit hints, skills, and extensions (recipe-declared taking precedence over parent) with both `delegate` and `manage_extensions` disabled; and loaded skill bodies are not exempt from compaction, while project plugins auto-enable without a folder-trust gate.
+
+<details>
+<summary>Configuration keys, environment variables, and CLI entry points</summary>
+<div class="d-body">
+
+### Key configuration & environment variables
+
+| Key / Env var | Default | Effect & scope | Source |
+|---|---|---|---|
+| `CONTEXT_FILE_NAMES` | `[".goosehints", "AGENTS.md"]` | Overrides hint filenames across global, project, and subdirectory discovery; omitting `AGENTS.md` skips `~/.agents/AGENTS.md` | <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="13-24" /> <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="232-244" /> |
+| `GOOSE_PATH_ROOT` | Unset | Absolute override for `Paths` config/data/state/plugins/agents dirs; **not read** by `MemoryServer` in `goose-mcp` | <Src {...GOOSE} p="crates/goose/src/config/paths.rs" l="9-46" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="133-135" /> |
+| `GOOSE_MOIM_MESSAGE_TEXT` / `GOOSE_MOIM_MESSAGE_FILE` | Unset | Injected into `<turn-context>` every turn by default-on `tom`; 65,536-byte cap each, skipped below 32,000-token window | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/tom.rs" l="17" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/tom.rs" l="56-79" /> <Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="7" /> |
+| `GOOSE_MAX_TOOL_RESPONSE_SIZE` | `200_000` (chars) | Tool-response spill threshold and exact **total** character cap (including header/footer) for `load_skill` supporting-file reads (streams up to `content_limit * 4 + 1` bytes) | <Src {...GOOSE} p="crates/goose/src/agents/large_response_handler.rs" l="5-11" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="140-177" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="235-257" /> |
+| `GOOSE_DOCS_ROOT` | `https://goose-docs.ai` | Substitutes `{{GOOSE_DOCS_ROOT}}` inside built-in `goose-doc-guide` | <Src {...GOOSE} p="crates/goose/src/skills/mod.rs" l="107-135" /> |
+| `GOOSE_RECIPE_PATH` | Unset | `:` (Unix) or `;` (Windows) delimited extra Recipe search dirs for `summon` | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="260-276" /> |
+| `GOOSE_MAX_CONCURRENT_SUBAGENTS` | `5` | Concurrency cap for `SubagentOperation` delegated runs | <Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="214-218" /> |
+| `slash_commands` (config) / `SLASH_COMMANDS` | `[]` | Maps Recipe paths to slash commands (beats Skill commands, yields to built-ins) | <Src {...GOOSE} p="crates/goose/src/slash_commands/recipe_slash_command.rs" l="15-33" /> <Src {...GOOSE} p="crates/goose/src/slash_commands/skill_slash_command.rs" l="14-27" /> |
+
+### Common CLI and interactive entry points
+
+| Entry | Purpose & behavior | Source |
+|---|---|---|
+| `goose configure` | Adds built-in `memory` MCP via `configure_builtin_extension` and toggles configured platform extensions like `chatrecall` via `toggle_extensions_dialog` | <Src {...GOOSE} p="crates/goose-cli/src/commands/configure.rs" l="1098-1157" /> <Src {...GOOSE} p="crates/goose-cli/src/commands/configure.rs" l="1259-1310" /> |
+| `goose skills list` | Prints discovered skills for `cwd` with `Description tokens`, `Content tokens`, and paths | <Src {...GOOSE} p="crates/goose-cli/src/commands/skills.rs" l="33-58" /> |
+| `/skills` & `/<skill-name>` | `/skills` lists skills with zero LLM calls; `/<skill-name> [args]` hides trigger and injects expanded body as agent-only message | <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="230-300" /> |
+| `load()` / `load(source)` / `delegate(...)` | Provided by default-on `summon`; no-arg `load()` clears the 60 s cache and lists Subrecipes, Recipes, and Agents | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="451-546" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="749-792" /> |
+
+</div>
+</details>

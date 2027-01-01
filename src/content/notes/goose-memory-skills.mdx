@@ -1,0 +1,347 @@
+---
+title: "Goose：三层规则、可选记忆与十源原生 Skill"
+titleEn: "Goose: Three-Tier Hints, Opt-In Memory and Ten-Source Native Skills"
+dek: "Goose 将 .goosehints 与 AGENTS.md 拆进系统提示和工具结果按需加载，长期记忆与历史会话检索均作为默认关闭的扩展按需开启且无后台提取；Agent Skills 则进入状态机原生层，按十级目录首次命中覆盖，并借目录句柄受限读取附带文件。"
+summary: "依据 aaif-goose/goose（原 block/goose）固定提交 9bbd813 的源码，拆解 Goose 的三层 hints 发现与 @ 导入安全预算、SubdirectoryHintOperation 在压缩后自动重送的机制、默认关闭的 memory MCP 扩展（全局启动快照与 BTreeMap 排序、本地按需拉取、子串删除陷阱）、chatrecall 与 tom 每轮注入、十级优先级的原生 SkillOperation（load_skill 参数替换与 openat/O_NOFOLLOW 受限读取），以及 Summon Recipe/Agent 分轨、Code Mode 静音与子 Agent 继承边界。"
+summaryEn: "From aaif-goose/goose (formerly block/goose) at commit 9bbd813: how Goose splits .goosehints and AGENTS.md across per-turn system prompts and tool-result JIT appends, keeps durable memory (MCP) and chatrecall opt-in with zero background extraction alongside default-on tom turn-context injection, runs 10-tier first-match Agent Skills natively in the state machine with confined supporting-file reads, and separates Recipes/Agents under Summon with Code Mode and subagent boundaries."
+date: "2027-01-01"
+updated: "2027-01-01"
+topic: "Agent 工程"
+status: "published"
+pinned: "aaif-goose/goose @ 9bbd813"
+tags:
+  - 记忆
+  - Skill
+---
+import Src from '../../components/Src.astro';
+import CodeTr from '../../components/CodeTr.astro';
+import Infer from '../../components/Infer.astro';
+import FigGooseMemorySkills from '../../components/FigGooseMemorySkills.astro';
+
+export const GOOSE = { repo: 'aaif-goose/goose', rev: '9bbd8136fd893031fddde06e3b11a19f8c8e0c77' };
+
+**一句话结论：** Goose 以无预算三层 hints 与十源原生 `load_skill` 为底座，`memory` 与 `chatrecall` 默认关闭、无后台提取，并在 Code Mode 处静音扩展指令。
+
+本文研究对象是开源仓库 `aaif-goose/goose`（原 `block/goose`，GitHub 访问旧地址会自动重定向）固定提交 `9bbd813`（2026-12-31 默认分支主干；注：本专栏早期的[工具篇](/notes/goose-tools/)与[上下文篇](/notes/goose-context/)锚定在 `20a5a9e`，本文基于最新主干 `9bbd813` 完整核验规则、记忆与 Skill 全链路——例如子目录规则已从系统提示词片段迁移到工具结果追加）。范围涵盖 `crates/goose/src/hints/`、`crates/goose-mcp/src/memory/mod.rs`、`crates/goose/src/agents/platform_extensions/`（`chatrecall.rs`、`tom.rs`、`summon.rs`）、`crates/oi-kit-agent/src/skills/`、`crates/goose/src/skills/`、`crates/goose/src/plugins/` 以及状态机装配层。
+
+进入源码前，先明确两处最容易和直觉相反的**源码现状**：
+
+1. **长期记忆与历史回顾默认关闭，且不存在后台自动提取**：`crates/goose-mcp` 中的 `memory`（内置 MCP 服务器）与平台扩展 `chatrecall` 都不会默认启用；Goose 源码里也没有类似后台子 Agent 复盘会话、或上下文压缩前自动把经验写入记忆的机制。<Src {...GOOSE} p="crates/goose/src/config/migrations.rs" l="47-126" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="85-100" /> <Src {...GOOSE} p="crates/goose-mcp/src/lib.rs" l="89-100" />
+2. **Skill 与 Recipe / 自定义 Agent 走的是两条独立引擎路径**：`SKILL.md` 由共享状态机 `oi-kit-agent` 的原生操作 `SkillOperation` 直接托管，暴露无前缀工具 `load_skill` 与斜杠命令；而 Recipe、Subrecipe 与自定义 Agent（`.md`）归平台扩展 `summon` 管理，通过 `load` 与 `delegate` 工具读入上下文或派生子 Agent。<Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="138-140" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="132-143" />
+
+带着下面五个具体问题进入源码：
+
+1. 规则文件（`.goosehints` 与 `AGENTS.md`）怎样分全局、向上到 `.git` 根与工具触发子目录三层发现？`@路径` 导入的 3 层、64 次、1 MiB 预算与 `.git` 边界怎样防逃逸，子目录规则又为何在压缩后能自动重送？
+2. 默认关闭的内置 `memory` MCP 扩展如何读写全局与项目 `.txt` 文件？为何只有全局记忆进系统提示词且会话中途不热刷新，而 `BTreeMap` 排序、`\n\n` 分块与子串删除又会带来哪些边界行为？
+3. 在 `memory` 之外，`chatrecall`（历史会话检索）与默认开启的 `tom`（每轮 `<turn-context>` 注入）各自承担什么角色，又有哪些检索与容量上限？
+4. Agent Skills（`SKILL.md`）按怎样的十级目录优先级覆盖？`load_skill` 怎样同时完成参数替换与目录句柄受限读取（`openat` + `O_NOFOLLOW` / Windows 重解析点检查），斜杠命令又如何向模型隐藏用户的触发行？
+5. 在 `summon`（Recipe / Agent）、Code Mode（代码模式）、上下文压缩与 `delegate` 子 Agent 派生这些交界处，规则、记忆与 Skill 存在哪些源码级继承与失效边界？
+
+## 全景：规则、记忆三通道与 Skill / Summon 分轨
+
+先建立顶层地图。Goose 的上下文持久化体系分成四块：随每次推理重建的**三层 hints 规则链**、由两个可选扩展和一个默认每轮注入扩展组成的**记忆与回顾三通道**、编译进状态机内核的**十源原生 Skill 通道**，以及面向完整工作流和子 Agent 的 **Summon（Recipe / Agent）通道**。下表汇总各通道的实际做法、关键数字与源码位置：
+
+<div class="fig-scroll">
+
+| 通道 | 实际做法 | 关键数字与默认值 | 源码出处 |
+|---|---|---|---|
+| 三层 hints 与 `@` 导入 | 读取 `.goosehints` 与 `AGENTS.md`（可用 `CONTEXT_FILE_NAMES` 替换）；全局与 git 根至 `cwd` 每轮重建进系统提示词，子目录由 `SubdirectoryHintOperation` 追加到工具结果 | 主文件无字节/token 上限；`@` 导入限 **3 层**、**64 次尝试**、**1 MiB**，单文件超 **128 KiB** 跳过 `@` 解析；`.git` 指针接受上限 **4,096 字节**（最多读 4,097 字节判超） | <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="10-24" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="14-17" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="120-124" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="296-305" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="27-96" /> |
+| `memory`（内置 MCP） | 默认关闭；按分类存纯文本 `<category>.txt`（全局配置目录与项目 `.goose/memory/`）；工具名带 `memory__` 前缀 | 仅全局记忆在启动时按 `BTreeMap` 标签键序压平烘入 `InitializeResult.instructions`（不输出标签行）；无体积上限、无去重、无后台提取 | <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="118-173" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="217-285" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/mod.rs" l="318" /> |
+| `chatrecall` 与 `tom` | `chatrecall` 默认关闭，搜索模式按会话类型隔离做 SQLite `OR LIKE` 检索，加载模式按 `session_id` 直取首尾消息；`tom` 默认开启（0 工具），每轮往 `<turn-context>` 注入自定义文本或文件 | `chatrecall` 搜索默认 **10 条**、上限 **50 条**，加载模式 0 条返回无消息纯文本、1–3 条仅首段、4 条及以上取首尾各 **3** 条；`tom` 文本与文件各限 **65,536 字节（64 KiB）**，窗口 `< 32,000 token` 跳过 | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="51-93" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="115-172" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="184-190" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/tom.rs" l="17" /> <Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="7" /> |
+| 原生 Agent Skills | `SkillOperation` 按 10 级目录首次命中递归发现 `SKILL.md`；清单常驻 `# Skills`，暴露 `load_skill` 与 `/<skill-name>` | 清单无条数/字符上限；附件读取按目录句柄防符号链接逃逸，**含包装头尾总计**默认限 **200,000 字符**（`GOOSE_MAX_TOOL_RESPONSE_SIZE`）；内置 **2 个** Skill | <Src {...GOOSE} p="crates/goose/src/skills/mod.rs" l="320-392" /> <Src {...GOOSE} p="crates/goose/src/skills/builtin.rs" l="1-11" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="302-322" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="153-177" /> <Src {...GOOSE} p="crates/goose/src/agents/large_response_handler.rs" l="5-11" /> |
+| `summon` 与运行时边界 | 默认开启 `summon`（无前缀 `load` / `delegate`），发现 Subrecipe（每轮实时合并）、Recipe、Agent（同工作目录文件系统来源 60 秒缓存）；子 Agent 复用同一套状态机 | `summon` 描述截断 **160 字符**；默认最多并发 **5 个**子 Agent；Code Mode 清空扩展指令但保留 `load_skill`；项目插件扫描自动写入 `enabled: true` | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="34" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="554-584" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="214-218" /> <Src {...GOOSE} p="crates/goose/src/plugins/discovery.rs" l="123-158" /> |
+
+</div>
+
+<FigGooseMemorySkills />
+
+读懂上面这张图，抓住两条结构线即可：上排与中排的 **hints 规则**和 **Skill 清单**都会在每次发起模型推理前重新装配，不依赖长驻内存缓存；底部虚线框里的 **memory**、**chatrecall**、**tom** 各自把历史偏好、旧会话和每轮提醒送入不同位置；右侧则标出了 `summon` 分轨、Code Mode 静音与子 Agent 继承这几道最容易踩坑的边界。接下来我们自上而下，一层一节拆开源码。
+
+## 三层规则体系：无预算主文件、`@` 导入围栏与压缩后可重送的子目录 JIT
+
+先看一个 Monorepo 里哪些规则文件会被读入、落在请求的哪一层。假设你在 Git 仓库 `repo/packages/api` 下启动 Goose，默认使用 `.goosehints` 与 `AGENTS.md`：
+
+```text title="Goose 三层 hints 发现与落点示例"
+~/.config/goose/                                   # Paths::config_dir()（受 GOOSE_PATH_ROOT 覆盖）
+├── .goosehints                                    # 第 1 层：Global Hints → 系统提示词
+└── AGENTS.md                                      # 第 1 层：Global Hints → 系统提示词
+~/.agents/
+└── AGENTS.md                                      # 第 1 层：仅当 CONTEXT_FILE_NAMES 含 AGENTS.md 时加载
+
+repo/                                              # 含 .git（目录或 worktree 文件）→ 向上遍历边界
+├── .goosehints                                    # 第 2 层：Project Hints（根在前）→ 系统提示词
+├── AGENTS.md                                      # 第 2 层：Project Hints → 系统提示词
+└── packages/
+    ├── api/                                       # 当前工作目录（cwd）
+    │   ├── AGENTS.md                              # 第 2 层：Project Hints（叶在后）→ 系统提示词
+    │   └── billing/
+    │       └── AGENTS.md                          # 第 3 层（JIT）：工具触及 billing/ 后附在工具结果末尾
+    └── web/
+        └── AGENTS.md                              # 未触及则永不加载
+```
+
+### 全局与项目 hints：每轮重建，主文件无体积预算
+
+默认规则文件名是 `.goosehints` 和 `AGENTS.md`，可用配置项 `CONTEXT_FILE_NAMES` 替换。<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="10-24" /> `load_hint_files()` 按固定顺序拼接两段文本：<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="160-244" />
+
+- **全局规则（`### Global Hints`）**：依次检查 `Paths::in_config_dir(name)` 下的每个配置文件名；只有当配置列表中包含 `AGENTS.md` 时，才会额外追加 `Paths::in_agents_home_dir("AGENTS.md")`（默认 `~/.agents/AGENTS.md`，设置绝对路径环境变量 `GOOSE_PATH_ROOT` 时切到 `$GOOSE_PATH_ROOT/.agents/AGENTS.md`）。<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="232-244" /> <Src {...GOOSE} p="crates/goose/src/config/paths.rs" l="8-46" />
+- **项目规则（`### Project Hints`）**：`find_git_root(cwd)` 向上查找 `.git`（`exists()` 检查同时兼容 Git worktree 的 `.git` 普通文件），把从 git 根到当前目录的各级目录反转成「根在前、当前目录在后」；若不在任何 Git 仓库内，则只读当前目录。<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="98-137" />
+
+各分段内的多个文件以 `\n` 拼接、不做去重也不附加冲突裁决提示，全局段与项目段之间以 `\n\n` 分隔；随后经 `PromptManager::build_system_prompt_parts()` 链式调用 `SystemPromptBuilder::with_hints()` 塞入 `extras["hints"]`，再由 `SystemPromptParts::join()` 用 `\n\n` 拼入 `# Additional Instructions:`，并经 `sanitize_unicode_tags()` 剥离隐藏的 Unicode Tag 字符。<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="213-229" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="52" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="90-100" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="149-156" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="174-187" /> <Src {...GOOSE} p="crates/goose/src/agents/prompt_manager.rs" l="218-230" /> 由于 `GooseInferenceRequestPreparer::prepare()` 在**每次模型推理前**都新建 `PromptManager` 重建系统提示词，会话中途编辑 `.goosehints` 或 `AGENTS.md` 会在下一次推理直接生效，不需要专门的 reload 命令。<Src {...GOOSE} p="crates/goose/src/agents/state_machine/inference_preparation.rs" l="60-61" />
+
+值得注意的是预算边界：主规则文件本身直接调用 `std::fs::read_to_string()` 整文件读入，**没有文件字节数或总 token 上限**。<Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="514-520" />
+
+### `@路径` 导入：三重展开预算与 `.git` 元数据硬封锁
+
+规则正文里写 `@docs/api.md` 或 `@../shared.md` 时，`import_files.rs` 会把它内联替换成 `--- Content from <path> --- ... --- End of <path> ---`。<Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="424-429" /> 为了防止递归引用爆炸或越界读敏感文件，展开器设了四道硬护栏：
+
+1. **防 ReDoS 解析上限**：单个待解析文件内容若超过 `MAX_CONTENT_LENGTH = 131_072` 字节（128 KiB），`find_file_references()` 直接返回空列表跳过该文件的 `@` 展开（文件原文仍会保留）。<Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="294-305" />
+2. **展开三预算（按每个根提示文件独立计费）**：`read_referenced_files()` 为每个提示文件分配独立的 `ExpansionBudget`——递归深度上限 **3 层**（`MAX_DEPTH`）、最多 **64 次解析尝试**（`MAX_REFERENCE_OPERATIONS`，在校验文件存在与安全性之前就会先扣减 `consume_operation()`，因此无效或被跳过的 `@` 匹配同样消耗次数）、累计展开输出上限 **1 MiB**（`MAX_EXPANDED_OUTPUT_BYTES = 1024 * 1024`），并按 `visited` 集合防环。<Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="14-16" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="450-471" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="533-549" />
+3. **边界与 `.git` 元数据封锁**：绝对路径直接拒绝；相对路径规范化后必须落在 `import_boundary` 内（项目规则为 git 根或 `cwd`，全局规则为该全局文件所在目录）。<Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="202-232" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="263-292" /> 不仅路径中禁止出现 `.git` 段，`ImportBoundary` 还会解析 worktree 的 `.git` 指针文件（Unix 下带 `O_NOFOLLOW | O_NONBLOCK`，接受上限 `MAX_GIT_POINTER_BYTES = 4,096` 字节，实际最多读取 `4,097` 字节以检测超限）及其 `commondir`，并对祖先目录做结构检测（存在 `HEAD` 且含 `objects`+`refs` 或 `commondir`），用于拦截路径指向 `.git` 目录、worktree 指针目标或结构化 Git 目录的读取。<Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="17" /> <Src {...GOOSE} p="crates/goose/src/hints/import_files.rs" l="78-199" />
+4. **`.gitignore` 过滤的不对称细节**：项目规则使用 `build_gitignore(cwd)`（从 git 根到 `cwd` 逐级合并 `.gitignore`）过滤 `@` 引用；全局规则在各自目录单独建空规则，不受项目 `.gitignore` 误伤；而下文的**子目录按需规则传入了 `Gitignore::empty()`**，不会按项目 `.gitignore` 过滤其中的 `@` 引用。<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="84" /> <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="142-158" /> <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="174-183" />
+
+### 子目录 JIT 规则：改走工具结果追加，压缩后自动重送
+
+在本专栏早期的 `20a5a9e` 上下文篇里，子目录规则曾以 `subdir_hints:<dir>` 片段插进系统提示词；而在 `9bbd813` 主干上，它已整体重构为状态机钩子 `SubdirectoryHintOperation::amend_tool_results()`，落点改在了工具结果内部，保持系统提示词前缀稳定：<Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="19-96" />
+
+<CodeTr>
+
+```rust title="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs · amend_tool_results · 62–95"
+        let delivered: HashSet<PathBuf> = visible()
+            .filter_map(|message| self.message_meta(message, FILES_NOTE)?.as_array())
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(PathBuf::from)
+            .collect();
+        files.retain(|file| !delivered.contains(file));
+        if files.is_empty() {
+            return Ok(());
+        }
+        // ...（取首个成功的 ToolResponse）
+        let hints = sanitize_unicode_tags(&read_subdirectory_hints(&files, &session.working_dir));
+        result.content.push(ContentBlock::Text(
+            TextContent::new(format!(
+                "<subdirectory-hints>\n{hints}\n</subdirectory-hints>"
+            ))
+            .with_annotations(Annotations::default().with_audience(vec![Role::Assistant])),
+        ));
+        // ...（将已投递路径写入该消息的 message_meta["files"]）
+        self.set_message_meta(results, FILES_NOTE, files.into());
+```
+
+<div slot="tr">
+
+```rust title="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs · amend_tool_results · 62–95"
+        // 仅从当前模型可见消息中汇总已经投递过的子目录规则路径
+        let delivered: HashSet<PathBuf> = visible()
+            .filter_map(|message| self.message_meta(message, FILES_NOTE)?.as_array())
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(PathBuf::from)
+            .collect();
+        files.retain(|file| !delivered.contains(file));
+        if files.is_empty() {
+            return Ok(());
+        }
+        // ...（取首个成功的 ToolResponse）
+        let hints = sanitize_unicode_tags(&read_subdirectory_hints(&files, &session.working_dir));
+        result.content.push(ContentBlock::Text(
+            TextContent::new(format!(
+                "<subdirectory-hints>\n{hints}\n</subdirectory-hints>"
+            ))
+            .with_annotations(Annotations::default().with_audience(vec![Role::Assistant])),
+        ));
+        // ...（将已投递路径写入该消息的 message_meta["files"]）
+        self.set_message_meta(results, FILES_NOTE, files.into());
+```
+
+</div>
+</CodeTr>
+
+这段实现有两个很巧妙的工程点：第一，由于 Goose 没有纯文本读文件工具、模型靠 `shell` 执行 `cat`/`rg` 读代码，`hint_files_for_tool_call()` 除了检查参数 `path`，还会对 `command` 做 `shell_words::split()` 分词，筛出不以 `-` 开头且含路径分隔符或 `.` 的词元；代码取每个候选路径的**父目录**做 `canonicalize()` 校验其落在 `working_dir` 之下（不校验最终目标文件本身），再沿该父目录向上收集严格位于 `working_dir` 之下的各级子目录里非全局规则的文件。<Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="26-80" /> 第二，已投递集合 `delivered` 不是存在独立内存变量里，而是直接从当前 `is_agent_visible()` 的历史消息元数据汇总——因此当 `/compact` 或自动压缩把旧消息标为模型不可见后，一旦模型再次读写同一子目录，该子目录的规则就会**自动重新投递**，不会像 [Gemini CLI](/notes/gemini-cli-memory-skills/) 那样被残留的已加载集合卡死。<Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="39-68" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/tests/prompt_skill_lifecycle.rs" l="22-50" />
+
+**一句话总结：Goose 的 hints 体系用「每轮重建全局/项目规则 + 工具结果追加子目录规则」兼顾了实时生效、前缀缓存稳定与压缩后自动重送，代价是主文件不设体积预算且子目录 `@` 导入跳过 `.gitignore`。**
+
+## 长期记忆与历史回顾：可选 `memory` MCP、`chatrecall` 与默认 `tom`
+
+Goose 没有把长期记忆做进核心循环，而是拆成三个职责分离的扩展：`memory`（主动读写的结构化笔记）、`chatrecall`（检索过往 SQLite 会话）和 `tom`（每轮固定注入的提醒文本）。前两者默认关闭，只有 `tom` 默认开启。
+
+### 内置 `memory` MCP 扩展：纯文本分类文件、全局启动快照与四处陷阱
+
+`memory` 编译在 `crates/goose-mcp/src/memory/mod.rs` 中，属于通过内存双工管道 `tokio::io::DuplexStream` 启动的内置 MCP 服务器（`ExtensionConfig::Builtin`），而不是 `PLATFORM_EXTENSIONS` 里的平台扩展。<Src {...GOOSE} p="crates/goose-mcp/src/lib.rs" l="57-100" /> 因为配置迁移 `migrate_platform_extensions()` 只初始化平台扩展，新安装环境下 `memory` 默认不开启，需通过 `goose configure`、配置或 Recipe 显式启用。<Src {...GOOSE} p="crates/goose/src/config/migrations.rs" l="47-126" /> <Src {...GOOSE} p="crates/goose-cli/src/commands/configure.rs" l="1259-1286" />
+
+启用后，工具名会加上扩展前缀 `memory__`（因为只有标了 `unprefixed_tools: true` 的平台扩展才免前缀）。<Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/mod.rs" l="318" /> 在交互规则上，`MemoryServer` 的常驻提示词会鼓励模型在用户透露偏好、项目配置、工作流或常用命令时主动提议保存，并要求「保存前务必先向用户确认」（Always confirm with the user before saving）；不过这只是**提示词层的软约束**，`remember_memory` 工具本身没有强制确认参数或代码级闸门。<Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="126-128" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="397-428" /> 先看它在磁盘上的实际长相——按分类一个 `.txt` 文件，条目之间用空行 `\n\n` 分隔，带可选 `# tag1 tag2` 标签行：
+
+```text title="~/.config/goose/memory/workflow.txt（或项目 <working_dir>/.goose/memory/workflow.txt）"
+# rust test
+Always run cargo nextest instead of cargo test in this workspace.
+
+# deploy release
+Staging deploys require APPROVAL=1 in CI.
+```
+
+四个工具的职责与关键行为如下表所示：
+
+<div class="fig-scroll">
+
+| 工具名 | 参数 | 实际落盘与返回行为 | 源码出处 |
+|---|---|---|---|
+| `memory__remember_memory` | `category`、`data`、`tags?`、`is_global` | `data` 不能为空；以追加模式打开 `<base_dir>/<category>.txt`，先写 `# <tags>`（非空时）再写 `<data>\n\n`；**不做去重** | <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="260-285" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="393-428" /> |
+| `memory__retrieve_memories` | `category`（`"*"` 为全部）、`is_global` | 单分类按 `\n\n` 拆分并按首行 `#` 归入标签键（无 `#` 归入 `"untagged"`），经 `extend` 逐行收集为 `BTreeMap<标签, Vec<正文行>>`（多行块拆为多条字符串）；传 `"*"` 时调用 `retrieve_all()` 按标签键序压平为 `BTreeMap<分类, Vec<正文行>>`（不含标签键），两者均以 Rust `Debug` 格式返回 | <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="217-258" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="287-328" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="431-454" /> |
+| `memory__remove_memory_category` | `category`（`"*"` 为全部）、`is_global` | 指定分类时删除 `<category>.txt`；传 `"*"` 时直接 `fs::remove_dir_all()` 删除整个全局或本地 `memory/` 目录 | <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="358-390" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="457-483" /> |
+| `memory__remove_specific_memory` | `category`、`memory_content`、`is_global` | 按 `\n\n` 拆分后保留 `!entry.contains(memory_content)` 的条目并整文件写回 | <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="330-356" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="486-510" /> |
+
+</div>
+
+路径安全方面，`get_memory_file()` 严格要求 `category` 是单个合法文件名组件：拒绝空串、`*`、`.`、`..`、`/`、`\`、`:`，以及 Windows 保留设备名（`CON`、`PRN`、`AUX`、`NUL`、`CLOCK$`、`COM1`–`COM9`、`LPT1`–`LPT9` 含上标 `¹²³`）。<Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="23-40" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="184-203" /> 局部记忆的工作目录通过每次 MCP 工具调用的请求元数据 `_meta["agent-working-dir"]` 透传（缺失时退回进程 `current_dir()`）。<Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/client.rs" l="6" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/client.rs" l="977-982" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="42-48" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="208-213" />
+
+继续往下读源码，能定位到**四处极易踩坑的实现细节**：
+
+1. **只有全局记忆进入系统提示词，且整个会话期间冻结**：`MemoryServer::new()` 初始化时只调用了 `retrieve_all(true, None)`，把**全局**记忆按 `Category: <name>` 与 `- <memory>` 格式拼进 MCP `InitializeResult.instructions`（启动快照沿用 `retrieve_all()` 的压平结果，**不会把 `#` 标签名渲染进系统提示词**）。<Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="143-170" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="249-253" /> 项目本地 `.goose/memory/*.txt` **从不预加载**，模型必须主动调用 `retrieve_memories(..., is_global: false)` 才能看见。更微妙的是，`oi-kit-agent` 在 MCP 连接建立时把 `server_info` 拷贝缓存一次，之后每次推理都直接读取这份静态快照；而 `remember_memory` 与 `remove_*` 也从不修改 `self.instructions`。<Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/mod.rs" l="772-778" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/mcp/lease.rs" l="453-473" /> 尽管提示词里写着「如果用户删除了已加载的记忆，请把它从系统指令中移除」，模型显然无法改写系统提示词，删掉的旧记忆在重启该扩展前仍会留在系统前缀里。<Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="152" />
+2. **`BTreeMap` 排序为提示缓存保驾护航**：本文锚定的提交 [`9bbd813`](https://github.com/aaif-goose/goose/commit/9bbd8136fd893031fddde06e3b11a19f8c8e0c77)（#14271）刚把 `retrieve_all()` 与 `retrieve()` 的返回容器改为 `BTreeMap`，使单分类按标签键字母序排列、`retrieve_all()` 与启动快照按分类字母序及内部标签键序稳定压平正文（不渲染标签行），避免重启进程后因 `HashMap` 迭代顺序漂移击穿提示缓存。<Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="158-168" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="217-221" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="249-253" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="287-325" />
+3. **子串删除与多段落分块风险**：`remove_specific_memory_internal()` 用的过滤条件是 `!entry.contains(memory_content)`，如果模型传入过短的关键词甚至空串 `""`，会把同一分类下所有包含该子串的条目一并清空；同时，如果写入的 `data` 本身包含空行 `\n\n`，下次读取按 `split("\n\n")` 拆开后，后半段会脱离原标签落进 `"untagged"` 键。<Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="303-325" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="346-353" />
+4. **`GOOSE_PATH_ROOT` 路径隔离漏网**：`crates/goose/src/config/paths.rs` 的 `Paths::config_dir()` 会优先尊重 `GOOSE_PATH_ROOT`，但独立 crate `goose-mcp` 中的 `MemoryServer::new()` 直接调用 `etcetera::choose_app_strategy(APP_STRATEGY)` 解析配置目录，**不检查 `GOOSE_PATH_ROOT`**——在隔离测试或自定义根目录部署下，全局记忆会指向系统默认配置目录而非 `GOOSE_PATH_ROOT/config/memory`。<Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="133-135" /> <Src {...GOOSE} p="crates/goose/src/config/paths.rs" l="8-37" />
+
+### 两条互补通道：`chatrecall` 历史检索与 `tom` 每轮提醒
+
+当用户不满足于手动记笔记时，Goose 提供了两个轻量的补充通道：
+
+- **`chatrecall`（平台扩展，默认关闭，`chatrecall__chatrecall`）**：直接查询 Goose 的本地 SQLite 会话库，分两种互斥模式。<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="85-100" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="20-37" />
+  - **搜索模式（`query`）**：按空白拆分关键词，拼成 SQLite 不区分大小写的 `LOWER(json_extract(content.value, '$.text')) LIKE '%word%'` 并用 **`OR`** 连接（支持 `after_date` / `before_date` 与 `limit`，默认 **10 条**、硬上限 **50 条**），自动排除当前会话、过滤 `agentVisible = 0` 与 `turnContext = 1` 以及非 assistant 可见内容，且**仅在搜索模式下**按会话类型隔离——ACP 会话只查 `Acp`，其余会话只查 `User` 与 `Scheduled`。<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="115-125" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="184-215" /> <Src {...GOOSE} p="crates/goose/src/session/chat_history_search.rs" l="126-213" />
+  - **加载模式（`session_id`）**：直接调用 `session_manager.get_session(&sid, true)`，**不做 `SessionType` 类型隔离**；随后过滤出该会话对模型可见且非 `<turn-context>` 的消息——过滤后为 0 条时返回普通纯文本 `has no messages`，1–3 条时只输出首段（`First Few Messages`），4 条及以上才追加尾段最后 3 条（因此 4–5 条时首尾两段会出现消息重叠），非空摘要以 `Role::Assistant` 独占受众返回（用户界面不会重复渲染整段旧历史）。<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="44-93" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/chatrecall.rs" l="140-172" />
+- **`tom`（Top Of Mind 平台扩展，默认开启，0 个工具）**：不向模型暴露任何工具，而是在每轮构造 `<turn-context>`（仅模型可见的用户消息）时实现 `get_moim()`，读取环境变量或配置 `GOOSE_MOIM_MESSAGE_TEXT` 与 `GOOSE_MOIM_MESSAGE_FILE`（支持 `~` 展开），**每项按 UTF-8 字符边界截断至最多 65,536 字节（64 KiB）**。<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/mod.rs" l="190-202" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/tom.rs" l="15-109" /> 如果当前模型上下文窗口小于 `MIN_CONTEXT_FOR_MOIM = 32_000` token，整条 `<turn-context>`（含 `tom` 注入）会自动跳过。<Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="7" /> <Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="104-106" />
+
+**一句话总结：Goose 把长期记忆做成「可选、显式、无后台」的轻量拼装——`memory` 靠启动快照管全局偏好、`chatrecall` 靠 SQLite `OR LIKE` 翻旧账、`tom` 靠每轮 64 KiB 注入钉住强提醒，换取极低心智负担，但留下了不热刷新与子串误删的边界。**
+
+## Agent Skills 体系：十级发现优先级、原生 `load_skill` 与受限附件读取
+
+在 Goose 中，Skill 是遵循 Agent Skills 规范的独立目录：核心是带 YAML frontmatter（`name`、`description` 及可选嵌套 `metadata`）的 `SKILL.md`，同目录或子目录可附带脚本、参考文档与模板。例如在项目里放一个代码审查 Skill：
+
+```markdown title=".agents/skills/review/SKILL.md 示例"
+---
+name: review
+description: Review changed Rust modules against project conventions.
+metadata:
+  argument-hint: "<crate> [focus]"
+  arguments:
+    - crate
+    - focus
+---
+
+Inspect `$crate` focusing on `$focus`. Read `references/checklist.md` before commenting.
+```
+
+会话开始时，模型只能看到名称与简介；直到模型调用 `load_skill` 或用户输入 `/review`，正文与附带文件清单才会进入上下文。
+
+### 十级发现优先级与首次命中覆盖
+
+与很多把 Skill 做成外挂扩展的 Agent 不同，Goose 的 Skill 由共享状态机 `oi-kit-agent` 的 `SkillOperation` 原生驱动，并通过 `GooseSkillSource` 接入 Goose 的十级目录发现顺序。<Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="138-140" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_skills.rs" l="15-36" />
+
+`all_skill_dirs_with_config()` 与 `discover_skills_with_config()` 按从高到低依次扫描十类来源，**第一个成功解析的同名 Skill 胜出**（名称按精确区分大小写比对，禁止含 `/`）：<Src {...GOOSE} p="crates/goose/src/skills/mod.rs" l="320-392" /> <Src {...GOOSE} p="crates/goose/src/skills/mod.rs" l="457-478" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/discovery.rs" l="65-79" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/discovery.rs" l="237-272" />
+
+<div class="fig-scroll">
+
+| 优先级 | 来源目录 / 类型 | 作用域与可写标记 | 说明 |
+|---|---|---|---|
+| 1（最高） | `<working_dir>/.agents/skills` | 项目 / 可写 | 项目级规范默认写入目录 |
+| 2 | `<working_dir>/.goose/skills` | 项目 / 可写 | Goose 项目级兼容目录 |
+| 3 | `<working_dir>/.claude/skills` | 项目 / 可写 | Claude Code 项目级兼容目录 |
+| 4 | `<working_dir>/.agents/plugins/*`（已启用） | 项目 / **只读**（`writable: false`） | 保留符号链接词法路径（`preserve_path: true`）；拒绝经来源 CRUD 修改 |
+| 5 | `~/.agents/skills` | 全局 / 可写 | 全局级规范默认写入目录 |
+| 6 | `<Paths::config_dir()>/skills` | 全局 / 可写 | 如 `~/.config/goose/skills` |
+| 7 | `~/.claude/skills` | 全局 / 可写 | Claude Code 全局兼容目录 |
+| 8 | `~/.config/agents/skills` | 全局 / 可写 | XDG 风格全局兼容目录 |
+| 9 | `~/.agents/plugins/*`（已启用） | 全局 / 可写 | 保留词法路径；安装 Open Plugins 时自动把 Skill 改名为 `<plugin>:<skill>` |
+| 10（最低） | 内置 Skill（编译期 `include_dir!`） | 全局 / 内置 | 当前含 `goose-doc-guide`（替换 `{{GOOSE_DOCS_ROOT}}`，默认 `https://goose-docs.ai`）与 `web-search` <Src {...GOOSE} p="crates/goose/src/skills/builtin.rs" l="1-11" /> <Src {...GOOSE} p="crates/goose/src/skills/builtins/goose_doc_guide.md" l="1-3" /> <Src {...GOOSE} p="crates/goose/src/skills/builtins/web_search.md" l="1-3" /> |
+
+</div>
+
+扫描过程有四处值得留意的实现细节：
+
+- **递归扫描但跳过隐藏目录与嵌套 Skill**：`scan_skills_from_dir()` 在每个根目录下递归查找 `SKILL.md`，跳过根下所有 `.` 开头的目录（含解析后落入根下隐藏目录的符号链接），用规范路径集合 `visited_dirs` 防止符号链接成环；收集附带文件 `supporting_files` 时跳过 `.git`、`.hg`、`.svn` 以及包含独立 `SKILL.md` 的嵌套子目录。<Src {...GOOSE} p="crates/oi-kit-agent/src/skills/discovery.rs" l="94-235" />
+- **同根内部不保证顺序，但系统提示词输出排序**：单个根目录内 `std::fs::read_dir` 遍历未排序，因此同一根下同名冲突的胜者与附带文件顺序是不确定的；但 `SkillOperation::sorted_skills()` 注入系统提示词前会按 `(&a.name, &a.path)` 排序，确保提示缓存稳定。<Src {...GOOSE} p="crates/oi-kit-agent/src/skills/discovery.rs" l="240-242" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="53-57" />
+- **每轮实时扫描，新增 Skill 立刻可见**：`SkillOperation::prompt_parts()` 每次推理都会调用 `GooseSkillSource::skills()` 重扫磁盘，不需 `/skills reload`；端到端测试专门验证了会话中途新建 `.agents/skills/review/SKILL.md` 后下一轮立刻可见并可调用。<Src {...GOOSE} p="crates/goose/src/agents/state_machine/tests/prompt_skill_lifecycle.rs" l="51-78" />
+- **插件发现带配置落盘与扫描触发更新副作用**：`discover_enabled_plugins_with_config()` 发现项目或用户插件时，会自动把新路径以 `enabled: true` 写进 `config.yaml`（没有类似文件夹信任弹窗的拦截）；此外 `enabled_plugin_skill_dirs_with_config()` 在扫描插件 Skill 时会**按需同步触发** `auto_update_plugins_at_root()`（并非后台定时轮询），仅当用户插件来源为 Git（`source_type == "git"`）、开启 `auto_update` 且距上次检查已满 **24 小时**（或从未检查）时才会执行更新。<Src {...GOOSE} p="crates/goose/src/plugins/discovery.rs" l="120-158" /> <Src {...GOOSE} p="crates/goose/src/plugins/mod.rs" l="18" /> <Src {...GOOSE} p="crates/goose/src/plugins/mod.rs" l="126-138" /> <Src {...GOOSE} p="crates/goose/src/plugins/mod.rs" l="194-239" /> <Src {...GOOSE} p="crates/goose/src/plugins/formats/open_plugins.rs" l="100-108" />
+
+### 两段渐进加载、`load_skill` 双模式与目录句柄防逃逸
+
+Skill 进入上下文的路径很干净：
+
+1. **常驻清单（无条数/字符上限）**：`SkillOperation::prompt_parts()` 把所有已发现 Skill 以 `- <name>: <description>` 列在 `# Skills` 区块下，同时通过 `inference_tools()` 注册无前缀工具 `load_skill(name, args?)`（即使尚未发现任何 Skill 也会注册该工具定义）。<Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="156-174" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="302-322" /> 如果想提前评估清单和正文开销，CLI 提供了 `goose skills list`，直接用 Goose 的 token 计数器打印每个 Skill 的 `Description tokens` 与 `Content tokens`。<Src {...GOOSE} p="crates/goose-cli/src/commands/skills.rs" l="33-58" />
+2. **模式一：加载正文与参数替换（`load_skill(name: "<skill>", args?)`）**：命中 Skill 后，调用 `skill_content_with_args()`——**仅在传入 `args`（`Some(...)`）时**才执行 `apply_skill_arguments()`，未传 `args` 则原样返回正文。<Src {...GOOSE} p="crates/oi-kit-agent/src/skills/mod.rs" l="38-63" /> 替换规则支持整串 `$ARGUMENTS`、0 起始索引 `$ARGUMENTS[i]`（如 `$ARGUMENTS[0]`）、1 起始位置 `$1`、以及在 frontmatter `metadata.arguments` 中声明的具名参数 `$crate`（未声明的 `$foo` 保持字面不替换；若正文里没有任何可解析占位符，则在末尾追加 `\n\nARGUMENTS: <raw_args>`）。<Src {...GOOSE} p="crates/oi-kit-agent/src/skills/arguments.rs" l="37-83" /> 随后 `loaded_skill_context()` 返回正文与 `## Supporting Files` 列表，并明确提醒模型 `shell` 在会话工作目录运行、可直接传相对路径给 `load_skill(name: "<skill>/<rel>")` 读取附件。<Src {...GOOSE} p="crates/oi-kit-agent/src/skills/mod.rs" l="66-100" />
+3. **模式二：读取附带文件（`load_skill(name: "<skill>/<relative-path>")`）与安全围栏**：当 `name` 含 `/` 时，`SkillOperation` 校验相对路径必须出现在该 Skill 的 `supporting_files` 白名单中，再交给 `supporting_files.rs` 的受限读取函数。<Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="91-97" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="119-153" /> 这一层的安全工程做得很扎实：先拒绝 `..`、根路径与盘符前缀，再把 `skill_dir` 规范化后逐段用目录句柄打开——Unix 上每段目录与目标文件全部使用 `openat(..., O_NOFOLLOW | O_CLOEXEC)`，Windows 上根目录用 `FILE_FLAG_OPEN_REPARSE_POINT`、子目录与目标叶子文件统一走 `windows_open_at()`（`FILE_OPEN_REPARSE_POINT`）并校验 `windows_metadata_is_reparse_point()`，防止符号链接逃逸与 TOCTOU（检查与使用时间差）竞态。<Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_skills.rs" l="23-35" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="305-440" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="552-655" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="720-740" /> 总响应长度受 `max_tool_response_size()` 限制，默认 **200,000 字符**（可用 `GOOSE_MAX_TOOL_RESPONSE_SIZE` 调整）：这一上限**包含 `# Loaded: <skill/path>` 包装头尾**，剩余可用正文字符数 `content_limit` 在流式读取阶段最多读入 `content_limit × 4 + 1` 字节以检测超限。<Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="140-177" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="226-257" /> <Src {...GOOSE} p="crates/goose/src/agents/large_response_handler.rs" l="5-11" />
+4. **斜杠命令与冲突优先级**：`SkillOperation::commands()` 自动注册 `/skills`（列出清单，消息设为 `user_visible: true, agent_visible: false`，零模型推理开销）以及每个 Skill 对应的小写 `/<skill-name>`（把用户的 `/review ...` 触发行设为对用户可见、对模型不可见，再补发一条对用户不可见、仅模型可见 `with_visibility(false, true)` 的用户消息承载展开后的 Skill 正文，仅在带非空参数时触发替换）。<Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="209-300" /> 若命令名发生冲突，优先级为 **内置命令（`/compact`、`/clear`、`/status`、`/summarize` 等）> Recipe 斜杠命令（`slash_commands` 配置）> Skill 斜杠命令**。<Src {...GOOSE} p="crates/goose/src/slash_commands/skill_slash_command.rs" l="14-27" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/tests/prompt_skill_lifecycle.rs" l="102-145" />
+
+**一句话总结：Goose 把 Agent Skills 放进状态机原生层，以十级首次命中发现、每轮热感知、`load_skill` 参数替换与目录句柄受限读文件构成闭环，但未对 `# Skills` 清单设体积预算，且对项目级插件未设信任弹窗门槛。**
+
+## Recipe / Summon 分轨与运行时边界清单
+
+理解 Goose 的全貌，最后要厘清一个常见困惑：**有了 Skill，为什么还有 Recipe 和 `summon`？**
+
+答案在数据结构里。Skill（`SKILL.md`）是**轻量指令包**——只携带说明文本、参数占位符与附带文件，加载到当前上下文后仍由当前模型、当前扩展集执行；而 Recipe（`.yaml` / `.json`）是**可编排的任务规格**，可以声明专属的 `extensions`、`settings`（覆盖模型、提供方、温度、`max_turns`）、结构化输出 `response`（JSON Schema）、模板 `parameters` 与 `sub_recipes`（定时调度字段并不在 `Recipe` 结构体内，而是由调度器创建外部 `ScheduledJob` 关联该 Recipe 文件）。<Src {...GOOSE} p="crates/goose/src/recipe/mod.rs" l="43-88" /> <Src {...GOOSE} p="crates/goose/src/recipe/mod.rs" l="99-117" /> <Src {...GOOSE} p="crates/goose/src/scheduler/common.rs" l="167-181" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_recipe.rs" l="63-142" />
+
+默认开启的平台扩展 `summon`（免前缀工具 `load` 与 `delegate`）负责把 Subrecipe、Recipe（扫描工作目录、`.goose/recipes`、`.agents/recipes`、`GOOSE_RECIPE_PATH` 及全局目录，单个源文件读限 `MAX_SCHEDULE_RECIPE_BYTES = 1 MiB`）与自定义 Agent（`.goose/agents`、`.claude/agents`、`.agents/agents` 及其全局目录的 `.md` 文件）索引进系统提示词（每条描述截断至 **160 字符**）；其中 **60 秒**缓存仅作用于同工作目录下的文件系统来源（Recipe 与 Agent），Subrecipe 每次都会直接从当前会话的 `session.recipe.sub_recipes` 实时合并，无参调用 `load()` 也会立刻清空文件系统缓存。<Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="34" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="248-319" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="342-388" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="554-584" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="641-668" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="749-759" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="8" /> <Src {...GOOSE} p="crates/goose/src/scheduler/common.rs" l="11" />
+
+最后，下表按真实工程场景列出 Goose 在跨模块交界处「能做什么」与「不能做什么（源码级边界）」：
+
+<div class="fig-scroll">
+
+| 场景 | 能做什么 | 不能做什么 / 源码级边界 | 源码依据 |
+|---|---|---|---|
+| 开启 Code Mode（`code_execution`） | `SkillOperation` 不受影响，`# Skills` 清单与 `load_skill` 保持直接对模型可见；`prepare_inference_tools()` 经两道过滤：第一道仅放行无扩展归属（`owner` 为 `None`）的 `final_output` 与 `load_skill`、免前缀平台扩展（如 `developer`、`summon`）及带 UI 资源 URI 的工具，第二道再由 `is_tool_visible_to_model` 过滤掉仅限应用可见的 `app-only` 工具 | `PlatformExtensionOperation::prompt_parts()` 与 `GooseExtensions::prompt_parts()` 在开启 `code_execution` 时均直接返回空列表——**`memory` 注入的全局记忆与 `summon` 列出的命名子 Agent 清单会静默从系统提示词消失** | <Src {...GOOSE} p="crates/goose/src/agents/reply_parts.rs" l="206-229" /> <Src {...GOOSE} p="crates/goose/src/agents/reply_parts.rs" l="1467-1500" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_platform_extensions.rs" l="55-58" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_toolcalling.rs" l="256-259" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/tests/prompt_skill_lifecycle.rs" l="147-168" /> |
+| `delegate` 派生子 Agent | 子 Agent 通过 `create_state_machine_with_lease()` 运行同一套 `build_state_machine()`，仅用 `system_prompt_override` 把基础模板换为 `subagent_system.md`；仍会加载全局/项目 hints、保留 `load_skill` 与子目录 JIT；扩展解析遵循**源 Recipe 声明优先、否则继承父会话已启用扩展（含 `memory` / `chatrecall`）、最后再按 `delegate(extensions)` 参数过滤**，支持 `resume` 续跑，默认最多并发 **5 个** | 不仅禁止嵌套委派，也禁止子 Agent 自行启停扩展：`SummonClient::list_tools()` 隐藏 `delegate`、`handle_delegate()` 与 `ForegroundSubagentRunner` 均拒绝子 Agent 再派发；`ExtensionManagerClient` 同样对 `SessionType::SubAgent` 隐藏并拒绝 `manage_extensions`；`working_dir` 覆盖严格限制在父会话目录之内 | <Src {...GOOSE} p="crates/goose/src/agents/subagent_handler.rs" l="67-73" /> <Src {...GOOSE} p="crates/goose/src/agents/subagent_handler.rs" l="279-301" /> <Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="978-1002" /> <Src {...GOOSE} p="crates/goose/src/agents/services.rs" l="1179-1192" /> <Src {...GOOSE} p="crates/goose/src/config/extensions.rs" l="435-450" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="874-876" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="1244-1271" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="1416-1431" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="1484-1507" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subagent.rs" l="104-116" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/ext_manager.rs" l="149-155" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/ext_manager.rs" l="261-264" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/ext_manager.rs" l="350-358" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="214-218" /> |
+| 上下文压缩（`/compact` 或自动压缩） | 全局/项目 hints、Skill 清单与扩展指令每轮重建，天然跨压缩留存；`compacted_conversation()` 把旧消息标为 `agent_invisible`，使 `SubdirectoryHintOperation` 清空旧投递记录，再次触及子目录会自动重送 | 已通过 `load_skill` 或 `summon::load` 读入的 Skill / Recipe 正文属于普通工具结果消息，`compacted_conversation()` 与 `tool_ids_to_summarize()` 均**没有为 `load_skill` 设豁免或原文保留机制**——压入前段后只剩摘要，需要模型重新加载 | <Src {...GOOSE} p="crates/goose/src/agents/state_machine/inference_preparation.rs" l="60-61" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/compaction/layout.rs" l="48-87" /> <Src {...GOOSE} p="crates/goose/src/context_mgmt/mod.rs" l="239-270" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/ops_subdirectory_hints.rs" l="39-68" /> <Src {...GOOSE} p="crates/goose/src/agents/state_machine/tests/prompt_skill_lifecycle.rs" l="41-50" /> |
+| 扩展与 Skill 权限边界 | `load_skill` 读附带文件使用 `openat(O_NOFOLLOW)` / Windows 重解析点检查堵死目录逃逸；`memory` 分类名校验拒绝路径分隔符与 Windows 保留设备名 | 工作区 `.agents/skills/`、`.goosehints` 与 `.agents/plugins/` **没有类似信任弹窗的前置拦截**；扫描到新的项目插件时甚至会自动把路径以 `enabled: true` 持久化进 `config.yaml`；发现阶段 `discovery.rs` 遍历 `SKILL.md` 时跟随符号链接，只有后续读取附带文件时才收紧 | <Src {...GOOSE} p="crates/goose/src/plugins/discovery.rs" l="123-158" /> <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/discovery.rs" l="251-254" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="410-440" /> |
+
+</div>
+
+## 回看开篇的几个问题
+
+1. **规则文件（`.goosehints` 与 `AGENTS.md`）怎样分三层发现？`@路径` 预算与子目录重送如何工作？**
+
+   **全局规则（配置目录与 `~/.agents/AGENTS.md`）加上从 `.git` 根到 `cwd` 的项目规则会在每次推理前经 `SystemPromptBuilder::with_hints()` 重建进系统提示词（主文件无体积预算），子目录规则则改为工具结果追加。** `@路径` 导入单文件超 128 KiB 跳过解析，每个提示文件独立享有 3 层深度、64 次尝试、1 MiB 输出预算，并通过解析 `.git` 指针（接受上限 4,096 字节）与结构检测拦截 Git 元数据。子目录规则由 `SubdirectoryHintOperation::amend_tool_results()` 按模型可见消息的 `message_meta["files"]` 去重，因此上下文压缩隐藏旧消息后，再次触及子目录会自动重送。
+
+2. **默认关闭的内置 `memory` MCP 扩展怎样读写文件，有哪些反直觉边界？**
+
+   **它以纯文本 `<category>.txt` 存放在全局配置 `memory/` 与项目 `.goose/memory/`，追加写入且不做去重，核心边界有四处。** 第一，启动时只把全局记忆按 `BTreeMap` 分类与内部标签键序压平烘进 `InitializeResult.instructions`（不输出标签行，保提示缓存稳定），项目本地记忆从不预加载且会话中途增删不会热刷新系统提示词；第二，`remove_specific_memory` 在 `\n\n` 分块上做子串匹配过滤，过短关键词可能误删多条；第三，多段落 `\n\n` 正文重读后会断成 `"untagged"`；第四，它直接用 `etcetera` 解析配置目录，不遵循 `GOOSE_PATH_ROOT`。
+
+3. **`chatrecall` 与默认开启的 `tom` 各自补齐了哪块记忆能力？**
+
+   **`chatrecall`（默认关闭）负责跨会话翻旧账，`tom`（默认开启、0 工具）负责每轮强提醒。** `chatrecall` 在搜索模式下对 SQLite 会话库做多词 `OR LIKE` 检索（默认 10 条、上限 50 条，按 ACP 与 User/Scheduled 隔离），加载模式按 `session_id` 直接读取指定会话（不做会话类型隔离，过滤后 0 条返回无消息纯文本、1–3 条仅输出首段、4 条及以上取首尾各 3 条）；`tom` 通过 `get_moim()` 把 `GOOSE_MOIM_MESSAGE_TEXT` 与 `GOOSE_MOIM_MESSAGE_FILE`（各限 65,536 字节）注入每轮 `<turn-context>`，模型窗口小于 32,000 token 时自动跳过。
+
+4. **Agent Skills 怎样按十级优先级发现、执行参数替换、安全读取附带文件并隐藏斜杠触发行？**
+
+   **`SkillOperation` 按「项目 `.agents`/`.goose`/`.claude` → 项目插件 → 全局 `.agents`/配置/`.claude`/`.config/agents` → 用户插件 → 两项内置 Skill」首次命中发现，每轮实时重扫并按名称路径排序输出无上限 `# Skills` 清单。** `load_skill(name, args?)` 仅在传入 `args` 时执行 `$ARGUMENTS`、`$ARGUMENTS[i]`、`$1` 与 `metadata.arguments` 具名参数替换（无占位符时末尾追加 `ARGUMENTS:`），传 `<skill>/<rel>` 时改走 `supporting_files.rs` 的逐段目录句柄受限读取（Unix `openat` + `O_NOFOLLOW`、Windows 重解析点校验，含包装头尾总计默认限 200,000 字符）；用户输入 `/<skill-name>` 时，状态机把触发消息标为仅用户可见（`agent_visible: false`），再注入一条仅模型可见（`user_visible: false, agent_visible: true`）的展开正文消息，斜杠命令冲突优先级为内置命令 > Recipe > Skill。
+
+5. **在 `summon`、Code Mode、压缩与子 Agent 交界处有哪些源码级边界？**
+
+   **四处边界最需要工程留意：** 第一，Skill 管轻量指令，Recipe / Subrecipe / Agent 归 `summon`（同工作目录文件系统来源 60 秒缓存、Subrecipe 每次实时合并、160 字符描述截断）管理扩展与结构化输出；第二，开启 Code Mode 时扩展提示片段返回空列表，导致 `memory` 全局记忆与 `summon` 子 Agent 清单静默消失，但状态机原生的 `load_skill` 保持可用；第三，`delegate` 派生的子 Agent 走同一套状态机，继承 hints、Skill 与扩展（源 Recipe 声明优先于父级继承），同时禁用 `delegate` 与 `manage_extensions`；第四，已加载的 Skill 正文不豁免上下文压缩，且项目级 `.agents/plugins/` 发现后默认自动写 `enabled: true` 落盘，无文件夹信任弹窗拦截。
+
+<details>
+<summary>低频配置项、环境变量与 CLI 入口速查</summary>
+<div class="d-body">
+
+### 关键配置与环境变量
+
+| 配置 / 环境变量 | 默认值 | 生效范围与说明 | 出处 |
+|---|---|---|---|
+| `CONTEXT_FILE_NAMES` | `[".goosehints", "AGENTS.md"]` | 替换全局、项目及子目录 hints 的扫描文件名；移除 `AGENTS.md` 时不再扫描 `~/.agents/AGENTS.md` | <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="13-24" /> <Src {...GOOSE} p="crates/goose/src/hints/load_hints.rs" l="232-244" /> |
+| `GOOSE_PATH_ROOT` | 未设置 | 绝对路径覆盖 `Paths` 的 config/data/state/plugins/agents 目录；注意独立 crate `goose-mcp` 的 `MemoryServer` **未读取**此变量 | <Src {...GOOSE} p="crates/goose/src/config/paths.rs" l="9-46" /> <Src {...GOOSE} p="crates/goose-mcp/src/memory/mod.rs" l="133-135" /> |
+| `GOOSE_MOIM_MESSAGE_TEXT` / `GOOSE_MOIM_MESSAGE_FILE` | 未设置 | 由默认开启的 `tom` 扩展在每轮 `<turn-context>` 注入；各限 65,536 字节，窗口 `< 32,000 token` 跳过 | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/tom.rs" l="17" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/tom.rs" l="56-79" /> <Src {...GOOSE} p="crates/goose/src/agents/moim.rs" l="7" /> |
+| `GOOSE_MAX_TOOL_RESPONSE_SIZE` | `200_000`（字符） | 控制工具响应落盘阈值，同时直接决定 `load_skill` 读取附带文件的**含头尾总字符上限**（流式读限 `剩余字符数 × 4 + 1` 字节） | <Src {...GOOSE} p="crates/goose/src/agents/large_response_handler.rs" l="5-11" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="140-177" /> <Src {...GOOSE} p="crates/goose/src/skills/supporting_files.rs" l="235-257" /> |
+| `GOOSE_DOCS_ROOT` | `https://goose-docs.ai` | 替换内置 `goose-doc-guide` Skill 正文中的 `{{GOOSE_DOCS_ROOT}}` 占位符 | <Src {...GOOSE} p="crates/goose/src/skills/mod.rs" l="107-135" /> |
+| `GOOSE_RECIPE_PATH` | 未设置 | 冒号（Unix）或分号（Windows）分隔的额外 Recipe 搜索目录，供 `summon` 发现 | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="260-276" /> |
+| `GOOSE_MAX_CONCURRENT_SUBAGENTS` | `5` | `SubagentOperation` 允许同时运行的委派子 Agent 并发上限 | <Src {...GOOSE} p="crates/goose/src/agents/state_machine_builder.rs" l="214-218" /> |
+| `slash_commands`（配置） / `SLASH_COMMANDS` | `[]` | 将 Recipe 路径映射为斜杠命令，优先级高于同名 Skill、低于内置命令 | <Src {...GOOSE} p="crates/goose/src/slash_commands/recipe_slash_command.rs" l="15-33" /> <Src {...GOOSE} p="crates/goose/src/slash_commands/skill_slash_command.rs" l="14-27" /> |
+
+### 常用管理与交互入口
+
+| 入口 | 作用与关键行为 | 出处 |
+|---|---|---|
+| `goose configure` | 通过 `configure_builtin_extension` 添加内置 `memory` MCP，通过 `toggle_extensions_dialog` 开关已配置的平台扩展（如 `chatrecall`） | <Src {...GOOSE} p="crates/goose-cli/src/commands/configure.rs" l="1098-1157" /> <Src {...GOOSE} p="crates/goose-cli/src/commands/configure.rs" l="1259-1310" /> |
+| `goose skills list` | 列出当前工作目录可见的全部 Skill，包含 `Description tokens`、`Content tokens` 与路径 | <Src {...GOOSE} p="crates/goose-cli/src/commands/skills.rs" l="33-58" /> |
+| 会话内 `/skills` 与 `/<skill-name>` | `/skills` 不触发推理直接列出清单；`/<skill-name> [args]` 隐藏触发行并把展开正文作为仅模型可见消息注入 | <Src {...GOOSE} p="crates/oi-kit-agent/src/skills/operation.rs" l="230-300" /> |
+| `load()` / `load(source)` / `delegate(...)` | 由默认开启的 `summon` 提供；无参 `load()` 清除 60 秒缓存并列出 Subrecipe、Recipe、Agent | <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="451-546" /> <Src {...GOOSE} p="crates/goose/src/agents/platform_extensions/summon.rs" l="749-792" /> |
+
+</div>
+</details>

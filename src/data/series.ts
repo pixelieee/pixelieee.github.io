@@ -123,6 +123,7 @@ export const SERIES: SeriesDef[] = [
       'antigravity-cli': 'antigravity-cli-memory-skills',
       'exo': 'exo-memory-skills',
       'gemini-cli': 'gemini-cli-memory-skills',
+      'goose': 'goose-memory-skills',
     },
   },
   {
