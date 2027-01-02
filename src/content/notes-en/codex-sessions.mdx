@@ -1,0 +1,292 @@
+---
+title: "Codex: Immutable Rollout Streams, Dual SQLite Indexes and Referenced Forks"
+dek: "Codex stores immutable session history in date-sharded JSONL rollouts, layers state_5.sqlite, thread_history_1.sqlite and five other isolated SQLite stores for metadata, paginated active-path selection and UI projections, shares fork prefixes by reference, swaps reverts via new immutable files with SQLite CAS, and keeps prompt cache warm on crash recovery with deterministic UUIDv5 IDs."
+summary: "From the openai/codex source at commit 6271f35: how Codex persists canonical history in date-sharded immutable JSONL rollouts, layers seven isolated SQLite stores for metadata, paginated active-path selection and UI projections, guards concurrent writers with cross-process file locks and 7-day Zstd cold compression, supports zero-copy referenced forks and CAS-swapped immutable reverts, prevents dangling deletes, repairs interrupted tool calls with cache-stable UUIDv5 IDs, and searches across plain and compressed rollouts via ripgrep."
+date: "2027-01-02"
+updated: "2027-01-02"
+topic: "Agent engineering"
+status: "published"
+pinned: "openai/codex @ 6271f35"
+tags:
+  - Sessions
+  - Persistence
+  - Replay recovery
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigCodexSessions from '../../components/FigCodexSessions.astro';
+
+export const CODEX = { repo: 'openai/codex', rev: '6271f35f527bf7709b9af5e4e752e9f122706a17' };
+
+**One-line takeaway:** Codex stores immutable history in JSONL rollouts, splits metadata and paginated active-path selection across seven isolated SQLite stores, and guards long threads with referenced forks, immutable reverts, and deterministic tool-call repair.
+
+This study audits OpenAI Codex (`openai/codex`) at pinned commit `6271f35` across five Rust crates—`codex-rollout`, `codex-state`, `codex-thread-store`, `codex-history`, and `codex-core`—covering on-disk persistence, multi-database indexing, lifecycle transitions, crash replay, and cross-session search. Five concrete questions guide the walkthrough:
+
+1. With date-sharded `rollout-*.jsonl` (and `.zst` archives), `session_index.jsonl`, and seven SQLite runtime databases coexisting under `~/.codex/`, which layer owns history content versus paginated active-path selection, and how does each self-heal on corruption or drift?
+2. How does `RolloutRecorder` coordinate deferred file creation, 256-slot async writes, cross-process `thread-writer-locks`, and 7-day background Zstd compression without colliding with live writers or deleting active logs?
+3. Why did Codex remove `thread/rollback` from the App Server API in favor of `thread/revert` writing a new immutable file, how do paginated referenced forks (`ForkPersistence::Referenced`) share parent prefixes with zero copy, and how does deletion avoid breaking child lineages?
+4. On crash recovery or resume, how does Codex reconstruct both model history and paginated UI views from the same JSONL stream—and how does it repair dangling tool calls without invalidating the prompt cache?
+5. How do listing, full-text search, and background space reclamation fit together—why does `state_5.sqlite` omit FTS5 in favor of `ripgrep` plus `.zst` scanning, and is there any automatic expiration TTL for old session rollouts?
+
+## Mental Map: Immutable Rollouts for History, Seven Isolated SQLite Stores
+
+Unlike SQLite-first agents such as ZCode and Hermes, Codex pairs **immutable JSONL rollouts for history content with seven isolated SQLite databases** for thread metadata, paginated UI projections, diagnostic logs, goals, memories, and queued items. <Src {...CODEX} p="codex-rs/thread-store/README.md" l="22-28" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="49-54" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="154-162" /> One boundary is critical: once `state_5.sqlite` identifies a thread as `Paginated`, **SQLite is authoritative for selecting its active rollout path**—it refuses to fall back to a filesystem scan that could pick up a pre-revert immutable file. <Src {...CODEX} p="codex-rs/thread-store/src/local/thread_rollout_resolver.rs" l="67-113" />
+
+Four terms anchor the walkthrough: **rollout** (a single thread's append-only JSONL trajectory file), **ordinal** (a strictly monotonic `u64` line index stamped in `Paginated` mode), **history_base** (a header pointer referencing a parent rollout's cutoff byte offset and ordinal), and **CAS** (compare-and-swap pointer cutover that succeeds only when the prior path still matches).
+
+After several coding sessions, archiving, and background cold compression, `CODEX_HOME` (default `~/.codex`) looks like this on disk:
+
+```text title="Codex session & trajectory layout on disk (default root ~/.codex)"
+~/.codex/
+├── sessions/YYYY/MM/DD/
+│   ├── rollout-<ts>-<thread_id>.jsonl              # Active rollout (standard thread)
+│   ├── rollout-<ts>-<thread_id>_<rollout_id>.jsonl # New immutable rollout written by thread/revert
+│   └── rollout-<ts>-<thread_id>.jsonl.zst          # Cold rollout ≥ 7 days old (Zstd level 3)
+├── archived_sessions/
+│   └── rollout-<ts>-<thread_id>[_<rollout_id>].jsonl # Flat archived directory (unarchive restores date path)
+├── session_index.jsonl (+ .lock)                   # Append-only thread name index (SQLite-less fallback)
+├── thread-writer-locks/
+│   ├── .coordination.lock                          # Directory coordination lock (30s wait, 50ms poll)
+│   └── <thread_id>.lock                            # Per-thread cross-process exclusive writer lock
+├── .tmp/
+│   ├── rollout-maintenance.lock                    # Excludes cold compression vs legacy migration
+│   └── rollout-compression.lock                    # Compression throttle marker (stale after 6h)
+├── state_5.sqlite                                  # Thread metadata, active path & backfill state (64 migrations)
+├── thread_history_1.sqlite                         # Paginated turns & items projection (9 migrations)
+├── logs_2.sqlite · goals_1.sqlite · queue_1.sqlite # Isolated logs / goals / queue DBs (2 migrations each)
+├── memories_1.sqlite · memories_v2_1.sqlite        # Isolated memory V1/V2 DBs (2 migrations)
+└── db-backups/                                     # Per-DB quarantine folder on corruption rebuild
+```
+
+The table below summarizes all five layers and their verified defaults at commit `6271f35`.
+
+<div class="fig-scroll">
+
+| Layer | Path & engine | Core responsibility | Key thresholds & defaults | Source |
+|---|---|---|---|---|
+| Immutable rollout | `sessions/YYYY/MM/DD/rollout-*.jsonl[.zst]` | Stores durable `RolloutItem` records (`SessionMeta`, `ResponseItem`, `Compacted`, `TurnContext`, `EventMsg`) | Deferred file creation; **256-slot** async channel; paginated `ItemCompleted` command & MCP outputs capped at **64 KiB** | <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1020-1057" /> <Src {...CODEX} p="codex-rs/rollout/src/policy.rs" l="17-18" /> <Src {...CODEX} p="codex-rs/rollout/src/policy.rs" l="254-285" /> <Src {...CODEX} p="codex-rs/rollout/src/rollout_file_name.rs" l="62-74" /> |
+| Locks & cold Zstd | `thread-writer-locks/` + `.tmp/*.lock` | Serializes per-thread writers and rollout replacements; compresses cold rollouts | **30s** coord-lock timeout (50 ms poll); **7-day** cold threshold, Zstd level **3**, **2** concurrent jobs, stops scanning at **5h** and drains in-flight jobs | <Src {...CODEX} p="codex-rs/rollout/src/writer_lock.rs" l="20-21" /> <Src {...CODEX} p="codex-rs/rollout/src/writer_lock.rs" l="137-146" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="370-376" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="851-867" /> |
+| Metadata index DB | `state_5.sqlite` (`sqlx` SQLite) | Thread listing, sorting, paginated active-path selection, archive paths, backfill and migration cursors | **64** migrations; max **5** connections, `busy_timeout = 5s` + `100/200 ms` retries; **100 ms** `quick_check(1)` (checked every 1,000 steps); no FTS5 | <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="47-54" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="523-531" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/validation.rs" l="54-58" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/connection.rs" l="31" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/busy_retry.rs" l="151" /> |
+| Paginated UI DB | `thread_history_1.sqlite` (`sqlx` SQLite) | Materializes `thread_turns` and `thread_items` for cursor-based paging | **9** migrations; between-record **1 MiB / 256-step** split thresholds; corruption uses `RecoveryMode::Unavailable` (no auto-rebuild) | <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="144-152" /> <Src {...CODEX} p="codex-rs/state/thread_history_migrations/0001_thread_history.sql" l="1-38" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/thread_history_materialization.rs" l="29-30" /> |
+| Storage boundary | `LocalThreadStore` (`codex-thread-store`) | Coordinates create, resume, referenced fork, immutable revert, archive, guarded delete, and search | `ThroughTurn`/`lastTurnId` rejects `InProgress`; revert swaps path via CAS; `ripgrep` on `.jsonl` + **4** workers on `.zst` | <Src {...CODEX} p="codex-rs/thread-store/README.md" l="1-30" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/paginated_fork.rs" l="141-150" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/revert_thread.rs" l="139-155" /> <Src {...CODEX} p="codex-rs/rollout/src/search/compressed.rs" l="55" /> |
+
+</div>
+
+<FigCodexSessions lang="en" />
+
+The diagram spans three layers: immutable rollouts, locks, cold compression, and seven isolated SQLite stores on top; referenced forks, immutable reverts, archive moves, and reference-checked deletes in the middle; and tolerant replay, cache-stable tool pairing, and hybrid search along the bottom.
+
+## Dual Storage and Concurrency Guards: Rollout Writers, File Locks and SQLite Defenses
+
+### Rollout Format, Deferred Creation and Persistence Filtering
+
+Codex separates persistence orchestration cleanly: `LocalThreadStore` wires live sessions (`LiveThread`) to `RolloutRecorder` for raw JSONL appends and sends explicit metadata patches to SQLite via `update_thread_metadata`; `RolloutRecorder` writes already-canonical items and no longer infers thread metadata on append. <Src {...CODEX} p="codex-rs/thread-store/README.md" l="9-28" />
+
+Each JSONL line serialized by `RolloutLineRef` carries a UTC millisecond `timestamp`, an optional monotonic `ordinal` (present in `Paginated` mode), and a flattened `RolloutItem` (`SessionMeta.history_base` is omitted when `None`). <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="2099-2126" /> <Src {...CODEX} p="codex-rs/protocol/src/protocol.rs" l="3607-3611" /> <Src {...CODEX} p="codex-rs/history/src/rollout_payload.rs" l="38-49" />
+
+```json title="Representative standalone paginated rollout lines (history_base omitted when None)"
+{"timestamp":"2027-01-02T08:12:03.114Z","ordinal":0,"type":"session_meta","payload":{"id":"0194...","history_mode":"paginated"}}
+{"timestamp":"2027-01-02T08:12:04.205Z","ordinal":1,"type":"turn_context","payload":{"cwd":"/repo","model":"gpt-6.2-sol"}}
+{"timestamp":"2027-01-02T08:12:04.210Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[...]}}
+```
+
+Five write-path invariants keep this stream reliable:
+
+- **Two history modes (`Legacy` vs. `Paginated`) and 64 KiB `ItemCompleted` caps:** `policy.rs` filters items by `ThreadHistoryMode`. Raw `ResponseItem` entries persist intact by variant; `Legacy` retains older event types without ordinals, whereas `Paginated` persists `EventMsg::ItemCompleted` with strictly monotonic `ordinal: u64` and truncates specifically `CommandExecutionItem.aggregated_output` and `McpToolCallItem.result` inside `ItemCompleted` at **64 KiB (65,536 bytes)** so massive terminal or MCP outputs never bloat UI history. <Src {...CODEX} p="codex-rs/rollout/src/policy.rs" l="17-20" /> <Src {...CODEX} p="codex-rs/rollout/src/policy.rs" l="27-35" /> <Src {...CODEX} p="codex-rs/rollout/src/policy.rs" l="82-99" /> <Src {...CODEX} p="codex-rs/rollout/src/policy.rs" l="254-285" /> <Src {...CODEX} p="codex-rs/rollout/src/ordinal.rs" l="17-53" />
+- **Deferred file creation and 256-slot async writes:** Fresh sessions initialize with `deferred_creation = true`, buffering `SessionMeta` and pending items in memory; queuing items alone never creates the file, and while deferred with an empty `pending_items` queue, both `flush()` and `shutdown()` return without creating an empty file. Materialization occurs only on explicit `persist()`, or when `flush()` / `shutdown()` drains non-empty pending items. Commands flow over a bounded **256-slot** `mpsc::channel` to the background `rollout_writer` Tokio task. <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1020-1064" /> <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1802-1819" /> <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1836-1840" /> <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1980-1989" />
+- **Error recovery mode, newline repair, and subagent ordinal checks:** `write_pending_items_once` advances `ordinal` per written item and drains only the durable prefix from `pending_items`. On I/O error, `enter_recovery_mode` drops the file handle while retaining the unwritten suffix, then reopens and retries once within the same barrier. <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1843-1887" /> <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1933-1962" /> Before appending to an existing rollout, `ensure_rollout_is_newline_terminated` checks the final byte and appends `\n` if a crash truncated it. For paginated subagents, stopping at `subagent_history_start_ordinal - 1` is valid; resume fails fast only when the final durable ordinal is `< start - 1`. <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="2080-2093" /> <Src {...CODEX} p="codex-rs/rollout/src/ordinal.rs" l="86-98" />
+- **Canonical decoder bypassing Serde's float-buffering bug:** Because `serde_json/arbitrary_precision` breaks floating-point values inside `#[serde(flatten)]` (`serde-rs/json#721`), `decode_rollout_line` parses a `Value::Object`, peels off `timestamp` and `ordinal` manually, and decodes the remaining object directly into `RolloutItem`. <Src {...CODEX} p="codex-rs/rollout/src/lib.rs" l="44-86" />
+- **SQLite-less name sidecar (`session_index.jsonl`):** Thread renames append `{id, thread_name, updated_at}` under `session_index.jsonl.lock`. <Src {...CODEX} p="codex-rs/rollout/src/session_index.rs" l="23-73" /> On read, batch ID lookups (`find_thread_names_by_ids` → `find_thread_name_entries_by_ids`) scan backward via `ReverseJsonlScanner` and skip empty names to keep each ID's newest non-empty name, whereas single-ID `find_thread_name_by_id` matches the ID directly and can return an empty string if cleared; name-to-thread lookups stream matching IDs whose latest name still equals the query, skip unreadable or attached rollouts, and sort readable candidates by file `mtime` descending so an unmaterialized rename cannot shadow a real session. <Src {...CODEX} p="codex-rs/rollout/src/session_index.rs" l="156-168" /> <Src {...CODEX} p="codex-rs/rollout/src/session_index.rs" l="184-206" /> <Src {...CODEX} p="codex-rs/rollout/src/session_index.rs" l="218-233" /> <Src {...CODEX} p="codex-rs/rollout/src/session_index.rs" l="257-295" /> <Src {...CODEX} p="codex-rs/rollout/src/session_index.rs" l="303-320" /> <Src {...CODEX} p="codex-rs/rollout/src/session_index.rs" l="335-356" />
+
+### Cross-Process File Locks and 7-Day Zstd Cold Compression
+
+Multiple CLI windows, the App Server, and maintenance workers share `~/.codex/` through two separate lock layers:
+
+1. **Per-thread writer locks (`thread-writer-locks/<thread_id>.lock`):** Acquirers take `.coordination.lock` (shared wait up to **30 seconds** polling every **50 ms**; on first acquisition, if an exclusive lock is immediately free, the process sweeps stale unlocked `.lock` files) before attempting a non-blocking exclusive lock on `<thread_id>.lock`, returning `WouldBlock` if another live writer owns the thread. <Src {...CODEX} p="codex-rs/rollout/src/writer_lock.rs" l="20-99" /> <Src {...CODEX} p="codex-rs/rollout/src/writer_lock.rs" l="137-205" /> On drop, `drop(self.file.take())` closes the handle before `remove_file` so lock cleanup succeeds on Windows as well. <Src {...CODEX} p="codex-rs/rollout/src/writer_lock.rs" l="208-239" />
+2. **Home-wide maintenance lock (`.tmp/rollout-maintenance.lock`):** Cold compression and legacy rollout migration both replace rollout paths atomically and share this non-blocking guard so they never overlap on one `CODEX_HOME`. <Src {...CODEX} p="codex-rs/rollout/src/maintenance.rs" l="1-52" />
+
+On top of these locks, `spawn_rollout_compression_worker` runs a **non-blocking encode + locked atomic publish** pipeline:
+
+- **Throttle and budgets:** Claims `.tmp/rollout-compression.lock` (stale after **6 hours**, matching stale temp cleanup), targets rollouts untouched for at least **7 days** (`MIN_ROLLOUT_AGE`), compresses at Zstd level **3** with at most **2** concurrent jobs, and stops scanning new files after **5 hours** (`WORKER_MAX_RUNTIME`) while draining already-dispatched jobs via `drain_compression_jobs`. <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="369-376" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="440-468" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="654-657" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="799" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="851-867" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="1047-1049" />
+- **Verify before locking:** Encoding into a temp file never blocks writers. After flushing, the worker rechecks source state, copies access metadata, reopens the temp file for full `verify_zstd` decoding, calls `sync_all()`, and only then calls `try_acquire_for_publication` to publish `.jsonl.zst`, recheck source state once more (removing the newly published `.zst` if the source changed), and delete the plain `.jsonl`. <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="921-976" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="995-1006" />
+- **Transparent reads and selective materialization:** `open_rollout_line_reader` retries transient `NotFound` up to **3 times** (**50 ms** delay) to hide concurrent compression transitions, while appending to a compressed thread decompresses back to plain `.jsonl` and removes `.zst` via `materialize_rollout_for_append`. <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="27-28" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="67-91" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="100-171" /> On fork or revert, **only the first reference to a standalone source (with `history_base: None`)** calls `materialize_rollout_for_reference` for older-reader compatibility; already-shared ancestors remain compressed read-only with offsets addressing decoded JSONL bytes. <Src {...CODEX} p="codex-rs/thread-store/src/local/rollout_lineage/walk.rs" l="147-168" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/rollout_lineage_tests.rs" l="328-338" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/rollout_lineage_tests.rs" l="349-356" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/revert_thread.rs" l="80-105" />
+
+### Seven Isolated SQLite Databases, NFS Policy and Backfill Reconciliation
+
+`codex-rs/state/src/sqlite.rs` isolates runtime state into **seven independent SQLite databases**: `state_5.sqlite` (**64** migrations), `thread_history_1.sqlite` (**9** migrations), plus `logs_2.sqlite`, `goals_1.sqlite`, `memories_1.sqlite`, `memories_v2_1.sqlite`, and `queue_1.sqlite` (**2** migrations each). <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="49-54" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="86-162" />
+
+- **Connection tuning and tiered NFS policy:** Pools cap at **5** connections with `busy_timeout = 5s` plus two outer retries (`100 ms`, `200 ms`) across `SQLITE_BUSY`, `BUSY_RECOVERY`, `BUSY_SNAPSHOT`, and `BUSY_TIMEOUT`. <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="47" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/connection.rs" l="31" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/busy_retry.rs" l="151-187" /> Empty databases initialize `PRAGMA auto_vacuum = INCREMENTAL` with `WAL` + `synchronous = NORMAL` locally or `DELETE` + `synchronous = EXTRA` on NFS; **existing databases preserve their current journal mode by default**, and migration plus strict `DELETE` enforcement on NFS occur only when `enforce_delete_on_nfs` is enabled (failed NFS migrations refuse automatic backup-and-rebuild so operators finish via `codex migrate-nfs-db`). <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="1-3" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="202-225" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="495-508" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/connection.rs" l="1-3" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/connection.rs" l="80-95" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/nfs.rs" l="52-60" />
+- **100 ms quick-check and per-DB corruption isolation:** Each file identity runs `PRAGMA quick_check(1)` at most once per shared config under a **100 ms** progress-handler deadline checked every **1,000** VM ops. <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="523-531" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/validation.rs" l="33-60" /> Confirmed corruption triggers `RecoveryMode::BackupAndRebuild` for six databases—moving only that DB and its sidecars into `db-backups/` before recreating it—whereas `thread_history_1.sqlite` uses `RecoveryMode::Unavailable`, which disables auto-rebuild, logs telemetry, and **still returns the pool** so unaffected `thread_turns` reads remain possible. <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="144-152" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="538-556" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/validation_tests.rs" l="77-97" /> <Src {...CODEX} p="codex-rs/state/src/runtime/recovery.rs" l="1-16" />
+- **Thread-metadata backfill gate and list fallback boundaries:** After creating or rebuilding `state_5.sqlite`, `wait_for_backfill_gate` scans rollouts in **200-thread** batches under a **900-second** lease (concurrent startups wait up to **30 seconds**, polling every **1 second**) to backfill **thread metadata** (including seeding `memory_mode` for missing or legacy rows—the other five `BackupAndRebuild` DBs do not backfill from rollouts). <Src {...CODEX} p="codex-rs/rollout/src/metadata.rs" l="32-34" /> <Src {...CODEX} p="codex-rs/rollout/src/metadata.rs" l="305-343" /> <Src {...CODEX} p="codex-rs/rollout/src/state_db.rs" l="31-38" /> <Src {...CODEX} p="codex-rs/rollout/src/state_db.rs" l="130-192" /> <Src {...CODEX} p="codex-rs/state/src/runtime/backfill.rs" l="24-45" /> Routine `list_threads_with_db_fallback` repairs SQLite rows from filesystem hits and falls back to disk scanning if the DB is unavailable, whereas queries requesting `use_state_db_only`, `included_thread_ids`, parent-scoped relations, `section`, or `project_id` fail directly when `state_5.sqlite` is unavailable. <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="669-766" /> <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="818-828" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/list_threads.rs" l="319-348" />
+
+Takeaway: Immutable JSONL rollouts anchor history content, two independent file locks keep writers and 7-day Zstd compression non-interfering, and seven isolated SQLite stores handle metadata, paginated path selection, and isolated recovery.
+
+## Lifecycle: Referenced Forks, Immutable Revert, Archive and Reference-Guarded Delete
+
+### Three Fork Modes and Zero-Copy Referenced Lineages
+
+Core models fork persistence with `ForkPersistence`: `Copied` (copy prefix into the child rollout), `CopiedDeferred` (caller owns durability barrier), and `Referenced { history_base, inherited_item_count }` (zero-copy prefix sharing). <Src {...CODEX} p="codex-rs/core/src/session/mod.rs" l="491-500" />
+
+- **Legacy prefix truncation:** Non-paginated forks trim either before the Nth user message (`truncate_rollout_before_nth_user_message_from_start`, applying historical `ThreadRolledBack` markers first) or after a persisted `lastTurnId` (`truncate_rollout_after_turn_id`), which explicitly rejects cutting on a `TurnStatus::InProgress` turn or synthetic legacy IDs. <Src {...CODEX} p="codex-rs/core/src/thread_rollout_truncation.rs" l="43-98" /> <Src {...CODEX} p="codex-rs/core/src/thread_rollout_truncation.rs" l="106-151" />
+- **Paginated referenced forks (`prepare_fork` → `fork_prepared_thread`):** For `Paginated` threads, `LocalThreadStore` materializes the source into `thread_history_1.sqlite` (decompressing only a newly shared standalone `.zst` source) and computes `HistoryPosition { thread_id, end_ordinal_exclusive, end_byte_offset }`. <Src {...CODEX} p="codex-rs/thread-store/src/local/paginated_fork.rs" l="64-140" /> <Src {...CODEX} p="codex-rs/core/src/thread_manager.rs" l="1897-1924" /> Rejecting `inProgress` turns applies specifically to `ForkBoundary::ThroughTurn(turn_id)` (`lastTurnId`); `ForkBoundary::Latest` paired with `ForkSnapshot::Interrupted` can snapshot the current persisted state and append `<turn_aborted>` if mid-turn. <Src {...CODEX} p="codex-rs/thread-store/src/local/paginated_fork.rs" l="141-150" /> <Src {...CODEX} p="codex-rs/core/src/thread_manager.rs" l="243-250" /> <Src {...CODEX} p="codex-rs/core/src/thread_manager.rs" l="1915-1919" /> The child rollout stores only `history_base` in `SessionMeta`, starts its `RolloutOrdinalState` at `end_ordinal_exclusive`, and materializes its header before releasing the source reservation. <Src {...CODEX} p="codex-rs/rollout/src/ordinal.rs" l="23-33" /> <Src {...CODEX} p="codex-rs/core/src/session/session.rs" l="2183-2187" /> On read, `resolve_rollout_lineage` walks ancestor `history_base` edges while canonicalizing every path against `sessions/` and `archived_sessions/` and rejecting symlinks. <Src {...CODEX} p="codex-rs/thread-store/src/local/rollout_lineage.rs" l="109-147" />
+
+### From `thread/rollback` to Immutable `thread/revert`
+
+A key architectural shift verified at commit `6271f35`: **App Server removed the `thread/rollback` API and `Op::ThreadRollback` in commit [3052bbcf8c](https://github.com/openai/codex/commit/3052bbcf8c9d48e130599308c583784db43e57aa) (`#44915`); paginated threads use `thread/revert` instead, while historical `ThreadRolledBack` events remain supported only for replay, truncation, and legacy migration.** <Src {...CODEX} p="codex-rs/app-server/README.md" l="591-600" /> <Src {...CODEX} p="codex-rs/protocol/src/protocol.rs" l="3521-3534" />
+
+```rust title="codex-rs/thread-store/src/local/revert_thread.rs · immutable revert CAS cutover · 125–155 (excerpt)"
+    let rollout_id = ThreadId::new();
+    let recorder = create_replacement_recorder(
+        store, source_meta, rollout_id, history_base,
+        forked_from_ordinal_exclusive, writer_lock,
+    ).await?;
+    let replacement_path = recorder.rollout_path().to_path_buf();
+    recorder.persist().await.map_err(thread_store_io_error)?;
+    recorder.shutdown().await.map_err(thread_store_io_error)?;
+
+    let replaced = state_db
+        .replace_rollout_path_if_current(
+            thread_id,
+            expected_sqlite_path.as_path(),
+            replacement_path.as_path(),
+        )
+        .await
+        .map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to switch thread {thread_id} to reverted rollout: {err}"),
+        })?;
+    if !replaced {
+        let _ = tokio::fs::remove_file(replacement_path.as_path()).await;
+        return Err(ThreadStoreError::Conflict {
+            message: format!("thread {thread_id} changed while it was being reverted"),
+        });
+    }
+```
+<Src {...CODEX} p="codex-rs/thread-store/src/local/revert_thread.rs" l="125-155" />
+
+`revert` runs four strict steps:
+1. Verifies the thread has no active live writer and uses `ThreadHistoryMode::Paginated`, locks lifecycle and cross-process writer ownership, and reads `expected_sqlite_path` from SQLite. <Src {...CODEX} p="codex-rs/thread-store/src/local/revert_thread.rs" l="34-70" />
+2. Computes `history_base` for `ForkBoundary::BeforeTurn(before_turn_id)`, narrowing `forked_from_ordinal_exclusive` when reverting inside an inherited parent prefix. <Src {...CODEX} p="codex-rs/thread-store/src/local/revert_thread.rs" l="85-122" />
+3. Keeps `thread_id` stable, mints a fresh `rollout_id` via `rollout_id_override` to write a brand-new immutable file `rollout-<timestamp>-<thread_id>_<rollout_id>.jsonl`, and leaves the prior rollout untouched—making SQLite's `threads.rollout_path` the sole mutable cutover pointer. <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="95-101" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/revert_thread.rs" l="15-18" /> <Src {...CODEX} p="codex-rs/state/src/runtime/threads.rs" l="427-444" />
+4. Swaps the active path via `replace_rollout_path_if_current` CAS: if CAS returns `false`, it best-effort deletes the new file and returns `Conflict`, whereas a database error returns `ThreadStoreError::Internal`. <Src {...CODEX} p="codex-rs/thread-store/src/local/revert_thread.rs" l="139-155" />
+
+For legacy files, `rollout_migration.rs` runs a journaled (`.pending`) `DryRun` / `Apply` migration (**256 KiB** projection batches, **16 MiB** max line size): `Apply` acquires `rollout-maintenance.lock` first, then each thread's live and cross-process writer locks, performing canonicalization, SQLite projection verification, and atomic publish under those locks while advancing a monotonic cursor in `rollout_migration_state`. <Src {...CODEX} p="codex-rs/thread-store/src/local/rollout_migration.rs" l="1-10" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/rollout_migration.rs" l="80-81" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/rollout_migration.rs" l="333-344" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/rollout_migration.rs" l="582-619" /> <Src {...CODEX} p="codex-rs/state/src/runtime/rollout_migration.rs" l="30-68" />
+
+### Archive, Unarchive and Reference-Guarded Deletion
+
+- **Per-thread archive rollback (non-atomic across parent and children):** `archive_threads` locks sorted `thread_id`s to avoid deadlocks, then moves each thread's active rollouts into flat `archived_sessions/` and calls `mark_archived`. Within a **single thread**, a rename or DB failure attempts `restore_rollout_moves` (which can itself fail); across a parent and spawned descendants, however, archiving is **not** atomic—once the parent succeeds, a failed child logs a warning and returns the succeeded subset. <Src {...CODEX} p="codex-rs/thread-store/src/local/archive_thread.rs" l="24-41" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/archive_thread.rs" l="52-64" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/archive_thread.rs" l="118-149" /> `unarchive_threads` parses `(year, month, day)` from the filename timestamp to restore each file into `sessions/YYYY/MM/DD/`. <Src {...CODEX} p="codex-rs/thread-store/src/local/unarchive_thread.rs" l="121-130" />
+- **Reference-guarded deletion:** Because referenced forks and `attached_thread` children share parent rollouts, `delete_thread` / `delete_threads` requires diagnostic logs to be available, scans `RolloutReferenceIndex` across the home directory, blocks deletion if any attached child exists or if any external rollout references a candidate (`reference_count > internal_reference_count`, returning `"forked history still references it"`), and then cleans host data, rollout files, and `session_index.jsonl` entries (`remove_thread_name_entries`) **before** calling `delete_threads_strict` in SQLite so partial failures remain safely retryable. <Src {...CODEX} p="codex-rs/thread-store/src/local/delete_thread.rs" l="6-8" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/delete_thread.rs" l="41-76" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/delete_thread.rs" l="108-193" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/delete_thread.rs" l="199-246" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/delete_thread.rs" l="304-310" />
+
+Takeaway: Immutable rollouts plus offset references unify zero-copy forks and CAS-swapped reverts, while full reference scanning and delete-files-before-DB ordering prevent broken child lineages.
+
+## Replay Reconstruction, Tool-Call Repair and Hybrid Search
+
+### Tolerant Parsing and Dual-Path History Reconstruction
+
+`RolloutRecorder::load_rollout_items` parses each line via `serde_json::from_str` into a `Value`, strips legacy `ghost_snapshot` entries, runs `reject_unknown_thread_history_mode` only before the first valid `SessionMeta` (`thread_id.is_none()`, so copied fork headers later in the file are not hard-rejected), and then passes the object to `decode_rollout_line`; malformed lines are skipped while incrementing `parse_errors`, and the first `SessionMeta` sets the canonical `thread_id`. <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1175-1212" /> <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1296-1373" /> From there, model history and UI history diverge cleanly:
+
+- **Model history (`ContextManager::reconstruct_rollout`):** Runs a two-pass algorithm. First, it collects durable `rejected_audio_file_ids` and scans backward to locate the newest surviving `Compacted` checkpoint while accumulating any historical `ThreadRolledBack` turn counts (`pending_rollback_turns`) so rolled-back turns and settings are skipped. <Src {...CODEX} p="codex-rs/core/src/session/rollout_reconstruction.rs" l="214-264" /> <Src {...CODEX} p="codex-rs/core/src/session/rollout_reconstruction.rs" l="309-352" /> Second, if that `CompactedItem` carries `replacement_history`, it installs it verbatim alongside `RetainedContext` and `GuardianHistoryCheckpoint`, then replays the suffix forward (`ResponseItem`, `InterAgentCommunication`, realtime carryover, and legacy rollbacks); older compaction entries without `replacement_history` fall back to `compact::build_compacted_history`. <Src {...CODEX} p="codex-rs/core/src/session/rollout_reconstruction.rs" l="525-614" />
+- **Paginated UI projection (`thread_history_1.sqlite`):** `materialize_to_sqlite` incrementally reads durable JSONL and checks **1 MiB** (`BATCH_SOURCE_BYTES`) or **256-step** (`BATCH_STEPS`) split thresholds **between** complete records (a single long line can exceed 1 MiB, and 255 steps plus an ordinal-gap entry and following line can reach 257 steps). It writes `thread_turns` and `thread_items` while advancing `next_rollout_byte_offset` and `next_rollout_ordinal` in one `BEGIN IMMEDIATE` transaction so `thread/turns/list` and `thread/items/list` page without rescanning full rollouts. <Src {...CODEX} p="codex-rs/thread-store/src/local/thread_history.rs" l="120-128" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/thread_history.rs" l="237-251" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/thread_history_materialization.rs" l="29-30" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/thread_history_materialization.rs" l="209-226" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/thread_history_materialization.rs" l="364-400" /> <Src {...CODEX} p="codex-rs/state/thread_history_migrations/0001_thread_history.sql" l="1-38" />
+
+### Bidirectional Tool-Call Pairing and Prompt-Cache-Stable IDs
+
+Before every model turn, `ContextManager::normalize_history` enforces four invariants in memory: <Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="1227-1250" />
+
+1. **Close dangling calls (`ensure_call_outputs_present`):** Inserts `"aborted"` immediately after any unpaired `FunctionCall`, `CustomToolCall`, or `LocalShellCall` carrying `Some(call_id)` (mapped to `FunctionCallOutput`), and inserts an empty `status: "completed", execution: "client", tools: []` `ToolSearchOutput` (not `"aborted"`) after any unpaired `ToolSearchCall` carrying `Some(call_id)`. <Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="63-154" />
+2. **Deterministic UUIDv5 IDs when a source item ID exists:** Because synthetic outputs stay in memory rather than being persisted, `synthetic_output_id` derives a deterministic UUIDv5 over `"{prefix}:{source_id}"` using fixed `SYNTHETIC_OUTPUT_ID_NAMESPACE` (`0x90d38d3e_6a5b_4d52_bfe2_2f1e634bfac4`) whenever the source call has a non-empty `id` (returning `None` otherwise). Comments warn that changing this constant alters model-visible IDs and invalidates prompt caches across retries and resumes. <Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="18-19" /> <Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="156-168" />
+3. **Prune orphan outputs (`remove_orphan_outputs`):** Drops unmatched `FunctionCallOutput` (with `call_id: Some(...)`; named external outputs stand alone), `CustomToolCallOutput`, and non-server (`execution != "server"`) `ToolSearchOutput` entries carrying `Some(call_id)`. <Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="1237" /> <Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="200-222" />
+4. **Cross-model modality stripping:** Only when the target model's `input_modalities` omits `InputModality::Image` does `strip_images_when_unsupported` replace image blocks with text placeholders and clear `ImageGenerationCall.result`; `strip_audio_when_unsupported` likewise runs unconditionally during normalization and replaces audio blocks only when `InputModality::Audio` is absent. <Src {...CODEX} p="codex-rs/core/src/context_manager/history.rs" l="1243-1244" /> <Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="350-352" /> <Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="384-385" /> <Src {...CODEX} p="codex-rs/core/src/context_manager/normalize.rs" l="394-428" />
+
+### Cross-Session Listing, Hybrid Search and Background Reclamation
+
+- **SQLite metadata filter (no FTS5):** `list_threads_db` sorts on `created_at_ms`, `updated_at_ms`, or `recency_at_ms` (`section_position` sorting routes separately to `list_section_threads`), and filters `threads.name`, `title`, and `preview` using SQL `instr(...)` without any FTS5 or trigram tables. <Src {...CODEX} p="codex-rs/rollout/src/state_db.rs" l="395-399" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/list_threads.rs" l="50-51" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/list_threads.rs" l="257-282" /> <Src {...CODEX} p="codex-rs/state/src/runtime/threads.rs" l="1690-1697" /> <Src {...CODEX} p="codex-rs/state/src/runtime/threads.rs" l="1755-1765" />
+- **Two-stage full-text search (`ripgrep` then 4 `.zst` workers):** `search_rollout_matches_with_progress` first runs `rg --count --max-count 1 --null --fixed-strings --ignore-case --no-ignore --glob *.jsonl` (plus `--line-buffered` when streaming progress; comments note `--count --max-count 1 --null` flushes line-by-line while still halting at the first match) and falls back to an in-process scanner if `rg` is missing. <Src {...CODEX} p="codex-rs/rollout/src/search.rs" l="71-160" /> It then dispatches `.zst` archives across **`COMPRESSED_SEARCH_WORKERS = 4`** concurrent workers using `RolloutSnippetMatcher` (**48 / 96** chars of surrounding snippet context). Scanning compressed archives *after* plain files pairs deliberately with compression's "publish `.zst` before removing `.jsonl`" order so a file mid-transition cannot slip through the gap. <Src {...CODEX} p="codex-rs/rollout/src/search.rs" l="33-34" /> <Src {...CODEX} p="codex-rs/rollout/src/search.rs" l="104-112" /> <Src {...CODEX} p="codex-rs/rollout/src/search/compressed.rs" l="55-84" />
+- **Scoped incremental reclamation and retention boundaries:** `SqliteReclamationWorker` uses adaptive intervals—**60 seconds** when idle, **50 ms** while active, and **500 ms** on contention (halving batch size and backing off exponentially up to 60 seconds after zero-progress stalls)—running `PRAGMA incremental_vacuum` in **64-page** transactions (up to **1,024 pages / 100 ms** per pass, reserving **16 MiB or 10%**) only when a WAL DB has both **≥ 64 MiB** and **≥ 25%** free pages, skipping Linux NFS. <Src {...CODEX} p="codex-rs/state/src/runtime/reclamation.rs" l="21-28" /> <Src {...CODEX} p="codex-rs/state/src/runtime/reclamation.rs" l="171-190" /> <Src {...CODEX} p="codex-rs/state/src/runtime/reclamation.rs" l="315-360" /> Crucially, **only `logs_2.sqlite` opts into `background_reclamation: true`** (and carries a **10-day** log retention window); `state_5.sqlite` and `thread_history_1.sqlite` keep it off, and **no background TTL deletes old session rollouts**—7-day-old rollouts are losslessly Zstd-compressed, never pruned. <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="86-152" /> <Src {...CODEX} p="codex-rs/state/src/runtime/logs_maintenance.rs" l="11" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="371" />
+
+Takeaway: Codex pairs backward-compaction replay with deterministic UUIDv5 tool-call repair to keep prompt caches warm, and sequences plain `ripgrep` before `.zst` scanning to stay race-free with compression; <Infer lang="en" />scanning files directly instead of building FTS5 also avoids inverted-index write amplification.
+
+### Engineering Trade-Offs and Boundaries
+
+The table below summarizes when each mechanism applies and where its source-verified limits sit.
+
+<div class="fig-scroll">
+
+| Mechanism | When to use | What it guarantees | Limits & boundaries |
+|---|---|---|---|
+| Immutable Rollout JSONL + 7-day Zstd | Canonical history storage, auditability, and long-term archival | Inspectable with `jq`; skips corrupted lines; transparent read/write decompression; verified atomic compression publish | No multi-row SQL transactions; paginated `ItemCompleted` command & MCP outputs cap at 64 KiB; no automatic rollout expiration TTL |
+| 7 isolated SQLite stores (`state_5`, `thread_history_1`, etc.) | Sidebar pagination, paginated active-path selection, reconciliation, and turn/item paging | Per-DB corruption quarantine; new NFS DBs use `DELETE + EXTRA` (enforced via `enforce_delete_on_nfs`); 100 ms `quick_check(1)`; disk fallback for routine list | No FTS5/trigram index; paginated path resolution and DB-only filtered lists require SQLite; `thread_history_1` disables auto-rebuild; incremental vacuum enabled only on `logs_2.sqlite` |
+| `ForkPersistence::Referenced` + immutable `thread/revert` | Branching long paginated sessions or reverting before a past turn | Zero-copy parent prefix sharing; `Latest` can snapshot current state; `thread_id` stays stable across revert via SQLite CAS on new `<thread_id>_<rollout_id>.jsonl` | `thread/rollback` API removed; `ThroughTurn`/`lastTurnId` rejects `InProgress` turns; deleting a referenced parent is blocked |
+| `reconstruct_rollout` + `normalize_history` | Crash recovery, session resume, and cross-modality model switches | Restores from latest `Compacted.replacement_history`; pairs dangling calls and prunes orphans; UUIDv5 on non-empty source IDs keeps prompt cache warm | No read-only vs side-effect split (`FunctionCall`/`CustomToolCall`/`LocalShellCall` get `"aborted"`, `ToolSearchCall` gets empty `completed`); synthetic outputs stay memory-only |
+| `ripgrep` + 4-worker `.zst` search | Searching keywords or stack traces across historical sessions | Zero inverted-index maintenance; streaming progress and cancellation; fallback without `rg`; race-free across compression | Latency scales with total uncompressed + compressed archive bytes; no CJK tokenizer ranking |
+
+</div>
+
+## Revisiting the Opening Questions
+
+**1. With date-sharded `rollout-*.jsonl` (and `.zst` archives), `session_index.jsonl`, and seven SQLite runtime databases coexisting under `~/.codex/`, which layer owns history content versus paginated active-path selection, and how does each self-heal on corruption or drift?**
+
+**Immutable date-sharded JSONL rollouts store history content, while `state_5.sqlite` indexes metadata and authoritatively selects the active rollout path for paginated threads; `thread_history_1.sqlite` caches paginated turns/items and `session_index.jsonl` preserves SQLite-less thread names.** Each SQLite DB runs a **100 ms** `quick_check(1)` (checked every 1,000 VM ops) once per config: six stores quarantine only the corrupt DB into `db-backups/` and rebuild, with only `state_5.sqlite`'s thread metadata backfilled from disk rollouts (**200** per batch, **900s** lease) plus list-time read repair (routine lists fall back to disk, whereas paginated path resolution and DB-only filtered lists do not); `thread_history_1.sqlite` uses `RecoveryMode::Unavailable`, disabling auto-rebuild while still returning the pool for readable queries.
+
+**2. How does `RolloutRecorder` coordinate deferred file creation, 256-slot async writes, cross-process `thread-writer-locks`, and 7-day background Zstd compression without colliding with live writers or deleting active logs?**
+
+**Through deferred materialization, suffix-preserving recovery retries, two separate cross-process locks, and a verify-before-lock compression pipeline.** New rollouts defer disk creation so queuing items alone never creates the file and empty-queue `flush()` / `shutdown()` skip creation; materialization happens only on `persist()` or on `flush()` / `shutdown()` once `pending_items` is non-empty, streaming over a **256-slot** channel while dropping failed handles and retaining `pending_items` for retry; `thread-writer-locks/<thread_id>.lock` (behind a **30s** `.coordination.lock`) serializes per-thread writers and `.tmp/rollout-maintenance.lock` separates compression from migration; up to 2 concurrent Zstd-3 jobs encode and `verify_zstd`-check **7-day-old** files without holding writer locks, taking `try_acquire_for_publication` only for final recheck, atomic publish, and removal of the plain file.
+
+**3. Why did Codex remove `thread/rollback` from the App Server API in favor of `thread/revert` writing a new immutable file, how do paginated referenced forks (`ForkPersistence::Referenced`) share parent prefixes with zero copy, and how does deletion avoid breaking child lineages?**
+
+**App Server removed `thread/rollback` in commit [3052bbcf8c](https://github.com/openai/codex/commit/3052bbcf8c9d48e130599308c583784db43e57aa) so paginated threads revert by writing a new immutable file and flipping SQLite's active path via CAS without mutating old rollouts; <Infer lang="en" />this immutable cutover also leaves shared prefixes and projections untouched.** `thread/revert` keeps `thread_id` unchanged, writes `<thread_id>_<rollout_id>.jsonl` referencing the truncated `history_base`, and flips SQLite via `replace_rollout_path_if_current` CAS (historical `ThreadRolledBack` events remain replay-only); paginated forks write `HistoryPosition { thread_id, end_ordinal_exclusive, end_byte_offset }` into `SessionMeta.history_base` with zero copying; deletion scans `RolloutReferenceIndex` to reject removing threads with `attached_thread` children or external references (`reference_count > internal_reference_count`).
+
+**4. On crash recovery or resume, how does Codex reconstruct both model history and paginated UI views from the same JSONL stream—and how does it repair dangling tool calls without invalidating the prompt cache?**
+
+**After parsing JSON lines and skipping corrupted entries (`parse_errors`), `reconstruct_rollout` finds the newest surviving `Compacted` baseline backward before replaying forward, `thread_history_1.sqlite` splits projection batches between records at 1 MiB / 256 steps, and `normalize_history` synthesizes deterministic UUIDv5 IDs when source IDs exist.** `ensure_call_outputs_present` inserts `"aborted"` for unpaired `FunctionCall`/`CustomToolCall` and `Some(call_id)` `LocalShellCall` (and an empty completed client `ToolSearchOutput` for `Some(call_id)` `ToolSearchCall`) using fixed `SYNTHETIC_OUTPUT_ID_NAMESPACE` UUIDv5 IDs for non-empty source IDs so repeated resumes preserve prompt-cache prefixes, followed by `remove_orphan_outputs` and unsupported-modality stripping.
+
+**5. How do listing, full-text search, and background space reclamation fit together—why does `state_5.sqlite` omit FTS5 in favor of `ripgrep` plus `.zst` scanning, and is there any automatic expiration TTL for old session rollouts?**
+
+**Listing filters `name`/`title`/`preview` via SQL `instr(...)` in `state_5.sqlite`, while full-text search runs `ripgrep` on `.jsonl` followed by 4 streaming `.zst` workers; <Infer lang="en" />direct scanning avoids FTS5 write amplification on large transcripts, and no TTL ever auto-deletes session rollouts.** Ordering `.zst` scanning after plain `ripgrep` matches compression's publish-before-delete sequence so concurrent transitions are never missed; adaptive background `PRAGMA incremental_vacuum` (60s idle / 50 ms active / 500 ms contention, triggered at ≥ 64 MiB and ≥ 25% free pages) is enabled only for `logs_2.sqlite` (which also enforces a 10-day log retention window), whereas old rollouts are only losslessly compressed after 7 days.
+
+<details>
+<summary>Appendix: Seven SQLite Stores, Key Constants, Negative Verification and Pinned Commit</summary>
+<div class="d-body">
+
+### 1. Seven Isolated SQLite Runtime Databases
+
+<div class="fig-scroll">
+
+| Database file | Migrations | Corruption recovery | Background reclamation | Role & source |
+|---|---|---|---|---|
+| `state_5.sqlite` | **64** | `BackupAndRebuild` | `false` | Thread metadata, paginated active paths, backfill state, archive/section indexes, migration cursors <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="53" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="86-94" /> |
+| `thread_history_1.sqlite` | **9** | `Unavailable` (no auto-rebuild) | `false` | Paginated `thread_turns`, `thread_items`, `thread_history_projection_state` <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="54" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="144-152" /> <Src {...CODEX} p="codex-rs/state/thread_history_migrations/0001_thread_history.sql" l="1-38" /> |
+| `logs_2.sqlite` | **2** | `BackupAndRebuild` | **`true`** | Diagnostic logs (**10-day** retention, halved iteratively if over budget) <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="49" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="96-105" /> <Src {...CODEX} p="codex-rs/state/src/runtime/logs_maintenance.rs" l="11" /> <Src {...CODEX} p="codex-rs/state/src/runtime/logs_maintenance.rs" l="77-94" /> |
+| `goals_1.sqlite` | **2** | `BackupAndRebuild` | `false` | Thread goals and continuation deferral records <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="50" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="107-115" /> |
+| `memories_1.sqlite` / `memories_v2_1.sqlite` | **2** | `BackupAndRebuild` | `false` | Stage-1 memory extraction and stage-2 consolidation state (see `codex-memory-skills`) <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="51" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="117-132" /> |
+| `queue_1.sqlite` | **2** | `BackupAndRebuild` | `false` | Queued thread inputs and queue revisions <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="52" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="134-142" /> |
+
+</div>
+
+### 2. Verified Thresholds and Runtime Constants
+
+<div class="fig-scroll">
+
+| Area | Constants & defaults | Source |
+|---|---|---|
+| Rollout writer & policy | Async channel `256`; `ItemCompleted` caps `PERSISTED_COMMAND_OUTPUT_MAX_BYTES = 64 KiB`, `PERSISTED_MCP_RESULT_MAX_BYTES = 64 KiB`; migration `MAX_ROLLOUT_LINE_BYTES = 16 MiB`, `PROJECTION_BATCH_BYTES = 256 KiB` | <Src {...CODEX} p="codex-rs/rollout/src/recorder.rs" l="1057" /> <Src {...CODEX} p="codex-rs/rollout/src/policy.rs" l="17-18" /> <Src {...CODEX} p="codex-rs/rollout/src/policy.rs" l="254-285" /> <Src {...CODEX} p="codex-rs/thread-store/src/local/rollout_migration.rs" l="80-81" /> |
+| Locks & cold Zstd | Coord-lock wait `30 s` (`50 ms` poll); `MIN_ROLLOUT_AGE = 7 days`; `COMPRESSION_LEVEL = 3`; `MAX_CONCURRENT_COMPRESSION_JOBS = 2`; `RUN_MARKER_STALE_AFTER = 6 h`; `WORKER_MAX_RUNTIME = 5 h` (stops scanning, drains in-flight jobs); reader `NotFound` retries `3 × 50 ms` | <Src {...CODEX} p="codex-rs/rollout/src/writer_lock.rs" l="140-145" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="27-28" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="370-376" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="851-867" /> |
+| SQLite pool, backfill & vacuum | `max_connections = 5`; `DEFAULT_BUSY_TIMEOUT = 5 s`; `busy_retry` delays `[100 ms, 200 ms]`; `quick_check(1)` budget `100 ms` (every 1,000 VM ops); backfill batch `200`, lease `900 s`, startup wait `30 s` (`1 s` poll); reclamation idle `60 s` / active `50 ms` / contention `500 ms`, `MIN_FREE_BYTES = 64 MiB` (& ≥ 25%), `RESERVE_BYTES = 16 MiB` (or 10%), `BATCH_PAGES = 64`, `PASS_PAGES = 1024`, `PASS_DURATION = 100 ms` | <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="47" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="529" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/validation.rs" l="54-58" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/connection.rs" l="31" /> <Src {...CODEX} p="codex-rs/state/src/sqlite/busy_retry.rs" l="151" /> <Src {...CODEX} p="codex-rs/rollout/src/metadata.rs" l="32-34" /> <Src {...CODEX} p="codex-rs/rollout/src/state_db.rs" l="32-36" /> <Src {...CODEX} p="codex-rs/state/src/runtime/reclamation.rs" l="21-28" /> <Src {...CODEX} p="codex-rs/state/src/runtime/reclamation.rs" l="171-190" /> |
+| Pagination & hybrid search | Split thresholds `BATCH_SOURCE_BYTES = 1 MiB`, `BATCH_STEPS = 256`; `COMPRESSED_SEARCH_WORKERS = 4`; snippet context `MATCH_CONTEXT_BEFORE_CHARS = 48`, `MATCH_CONTEXT_AFTER_CHARS = 96` | <Src {...CODEX} p="codex-rs/thread-store/src/local/thread_history_materialization.rs" l="29-30" /> <Src {...CODEX} p="codex-rs/rollout/src/search/compressed.rs" l="55" /> <Src {...CODEX} p="codex-rs/rollout/src/search.rs" l="33-34" /> |
+
+</div>
+
+### 3. Negative Verification Log (Mechanisms Absent at `6271f35`)
+
+Auditing `codex-rs/rollout/src/`, `codex-rs/state/src/`, `codex-rs/state/migrations/`, and `codex-rs/thread-store/src/` at `6271f35f527bf7709b9af5e4e752e9f122706a17` confirms:
+
+1. **No SQLite FTS5 or trigram full-text index:** Zero `fts5` or `trigram` virtual tables exist across all 64 `state_5.sqlite` migrations; SQLite filtering uses `instr(...)` on `name`/`title`/`preview`, while body search relies on `ripgrep` plus `.zst` streaming.
+2. **No automatic session rollout expiration TTL:** `remove_file` calls in `codex-rs/rollout/src/` remove plain sources after verified `.zst` publish, `.zst` archives after decompression or post-publish source-change checks, stale temps/markers, and stale writer locks—never old sessions by age. <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="165-171" /> <Src {...CODEX} p="codex-rs/rollout/src/compression.rs" l="995-1005" /> The 10-day `LOG_RETENTION_SECONDS` policy applies exclusively to `logs_2.sqlite`.
+3. **No scheduled full `VACUUM` or background reclamation on `state_5.sqlite` / `thread_history_1.sqlite`:** Only `LOGS_DB` (`logs_2.sqlite`) enables `background_reclamation: true` for `PRAGMA incremental_vacuum`; the other six DBs set `false` until deferred read-to-write upgrades are audited against `SQLITE_BUSY_SNAPSHOT`. <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="69-71" /> <Src {...CODEX} p="codex-rs/state/src/sqlite.rs" l="92-151" />
+4. **`thread/rollback` removed from the App Server API:** Only `thread/revert` on `Paginated` threads is exposed for new requests; `ThreadRolledBack` handling remains purely for backward-compatible replay, truncation, and migration of historical rollouts.
+5. **No read-only vs. side-effect split during dangling-call repair:** `ensure_call_outputs_present` inserts uniform `"aborted"` payloads for unpaired `FunctionCall`, `CustomToolCall`, and `Some(call_id)` `LocalShellCall` (and empty completed client output for `Some(call_id)` `ToolSearchCall`), kept solely in memory during normalization rather than appended to disk.
+
+### 4. Pinned Commit Reference
+
+All line numbers, constants, and excerpts were verified line-by-line via `git -C <repo> show 6271f35f527bf7709b9af5e4e752e9f122706a17:<path>` against public `openai/codex`, matching the exact commit cited in `harness-sessions`.
+
+</div>
+</details>
