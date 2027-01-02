@@ -1,0 +1,286 @@
+---
+title: "ZCode: Dual-SQLite Split, Logical Rewind and SQL-Side Atomic Fork"
+dek: "ZCode stores canonical session transcripts in WAL-enforced db.sqlite, isolates Desktop pinning, archiving and 200k-char LIKE search in tasks-index.sqlite, bounds model-io JSONL logs strictly for diagnostics, runs append-only rewind and compaction, clones forks SQL-side in 128-row batches, and guards permanent deletion with 74 triggers."
+summary: "From the zai-org/ZCode source at commit 82a618d (v4.2.0): how ZCode splits canonical transcripts in WAL-enforced db.sqlite from Desktop metadata in tasks-index.sqlite, bounds model-io JSONL diagnostics, runs append-only logical rewind and compaction, copies forks SQL-side in 128-row batches, repairs interrupted streams and rejected reasoning signatures, evicts idle runtimes, and guards permanent deletion with 74 SQLite triggers."
+date: "2027-01-02"
+updated: "2027-01-02"
+topic: "Agent engineering"
+status: "published"
+pinned: "zai-org/ZCode @ 82a618d"
+tags:
+  - Sessions
+  - Persistence
+  - Replay recovery
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigZcodeSessions from '../../components/FigZcodeSessions.astro';
+
+export const Z = { repo: 'zai-org/ZCode', rev: '82a618d43999f50b22115cfba5d602ec2c6b9e8b' };
+
+**One-line takeaway:** ZCode splits canonical session transcripts in `db.sqlite` from Desktop metadata in `tasks-index.sqlite`, pairing pointer-based rewind, SQL-side atomic forks and 74 purge-guard triggers across the full lifecycle.
+
+This study audits the open-source coding agent ZCode (`zai-org/ZCode`, v4.2.0) at pinned commit `82a618d`, covering both the CLI core runtime and Desktop service layer (`packages/services`) across storage layout, lifecycle transitions, crash and stream recovery, subagent and workflow trajectories, cross-session search, and permanent deletion. Five concrete questions guide the walkthrough:
+
+1. With `db.sqlite`, `tasks-index.sqlite`, and `model-io-<sid>.jsonl` coexisting on disk, which layer is the canonical source of truth, which is the organization index, and which is strictly a bounded diagnostic log?
+2. During message rewind, compaction, and fork, are historical rows ever physically deleted? Why does a long-session fork keep large message bodies inside SQLite and copy them SQL-side in batches?
+3. After a process crash, mid-stream SSE stall, or interrupted tool batch, how does ZCode separate unexecuted calls from unknown-side-effect calls—and how does it stop rejected reasoning signatures from bricking a session?
+4. How are subagent and dynamic workflow (`dwf_*`) trajectories persisted and isolated? Why does permanently deleting a parent session spare independent forks while potentially retaining shared artifact files?
+5. How do CLI and Desktop divide listing, search, archiving, and idle memory eviction—and does the codebase implement FTS5 full-text search, automatic session-retention TTL, or scheduled `VACUUM`?
+
+## Mental Map: Dual-SQLite Authority Split and Bounded Diagnostics
+
+Unlike coding agents that treat JSONL rollout logs as canonical history and SQLite as a secondary cache, ZCode flips the hierarchy: **`db.sqlite` is the sole canonical session transcript store**, whereas `model-io-<sid>.jsonl` is a bounded, redacted diagnostic log that never feeds resume. On the Desktop and service side, ZCode maintains a second SQLite database, `tasks-index.sqlite`, solely for pins, archives, task groups, automations, and capped text search.
+
+After a few coding turns, a subagent dispatch, and Desktop indexing, the on-disk layout looks like this:
+
+```text title="ZCode session & trajectory layout on disk (default root ~/.zcode)"
+~/.zcode/
+├── backup/                                      # Pre-migration SQLite backup directory
+├── cli/
+│   ├── db/db.sqlite                             # Canonical session DB (26 tables, 27 migrations, mandatory WAL)
+│   ├── artifacts/<sid>/                         # Tool spillovers, media attachments, file-rewind checkpoints
+│   ├── agents/<parentSid>/<agentId>/            # Subagent outputs (output.txt / task.output / metadata.json)
+│   ├── exec/<sid>/ · sessions/<sid>/            # Command execution & per-session auxiliary directories
+│   ├── rollout/model-io-<sid>.jsonl             # Prod model I/O diagnostics (max 3 files, 64 MiB each)
+│   └── debug/model-io-<sid>.jsonl               # Dev model I/O diagnostics (256 MiB each, full fields)
+└── v2/
+    └── tasks-index.sqlite                       # Desktop/Host index DB (archive, pin, groups, 200k-char LIKE search)
+```
+
+The table below summarizes all five layers and their verified defaults at commit `82a618d`.
+
+<div class="fig-scroll">
+
+| Layer | Path & engine | Core responsibility | Key thresholds & defaults | Source |
+|---|---|---|---|---|
+| Canonical session DB | `~/.zcode/cli/db/db.sqlite` (Node built-in `node:sqlite` `DatabaseSync`) | Stores `session`, `message`, `part`, `session_input`, `session_entry`, `dwf_*`, `session_purge`, usage | **26 tables**, **27 migrations**, **76 triggers**; mandatory WAL & `foreign_keys = ON`; steady-state `busy_timeout = 5,000 ms` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/paths.ts" l="4-6" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="1-909" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="20-124" /> |
+| Desktop index DB | `~/.zcode/v2/tasks-index.sqlite` (Node built-in `DatabaseSync`) | Stores task cards, pins, archives, groups, automations, off-peak runs, and search text | `WAL` + `synchronous = NORMAL`; `searchable_text` capped at **200,000 chars**/task; SQL `LIKE` only (**no FTS5**) | <Src {...Z} p="packages/services/src/paths.ts" l="258-261" /> <Src {...Z} p="packages/services/src/project-storage/startup.ts" l="151-156" /> <Src {...Z} p="packages/services/src/zcode-agent/zcodeTaskIndexSyncer.ts" l="1947-1988" /> <Src {...Z} p="packages/services/src/session/taskIndexRepo.ts" l="1370-1376" /> |
+| Model I/O diagnostics | `~/.zcode/cli/{rollout,debug}/model-io-<sid>.jsonl` | Redacted request/response snapshots for debugging; **never read by resume** | Prod `rollout`: **3 files** max, **64 MiB**/file, **64-message** baseline; dev `debug`: **256 MiB**/file, **256-message** baseline | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="34-43" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="468-535" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="589-591" /> |
+| Per-session files | `cli/{artifacts,exec,agents,sessions}/<sid>` | Tool artifacts, file-rewind snapshots, `zcode-artifact://` blobs, subagent `metadata.json` | Strict ID regex `/^[A-Za-z0-9_-]+$/`; measured via `lstat`, rejects symlinked root dirs | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-data-files/index.ts" l="15-31" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-data-files/index.ts" l="87-94" /> |
+| Resident pool | In-process `SessionResidentPool` inside `zcode-cli app-server --stdio` | Evicts idle persisted sessions from memory; subsequent access transparently cold-resumes | **10-min** idle TTL; **16** high-water / **8** low-water LRU; **12** protection owners block eviction | <Src {...Z} p="apps/zcode-cli/packages/bootstrap/src/zcode-protocol/session-resident-pool.ts" l="7-9" /> <Src {...Z} p="docs/session-idle-deactivation.md" l="21-35" /> <Src {...Z} p="docs/session-idle-deactivation.md" l="118-132" /> |
+
+</div>
+
+<FigZcodeSessions lang="en" />
+
+The diagram lays out three tiers: the storage split on top, append-only lifecycle transitions in the middle, and crash, signature, and purge guardrails along the bottom. The sections below dissect each layer from the source.
+
+## Dual-SQLite Architecture: `db.sqlite`, `tasks-index.sqlite` and `model-io`
+
+### `db.sqlite`: Mandatory WAL, Sequence Guards and the Input Ledger
+
+The CLI and core runtime persist directly to `~/.zcode/cli/db/db.sqlite` via Node's synchronous `node:sqlite` (`DatabaseSync`). <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/paths.ts" l="4-6" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="6" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="273" /> Startup and migration safety rely on two strict policies:
+
+- **Mandatory WAL with phased lock backoff:** Opening the store enables `PRAGMA foreign_keys = ON` and requires WAL mode; for any non-`:memory:` path, if SQLite refuses WAL it throws `sql_failed` instead of silently downgrading. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="89-96" /> During migrations, native `busy_timeout` is lowered to **25 ms** while an outer async exponential backoff loop (**10 ms** up to **200 ms**) retries `SQLITE_BUSY` so progress events (`waiting_for_lock`) stay responsive; synchronous open defaults to a **5,000 ms** lock cap, async migration defaults to **1 hour (3,600,000 ms)**, and `finally` restores `busy_timeout = 5,000 ms`. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="20-25" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="51-52" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="72-86" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="123" />
+- **Immutable migration checksums and pre-upgrade backup:** Across **27 migrations** (`0001_base_session_store` through `0027_session_owner_project_path`), pending upgrades first write a table backup under `<dataRoot>/backup` and verify every applied migration's SHA-256 checksum—editing historical SQL fails fast with `checksum_mismatch`. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="9-1119" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="104-111" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="193-212" />
+
+At runtime, four write invariants protect transcript ordering and multi-session isolation:
+
+1. **Explicit `sequence` columns plus legacy autofill triggers:** `message` and `part` order by `(session_id, sequence)` and `(message_id, sequence)`. Migration `0015` documents a production incident where older binaries coexisting on the same database inserted rows with `NULL` sequences (observed across **331 sessions**, 1,690 messages, and 5,933 parts); it backfills `NULL` rows incrementally and installs `message_sequence_autofill` and `part_sequence_autofill` `AFTER INSERT` triggers, while `saveMessage`/`savePart` preserve existing same-scope `sequence` on conflict so re-saving a completed assistant message never shifts it to the tail. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="626-711" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="39-44" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="87-96" />
+2. **Decoupling stream order from write order:** Because read-only tools persist mid-stream while `reasoning` and `text` persist at stream completion, physical insert order diverges from stream order. Reads invoke `orderAssistantBlockParts` to stably sort assistant block parts by `blockIndex` while leaving non-block parts (`step-start`, `file`, screenshots) untouched. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="301-314" />
+3. **Durable input ledger and the zero-`await` transaction rule:** Every user input (`startNow`, `guide`, `queue`) lands in `session_input` as `admitted` before execution; `promoteSessionInput` writes the canonical `message` and `part` rows and transitions status to `promoted` in one synchronous `BEGIN IMMEDIATE` transaction, eliminating the window where a queued prompt disappears without entering history. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="715-742" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/session-inputs.ts" l="1-4" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/session-inputs.ts" l="191-291" /> Comments repeatedly warn that `DatabaseSync` transactions belong to the shared connection—**never `await` between `BEGIN` and `COMMIT`**, or concurrent writes from another session would be swallowed and rolled back together. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="476-480" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/session-inputs.ts" l="201-202" />
+4. **Column-scoped updates and monotonic timestamps:** `updateSession` never reads-modifies-writes full rows; it updates only caller-owned columns and enforces `time_updated = max(time_updated, ?)` so concurrent title generation or path repair never clobbers fresher state. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="81-128" />
+
+### `tasks-index.sqlite`: Desktop Organization and Surgical Startup Repair
+
+Desktop and service processes open `~/.zcode/v2/tasks-index.sqlite` with `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL`, and `PRAGMA synchronous = NORMAL`. <Src {...Z} p="packages/services/src/paths.ts" l="258-261" /> <Src {...Z} p="packages/services/src/project-storage/startup.ts" l="151-156" /> Instead of duplicating full transcripts, `zcodeTaskIndexSyncer` ingests CLI facts via the V4 `sessions-index` topic (title, timestamps, outcome, soft-delete) while `tasks-index.sqlite` owns Desktop-only state: `pinned`, `archived`, unread markers, `task_groups`, automations, and off-peak tasks. <Src {...Z} p="packages/services/src/session/tasksDatabase/schema-v1.ts" l="2-78" /> <Src {...Z} p="packages/services/src/session/taskIndexRepo.ts" l="981-1055" />
+
+Startup includes a disciplined integrity-verification and index-rebuild path: it inspects `-wal` for uncheckpointed frames (checking beyond the 32-byte WAL header plus a 24-byte frame header and one valid page), and on WAL evidence or native SQLite corruption codes (`11` / `26`) runs `PRAGMA main.integrity_check(64)` inside `BEGIN IMMEDIATE`. **Only** when every diagnostic reports missing entries in a curated allowlist of **15 non-unique secondary indexes** and `PRAGMA main.foreign_key_check` passes does it run `REINDEX`, followed by a `total_changes()` check proving zero authoritative table rows were altered. <Src {...Z} p="packages/services/src/project-storage/startup.ts" l="68-138" /> <Src {...Z} p="packages/services/src/project-storage/startup-integrity.ts" l="4-132" />
+
+### Bounded `model-io-<sid>.jsonl`: Redacted Diagnostics, Never Resume Input
+
+Whenever `ZCODE_RUNTIME_ENV !== "test"`, both non-streaming `generateText` and streaming `streamText` append model I/O records to `model-io-<sid>.jsonl`. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="64-74" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="163-191" /> Four safeguards keep diagnostics from threatening the main agent loop:
+
+- **Env split and file rotation:** Development (`ZCODE_RUNTIME_ENV=development`) writes `~/.zcode/cli/debug/` (**256 MiB**/file, **256-message** baseline); production writes `~/.zcode/cli/rollout/`, rotating by `mtime` to retain at most **3 session files**, capping each file at **64 MiB** and **64-message** baselines, and stripping redundant `sdkMessages` plus `body.messages`/`response.body` on successful calls. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="34-43" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="494-574" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="589-646" />
+- **In-memory fingerprint deltas and size-limit reset:** To prevent quadratic growth from rewriting full history on every step, an in-process fingerprint cache emits `messagesKind: "delta"` slices whenever the prefix matches; crossing the file cap overwrites the file with a fresh bounded baseline carrying `modelIOReset` so multi-gigabyte logs cannot crash V8 string allocation. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="500-531" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="723-777" />
+- **Full payload on error and uniform redaction:** Failed requests always record full `body.messages` (`bodyMessagesKind: "full"`) for 400 debugging, and every record passes through `sanitizeModelIODebugRecord` to scrub JWTs, keys, and inline media data URLs. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="475-478" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="702-716" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug-redaction.ts" l="56-60" />
+
+Takeaway: ZCode keeps transactional transcripts in `db.sqlite`, Desktop organization in `tasks-index.sqlite`, and redacted model captures in a 3-file / 64 MiB bounded `model-io` stream, never conflating diagnostics with authority.
+
+## Lifecycle: Logical Rewind, Compaction Boundaries and SQL-Side Fork
+
+Picture a 20-turn session that auto-compacted at turn 12 and mis-edited three files at turn 18. Across rewind, compaction, and fork, ZCode enforces one invariant: **the message table is append-only; active views are projected via cursors, and forks clone atomically inside one transaction.**
+
+### Logical Rewind and Compensated Multi-File Rollback
+
+Conversation rewind (`/rewind` or Desktop edit/retry) **never executes `DELETE FROM message`**. First, it cancels running background tasks owned by the discarded branch (failing closed if any task cannot be stopped). Then it persists a `SessionRevert` object into `session.revert`: <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/rewind-message.ts" l="588-602" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/rewind-message.ts" l="704-726" />
+
+```ts title="apps/zcode-cli/packages/contracts/src/rewind/index.ts · selectActiveConversationBranch · 235–259 (excerpt)"
+export function selectActiveConversationBranch<T extends { info: { id: MessageId } }>(
+  messages: readonly T[],
+  options: ActiveConversationBranchOptions = {},
+): T[] {
+  if (!options.rewindTargetMessageId) return [...messages];
+  const messagesById = new Map(messages.map((message) => [message.info.id, message]));
+  const kept = options.rewindKeptMessageIds
+    ? options.rewindKeptMessageIds
+        .map((messageId) => messagesById.get(messageId))
+        .filter((message): message is T => message !== undefined)
+    : /* ... */;
+
+  if (options.branchCutAfterMessageId) {
+    const cutIndex = messages.findIndex(
+      (message) => message.info.id === options.branchCutAfterMessageId,
+    );
+    // Cut cursor points to the pre-commit tail; later appends form the new branch while old rows remain stored.
+    return cutIndex >= 0 ? [...kept, ...messages.slice(cutIndex + 1)] : kept;
+  }
+  // ...
+}
+```
+<Src {...Z} p="apps/zcode-cli/packages/contracts/src/rewind/index.ts" l="235-259" />
+
+The same pure selector powers live rewind, cold resume, UI projection, and fork source selection: `keptMessageIDs` freezes the surviving prefix, `branchCutAfterMessageID` marks the pre-rewind tail, and `branchGeneration` increments monotonically so later appends become the new active branch. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/rewind-message.ts" l="550-602" /> If the discarded suffix contained a `sendGoalCommand`, `commitConversationRewind` atomically updates `session.revert` and restores `session_target` (demoting `active` to `paused`, or clearing it) inside one `BEGIN IMMEDIATE` transaction. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/rewind-message.ts" l="533-548" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/rewind-message.ts" l="606-653" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="1058-1084" /> Because underlying rows remain intact, `evaluateRewindTarget` even allows rewinding to targets before a compaction boundary by cutting the active branch first and rebuilding compaction scope afterward rather than forcing a fork. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/rewind/index.ts" l="375-384" />
+
+Workspace file rewind (`file-rewind.ts`) layers optimistic hash checks over an inverse undo journal. File-editing tools store `beforeContent`, original encoding/line endings, and `afterContent` or `structuredPatch` inside `artifacts/<sid>/` checkpoints indexed in `session_entry`. <Src {...Z} p="apps/zcode-cli/packages/contracts/src/rewind/index.ts" l="137-183" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/workspace-checkpoint-persistence.ts" l="81-115" /> Before touching disk, preview replays checkpoints in reverse and verifies every file's current SHA-256 against expected `afterContent`: any external edit (`external_modified`), missing checkpoint, or unsettled file summary blocks the entire batch. During apply, each file's pre-rewind state is recorded to an in-memory `journal`; if write N fails, files 1..N−1 are restored in reverse order. Changes made by `Bash`/`Shell`/terminal tools are explicitly classified as `bash_ignored` and skipped. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/file-rewind.ts" l="146-220" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/file-rewind.ts" l="503-573" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/file-rewind.ts" l="690-698" />
+
+### Compaction Persistence: Boundary Bundles and Prompt-Snapshot Invalidation
+
+Compaction also preserves earlier rows intact. `persistCompactSummary` packs optional leading announcements, the hidden `user` summary message (carrying a `type: "compaction"` part with `compactBoundary`), and post-compact reminders into a single `commitMessageBundle` `BEGIN IMMEDIATE` transaction. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-persistence.ts" l="288-385" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="574-602" />
+
+On cold resume, `activeSessionMessages` applies `selectActiveConversationBranch` first and then locates the last active compaction boundary; `compactActiveSessionMessages` re-attaches `compactLeadingMessageIds` before the summary and splices cloned `preservedSegment` messages after the summary anchor (clearing old assistant token baselines so usage estimation stays accurate). <Src {...Z} p="apps/zcode-cli/packages/core/src/agent/session-history-hydrator.ts" l="550-565" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/agent/compact-session.ts" l="9-87" /> Crucially, `clearPromptSnapshot` always writes `{ cleared: true }` to `session_entry` on compaction—even if in-memory `promptSnapshot` was empty after an earlier read failure—so a subsequent cold resume never reapplies a pre-compaction system prompt to a post-compaction window. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="89-102" />
+
+### SQL-Side Atomic Fork: Zero Large-Body Heap Copies
+
+V4 stable fork (`forkStableConversationAtMessage`), pre-input edit fork (`forkConversationBeforeMessage`), and selection side chat (`createSelectionSideConversation`) all commit atomically via `commitForkFromSource` or `commitForkBundle`, writing the child session, messages/parts, goal snapshot, verification entries, optional initial input, and an idempotent parent fact `v4_command_fact:child:<parentId>:<sourceCommandId>` inside one `BEGIN IMMEDIATE` transaction so retries return the existing child without duplicates. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="454-572" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/session-fork.ts" l="54-94" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/session-fork.ts" l="318-376" /> Before any write executes, `assertForkBundleChildLocal` verifies that every message, part, attachment, timeline anchor, compaction boundary ID, and goal verifier references only child-local IDs. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="121-233" />
+
+To keep long-session forks fast without inflating the JS heap, `commitForkFromSource` runs a three-step **SQL-side copy pipeline**:
+
+1. **Metadata-only projection:** `forkSourceMetadata` strips `$.text`, `$.url`, `$.state.input`, `$.state.output`, `$.summary.body`, and `$.system` inside SQLite (keeping text only for legacy hidden `system_reminder` messages) before handing the lightweight skeleton to the synchronous planner. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="319-361" />
+2. **Minimal JSON diff grouping:** `copyForkMessages` diffs the pre- and post-plan skeletons (`diffJson`) and groups rows sharing identical remove/set JSON paths. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="374-431" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="478-522" />
+3. **128-row `CROSS JOIN` copy in SQLite:** `insertCopies` runs `COPY_BATCH_SIZE = 128` batches applying `json_remove`/`json_set` directly to parent `source.data`. Source comments explain why `CROSS JOIN` is mandatory: an ordinary `JOIN` let SQLite place `source` in the outer loop, scanning the entire parent session per batch in quadratic time; `from json_each(?) plan cross join ...` forces primary-key lookups per copied row. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="316-317" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="433-475" />
+
+Both atomic and legacy forks copy the parent's `prompt_snapshot` (preserving prompt-cache reuse on the child's first turn) and update the session environment path notice, while explicitly excluding running background tasks and pending approvals. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="104-126" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/workspace-checkpoints.ts" l="96-112" /> <Src {...Z} p="docs/subagent-session-directory.md" l="40-43" />
+
+### Cold Resume and the Hybrid Residency Pool
+
+CLI sessions resume via `--resume <id>` or `--continue` (mutually exclusive), while Desktop subscriptions cold-activate through `resumeFromStore`. <Src {...Z} p="apps/zcode-cli/packages/cli/src/run.ts" l="438-445" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/resume.ts" l="81-102" /> After rejecting soft-deleted rows (`time_deleted` set), `resumeFromStore` restores `readFileState` (before context initialization loads `MEMORY.md`), loads `prompt_snapshot`, reconciles interrupted compaction timelines, hydrates message history, replays persisted workspace checkpoints/rewinds, restores execution mode and feature flags, discards stale pending steer inputs, and reconciles previous-runtime subagents. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/resume.ts" l="162-292" />
+
+Inside long-lived `zcode-cli app-server --stdio` processes, `SessionResidentPool` bounds memory without killing live work: eligible idle sessions evict after a **10-minute (600,000 ms)** TTL, and exceeding the **16-session** high-water mark triggers immediate LRU eviction down to **8**. <Src {...Z} p="apps/zcode-cli/packages/bootstrap/src/zcode-protocol/session-resident-pool.ts" l="7-9" /> <Src {...Z} p="docs/session-idle-deactivation.md" l="21-28" /> Any of **12 active protection owners**—active/queued turns, background tasks, detached sidecars tracked via `trackResidencyBlockingWork`, memory extraction/recall work, pending interactions, active desktop/mobile subscribers, or deferred drafts—pins the session in `ACTIVE_PROTECTED` even above 16; eviction drops only in-memory runtime objects, leaving disk state ready for transparent cold resume. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/residency.ts" l="4-34" /> <Src {...Z} p="docs/session-idle-deactivation.md" l="108-132" />
+
+Takeaway: Making rewind, compaction, and fork strictly append-only and transactional keeps cold resume isomorphic to live execution and allows resident server pools to evict idle sessions safely.
+
+## Crash Recovery, Stream Recovery and History Normalization
+
+### 1. Cold-Resume Repair: Dangling Tools and Half-Finished Compactions
+
+After an abrupt exit, two incomplete states can remain in SQLite:
+
+- **Unsettled tool calls:** When `hydrateMessageHistoryFromSession` encounters a `ToolPart` whose status is neither `completed` nor `error` (i.e., `pending` or `running`), it increments `interruptedToolCount` and injects a synthetic `isError: true` result (`"[Tool execution was interrupted before resume]"`), restoring strict provider call/result pairing. <Src {...Z} p="apps/zcode-cli/packages/core/src/agent/session-history-hydrator.ts" l="79" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/agent/session-history-hydrator.ts" l="396-451" /> When retries produced duplicate `ToolPart` rows for one `callID`, `selectToolPartsForHistory` keeps only the latest row and orders by `blockIndex` (falling back to `declarationIndex`). <Src {...Z} p="apps/zcode-cli/packages/core/src/agent/tool-part-order.ts" l="3-16" />
+- **Interrupted compaction timelines:** Any `compaction` part left in `started` or `retrying` is reconciled by `recoverInterruptedCompactTimelines` into `completed` (if a matching `operationId` boundary already committed) or `interrupted`, written back to SQLite so UI rows never stay stuck. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-persistence.ts" l="199-286" />
+
+### 2. Mid-Stream Recovery: 10 Retries and Not-Executed vs. Unknown-State Split
+
+Once an SSE stream emits partial output before stalling or disconnecting, core stream recovery takes over with up to **`STREAM_RECOVERY_MAX_RETRIES = 10`** attempts: <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/streaming-recovery.ts" l="12-14" />
+
+- **User stop:** `persistCancelledStreamSnapshot` flushes already-received `reasoning` and `text` parts while leaving tools to terminal settlement. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/cancelled-stream-persistence.ts" l="8-49" />
+- **Discarded partial assistant output:** The failed attempt is persisted with `error.name = STREAM_RECOVERY_DISCARDED_ERROR_NAME` and retried from the last safe anchor; on cold resume, the hydrator strips `text`, `reasoning`, and provider-executed tools from discarded attempts while **preserving already-settled local tool calls and results**. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/streaming-recovery.ts" l="207-279" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/agent/session-history-hydrator.ts" l="219-233" />
+- **Accepted but unsettled streaming tool calls:** `streaming-tool-coordinator` inspects `handles.has(toolCall.id)` to pick between two distinct synthetic error messages: <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/streaming-tool-coordinator.ts" l="78-94" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/streaming-tool-synthetic-result.ts" l="15-30" />
+  - **No handle (`not_executed`):** informs the model the call never ran and must not be retried blindly;
+  - **Handle started (`unknown_execution_state`):** warns that side effects may be unknown and the model must inspect current state before retrying.
+
+### 3. Cross-Model Reasoning Signatures and Blank-Reply Pruning
+
+To prevent subtle provider 400 loops across model switches and interrupted thinking turns, ZCode enforces a strict two-stage normalization order:
+
+1. **Drop reasoning-only or blank assistants first:** `buildProviderRequestMessages` strips assistant replies with no tool calls and only reasoning or blank text **as its very first step** (before attachment bubbling and mid-conversation `system` placement, while keeping empty-string usage anchors). Comments note that removing these later inside the adapter caused a preceding mid-conversation `system` message to collide directly with the following `user` message, triggering persistent 400 errors. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/provider-request-messages.ts" l="78-83" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/provider-request-messages.ts" l="209-227" />
+2. **Cross-model signature stripping and persistent reset markers:** Adapter normalizers (`normalizeReasoningHistory` for Anthropic, `normalizeOpenAiReasoningHistory` for OpenAI Responses, and `normalizeGoogleReplayHistory` for Gemini) strip model-bound thinking signatures, encrypted reasoning blobs, or Gemini replay tokens whenever `(providerId, modelId)` changes incompatibly (allowing compatible legacy `builtin` / `account` provider pairs via `REASONING_PROVIDER_GROUPS`). <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/reasoning-history-normalization.ts" l="31-67" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/reasoning-history-normalization.ts" l="207-264" /> If the same model still rejects a signature or expired ciphertext with HTTP 400 (`invalid_encrypted_content` or Anthropic signature rejection text), ZCode strips the offending blocks (inserting `"[Thinking removed]"` for empty Anthropic turns), retries, and persists **`signedReasoningReset = true`** on the succeeding assistant row so future turns and cold resumes replay the exact same repaired prefix instead of hitting 400 again on every step. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/reasoning-history-normalization.ts" l="69-188" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/agent/session-history-hydrator.ts" l="240-244" />
+
+Takeaway: ZCode separates unexecuted from unknown-side-effect calls on stream failure, removes blank thinking turns before system-message projection, and permanently anchors signature repairs with `signedReasoningReset`.
+
+## Subagents, Workflows, Search and the Two-Phase Purge Barrier
+
+### Subagent and Dynamic Workflow Trajectories
+
+Multi-agent runs follow two distinct persistence layouts:
+
+- **Standard subagents:** Each spawned child gets its own `session` row in `db.sqlite` with `id = sess_subagent_<agentId>`, `task_type = "subagent_child"`, and `parent_id` pointing to the parent session. <Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/runner.ts" l="1220-1230" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/subagent.ts" l="378" /> Alongside SQLite rows, the runner writes `output.txt`, `task.output`, and **`metadata.json`** (`running` | `parked` | `completed` | `failed` | `stopped`) under `~/.zcode/cli/agents/<parentSessionId>/<agentId>/`. Because in-memory event stores vanish on exit, `metadata.json` is the sole cross-process terminal-state authority, and the legacy `transcript.jsonl` sidecar is no longer written. <Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/runner.ts" l="2912-2927" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/runner.ts" l="2985-3046" />
+- **Dynamic workflows:** Persisted in four dedicated `db.sqlite` tables (`dwf_run`, `dwf_actor`, `dwf_node`, `dwf_event` from migration `0019_dwf_journal`). Deliberately, `parent_session_id` and `session_id` carry **no `FOREIGN KEY` to `session(id)`** because in-memory workflow actors have no `session` row and global `foreign_keys = ON` would otherwise reject valid journal writes. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="846-849" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="865-945" />
+
+### Listing, Search and Model-Facing Session Control Tools
+
+- **CLI listing:** `listSessions` filters by `project_id`, `workspace_id`, `directory`, `path`, `roots`, and `task_type`, ordering by `time_updated DESC, id DESC` while excluding `time_deleted` and `session_purge` rows—**with zero full-text message search**. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="259-317" /> Archiving now belongs exclusively to Desktop (`tasks-index.sqlite`), and CLI resume checks only `time_deleted`. <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/resume.ts" l="95-97" />
+- **Desktop index search:** `zcodeTaskIndexSyncer` concatenates visible text into `tasks.searchable_text` capped at **200,000 characters** per task. <Src {...Z} p="packages/services/src/zcode-agent/zcodeTaskIndexSyncer.ts" l="1947-1988" /> `TaskIndexRepo.queryTaskList` runs `LOWER(title) LIKE ? OR LOWER(searchable_text) LIKE ?` and builds up to **4 snippets** of at most **140 characters** each—**with no FTS5 or trigram index anywhere in the repo**. <Src {...Z} p="packages/services/src/session/taskIndexRepo.ts" l="106-112" /> <Src {...Z} p="packages/services/src/session/taskIndexRepo.ts" l="1370-1376" />
+- **Model-facing `SessionControl` tools:** Root sessions (never subagents) receive deferred tools—**8** in standalone CLI (`ListSessions`, `ReadSession`, `CreateSession`, `ForkSession`, `SendToSession`, `WaitSessions`, `InterruptSession`, `RenameSession`) and **4** additional Desktop tools (`ListProjects`, `OpenSession`, `SetSessionArchived`, `SetSessionPinned`), each capped at **32 KiB (32,768 bytes)** output. <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/session-control/CONTRACT.md" l="9-11" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/session-control/index.ts" l="6-8" /> When a prompt mentions `#sess_<id>`, ZCode does not auto-expand history; it injects a reminder directing the model to call `ReadSession(sessionId, view="messages")` on demand and treat the output as untrusted background data, while `ListSessions` matches titles by substring only. <Src {...Z} p="apps/zcode-cli/packages/core/src/session-context/references.ts" l="4-26" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/session-control/index.ts" l="82-95" />
+
+### Cleanup Policy and the 74-Trigger Two-Phase Purge Barrier
+
+Manual Desktop storage cleanup (`storageCatalog` + `cleanPlan`) protects `sessionStore` and `toolOutputs` (`cleanability: "none"`), marks `modelTrajectory`, `devTraces`, `exports`, `logs` (excluding today's local logs), and legacy `cli/agents/<sid>/<agentId>/transcript.jsonl` (skipping any session directory touched within the **24-hour** active window) as `"safe"`, and marks `backups` as `"confirm"`. <Src {...Z} p="packages/services/src/storage/domain/storageCatalog.ts" l="25-39" /> <Src {...Z} p="packages/services/src/storage/domain/storageCatalog.ts" l="49-97" /> <Src {...Z} p="packages/services/src/storage/domain/cleanPlan.ts" l="23-51" /> There is **no background TTL auto-expiry for historical sessions and no automatic `VACUUM`**.
+
+Permanent session deletion runs a four-step cross-process barrier:
+
+1. **Owned-tree scoping (spares independent forks):** `listOwnedSessionTrees` traverses only `selection_side_chat`, `workflow_child`, `subagent_child`, and `nested_workflow_child` (plus `session_task_link`). Independent `fork` sessions share `parent_id` but are **never** deleted with their source. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="142-193" />
+2. **Batch preflight (liveness + 13 artifact-reference queries):** `inspectSessionDeletions` checks `session_runtime_presence` (probing foreign PIDs with `process.kill(pid, 0)` and rejecting live runtimes with `session-data.running`), verifies no admitted inputs or active goals remain, runs **13 batched SQL queries** across core and workflow tables to detect external `zcode-artifact://<sid>/<artifactId>` references, and hashes the snapshot into a SHA-256 `revision`. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="456-486" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="508-670" />
+3. **Purge receipt + 74 write-blocking triggers:** `beginSessionDeletion` rechecks `revision` inside `BEGIN IMMEDIATE` and inserts the owned tree into `session_purge(state='deleting')`. At that instant, **74 `session_purge_*` `BEFORE INSERT`/`BEFORE UPDATE` triggers** (from migration `0025`) abort any concurrent write to those sessions or any new reference to `zcode-artifact://<sid>/` across the database with `'session-data.deleting'`. <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="672-713" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="988-1102" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="571-909" />
+4. **Files first (retaining shared artifacts), then rows:** `removeSession` deletes disk files while preserving any artifact files still referenced by external sessions; only after disk removal succeeds does `completeSessionDeletion` delete non-cascaded `input_history`/`dwf_run`/`workflow_run` rows, cascade-delete `session`, and flip `session_purge.state` to `'deleted'` so stale writers can never resurrect the ID (mirrored by `task_purge` and two triggers in `tasks-index.sqlite`). <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-data-files/index.ts" l="97-118" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="226-250" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="715-725" /> <Src {...Z} p="packages/services/src/session/tasksDatabase/migrations.ts" l="122-139" />
+
+### Engineering Decision & Boundary Table
+
+<div class="fig-scroll">
+
+| Mechanism | When to rely on it | What it guarantees | What it does NOT do (boundaries) |
+|---|---|---|---|
+| `db.sqlite` (WAL + sync tx) | Canonical storage for all CLI/Desktop transcripts, input queues, workflows, and usage | Concurrent reads, atomic commits, autofill guards against `NULL` sequences, 74 purge triggers | Refuses non-WAL filesystems; forbids `await` inside `DatabaseSync` transactions; no full-text search |
+| `tasks-index.sqlite` | Desktop sidebar pagination, pinning, archiving, groups, and keyword search | 200k-char `LIKE` matching with 4 snippets; surgical `REINDEX` of 15 secondary indexes on startup | No FTS5/trigram index; text past 200,000 chars is unsearchable; omits full tool outputs |
+| `model-io-<sid>.jsonl` | Debugging provider 400s, raw prompts/headers, and streaming responses | Automatic credential redaction; delta logging; full `body.messages` preserved on errors | Prod caps at 3 files and 64 MiB/file; resets on overflow; never feeds session resume |
+| Logical Rewind + File Checkpoints | Undoing turns, editing/retrying prompts, or safely reverting file edits | Append-only history, rewind past compaction boundaries, atomic goal restore, SHA-256 + undo journal | Ignores `Bash`/`Shell` file edits; blocks whole batch if any file was externally modified |
+| SQL-Side Fork + `SessionResidentPool` | Branching long sessions cleanly; bounding memory in resident servers | 128-row SQL-side copy without JS heap bloat, idempotent retries, `prompt_snapshot` reuse; 10m / 16-8 eviction | Does not copy running background tasks, approvals, or workspace edits; 12 active owners can exceed 16 |
+
+</div>
+
+## Revisiting the Opening Questions
+
+**1. With `db.sqlite`, `tasks-index.sqlite`, and `model-io-<sid>.jsonl` coexisting on disk, which layer is the canonical source of truth, which is the organization index, and which is strictly a bounded diagnostic log?**
+
+**`db.sqlite` is the sole canonical transcript store, `tasks-index.sqlite` is the Desktop organization and capped search index, and `model-io-*.jsonl` is strictly a bounded diagnostic log.** `~/.zcode/cli/db/db.sqlite` holds 26 tables across 27 migrations for messages, parts, inputs, workflows, and usage; `~/.zcode/v2/tasks-index.sqlite` owns pins, archives, groups, and 200k-char `searchable_text`; production `~/.zcode/cli/rollout/model-io-<sid>.jsonl` rotates to 3 files at 64 MiB each and never participates in cold resume.
+
+**2. During message rewind, compaction, and fork, are historical rows ever physically deleted? Why does a long-session fork keep large message bodies inside SQLite and copy them SQL-side in batches?**
+
+**None of the three deletes historical rows in the source session, and SQL-side copying prevents JS heap blowup and quadratic scans.** Rewind updates `session.revert` (`keptMessageIDs` + `branchCutAfterMessageID`); compaction appends a summary/boundary bundle via `commitMessageBundle` and clears `prompt_snapshot`; fork strips bodies in `forkSourceMetadata`, validates child-local IDs, and copies parent JSON rows inside SQLite via `CROSS JOIN` in 128-row batches.
+
+**3. After a process crash, mid-stream SSE stall, or interrupted tool batch, how does ZCode separate unexecuted calls from unknown-side-effect calls—and how does it stop rejected reasoning signatures from bricking a session?**
+
+**Cold resume synthesizes a generic interrupted error, mid-stream recovery splits on handle existence, and persistent `signedReasoningReset` markers permanently cure signature rejections.** Cold resume fills unsettled `ToolPart` rows with `"[Tool execution was interrupted before resume]"`; SSE recovery retries up to 10 times and inspects `handles.has(toolCall.id)` to emit `not_executed` vs. `unknown_execution_state`; incompatible or 400-rejected thinking signatures are stripped and anchored with `signedReasoningReset = true` so subsequent turns never hit 400 again.
+
+**4. How are subagent and dynamic workflow (`dwf_*`) trajectories persisted and isolated? Why does permanently deleting a parent session spare independent forks while potentially retaining shared artifact files?**
+
+**Subagents persist as `subagent_child` sessions plus `metadata.json` terminal state, workflows use foreign-key-free `dwf_*` tables, and purge scopes by owned task type plus cross-session artifact URIs.** `listOwnedSessionTrees` cascades only `subagent_child`, `workflow_child`, `nested_workflow_child`, and `selection_side_chat` while sparing independent `fork` sessions; because forks copy `zcode-artifact://<sid>/` URIs by value, 13 SQL scans find external referrers, 74 `session_purge_*` triggers block concurrent writes, and file deletion retains referenced artifacts.
+
+**5. How do CLI and Desktop divide listing, search, archiving, and idle memory eviction—and does the codebase implement FTS5 full-text search, automatic session-retention TTL, or scheduled `VACUUM`?**
+
+**CLI owns canonical listing, soft delete, and residency eviction, while Desktop owns archiving, pinning, and capped `LIKE` search; none of FTS5, auto-expiry TTL, or `VACUUM` exists.** CLI `listSessions` has no full-text search and `SessionResidentPool` (10-min TTL, 16/8 LRU) evicts memory only; Desktop runs `LIKE` over 200k-char `searchable_text`, with zero FTS5 tables, zero historical session TTL purging, and zero `VACUUM` calls.
+
+<details>
+<summary>Appendix: Core Schema & Constants, Negative Verification Log, and Pinned Commit</summary>
+<div class="d-body">
+
+### 1. `db.sqlite` (26 Tables) and Key Runtime Parameters
+
+| Category | Tables or constants | Source |
+|---|---|---|
+| Core conversation & inputs | `session`, `message`, `part`, `session_entry`, `session_input`, `todo`, `session_target`, `input_history`, `permission`, `local_setting` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="72-268" /> |
+| Workflows & task links | `workflow_definition`, `workflow_run`, `workflow_activity`, `workflow_event`, `session_task_link`, `dwf_run`, `dwf_actor`, `dwf_node`, `dwf_event` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="1-70" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="239-417" /> |
+| Usage, identity & purge barrier | `model_usage`, `turn_usage`, `tool_usage`, `schema_migration`, `zcode_database_identity`, `session_purge`, `session_runtime_presence` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="101-225" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="270-328" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="419-422" /> |
+| Trigger inventory (76 total) | 2 sequence autofill triggers (`message_sequence_autofill`, `part_sequence_autofill`) + **74** `session_purge_*` write/artifact-reference guards | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="545-909" /> |
+| `db.sqlite` connection & migration | Mandatory `PRAGMA journal_mode = wal`; `PRAGMA foreign_keys = on`; `25 ms` native busy timeout + `10→200 ms` backoff during migration; `5,000 ms` steady-state timeout; `3,600,000 ms` async migration default | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="20-124" /> |
+| `tasks-index.sqlite` parameters | `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`; `MAX_INTEGRITY_ERRORS = 64`, 15 rebuildable secondary indexes; `200,000`-char `searchable_text` cap; `4` snippets × `140` chars | <Src {...Z} p="packages/services/src/project-storage/startup.ts" l="151-156" /> <Src {...Z} p="packages/services/src/project-storage/startup-integrity.ts" l="4-25" /> <Src {...Z} p="packages/services/src/zcode-agent/zcodeTaskIndexSyncer.ts" l="1947" /> <Src {...Z} p="packages/services/src/session/taskIndexRepo.ts" l="108-111" /> |
+| `model-io` & residency constants | `MAX_ROLLOUT_FILES = 3`, `MAX_ROLLOUT_SESSION_BYTES = 64 MiB`, `MAX_DEBUG_SESSION_BYTES = 256 MiB`, `MAX_ROLLOUT_BASELINE_MESSAGES = 64`, `MAX_DEBUG_BASELINE_MESSAGES = 256`; `SessionResidentPool`: `600,000 ms` idle TTL, `16` high-water, `8` target; `SUBAGENT_ACTIVE_WINDOW_MS = 86,400,000 ms` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="34-43" /> <Src {...Z} p="apps/zcode-cli/packages/bootstrap/src/zcode-protocol/session-resident-pool.ts" l="7-9" /> <Src {...Z} p="packages/services/src/storage/domain/cleanPlan.ts" l="24" /> |
+
+### 2. Negative Verification Log (Mechanisms Absent from Source)
+
+Audited at commit `82a618d43999f50b22115cfba5d602ec2c6b9e8b` across `apps/zcode-cli/packages/*/src`, `packages/services/src`, `packages/desktop/src`, and `packages/shared/src` for `fts5`, `virtual table`, `trigram`, `vacuum`, `retention`, `ttl`, `auto.*clean`, `auto.*purge`, and `transcript.jsonl`:
+
+1. **No SQLite FTS5 or trigram index:** Zero occurrences across the codebase; CLI `listSessions` has no full-text search, and Desktop uses `LOWER(...) LIKE ?` over a 200,000-character truncated `searchable_text` column.
+2. **No automatic session-retention TTL or background expiry:** `SessionResidentPool`'s 10-minute TTL evicts only in-memory runtimes; `cleanPlan`'s 24-hour window protects active subagent directories during manual cleanup; no background job expires historical sessions by age or count.
+3. **No automatic or scheduled `VACUUM`:** Neither SQLite store invokes `VACUUM`; freed pages after permanent session deletion are left to SQLite's internal freelist.
+4. **No new `transcript.jsonl` sidecars for subagents:** `runner.ts:2919` explicitly notes that subagent events persist in the session store and only `output.txt`, `task.output`, and `metadata.json` are written; `storageCatalog.ts` retains the `transcript.jsonl` rule solely to clean up legacy files.
+5. **No active CLI archive state:** Although the `session` table retains a legacy `time_archived` column, `resume.ts:95-97` confirms archiving lives exclusively in Desktop `tasks-index.sqlite` (`tasks.archived`), while CLI tracks only `time_deleted` and `session_purge`.
+6. **No model-facing full-text search and no subagent session control:** `SessionControl` tools bind to root sessions only, and `ListSessions` explicitly restricts matching to case-insensitive title substrings.
+
+### 3. Pinned Commit Verification
+
+All line numbers and quotes were verified directly via `git -C <repo> show 82a618d43999f50b22115cfba5d602ec2c6b9e8b:<path>` against public `zai-org/ZCode` (v4.2.0).
+
+</div>
+</details>

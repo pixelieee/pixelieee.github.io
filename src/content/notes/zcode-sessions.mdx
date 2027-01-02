@@ -1,0 +1,300 @@
+---
+title: "ZCode：双 SQLite 分权、逻辑回退与 SQL 侧原子分叉"
+titleEn: "ZCode: Dual-SQLite Split, Logical Rewind and SQL-Side Atomic Fork"
+dek: "ZCode 把会话真相放进强制 WAL 的 db.sqlite，把桌面归档、置顶与 20 万字符 LIKE 检索收进 tasks-index.sqlite，并把 model-io 限死为有界诊断流；回退与压缩均不删旧行，分叉靠 SQL 侧 128 行批次复制，彻底删除则由 74 个触发器锁死并发写入。"
+summary: "依据 zai-org/ZCode 固定提交 82a618d（v4.2.0）源码，拆解 ZCode 的双 SQLite 落盘架构、有界 model-io 诊断日志、追加式逻辑回退与文件补偿日志、压缩边界持久化、SQL 侧原子分叉、断流与推理签名修复、常驻内存池，以及两阶段彻底删除与负向核验边界。"
+summaryEn: "From the zai-org/ZCode source at commit 82a618d (v4.2.0): how ZCode splits canonical transcripts in WAL-enforced db.sqlite from Desktop metadata in tasks-index.sqlite, bounds model-io JSONL diagnostics, runs append-only logical rewind and compaction, copies forks SQL-side in 128-row batches, repairs interrupted streams and rejected reasoning signatures, evicts idle runtimes, and guards permanent deletion with 74 SQLite triggers."
+date: "2027-01-02"
+updated: "2027-01-02"
+topic: "Agent 工程"
+status: "published"
+pinned: "zai-org/ZCode @ 82a618d"
+tags:
+  - 会话
+  - 持久化
+  - 回放恢复
+---
+import Src from '../../components/Src.astro';
+import Infer from '../../components/Infer.astro';
+import FigZcodeSessions from '../../components/FigZcodeSessions.astro';
+
+export const Z = { repo: 'zai-org/ZCode', rev: '82a618d43999f50b22115cfba5d602ec2c6b9e8b' };
+
+**一句话结论：** ZCode 以 `db.sqlite` 存会话正文、桌面索引库管组织与检索，靠逻辑回退、SQL 侧原子分叉与 74 个触发器守住长会话生命周期。
+
+本文研究对象是开源编程 Agent ZCode（`zai-org/ZCode`，v4.2.0）固定提交 `82a618d` 的源码，覆盖 CLI 与桌面服务层（`packages/services`）的会话持久化、生命周期演进、崩溃与断流恢复、子 Agent 与工作流轨迹，以及检索与删除防线。带着下面 5 个具体工程问题进入代码：
+
+1. ZCode 磁盘上同时存在 `db.sqlite`、`tasks-index.sqlite` 与 `model-io-<sid>.jsonl`，这三层到底谁是会话真相源、谁是组织索引、谁只是有界诊断轨迹？
+2. 在 ZCode 里做消息回退（rewind）、会话压缩（compaction）和分叉（fork）时，旧消息会被物理删除吗？长会话分叉为什么要把正文留在 SQLite 里做 SQL 侧批量复制？
+3. 进程崩盘、SSE 半途断流或工具执行到一半中断后，ZCode 怎样区分未执行与副作用未知的悬空工具调用，又如何避免推理签名失效拖死整条会话？
+4. 子 Agent、动态工作流（`dwf_*`）的轨迹怎么落盘与隔离？为什么父会话被彻底删除时不会误删分叉出去的独立会话，却可能保留被分叉引用的附件文件？
+5. ZCode 的跨会话列表、搜索、归档与常驻内存回收是怎样划分 CLI 与桌面端职责的？源码里究竟有没有 FTS5 全文索引、自动清理 TTL 或定时 `VACUUM`？
+
+## 全景心智地图：双 SQLite 分权与有界诊断轨迹
+
+先立顶层地图。很多编码 Agent 把 JSONL rollout 当作会话真相源、把 SQLite 当作元数据缓存；ZCode 恰好相反——**它的唯一会话真相源是 SQLite 关系库 `db.sqlite`**，而磁盘上的 `model-io-<sid>.jsonl` 只是受容量上限约束的诊断轨迹，不参与会话恢复。在桌面端与远端服务层，ZCode 又另立了第二座 SQLite 库 `tasks-index.sqlite`，专门托管置顶、归档、任务分组与截断后的文本检索，把会话正文和界面组织态拆开维护。
+
+看一个真实开发者在本地跑完几轮编码、派过子 Agent、再触发桌面端索引后，磁盘上实际出现的目录布局：
+
+```text title="ZCode 会话与轨迹磁盘布局（默认根 ~/.zcode）"
+~/.zcode/
+├── backup/                                      # SQLite 迁移前自动备份目录
+├── cli/
+│   ├── db/db.sqlite                             # 会话权威库（26 表、27 迁移、强制 WAL）
+│   ├── artifacts/<sid>/                         # 工具大输出、媒体附件、文件回退 checkpoint
+│   ├── agents/<parentSid>/<agentId>/            # 子 Agent 输出（output.txt / task.output / metadata.json）
+│   ├── exec/<sid>/ · sessions/<sid>/            # 命令执行与会话附属数据目录
+│   ├── rollout/model-io-<sid>.jsonl             # 生产态模型 I/O 诊断轨迹（仅留最近 3 个文件，64 MiB）
+│   └── debug/model-io-<sid>.jsonl               # 开发态模型 I/O 诊断轨迹（256 MiB，保留完整字段）
+└── v2/
+    └── tasks-index.sqlite                       # 桌面/Host 组织索引库（归档、置顶、分组、20 万字符检索）
+```
+
+下表汇总五层组件在固定提交 `82a618d` 上的职责分工、关键数字与源码出处。
+
+<div class="fig-scroll">
+
+| 组件层 | 落盘位置与引擎 | 核心职责 | 关键阈值与默认值 | 源码出处 |
+|---|---|---|---|---|
+| 会话权威库 | `~/.zcode/cli/db/db.sqlite`（Node 内置 `node:sqlite` `DatabaseSync`） | 存 `session`、`message`、`part`、`session_input`、`session_entry`、`dwf_*`、`session_purge` 等权威状态 | **26 张表**、**27 条迁移**、**76 个触发器**；强制 WAL 与 `foreign_keys = ON`；正常 `busy_timeout = 5,000 ms` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/paths.ts" l="4-6" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="1-909" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="20-124" /> |
+| 桌面索引库 | `~/.zcode/v2/tasks-index.sqlite`（Node 内置 `DatabaseSync`） | 存任务卡片、置顶、归档、任务分组、定时/闲时任务与跨会话文本搜索 | `WAL` + `synchronous = NORMAL`；`searchable_text` 单任务上限 **200,000 字符**；纯 `LIKE` 匹配，**无 FTS5** | <Src {...Z} p="packages/services/src/paths.ts" l="258-261" /> <Src {...Z} p="packages/services/src/project-storage/startup.ts" l="151-156" /> <Src {...Z} p="packages/services/src/zcode-agent/zcodeTaskIndexSyncer.ts" l="1947-1988" /> <Src {...Z} p="packages/services/src/session/taskIndexRepo.ts" l="1370-1376" /> |
+| 模型诊断轨迹 | `~/.zcode/cli/{rollout,debug}/model-io-<sid>.jsonl` | 仅记录发往模型和返回结果的脱敏快照，供排障使用，**不参与恢复** | 生产 `rollout` 限 **3 个文件**、单文件 **64 MiB**、基线 **64 条**；开发 `debug` 限 **256 MiB**、基线 **256 条** | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="34-43" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="468-535" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="589-591" /> |
+| 会话附属文件 | `cli/{artifacts,exec,agents,sessions}/<sid>` | 存工具大产物、文件回退快照、`zcode-artifact://` 附件与子 Agent `metadata.json` | 会话 ID 严校 `/^[A-Za-z0-9_-]+$/`；删除前按 `lstat` 统计且拒绝符号链接根 | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-data-files/index.ts" l="15-31" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-data-files/index.ts" l="87-94" /> |
+| 内存常驻池 | `zcode-cli app-server --stdio` 进程内 `SessionResidentPool` | 回收空闲已持久化会话的内存对象与事件库，下次访问透明冷恢复 | 空闲 TTL **10 分钟**；高水位 **16**、低水位 **8** LRU；**12 类**保护事实任一存在即禁止回收 | <Src {...Z} p="apps/zcode-cli/packages/bootstrap/src/zcode-protocol/session-resident-pool.ts" l="7-9" /> <Src {...Z} p="docs/session-idle-deactivation.md" l="21-35" /> <Src {...Z} p="docs/session-idle-deactivation.md" l="118-132" /> |
+
+</div>
+
+<FigZcodeSessions />
+
+整张图按三层展开：顶排是双 SQLite 分权存储和有界 `model-io` 轨迹；中排是全部建立在追加写模型上的回退、压缩、分叉和常驻回收；底排则是崩溃续接、推理签名修复与彻底删除的三道防线。下面自上而下逐层拆解源码。
+
+## 双库落盘架构：`db.sqlite`、`tasks-index.sqlite` 与 `model-io`
+
+### `db.sqlite`：强制 WAL、序号守卫与输入账本
+
+CLI 与核心运行时直接操作 `~/.zcode/cli/db/db.sqlite`，底层使用 Node 原生同步模块 `node:sqlite` 的 `DatabaseSync`。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/paths.ts" l="4-6" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="6" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="273" /> 建库与升级的并发控制细节很扎实：
+
+- **强制 WAL 与分段锁退避**：打开库后立刻开启 `PRAGMA foreign_keys = ON`，并尝试切入 WAL 模式；只要不是 `:memory:` 库，SQLite 一旦拒绝 WAL 模式就直接抛出 `sql_failed` 终止启动，避免静默降级引发并发损坏。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="89-96" /> 迁移窗口内先把原生 `busy_timeout` 压低到 **25 ms**，在外层用指数退避循环（初始 **10 ms**，翻倍至上限 **200 ms**）等待写锁，方便异步上报 `waiting_for_lock` 进度；同步打开默认等待上限为 **5,000 ms**，异步迁移默认放宽到 **1 小时（3,600,000 ms）**，并在 `finally` 中把 `busy_timeout` 恢复为 **5,000 ms**。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="20-25" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="51-52" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="72-86" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="123" />
+- **不可变迁移校验与升级前备份**：当前库共包含 **27 条**迁移（`0001_base_session_store` 至 `0027_session_owner_project_path`），执行待跑迁移前会先向 `<dataRoot>/backup` 写备份快照，并对每条已应用 SQL 计算 SHA-256 校验和——改动历史迁移脚本会立刻触发 `checksum_mismatch` 拒绝启动。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="9-1119" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="104-111" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="193-212" />
+
+在日常读写层面，ZCode 靠四项不变量防止多会话与版本并存写坏时间线：
+
+1. **序号列与旧版本兜底触发器**：`message` 与 `part` 均按 `(session_id, sequence)` / `(message_id, sequence)` 排序。迁移 `0015` 的源码注释记录了一次真实故障——旧版二进制并存写同一数据库时 `INSERT` 不带 `sequence` 列，在本地观测到跨 **331 个会话**出现 1,690 条 `message` 和 5,933 条 `part` 的 `sequence` 为 `NULL`；为此迁移 `0015` 一面做增量回填，一面安装了 `message_sequence_autofill` 和 `part_sequence_autofill` 两个 `AFTER INSERT` 触发器，并在 `saveMessage` / `savePart` 的 `ON CONFLICT` 子句里保留同 scope 已有 `sequence`，防止助手完成后二次保存把旧行甩到队尾。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="626-711" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="39-44" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="87-96" />
+2. **流顺序与写库顺序解耦**：由于只读工具在流式响应中途就会落盘，而 `reasoning` 和 `text` 在流结束后才落盘，数据库物理插入顺序与模型原始输出顺序不一致。读出消息时，`orderAssistantBlockParts` 会把助手消息中的块级 part 按 `blockIndex` 稳定重排，且保持非块级 part（如 `step-start`、`file`、截图）位置不变。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="301-314" />
+3. **输入准入账本与同步事务铁律**：所有用户输入（`startNow`、`guide`、`queue`）在执行前先写入 `session_input` 表记为 `admitted`，真正消费时由 `promoteSessionInput` 在同一个同步 `BEGIN IMMEDIATE` 事务内写入 `message`、`part` 并把状态推进到 `promoted`，消除队列消费了但消息没进历史的孤儿窗口。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="715-742" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/session-inputs.ts" l="1-4" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/session-inputs.ts" l="191-291" /> 源码在多处反复强调一条底层红线：`DatabaseSync` 事务属于整条共享连接，**`BEGIN` 与 `COMMIT` 之间绝对不能出现 `await`**，否则另一个会话的并发写入会混进当前事务，一旦回滚就会把别人已成功的写入误删。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="476-480" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/session-inputs.ts" l="201-202" />
+4. **列级部分更新与单调活动时间**：`updateSession` 拒绝先读整行再整行写回，只拼接本次调用方拥有的列，且活动时间强制执行 `time_updated = max(time_updated, ?)`，避免并发标题生成或路径自愈用旧快照覆盖新状态。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="81-128" />
+
+### `tasks-index.sqlite`：桌面组织态与启动定向修复
+
+桌面端与服务层维护独立的 `~/.zcode/v2/tasks-index.sqlite`，同样使用 `DatabaseSync`，开启 `PRAGMA foreign_keys = ON`、`PRAGMA journal_mode = WAL` 与 `PRAGMA synchronous = NORMAL`。<Src {...Z} p="packages/services/src/paths.ts" l="258-261" /> <Src {...Z} p="packages/services/src/project-storage/startup.ts" l="151-156" /> 它不保存完整对话消息，而是通过 V4 `sessions-index` 主题由 `zcodeTaskIndexSyncer` 同步 CLI 事实（标题、创建与更新时间、终态、软删除标记），并独占管理置顶（`pinned`）、归档（`archived`）、未读、任务分组（`task_groups`）、定时自动化与闲时任务状态。<Src {...Z} p="packages/services/src/session/tasksDatabase/schema-v1.ts" l="2-78" /> <Src {...Z} p="packages/services/src/session/taskIndexRepo.ts" l="981-1055" />
+
+这座索引库还自带一套克制的**启动完整性校验与定向索引修复**机制：启动前先检查 `-wal` 文件是否携带有效未合入帧（体积需大于 32 字节 WAL 头，并在页大小合法时至少达到 32 字节头 + 24 字节帧头 + 1 页）；若发现 WAL 帧或打开阶段抛出 SQLite 原生损坏码（`11` `SQLITE_CORRUPT` 或 `26` `SQLITE_NOTADB`），就在 `BEGIN IMMEDIATE` 锁内运行 `PRAGMA main.integrity_check(64)`。**只有**当所有报错都精确落在已登记的 **15 个非唯一普通二级索引**的缺项上，且 `PRAGMA main.foreign_key_check` 通过时，才对这些索引执行 `REINDEX`，并在完成后核对 `total_changes()` 确认未改动任何业务表行；一旦主表损坏或诊断超过 64 条上限，直接判定损坏拒绝静默篡改。<Src {...Z} p="packages/services/src/project-storage/startup.ts" l="68-138" /> <Src {...Z} p="packages/services/src/project-storage/startup-integrity.ts" l="4-132" />
+
+### 有界 `model-io-<sid>.jsonl`：仅作诊断，不参与恢复
+
+每次模型调用（无论是 `generateText` 还是桌面默认的流式 `streamText`）只要 `ZCODE_RUNTIME_ENV !== "test"`，都会向 `model-io-<sid>.jsonl` 追加一条诊断记录。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="64-74" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="163-191" /> 它和 Codex 那类作为真相源的 rollout 日志有本质区别，刻意做了四重体积与安全封顶：
+
+- **环境分目录与文件淘汰**：开发态（`ZCODE_RUNTIME_ENV=development`）写 `~/.zcode/cli/debug/`，单文件上限 **256 MiB**、基线保留 **256 条**消息；生产态写 `~/.zcode/cli/rollout/`，只保留最近修改的 **3 个**会话文件（新会话创建时按 `mtime` 淘汰最旧文件），单文件上限 **64 MiB**、基线保留 **64 条**消息，并剔除重复的 `sdkMessages` 以及成功请求时的 `body.messages` 与 `response.body`。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="34-43" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="494-574" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="589-646" />
+- **进程内指纹增量与超限重置**：为了避免长会话每轮把完整历史重抄一遍形成三角形膨胀，写盘器在内存中缓存上一请求消息集合的首尾及采样指纹，前缀吻合时只写入 `messagesKind: "delta"` 的新增切片；一旦单文件超过上限，直接用 `writeFileSync` 重置为当前有界基线并附带 `modelIOReset` 标记，防止历史日志涨到 GB 级在 V8 字符串分配阶段引发崩溃。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="500-531" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="723-777" />
+- **失败保真与统一脱敏**：请求报错时（例如上游返回 400），即使在生产态也强制写出完整的 `body.messages`（`bodyMessagesKind: "full"`），并在落盘入口统一执行 `sanitizeModelIODebugRecord` 脱敏 JWT、密钥与内联媒体数据 URL。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="475-478" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="702-716" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug-redaction.ts" l="56-60" />
+
+一句话总结：ZCode 把强事务正文放进 `db.sqlite`，把桌面组织与检索放进 `tasks-index.sqlite`，把模型抓包压成最多 3 文件、64 MiB 封顶的脱敏 `model-io` 诊断流，三者各司其职互不替代。
+
+## 生命周期：逻辑回退、压缩边界与 SQL 侧原子分叉
+
+假设你在一个长会话里跑了 20 轮，第 12 轮触发过一次自动压缩，第 18 轮改错了三个文件；现在你要么回退到第 15 轮重写，要么从第 10 轮分叉出一条新会话。ZCode 处理这三类状态跃迁的核心原则是一致的：**历史消息表只追加不原地删除，活跃视图靠逻辑游标投影，分叉则按单事务原子克隆。**
+
+### 会话回退（Rewind）：游标切分与多文件补偿日志
+
+执行对话回退（`/rewind` 或桌面端编辑重发 / 重试）时，ZCode **不会执行 `DELETE FROM message`**。它先把待裁分支中属于当前 `branchGeneration` 的运行中后台任务全部停止（任一停止失败直接中止回退，宁可拒绝也不留僵尸后台），再把新的 `SessionRevert` 写进 `session.revert` 列：<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/rewind-message.ts" l="588-602" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/rewind-message.ts" l="704-726" />
+
+```ts title="apps/zcode-cli/packages/contracts/src/rewind/index.ts · selectActiveConversationBranch · 235–259（节选）"
+export function selectActiveConversationBranch<T extends { info: { id: MessageId } }>(
+  messages: readonly T[],
+  options: ActiveConversationBranchOptions = {},
+): T[] {
+  if (!options.rewindTargetMessageId) return [...messages];
+  const messagesById = new Map(messages.map((message) => [message.info.id, message]));
+  const kept = options.rewindKeptMessageIds
+    ? options.rewindKeptMessageIds
+        .map((messageId) => messagesById.get(messageId))
+        .filter((message): message is T => message !== undefined)
+    : /* ... */;
+
+  if (options.branchCutAfterMessageId) {
+    const cutIndex = messages.findIndex(
+      (message) => message.info.id === options.branchCutAfterMessageId,
+    );
+    // cut 游标指向提交前 transcript 尾部，之后追加的消息自动属于新分支；旧分支仍留在 store。
+    return cutIndex >= 0 ? [...kept, ...messages.slice(cutIndex + 1)] : kept;
+  }
+  // ...
+}
+```
+<Src {...Z} p="apps/zcode-cli/packages/contracts/src/rewind/index.ts" l="235-259" />
+
+这段纯函数同时驱动热态回退、冷恢复、界面投影与分叉取数：`keptMessageIDs` 锁定回退前保留的活跃前缀，`branchCutAfterMessageID` 指向提交瞬间持久化消息列表的最后一条，`branchGeneration` 单调递增；此后新追加的消息自然落在 `cutIndex + 1` 之后，旧分支留在数据库里但彻底退出活跃链。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/rewind-message.ts" l="550-602" /> 如果被裁掉的分支里包含 `sendGoalCommand` 创建的长期目标，必须通过 `commitConversationRewind` 在同一个同步 `BEGIN IMMEDIATE` 事务内把 `session.revert` 与 `session_target` 一并恢复到目标前的快照（原 `active` 状态降为 `paused`）或清空。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/rewind-message.ts" l="533-548" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/rewind-message.ts" l="606-653" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="1058-1084" />
+
+值得一提的是，即使目标消息位于压缩边界之前，新版 `evaluateRewindTarget` 也不再强制要求新建分叉——因为底层 `message`/`part` 是追加保存的，只要先切活跃分支再重算压缩边界即可直接回退到压缩前。<Src {...Z} p="apps/zcode-cli/packages/contracts/src/rewind/index.ts" l="375-384" />
+
+工作区文件回退（`file-rewind.ts`）则采取严格的**乐观校验 + 逆序补偿**策略。文件修改类工具（如 `Write`/`Edit`/`ApplyPatch`）写盘前会在 `artifacts/<sid>/` 留存含 `beforeContent`、原编码与换行符、以及 `afterContent` 或 `structuredPatch` 的 checkpoint artifact，并在 `session_entry` 中持久化索引。<Src {...Z} p="apps/zcode-cli/packages/contracts/src/rewind/index.ts" l="137-183" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/workspace-checkpoint-persistence.ts" l="81-115" /> 回退预览阶段会逆序模拟每一步改动，对磁盘当前内容算 SHA-256 与期望 `afterContent` 比对：只要发现外部手工改过文件（`external_modified`）、checkpoint 缺失或文件结算证明不全，整批拒绝执行；通过校验后逐文件写入前先记录原始状态到内存 `journal`，第 N 个文件写盘失败时立即按逆序恢复前 N−1 个文件，避免留下半回滚工作区。此外，`Bash` / `Shell` / 终端工具改动的文件被显式归入 `ignoredFiles`（`bash_ignored`），不纳入自动文件回退。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/file-rewind.ts" l="146-220" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/file-rewind.ts" l="503-573" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/file-rewind.ts" l="690-698" />
+
+### 压缩持久化（Compaction）：追加边界与快照失效
+
+压缩同样遵守不删旧行的铁律。摘要生成后，`persistCompactSummary` 把「请求前完整公告（若有）→ 摘要 `user` 消息（含 `type: "compaction"` part 与 `compactBoundary`）→ 压缩后补回提醒」整组交给 `commitMessageBundle`，在一个 `BEGIN IMMEDIATE` 事务内原子写入 `message` 与 `part`。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-persistence.ts" l="288-385" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="574-602" />
+
+冷恢复时，`activeSessionMessages` 对新数据严格按「先切活跃分支（`selectActiveConversationBranch`）、再找最后一个活跃压缩边界」的顺序还原模型上下文；随后 `compactActiveSessionMessages` 把 `compactLeadingMessageIds` 声明的请求前公告放回摘要前，再把 `compactBoundary.preservedSegment` 指向的保留段消息克隆插回摘要后的锚点位置（并清空保留段旧助手消息的 token 用量锚点以免干扰新窗口估算）。<Src {...Z} p="apps/zcode-cli/packages/core/src/agent/session-history-hydrator.ts" l="550-565" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/agent/compact-session.ts" l="9-87" /> 与此同时，压缩成功必须调用 `clearPromptSnapshot` 向 `session_entry` 写入 `{ cleared: true }`——源码专门修过一个隐蔽漏洞：若冷恢复时读取旧快照失败使内存为空，压缩后不向库里补写清除标记，下次重启就会把压缩前的 system prompt 重新套用到压缩后的窗口上。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="89-102" />
+
+### 原子分叉（Fork）：把大正文留在 SQLite 里批量复制
+
+ZCode 的 V4 稳定分叉（`forkStableConversationAtMessage`）、压缩前编辑分叉（`forkConversationBeforeMessage`）与划词副屏（`createSelectionSideConversation`）都走单事务原子提交（`commitForkFromSource` / `commitForkBundle`），把子会话行、消息与 part、目标快照、验证记录、初始输入以及父会话幂等凭证 `v4_command_fact:child:<parentId>:<sourceCommandId>` 打包进同一把 `BEGIN IMMEDIATE` 写锁——重试同一 `sourceCommandId` 直接返回已建好的子会话，不会建出重复副本。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="454-572" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/session-fork.ts" l="54-94" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/session-fork.ts" l="318-376" />
+
+写入前，store 层强制执行 `assertForkBundleChildLocal` 逐条校验：子会话所有消息、part、工具附件、时间线锚点、压缩边界 ID 和 Goal 校验条目都必须全部重映射为子会话本地 ID，杜绝任何父会话 ID 泄露。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts" l="121-233" />
+
+最具工程亮点的优化在于**SQL 侧零正文堆拷贝**：
+
+1. **轻量投影出库**：`forkSourceMetadata` 在 SQLite 查询阶段直接用 `json_remove` 剥离 `$.text`、`$.url`、`$.state.input`、`$.state.output`、`$.summary.body`、`$.system` 等大体积正文（仅对旧版隐藏 `system_reminder` 保留文本），只把极小的元数据骨架交给同步规划器。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="319-361" />
+2. **结构差异分组**：`copyForkMessages` 把规划前后两份轻量投影做字段级 `diffJson`，按「待删路径 + 待改路径」签名分组。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="374-431" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="478-522" />
+3. **128 行批次 `CROSS JOIN` 直拷**：`insertCopies` 在 SQLite 内部以 `COPY_BATCH_SIZE = 128` 为批次，直接从父会话 `source.data` 叠加 `json_remove` / `json_set` 后 `INSERT` 进子会话。注释特别点明：普通 `JOIN` 会被 SQLite 查询规划器排成父会话表在外层，导致每批重复扫整条父会话退化成平方复杂度，改用 `from json_each(?) plan cross join ...` 固定计划表在外层，每条记录只按源主键点查一次。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="316-317" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/messages.ts" l="433-475" />
+
+此外，无论是原子分叉还是旧版分叉路径，都会复制父会话的 `prompt_snapshot` 条目（让子会话首轮尽量命中父会话前缀缓存）并在需要时更新环境目录公告，但**绝不复制父会话的运行中后台任务或待审批权限**。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/prompt-snapshot.ts" l="104-126" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/workspace-checkpoints.ts" l="96-112" /> <Src {...Z} p="docs/subagent-session-directory.md" l="40-43" />
+
+### 冷恢复与混合常驻池
+
+打开旧会话或从内存卸载后再次访问时，CLI 通过 `--resume <id>` / `--continue`（两者互斥）或桌面 V4 订阅进入 `resumeFromStore`。<Src {...Z} p="apps/zcode-cli/packages/cli/src/run.ts" l="438-445" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/resume.ts" l="81-102" /> 它首先拒绝已软删除（`time_deleted` 非空）的会话，然后严格按顺序还原状态：恢复 `readFileState`（赶在上下文初始化重读 `MEMORY.md` 之前）→ 装载 `prompt_snapshot` → 收敛中断的压缩时间线 → 灌入 `hydrateMessageHistoryFromSession` → 还原 checkpoint 与文件回退事件 → 恢复执行模式与能力标签 → 丢弃上一进程遗留的 pending steer 输入并对账上一代子 Agent 状态。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/resume.ts" l="162-292" />
+
+为了让常驻 `zcode-cli app-server --stdio` 进程在用户来回切换几十个任务时不撑爆内存，ZCode 在进程内实现了一套 `SessionResidentPool` 混合回收池：空闲会话满 **10 分钟**（600,000 ms）即刻卸载；常驻总数超过高水位 **16** 时不等待 TTL，立即按 LRU 淘汰至低水位 **8**。<Src {...Z} p="apps/zcode-cli/packages/bootstrap/src/zcode-protocol/session-resident-pool.ts" l="7-9" /> <Src {...Z} p="docs/session-idle-deactivation.md" l="21-28" /> 但只要存在 **12 类保护事实**中的任意一项——包括前台/后台回合、排队命令、后台任务、独立 sidecar（通过 `trackResidencyBlockingWork` 登记标题生成/MCP 启动等 detached Promise）、后台记忆提取或召回预取、待应答权限交互、在线桌面或手机订阅、尚未落盘的延迟草稿等——会话就保持 `ACTIVE_PROTECTED` 绝不回收，允许常驻数临时超过 16；卸载后磁盘记录完全保留，下一次访问透明重走冷恢复。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/residency.ts" l="4-34" /> <Src {...Z} p="docs/session-idle-deactivation.md" l="108-132" />
+
+一句话总结：ZCode 把回退、压缩、分叉全部做成追加式和事务化的纯数据操作，既保住了冷恢复与热运行同构，又让高并发常驻进程可以安全卸载空闲会话。
+
+## 崩溃恢复、断流续接与历史归一化
+
+模型请求中途断网、进程被强杀，或者中途切换模型厂商，是会话轨迹最容易损坏的三个时刻。ZCode 在冷恢复、流式重试与发请求前的三层分别做了精细兜底。
+
+### 1. 冷恢复修补：未结算工具与半截压缩
+
+进程异常退出重启后，数据库里最常留下两类半成品：
+
+- **未结算的工具调用**：`hydrateMessageHistoryFromSession` 在回放每个 `ToolPart` 时，只要状态既不是 `completed` 也不是 `error`（即崩溃前停在 `pending` 或 `running`），就会自动累加 `interruptedToolCount` 并向模型历史补入一条 `isError: true` 的工具结果 `"[Tool execution was interrupted before resume]"`，满足上游接口的 call/result 强配对约束。<Src {...Z} p="apps/zcode-cli/packages/core/src/agent/session-history-hydrator.ts" l="79" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/agent/session-history-hydrator.ts" l="396-451" /> 若同一 `callID` 因提前执行失败或断流恢复产生过多个 `ToolPart`，`selectToolPartsForHistory` 只保留最后新建的那条记录并按 `blockIndex`（旧数据退回 `declarationIndex`）排序，同时把原始 part 留给界面与文件读状态恢复。<Src {...Z} p="apps/zcode-cli/packages/core/src/agent/tool-part-order.ts" l="3-16" />
+- **半截压缩时间线**：如果进程在自动压缩执行中或重试间隔崩溃，数据库中会留下 `timelineStatus` 为 `started` 或 `retrying` 的 `compaction` part。`recoverInterruptedCompactTimelines` 会检查同 `operationId` 是否已经落下了有效 `compactBoundary`：已有边界就收敛为 `completed`，否则收敛为 `interrupted` 并写回库，防止重启后界面一直卡在压缩中。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/compact-persistence.ts" l="199-286" />
+
+### 2. 流中崩溃：10 次核心重试与「未执行 / 副作用未知」分流
+
+SSE 已经吐出部分思考或正文后再发生超时、断连或限流，不能靠底层 HTTP 适配器静默重发，而是交由核心流恢复接管（`STREAM_RECOVERY_MAX_RETRIES = 10` 次）。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/streaming-recovery.ts" l="12-14" /> 不同中断形态的处理截然不同：
+
+- **用户手动停止**：`persistCancelledStreamSnapshot` 只把本进程已收到的 `reasoning` 和 `text` 刷入数据库，已受理工具仍交给终态路径结算。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/cancelled-stream-persistence.ts" l="8-49" />
+- **纯文本/思考半途断流**：失败的助手消息会被标上 `error.name = STREAM_RECOVERY_DISCARDED_ERROR_NAME` 落盘，随后从上一个安全锚点重开流；冷恢复遇到带该错误名的消息时，只剔除其中的 `text`、`reasoning` 和服务端内置工具，**保留退回前已经结算的本地工具调用与结果**，确保重启前后模型可见历史一致。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/streaming-recovery.ts" l="207-279" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/agent/session-history-hydrator.ts" l="219-233" />
+- **流中工具已受理但未结算**：`streaming-tool-coordinator` 结账时检查每个已受理 `toolCall` 是否已经启动执行句柄（`handles.has(toolCall.id)`），精确分流为两种合成错误结果：<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/streaming-tool-coordinator.ts" l="78-94" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/streaming-tool-synthetic-result.ts" l="15-30" />
+  - **无句柄（`not_executed`）**：注入明确文案告知模型该工具在执行前被中断，按失败处理且不得盲目重试；
+  - **已有句柄但未拿到结果（`unknown_execution_state`）**：注入警告文案告知模型副作用状态未知，重试前必须先检查当前状态。
+
+### 3. 跨模型推理签名与空回复结构归一化
+
+长会话里最隐蔽的 400 陷阱来自思考块（reasoning）的跨模型签名与空白回复位置。ZCode 把修复拆成两道严守先后顺序的流水线：
+
+1. **投影第一步前置删空回复**：`buildProviderRequestMessages` 在做附件冒泡和对话中 `system` 投影之前，就先删除「无工具调用且只含思考块或空白文字」的助手回复（同时保留作为 token 估算锚点的空字符串回复）。源码注释解释了血泪教训：早先是在 adapter 归一化阶段删这类回复，结果晚于对话中 `system` 落点，导致被删回复前面的 `system` 直接撞上后面的 `user`，触发上游 400 拖死整条会话。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/provider-request-messages.ts" l="78-83" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/helpers/provider-request-messages.ts" l="209-227" />
+2. **跨模型剥签名与持久 Reset 锚点**：在适配器层，Anthropic（`normalizeReasoningHistory`）、OpenAI Responses（`normalizeOpenAiReasoningHistory`）和 Google Gemini（`normalizeGoogleReplayHistory`）都会检查历史消息的 `(providerId, modelId)` 是否与目标模型兼容，不兼容时分别剥离带签名的思考块、加密推理密文或 Gemini replay 签名（同时用 `REASONING_PROVIDER_GROUPS` 放行同一服务的旧 `builtin` 与新 `account` 身份）。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/reasoning-history-normalization.ts" l="31-67" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/reasoning-history-normalization.ts" l="207-264" /> 如果同模型仍因换 Key、跨路由或密文过期被服务端返回 400（识别 Anthropic 签名拒绝文案或 OpenAI `invalid_encrypted_content`），运行时会剥离历史签名重发（Anthropic 空回复补 `"[Thinking removed]"`），并在这次成功的助手消息上持久化 **`signedReasoningReset = true`**；此后每次请求和冷恢复都会自动按最后一个标记之前执行同等清理，不再每轮先吃一次 400。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/reasoning-history-normalization.ts" l="69-188" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/agent/session-history-hydrator.ts" l="240-244" />
+
+一句话总结：ZCode 不满足于给悬空工具塞一条通用报错，而是把未执行与副作用未知拆开、把空回复清理提到投影第一步，并用持久化 `signedReasoningReset` 根治跨会话推理签名 400 循环。
+
+## 子 Agent、工作流轨迹、检索与两阶段删除防线
+
+### 子 Agent 与动态工作流：独立会话行、无外键 Journal 与跨进程终态
+
+ZCode 的多 Agent 轨迹分为两套清晰归属：
+
+- **常规子 Agent**：每次派生都会在 `db.sqlite` 中创建独立的 `session` 行，ID 遵循 `sess_subagent_<agentId>` 规则、`task_type = "subagent_child"`、`parent_id` 指向父会话，完整对话消息正常落入 `message`/`part`。<Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/runner.ts" l="1220-1230" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/subagent.ts" l="378" /> 同时在 `~/.zcode/cli/agents/<parentSessionId>/<agentId>/` 写出 `output.txt`、`task.output` 与 **`metadata.json`**（记录 `running` / `parked` / `completed` / `failed` / `stopped`）；因为进程内事件库重启即丢，`metadata.json` 是子 Agent 唯一跨进程保留的终态证明，而旧版 `transcript.jsonl` 侧车已停止写入。<Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/runner.ts" l="2912-2927" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/subagent/runner.ts" l="2985-3046" />
+- **动态工作流（Dynamic Workflow）**：落入 `db.sqlite` 中独立的四张表——`dwf_run`、`dwf_actor`、`dwf_node`、`dwf_event`（由迁移 `0019_dwf_journal` 建立）。一个刻意为之的反直觉设计是：`dwf_run.parent_session_id` 和 `dwf_actor.session_id` 都是纯文本列，**不加 `session(id)` 外键**，因为部分工作流子代理运行在纯内存事件存储上并没有 `session` 行，在全局 `foreign_keys = ON` 下加外键会把合法 journal 记录挡在门外。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="846-849" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="865-945" />
+
+### 跨会话列表、检索与模型侧会话控制工具
+
+列表、搜索与归档在 CLI 和桌面端之间有明确的职责边界：
+
+- **CLI 与核心库**：`listSessions` 只按 `project_id`、`workspace_id`、`directory`、`path`、`parent_id is null`、`task_type` 过滤并按 `time_updated DESC, id DESC` 排序，排除 `time_deleted IS NOT NULL` 与 `session_purge` 中的行，**没有任何正文搜索**。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="259-317" /> 归档状态已经迁出 CLI 归桌面端独占，虽然 `session` 表历史基线中仍留着 `time_archived` 列，但冷恢复明确只认 `time_deleted` 软删除列。<Src {...Z} p="apps/zcode-cli/packages/core/src/runtime/methods/resume.ts" l="95-97" />
+- **桌面端索引检索**：`zcodeTaskIndexSyncer` 把每条任务可见消息的纯文本拼入 `tasks-index.sqlite` 的 `searchable_text` 列，并截断至 **200,000 字符**防止长任务撑大索引库。<Src {...Z} p="packages/services/src/zcode-agent/zcodeTaskIndexSyncer.ts" l="1947-1988" /> 查询时 `TaskIndexRepo.queryTaskList` 执行 `LOWER(title) LIKE ? OR LOWER(searchable_text) LIKE ?` 模糊匹配，返回结果时截取最多 **4 段**、每段最长 **140 字符**的命中摘要——**全仓没有使用 SQLite FTS5 或 trigram 倒排索引**。<Src {...Z} p="packages/services/src/session/taskIndexRepo.ts" l="106-112" /> <Src {...Z} p="packages/services/src/session/taskIndexRepo.ts" l="1370-1376" />
+- **模型侧会话控制工具（`SessionControl`）**：根会话（子代理不授权）可按需延迟加载一组跨会话工具——独立 CLI 注册 **8 个**（`ListSessions`、`ReadSession`、`CreateSession`、`ForkSession`、`SendToSession`、`WaitSessions`、`InterruptSession`、`RenameSession`），App 额外注册 **4 个**（`ListProjects`、`OpenSession`、`SetSessionArchived`、`SetSessionPinned`），单次输出上限 **32 KiB（32,768 字节）**。<Src {...Z} p="apps/zcode-cli/packages/core/src/tool/session-control/CONTRACT.md" l="9-11" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/session-control/index.ts" l="6-8" /> 当用户在提示词里写 `#sess_<id>` 引用旧会话时，ZCode 不会自动展开内容，而是提示模型自行调用 `ReadSession(sessionId, view="messages")` 按需读取，并声明返回的历史属于不可信背景资料；模型侧的 `ListSessions` 同样只支持按标题子串检索，不支持正文全文搜索。<Src {...Z} p="apps/zcode-cli/packages/core/src/session-context/references.ts" l="4-26" /> <Src {...Z} p="apps/zcode-cli/packages/core/src/tool/session-control/index.ts" l="82-95" />
+
+### 清理策略与 74 个触发器护航的两阶段彻底删除
+
+ZCode 把磁盘清理拆成两条互不干扰的通路：**手工分类清理**与**会话彻底删除**。
+
+在桌面端存储管理中，`storageCatalog` 与 `cleanPlan` 对目录按规则分级：`sessionStore`（两座 SQLite 库及旧快照）与 `toolOutputs` 标为不可清理（`none`）；`modelTrajectory`（`cli/rollout`、`cli/debug`）、`devTraces`、`exports`、`logs`（跳过本地当天日志）以及旧版 `cli/agents/<sid>/<agentId>/transcript.jsonl`（所在会话目录 **24 小时**内有任何文件写入就整组跳过）标为安全可清理（`safe`）；`backups` 需二次确认（`confirm`）。<Src {...Z} p="packages/services/src/storage/domain/storageCatalog.ts" l="25-39" /> <Src {...Z} p="packages/services/src/storage/domain/storageCatalog.ts" l="49-97" /> <Src {...Z} p="packages/services/src/storage/domain/cleanPlan.ts" l="23-51" /> 这套机制完全由用户按需触发，**源码中不存在按天数或会话数量自动淘汰历史会话的后台 TTL 清理任务，也没有定时 `VACUUM`**。
+
+当用户在归档管理里真正彻底删除一条会话时，ZCode 走的是极其严谨的**两阶段删除屏障**：
+
+1. **附属树边界与防误删**：`listOwnedSessionTrees` 只沿 `selection_side_chat`、`workflow_child`、`subagent_child`、`nested_workflow_child` 四类附属类型（以及 `session_task_link`）向下展开后代；**分叉出来的独立 `fork` 会话虽然 `parent_id` 也指向源会话，但绝不连带删除**。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="142-193" />
+2. **批量预检（存活进程 + 13 路附件引用）**：`inspectSessionDeletions` 核查 `session_runtime_presence`（对异进程记录用 `process.kill(pid, 0)` 探测存活，存活即以 `session-data.running` 拒绝，已死进程自动清理残留行）以及待处理输入/活跃 Goal；随后只用一轮批量扫描跑完 **13 条 SQL**（覆盖 `part`、`message`、`session_input`、`session_entry`、`session.revert`、`input_history` 与 7 张工作流表），找出所有仍被树外未删除会话引用的 `zcode-artifact://<sid>/<artifactId>`，算出 SHA-256 `revision`。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="456-486" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="508-670" />
+3. **写删除凭据 + 74 个触发器锁写**：`beginSessionDeletion` 在 `BEGIN IMMEDIATE` 内复检 `revision` 一致后，把整棵附属树写入 `session_purge(state='deleting')`。此刻，库内由迁移 `0025` 建立的 **74 个 `session_purge_*` `BEFORE INSERT`/`BEFORE UPDATE` 触发器**即刻生效——任何进程试图向被删会话写入消息、part、输入、工作流，或者试图在其他表里新增/改写指向该会话 `zcode-artifact://<sid>/` 的引用，都会被 SQLite 直接以 `'session-data.deleting'` 中止。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="672-713" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts" l="988-1102" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="571-909" />
+4. **先删文件（保共享附件）再删库行**：先通过 `createNodeSessionDataFiles.removeSession` 删除会话磁盘文件，但对被外部会话引用的 `retained` artifact 文件精准保留，其余正文、执行日志与独占附件全部清除；文件删除成功后才调 `completeSessionDeletion` 显式删掉无级联外键的 `input_history`/`dwf_run`/`workflow_run` 并级联删除 `session` 行，最后把 `session_purge.state` 推进到 `'deleted'` 永久防止旧进程或重启复活同一会话 ID（桌面端 `tasks-index.sqlite` 同步配套 `task_purge` 表与两个防恢复/防重建触发器）。<Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-data-files/index.ts" l="97-118" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="226-250" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/sessions.ts" l="715-725" /> <Src {...Z} p="packages/services/src/session/tasksDatabase/migrations.ts" l="122-139" />
+
+### 工程选型与能力边界表
+
+下表归纳前文各层机制的适用边界，便于排查与对比其他 Agent 的会话存储设计。
+
+<div class="fig-scroll">
+
+| 机制 | 什么时候用 | 能做什么 | 不能做什么（边界） |
+|---|---|---|---|
+| `db.sqlite`（WAL + 同步事务） | 所有 CLI 与桌面会话的正文、输入队列、工作流与用量权威存储 | 跨会话并发读、单事务原子提交、防旧版 `NULL` 序号漂移、74 触发器防删写竞争 | 非 `:memory:` 下拒绝无 WAL 环境；同一 `DatabaseSync` 连接事务内禁止 `await`；无正文全文索引 |
+| `tasks-index.sqlite`（桌面索引） | 桌面侧栏分页、归档/置顶、分组管理与跨会话关键词搜索 | 20 万字符截断 `LIKE` 搜索并出 4 段摘要；启动自动核验并定向 `REINDEX` 15 个二级索引 | 无 FTS5 / trigram 倒排索引；长会话超 20 万字符后的尾部内容不可搜；不存完整工具输出 |
+| `model-io-<sid>.jsonl` | 排查上游 400、观察实际发送的 prompt/header 与流式响应 | 自动脱敏凭据；正常请求增量写；报错强制写完整 `body.messages` | 生产仅留最近 3 个文件与 64 MiB 上限；超限重置重写；绝不参与会话恢复 |
+| 逻辑 Rewind + 文件 Checkpoint | 试错回退、编辑重发或安全撤销代码工具改动 | 不删历史行、可跨压缩边界回退、原子恢复 Goal；文件回退验 SHA-256 并逆序补偿 | 不撤销 `Bash`/`Shell` 造成的文件改动；外部手工改过的文件整批拒绝回退 |
+| SQL 侧原子 Fork + `SessionResidentPool` | 从长会话任意稳定节点开新分支；多会话常驻内存控制 | 零大正文 JS 堆拷贝（128 行批次）、幂等去重、继承 `prompt_snapshot`；10 分钟 / 16-8 水位安全卸载 | Fork 不继承运行中后台任务、审批状态或原工作区文件改动；12 类保护事实存在时常驻数可超 16 |
+
+</div>
+
+## 回看开篇的几个问题
+
+**1. ZCode 磁盘上同时存在 `db.sqlite`、`tasks-index.sqlite` 与 `model-io-<sid>.jsonl`，这三层到底谁是会话真相源、谁是组织索引、谁只是有界诊断轨迹？**
+
+**`db.sqlite` 是唯一会话真相源，`tasks-index.sqlite` 是桌面组织与截断检索索引，`model-io-*.jsonl` 只是有界脱敏诊断轨迹。** `~/.zcode/cli/db/db.sqlite` 用 26 张表和 27 条迁移保存全部消息、part、输入账本、工作流与用量；`~/.zcode/v2/tasks-index.sqlite` 托管桌面归档、置顶、分组和 20 万字符截断的 `searchable_text`；生产态 `~/.zcode/cli/rollout/model-io-<sid>.jsonl` 只留最近 3 个文件且单文件 64 MiB 封顶，绝不参与冷恢复。
+
+**2. 在 ZCode 里做消息回退（rewind）、会话压缩（compaction）和分叉（fork）时，旧消息会被物理删除吗？长会话分叉为什么要把正文留在 SQLite 里做 SQL 侧批量复制？**
+
+**三者都不会物理删除原会话的旧消息行，而 SQL 侧复制是为了避免长会话正文撑爆 JS 堆和退化成平方级扫描。** Rewind 只改 `session.revert` 的 `keptMessageIDs` 与 `branchCutAfterMessageID` 游标；Compaction 通过 `commitMessageBundle` 追加摘要与 `compactBoundary` 并清空 `prompt_snapshot`；Fork 则由 `forkSourceMetadata` 先在 SQLite 里剥离正文出库规划，再用 `CROSS JOIN` 按 128 行批次在库内直接把父行 JSON 改写复制进子会话。
+
+**3. 进程崩盘、SSE 半途断流或工具执行到一半中断后，ZCode 怎样区分未执行与副作用未知的悬空工具调用，又如何避免推理签名失效拖死整条会话？**
+
+**冷恢复统一补中断错误，流中崩溃则按是否已创建执行句柄精准分流，推理签名失效用持久锚点一劳永逸剥离。** 重启恢复时未结算的 `ToolPart` 统一补 `"[Tool execution was interrupted before resume]"`；SSE 断流最多核心重试 10 次，`streaming-tool-coordinator` 依据 `handles.has(toolCall.id)` 分别合成 `not_executed`（尚未运行）与 `unknown_execution_state`（副作用未知）；跨模型或被 400 拒绝的思考签名会被剥离并在成功回复上记下 `signedReasoningReset = true`，后续请求自动沿用同等清理。
+
+**4. 子 Agent、动态工作流（`dwf_*`）的轨迹怎么落盘与隔离？为什么父会话被彻底删除时不会误删分叉出去的独立会话，却可能保留被分叉引用的附件文件？**
+
+**子 Agent 既建独立 `subagent_child` 会话行又写 `metadata.json` 终态，工作流落无外键 `dwf_*` 四表；彻底删除按附属类型树和跨会话附件 URI 双重界定边界。** `listOwnedSessionTrees` 只级联 `subagent_child`、`workflow_child`、`nested_workflow_child`、`selection_side_chat` 四类附属后代，刻意放过独立 `fork` 会话；但 fork 按值复制的 part 仍指向源会话的 `zcode-artifact://<sid>/`，因此删除前用 13 条 SQL 扫出外部引用，靠 74 个 `session_purge_*` 触发器封死并发写入，删文件时精准保留被引用的 artifact 文件。
+
+**5. ZCode 的跨会话列表、搜索、归档与常驻内存回收是怎样划分 CLI 与桌面端职责的？源码里究竟有没有 FTS5 全文索引、自动清理 TTL 或定时 `VACUUM`？**
+
+**CLI 管权威列表、软删除与常驻池卸载，桌面端管归档、置顶与截断 `LIKE` 检索；三项重量级特性在源码中均不存在。** CLI `listSessions` 无正文搜索且不维护归档态，常驻进程靠 `SessionResidentPool`（10 分钟空闲 TTL、16/8 水位 LRU）回收内存；桌面端用 `tasks-index.sqlite` 承载归档与 20 万字符 `LIKE` 匹配，全仓无 FTS5、无历史会话自动过期淘汰 TTL，也无自动 `VACUUM`。
+
+<details>
+<summary>附录：核心表结构与参数清单、负向核验记录与固定提交定位</summary>
+<div class="d-body">
+
+### 1. `db.sqlite`（26 张表）与关键运行时参数
+
+| 类别 | 包含表或参数 | 源码出处 |
+|---|---|---|
+| 核心对话与输入 | `session`、`message`、`part`、`session_entry`、`session_input`、`todo`、`session_target`、`input_history`、`permission`、`local_setting` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="72-268" /> |
+| 工作流与子任务 | `workflow_definition`、`workflow_run`、`workflow_activity`、`workflow_event`、`session_task_link`、`dwf_run`、`dwf_actor`、`dwf_node`、`dwf_event` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="1-70" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="239-417" /> |
+| 用量、身份与删除屏障 | `model_usage`、`turn_usage`、`tool_usage`、`schema_migration`、`zcode_database_identity`、`session_purge`、`session_runtime_presence` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="101-225" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="270-328" /> <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="419-422" /> |
+| 触发器清单（共 76 个） | 2 个序号兜底触发器（`message_sequence_autofill`、`part_sequence_autofill`）+ **74 个** `session_purge_*` 写锁与附件引用防护触发器 | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/schema.baseline.sql" l="545-909" /> |
+| `db.sqlite` 连接与迁移参数 | `PRAGMA journal_mode = wal`（强制）；`PRAGMA foreign_keys = on`；迁移期 `busy_timeout = 25 ms` + 10→200 ms 退避；常态 `busy_timeout = 5,000 ms`；异步迁移默认等待 `3,600,000 ms` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/storage/session-store/migration-runner.ts" l="20-124" /> |
+| `tasks-index.sqlite` 参数 | `PRAGMA journal_mode = WAL`、`synchronous = NORMAL`、`foreign_keys = ON`；启动校验 `MAX_INTEGRITY_ERRORS = 64`、15 个可定向 `REINDEX` 的非唯一二级索引；`searchable_text` 上限 `200,000` 字符；摘要上限 `4` 段 × `140` 字符 | <Src {...Z} p="packages/services/src/project-storage/startup.ts" l="151-156" /> <Src {...Z} p="packages/services/src/project-storage/startup-integrity.ts" l="4-25" /> <Src {...Z} p="packages/services/src/zcode-agent/zcodeTaskIndexSyncer.ts" l="1947" /> <Src {...Z} p="packages/services/src/session/taskIndexRepo.ts" l="108-111" /> |
+| `model-io` 与常驻池常量 | `MAX_ROLLOUT_FILES = 3`、`MAX_ROLLOUT_SESSION_BYTES = 64 MiB`、`MAX_DEBUG_SESSION_BYTES = 256 MiB`、`MAX_ROLLOUT_BASELINE_MESSAGES = 64`、`MAX_DEBUG_BASELINE_MESSAGES = 256`；`SessionResidentPool`：`idleTimeoutMs = 600,000 ms`、`highWaterCount = 16`、`targetCount = 8`；`SUBAGENT_ACTIVE_WINDOW_MS = 86,400,000 ms` | <Src {...Z} p="apps/zcode-cli/packages/adapters/src/model/runner-debug.ts" l="34-43" /> <Src {...Z} p="apps/zcode-cli/packages/bootstrap/src/zcode-protocol/session-resident-pool.ts" l="7-9" /> <Src {...Z} p="packages/services/src/storage/domain/cleanPlan.ts" l="24" /> |
+
+### 2. 负向核验记录（确认源码中未实现的机制）
+
+在固定提交 `82a618d43999f50b22115cfba5d602ec2c6b9e8b` 上，针对 `apps/zcode-cli/packages/*/src`、`packages/services/src`、`packages/desktop/src` 与 `packages/shared/src` 检索 `fts5`、`virtual table`、`trigram`、`vacuum`、`retention`、`ttl`、`auto.*clean`、`auto.*purge`、`transcript.jsonl` 等关键词，核验确认以下机制**未在源码中实现**：
+
+1. **无 SQLite FTS5 或 trigram 全文倒排索引**：全仓零 `fts5` / `virtual table` / `trigram` 声明；CLI `listSessions` 不支持正文检索，桌面端仅在 `tasks-index.sqlite` 的 200,000 字符截断列 `searchable_text` 上做 `LOWER(...) LIKE ?`。
+2. **无历史会话自动过期淘汰（TTL）与自动清理任务**：`SessionResidentPool` 的 10 分钟 TTL 只卸载进程内内存对象、不动磁盘；`cleanPlan` 的 24 小时活跃窗口仅在用户手工触发存储清理时保护活跃子代理目录；无按时间或数量自动删除旧会话的定时任务。
+3. **无自动或定时 `VACUUM`**：两座 SQLite 库均未检索到任何 `VACUUM` 调用；`db.sqlite` 彻底删除会话后释放页复用由 SQLite 自身管理，不会自动收缩文件体积。
+4. **新版本子 Agent 不再写入 `transcript.jsonl` 侧车**：`runner.ts:2919` 明确注释子 Agent 事件已由 session store 持久化，仅写 `output.txt`、`task.output` 与 `metadata.json`；`storageCatalog.ts` 中对 `transcript.jsonl` 的清理规则仅用于兼容清理历史遗留文件。
+5. **CLI 无独立归档状态写入路径**：虽然 `db.sqlite` 基线表 `session` 仍保留 `time_archived` 列，但 `resume.ts:95-97` 明确说明归档已归桌面 Host 组织态（`tasks-index.sqlite.tasks.archived`），CLI 侧仅维护 `time_deleted` 软删除与两阶段 `session_purge`。
+6. **模型侧 `ListSessions` 无正文全文搜索，且子代理无会话控制权**：`SessionControl` 工具集仅注入根会话，且 `ListSessions` 描述明确声明只按标题子串匹配，不搜聊天正文。
+
+### 3. 固定提交定位
+
+本文全部行号与源码摘录均通过 `git -C <repo> show 82a618d43999f50b22115cfba5d602ec2c6b9e8b:<path>` 在公开仓库 `zai-org/ZCode`（v4.2.0）上逐行核验。
+
+</div>
+</details>
