@@ -1,0 +1,441 @@
+---
+// Codex 会话与轨迹架构：不可变 Rollout 追加流、多库 SQLite 索引与投影、引用式分叉与不可变 revert、崩溃配对与混合检索。
+// 数值与路径依据 openai/codex @ 6271f35f527bf7709b9af5e4e752e9f122706a17。
+const { lang = 'zh' } = Astro.props;
+const en = lang === 'en';
+const T = {
+  zh: {
+    aria: 'Codex 会话与轨迹三层架构：上轨为不可变 JSONL rollout、7 个 SQLite 运行时库与冷压缩存储，中轨为引用式分叉、不可变 revert、归档与防断链删除，下轨为双路回放重建、UUIDv5 工具配对与 ripgrep 混合检索',
+    tAuto: '全链路',
+    tStore: '存储与索引',
+    tLife: '分叉·回退·删除',
+    tReplay: '回放与检索',
+    r1Label: '存储与索引层（不可变 Rollout 真相源 + 七座隔离 SQLite）',
+    b1: 'Rollout JSONL 流',
+    b1a: 'sessions/YYYY/MM/DD/rollout-*.jsonl',
+    b1b: '延迟建文件 · 256 槽异步写 · 64 KiB 截断',
+    b2: '跨进程锁与冷压缩',
+    b2a: 'thread-writer-locks · 30 秒协调锁',
+    b2b: '7 天后 Zstd-3 压缩 · 校验后原子发布',
+    b3: 'state_5.sqlite',
+    b3a: '64 迁移 · 线程元数据与回填门禁',
+    b3b: '本地 WAL / NFS 强制 DELETE+EXTRA',
+    b4: 'thread_history_1 + 五库',
+    b4a: '9 迁移 · 1 MiB / 256 步分页投影',
+    b4b: 'logs / goals / memories / queue 隔离',
+    r2Label: '生命周期跃迁（引用共享前缀 · 新建不可变文件 · 防断链删除）',
+    l1: '引用式 Fork',
+    l1a: 'history_base 指向父偏移与序号',
+    l1b: '零拷贝共享前缀 · 拒切 InProgress',
+    l2: '不可变 Revert',
+    l2a: 'thread/revert 写 <tid>_<rid>.jsonl',
+    l2b: 'SQLite 旧路径 CAS 原子切指针',
+    l3: '归档与解档',
+    l3a: '移入平铺 archived_sessions/',
+    l3b: '失败回滚文件移动 · 按时间戳复原',
+    l4: '防断链删除',
+    l4a: '拦截 attached 子线程与外部引用',
+    l4b: '先删文件与名索引 · 最后删库行',
+    r3Label: '回放恢复与跨会话检索（坏行跳过 · 缓存稳定配对 · 混合扫描）',
+    g1: '双路回放与压缩基线',
+    g1a: '坏行计数跳过 · 倒序定位最新 Compacted',
+    g1b: '兼容历史 ThreadRolledBack 与旧日志',
+    g2: '双向工具配对与模态裁剪',
+    g2a: '缺输出补 aborted · 删孤立输出',
+    g2b: '固定命名空间 UUIDv5 保提示缓存',
+    g3: '元数据过滤与混合全文检索',
+    g3a: 'state_5 无 FTS5（仅 instr 查标题）',
+    g3b: 'ripgrep 扫明文 + 4 协程扫 .zst',
+    notes: {
+      auto: 'Codex 把按日分层的不可变 JSONL rollout 当作唯一会话真相源，外挂 state_5.sqlite、thread_history_1.sqlite 等 7 个隔离 SQLite 库承载元数据与分页投影；分叉共享前缀、revert 新建不可变文件、恢复时用确定性 UUIDv5 修补悬空工具调用。',
+      store: 'RolloutRecorder 对新线程延迟建文件并经 256 槽通道异步落盘，分页模式下将命令与 MCP 输出裁至 64 KiB；thread-writer-locks 串行化同线程写者，后台每轮最多并发 2 个任务把满 7 天的文件以 Zstd-3 压缩；7 个 SQLite 库独立建库与恢复，NFS 上强制 DELETE+EXTRA。',
+      life: '分页线程分叉支持 ForkPersistence::Referenced，在 SessionMeta.history_base 记父 rollout 偏移与序号零拷贝共享前缀；App Server 已移除 thread/rollback，改用 thread/revert 生成 <tid>_<rid>.jsonl 并对 SQLite 路径做 CAS 切换；删除前全量扫 RolloutReferenceIndex 拦截被引用或有附着子线程的会话。',
+      replay: '读盘跳过坏行并记 parse_errors，reconstruct_rollout 先倒序找最新存活 Compacted 基线并结算历史 ThreadRolledBack，再正序重放；normalize_history 用固定命名空间 UUIDv5 为缺输出的调用生成稳定 ID 保提示缓存；正文搜索先由 ripgrep 扫 .jsonl 再由 4 协程流式扫 .zst。',
+    },
+    cap: 'Codex 会话与轨迹三层架构：不可变 Rollout 与七库 SQLite 分层、引用式分叉与不可变 revert、以及双路回放与混合检索。',
+  },
+  en: {
+    aria: 'Codex three-layer session architecture: immutable JSONL rollouts, seven isolated SQLite databases and cold Zstd compression on top; referenced forks, immutable revert, archive and reference-checked delete in the middle; dual replay, UUIDv5 tool pairing and hybrid ripgrep search on the bottom',
+    tAuto: 'Overview',
+    tStore: 'Storage & Indexes',
+    tLife: 'Fork, Revert & Delete',
+    tReplay: 'Replay & Search',
+    r1Label: 'STORAGE & INDEX LAYER (IMMUTABLE ROLLOUT TRUTH + 7 ISOLATED SQLITE DBS)',
+    b1: 'Rollout JSONL Stream',
+    b1a: 'sessions/YYYY/MM/DD/rollout-*.jsonl',
+    b1b: 'Deferred · 256-slot · 64 KiB cap',
+    b2: 'Locks & Cold Zstd',
+    b2a: 'thread-writer-locks · 30s coord lock',
+    b2b: '7-day Zstd-3 · verify before publish',
+    b3: 'state_5.sqlite',
+    b3a: '64 migrations · thread index & backfill',
+    b3b: 'Local WAL / NFS DELETE + EXTRA',
+    b4: 'thread_history_1 + 5 DBs',
+    b4a: '9 migrations · 1 MiB / 256-step paging',
+    b4b: 'logs / goals / memories / queue split',
+    r2Label: 'LIFECYCLE TRANSITIONS (SHARED PREFIXES · IMMUTABLE REVERT · SAFE DELETE)',
+    l1: 'Referenced Fork',
+    l1a: 'history_base tracks parent offset & ord',
+    l1b: 'Zero-copy prefix · rejects InProgress',
+    l2: 'Immutable Revert',
+    l2a: 'thread/revert writes <tid>_<rid>.jsonl',
+    l2b: 'SQLite CAS swaps current rollout path',
+    l3: 'Archive & Unarchive',
+    l3a: 'Moves into flat archived_sessions/',
+    l3b: 'Rolls back on fail · restores date',
+    l4: 'Ref-Guarded Delete',
+    l4a: 'Blocks attached kids & external refs',
+    l4b: 'Deletes files & index before DB',
+    r3Label: 'REPLAY RECOVERY & HYBRID SEARCH (TOLERANT PARSE · CACHE-SAFE PAIRING)',
+    g1: 'Dual Replay & Compaction',
+    g1a: 'Counts/skips bad lines · latest Compacted',
+    g1b: 'Replays legacy ThreadRolledBack safely',
+    g2: 'Tool Pairing & Modalities',
+    g2a: 'Fills aborted · removes orphan outputs',
+    g2b: 'Fixed UUIDv5 namespace keeps cache warm',
+    g3: 'Metadata & Hybrid Search',
+    g3a: 'No FTS5 in state_5 (instr title filter)',
+    g3b: 'ripgrep on .jsonl + 4 workers on .zst',
+    notes: {
+      auto: 'Codex treats date-sharded immutable JSONL rollouts as canonical truth while isolating metadata and paginated UI projections across seven SQLite databases; forks share parent prefixes by reference, reverts write new immutable files, and recovery repairs dangling tool calls with deterministic UUIDv5 IDs.',
+      store: 'RolloutRecorder defers file creation for new threads and writes asynchronously over a 256-slot channel, capping paginated command and MCP outputs at 64 KiB; thread-writer-locks serialize writers, a background worker Zstd-3 compresses 7-day-old rollouts with verification before atomic publish, and NFS databases enforce DELETE + EXTRA.',
+      life: 'Paginated forks support ForkPersistence::Referenced via SessionMeta.history_base so children share parent prefixes without copying; thread/rollback was removed from the App Server API in favor of thread/revert writing <tid>_<rid>.jsonl with a SQLite CAS pointer swap; deletion scans RolloutReferenceIndex to block removing referenced or parent-attached threads.',
+      replay: 'Loading skips corrupted JSONL lines while counting parse_errors; reconstruct_rollout scans backward for the newest surviving Compacted checkpoint and legacy ThreadRolledBack markers before replaying forward; normalize_history inserts deterministic UUIDv5 synthetic outputs to preserve prompt cache, and full-text search runs ripgrep on .jsonl followed by 4 streaming workers on .zst.',
+    },
+    cap: 'Codex three-layer session architecture: immutable rollouts with seven isolated SQLite stores, referenced fork and immutable revert, and dual-path replay with hybrid search.',
+  },
+}[en ? 'en' : 'zh'];
+---
+<figure class="fig cx-ss" data-mode="auto" data-visible="1" lang={en ? 'en' : 'zh-CN'}>
+  <div class="cx-ss-bar" role="tablist" aria-label={en ? 'Architecture view' : '切换视图'}>
+    <button type="button" role="tab" aria-selected="true" class="cx-ss-tab on" data-set="auto">{T.tAuto}</button>
+    <button type="button" role="tab" aria-selected="false" class="cx-ss-tab" data-set="store">{T.tStore}</button>
+    <button type="button" role="tab" aria-selected="false" class="cx-ss-tab" data-set="life">{T.tLife}</button>
+    <button type="button" role="tab" aria-selected="false" class="cx-ss-tab" data-set="replay">{T.tReplay}</button>
+  </div>
+
+  <div class="fig-scroll">
+    <svg viewBox="0 0 880 392" role="img" aria-label={T.aria}>
+      <defs>
+        <marker id={`cx-ss-ah-${lang}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M0 0L10 5L0 10z" fill="var(--mute)" />
+        </marker>
+        <marker id={`cx-ss-ag-${lang}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M0 0L10 5L0 10z" fill="var(--plat)" />
+        </marker>
+      </defs>
+
+      <!-- Row 1: Storage & Index Layer -->
+      <text x="12" y="18" class="sec">{T.r1Label}</text>
+
+      <g class="zone z-store" data-focus="store">
+        <rect x="10" y="26" width="196" height="94" rx="8" class="box req bs1" />
+        <text x="20" y="50" class="h">{T.b1}</text>
+        <text x="20" y="73" class="m">{T.b1a}</text>
+        <text x="20" y="95" class="m">{T.b1b}</text>
+      </g>
+
+      <g class="zone z-store" data-focus="store">
+        <rect x="232" y="26" width="196" height="94" rx="8" class="box bs2" />
+        <text x="242" y="50" class="h">{T.b2}</text>
+        <text x="242" y="73" class="m">{T.b2a}</text>
+        <text x="242" y="95" class="m">{T.b2b}</text>
+      </g>
+
+      <g class="zone z-store" data-focus="store">
+        <rect x="454" y="26" width="196" height="94" rx="8" class="box bs3" />
+        <text x="464" y="50" class="h">{T.b3}</text>
+        <text x="464" y="73" class="m">{T.b3a}</text>
+        <text x="464" y="95" class="m">{T.b3b}</text>
+      </g>
+
+      <g class="zone z-store" data-focus="store">
+        <rect x="676" y="26" width="194" height="94" rx="8" class="box bs4" />
+        <text x="686" y="50" class="h">{T.b4}</text>
+        <text x="686" y="73" class="m">{T.b4a}</text>
+        <text x="686" y="95" class="m">{T.b4b}</text>
+      </g>
+
+      <g class="ln">
+        <path d="M206 73 H232" marker-end={`url(#cx-ss-ag-${lang})`} class="gd" />
+        <path d="M428 73 H454" marker-end={`url(#cx-ss-ah-${lang})`} />
+        <path d="M650 73 H676" marker-end={`url(#cx-ss-ah-${lang})`} />
+      </g>
+
+      <g class="signals" aria-hidden="true">
+        <path d="M206 73 H228" pathLength="1" class="sig ss1" />
+        <path d="M428 73 H450" pathLength="1" class="sig ss2" />
+        <path d="M650 73 H672" pathLength="1" class="sig ss3" />
+      </g>
+
+      <!-- Row 2: Lifecycle Transitions -->
+      <text x="12" y="148" class="sec">{T.r2Label}</text>
+
+      <g class="zone z-life" data-focus="life">
+        <rect x="10" y="156" width="196" height="94" rx="8" class="box req bl1" />
+        <text x="20" y="180" class="h">{T.l1}</text>
+        <text x="20" y="203" class="m">{T.l1a}</text>
+        <text x="20" y="225" class="m">{T.l1b}</text>
+      </g>
+
+      <g class="zone z-life" data-focus="life">
+        <rect x="232" y="156" width="196" height="94" rx="8" class="box req bl2" />
+        <text x="242" y="180" class="h">{T.l2}</text>
+        <text x="242" y="203" class="m">{T.l2a}</text>
+        <text x="242" y="225" class="m">{T.l2b}</text>
+      </g>
+
+      <g class="zone z-life" data-focus="life">
+        <rect x="454" y="156" width="196" height="94" rx="8" class="box bl3" />
+        <text x="464" y="180" class="h">{T.l3}</text>
+        <text x="464" y="203" class="m">{T.l3a}</text>
+        <text x="464" y="225" class="m">{T.l3b}</text>
+      </g>
+
+      <g class="zone z-life" data-focus="life">
+        <rect x="676" y="156" width="194" height="94" rx="8" class="box bl4" />
+        <text x="686" y="180" class="h">{T.l4}</text>
+        <text x="686" y="203" class="m">{T.l4a}</text>
+        <text x="686" y="225" class="m">{T.l4b}</text>
+      </g>
+
+      <g class="ln">
+        <path d="M206 203 H232" marker-end={`url(#cx-ss-ag-${lang})`} class="gd" />
+        <path d="M428 203 H454" marker-end={`url(#cx-ss-ah-${lang})`} />
+        <path d="M650 203 H676" marker-end={`url(#cx-ss-ah-${lang})`} />
+      </g>
+
+      <g class="signals" aria-hidden="true">
+        <path d="M206 203 H228" pathLength="1" class="sig sl1" />
+        <path d="M428 203 H450" pathLength="1" class="sig sl2" />
+        <path d="M650 203 H672" pathLength="1" class="sig sl3" />
+      </g>
+
+      <!-- Row 3: Replay Recovery & Hybrid Search -->
+      <text x="12" y="278" class="sec">{T.r3Label}</text>
+
+      <g class="zone z-replay" data-focus="replay">
+        <rect x="10" y="286" width="268" height="94" rx="8" class="box bg1" />
+        <text x="22" y="310" class="h">{T.g1}</text>
+        <text x="22" y="333" class="m">{T.g1a}</text>
+        <text x="22" y="355" class="m">{T.g1b}</text>
+      </g>
+
+      <g class="zone z-replay" data-focus="replay">
+        <rect x="306" y="286" width="268" height="94" rx="8" class="box req bg2" />
+        <text x="318" y="310" class="h">{T.g2}</text>
+        <text x="318" y="333" class="m">{T.g2a}</text>
+        <text x="318" y="355" class="m">{T.g2b}</text>
+      </g>
+
+      <g class="zone z-replay" data-focus="replay">
+        <rect x="602" y="286" width="268" height="94" rx="8" class="box bg3" />
+        <text x="614" y="310" class="h">{T.g3}</text>
+        <text x="614" y="333" class="m">{T.g3a}</text>
+        <text x="614" y="355" class="m">{T.g3b}</text>
+      </g>
+
+      <g class="ln">
+        <path d="M278 333 H306" marker-end={`url(#cx-ss-ag-${lang})`} class="gd" />
+        <path d="M574 333 H602" marker-end={`url(#cx-ss-ah-${lang})`} />
+      </g>
+
+      <g class="signals" aria-hidden="true">
+        <path d="M278 333 H302" pathLength="1" class="sig sg1" />
+        <path d="M574 333 H598" pathLength="1" class="sig sg2" />
+      </g>
+    </svg>
+  </div>
+
+  <div class="cx-ss-live" aria-live="polite">
+    <p data-note="auto">{T.notes.auto}</p>
+    <p data-note="store">{T.notes.store}</p>
+    <p data-note="life">{T.notes.life}</p>
+    <p data-note="replay">{T.notes.replay}</p>
+  </div>
+  <figcaption>{T.cap}</figcaption>
+</figure>
+
+<script is:inline>
+  if (!window.__cxSsBound) {
+    window.__cxSsBound = true;
+    const init = () => {
+      document.querySelectorAll('.cx-ss').forEach((fig) => {
+        if (fig.dataset.inited) return;
+        fig.dataset.inited = '1';
+        let locked = 'auto';
+        const setActive = (stage) => {
+          fig.dataset.mode = stage;
+          fig.querySelectorAll('.cx-ss-tab').forEach((b) => {
+            const on = b.dataset.set === stage;
+            b.classList.toggle('on', on);
+            b.setAttribute('aria-selected', on ? 'true' : 'false');
+          });
+        };
+        fig.querySelectorAll('.cx-ss-tab').forEach((btn) => {
+          const target = btn.dataset.set;
+          btn.addEventListener('pointerenter', () => setActive(target));
+          btn.addEventListener('pointerleave', () => setActive(locked));
+          btn.addEventListener('click', () => {
+            locked = target;
+            setActive(locked);
+          });
+        });
+        fig.querySelectorAll('[data-focus]').forEach((zone) => {
+          const target = zone.getAttribute('data-focus');
+          zone.addEventListener('pointerenter', () => setActive(target));
+          zone.addEventListener('pointerleave', () => setActive(locked));
+          zone.addEventListener('click', () => {
+            locked = locked === target ? 'auto' : target;
+            setActive(locked);
+          });
+        });
+        if ('IntersectionObserver' in window) {
+          const io = new IntersectionObserver(
+            (entries) => {
+              entries.forEach((e) => {
+                fig.dataset.visible = e.isIntersecting ? '1' : '0';
+              });
+            },
+            { threshold: 0.2 },
+          );
+          io.observe(fig);
+        }
+      });
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+    else init();
+  }
+</script>
+
+<style>
+  .cx-ss { margin: 1.8em 0; }
+  .cx-ss-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0 22px;
+    margin-bottom: 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .cx-ss-tab {
+    position: relative;
+    cursor: pointer;
+    padding: 8px 2px 9px;
+    border: 0;
+    background: transparent;
+    color: var(--mute);
+    font: 400 13.5px/1.4 var(--sans);
+    transition: color .18s ease;
+  }
+  .cx-ss-tab::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    background: var(--plat);
+    transform: scaleX(0);
+    transform-origin: center;
+    transition: transform .22s cubic-bezier(.2,.8,.2,1);
+  }
+  .cx-ss-tab:hover { color: var(--fg-2); }
+  .cx-ss-tab.on { color: var(--fg); font-weight: 500; }
+  .cx-ss-tab.on::after { transform: scaleX(1); }
+
+  .cx-ss svg { width: 100%; height: auto; display: block; }
+  .cx-ss .zone { cursor: pointer; transition: opacity .22s ease; }
+  .cx-ss .box { fill: var(--card); stroke: var(--line); stroke-width: 1; transition: stroke .22s, filter .22s; }
+  .cx-ss .box.req { stroke: var(--plat); stroke-width: 1.3; }
+  .cx-ss .zone:hover .box { stroke: var(--plat); }
+  .cx-ss text { fill: var(--fg); font-family: var(--sans); pointer-events: none; }
+  .cx-ss .sec { fill: var(--mute); font-size: 11px; font-weight: 600; letter-spacing: 0.03em; }
+  .cx-ss .h { font-weight: 600; font-size: 12.5px; }
+  .cx-ss .m { fill: var(--mute); font-size: 10px; }
+  .cx-ss .ln path { fill: none; stroke: var(--mute); stroke-width: 1.2; }
+  .cx-ss .ln .gd { stroke: var(--plat); stroke-width: 1.5; }
+
+  .cx-ss-live {
+    margin-top: 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-left: 2.5px solid var(--plat);
+    border-radius: 6px;
+    background: var(--card);
+    font-size: 13.5px;
+    line-height: 1.65;
+    color: var(--fg-2);
+  }
+  .cx-ss-live p { margin: 0 !important; display: none; }
+  .cx-ss[data-mode="auto"]   .cx-ss-live [data-note="auto"],
+  .cx-ss[data-mode="store"]  .cx-ss-live [data-note="store"],
+  .cx-ss[data-mode="life"]   .cx-ss-live [data-note="life"],
+  .cx-ss[data-mode="replay"] .cx-ss-live [data-note="replay"] { display: block; }
+  .cx-ss figcaption { margin-top: 8px; }
+
+  .cx-ss .sig {
+    fill: none;
+    stroke: var(--plat);
+    stroke-width: 2.3;
+    stroke-linecap: round;
+    stroke-dasharray: 0.38 1;
+    stroke-dashoffset: 0.4;
+    opacity: 0;
+  }
+
+  .cx-ss[data-mode="auto"][data-visible="1"] .bs1 { animation: cx-ss-p 7.2s ease-in-out infinite 0s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .ss1 { animation: cx-ss-s 7.2s ease-in-out infinite 0s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .bs2 { animation: cx-ss-p 7.2s ease-in-out infinite 1.4s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .ss2 { animation: cx-ss-s 7.2s ease-in-out infinite 1.4s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .bs3 { animation: cx-ss-p 7.2s ease-in-out infinite 2.8s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .ss3 { animation: cx-ss-s 7.2s ease-in-out infinite 2.8s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .bl1 { animation: cx-ss-p 7.2s ease-in-out infinite 0.7s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .sl1 { animation: cx-ss-s 7.2s ease-in-out infinite 0.7s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .bl2 { animation: cx-ss-p 7.2s ease-in-out infinite 2.1s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .sl2 { animation: cx-ss-s 7.2s ease-in-out infinite 2.1s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .bl3 { animation: cx-ss-p 7.2s ease-in-out infinite 3.5s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .sl3 { animation: cx-ss-s 7.2s ease-in-out infinite 3.5s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .bg1 { animation: cx-ss-p 7.2s ease-in-out infinite 1.8s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .sg1 { animation: cx-ss-s 7.2s ease-in-out infinite 1.8s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .bg2 { animation: cx-ss-p 7.2s ease-in-out infinite 3.8s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .sg2 { animation: cx-ss-s 7.2s ease-in-out infinite 3.8s; }
+  .cx-ss[data-mode="auto"][data-visible="1"] .bg3 { animation: cx-ss-p 7.2s ease-in-out infinite 5.4s; }
+
+  .cx-ss[data-mode="store"] .z-life,
+  .cx-ss[data-mode="store"] .z-replay { opacity: 0.32; }
+  .cx-ss[data-mode="store"] .bs1,
+  .cx-ss[data-mode="store"] .bs2,
+  .cx-ss[data-mode="store"] .bs3,
+  .cx-ss[data-mode="store"] .bs4 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 4px 12px var(--plat-soft)); }
+  .cx-ss[data-mode="store"] .ss1,
+  .cx-ss[data-mode="store"] .ss2,
+  .cx-ss[data-mode="store"] .ss3 { animation: cx-ss-run 1.2s linear infinite; }
+
+  .cx-ss[data-mode="life"] .z-store,
+  .cx-ss[data-mode="life"] .z-replay { opacity: 0.32; }
+  .cx-ss[data-mode="life"] .bl1,
+  .cx-ss[data-mode="life"] .bl2,
+  .cx-ss[data-mode="life"] .bl3,
+  .cx-ss[data-mode="life"] .bl4 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 4px 12px var(--plat-soft)); }
+  .cx-ss[data-mode="life"] .sl1,
+  .cx-ss[data-mode="life"] .sl2,
+  .cx-ss[data-mode="life"] .sl3 { animation: cx-ss-run 1.2s linear infinite; }
+
+  .cx-ss[data-mode="replay"] .z-store,
+  .cx-ss[data-mode="replay"] .z-life { opacity: 0.32; }
+  .cx-ss[data-mode="replay"] .bg1,
+  .cx-ss[data-mode="replay"] .bg2,
+  .cx-ss[data-mode="replay"] .bg3 { stroke: var(--plat); stroke-width: 1.5; filter: drop-shadow(0 4px 12px var(--plat-soft)); }
+  .cx-ss[data-mode="replay"] .sg1,
+  .cx-ss[data-mode="replay"] .sg2 { animation: cx-ss-run 1.2s linear infinite; }
+
+  @keyframes cx-ss-run { 0%{stroke-dashoffset:.4;opacity:0} 15%{opacity:1} 85%{opacity:1} 100%{stroke-dashoffset:-.8;opacity:0} }
+  @keyframes cx-ss-p   { 0%,28%,100%{stroke:var(--line);filter:none} 8%,20%{stroke:var(--plat);filter:drop-shadow(0 4px 10px var(--plat-soft))} }
+  @keyframes cx-ss-s   { 0%,6%{stroke-dashoffset:.4;opacity:0} 10%{opacity:1} 22%{stroke-dashoffset:-.76;opacity:1} 26%,100%{stroke-dashoffset:-.8;opacity:0} }
+
+  @media (prefers-reduced-motion: reduce) {
+    .cx-ss svg * { animation: none !important; }
+    .cx-ss .signals { display: none; }
+  }
+</style>

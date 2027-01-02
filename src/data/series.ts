@@ -84,6 +84,7 @@ export const SERIES: SeriesDef[] = [
     compare: 'harness-sessions',
     agents: {
       'zcode': 'zcode-sessions',
+      'codex': 'codex-sessions',
     },
   },
   {
